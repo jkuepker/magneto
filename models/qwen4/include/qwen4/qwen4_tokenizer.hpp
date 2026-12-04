@@ -1,0 +1,125 @@
+#pragma once
+
+// models/qwen4/include/qwen4/qwen4_tokenizer.hpp — Qwen4 tiktoken tokenizer, segment-based chat encoder and
+// streaming reasoning / XML tool-call parser. Pure C++20 (+ simdjson in the .cpp files).
+
+#include "magneto/tokenizer.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace magneto::qwen4 {
+
+class Qwen4Tokenizer;
+
+// Checkpoint pre-tokenizer pattern (`pat_str`). Implemented as a hand-written matcher equivalent to this
+// regex (ASCII-only case folding for the contraction alternative).
+inline constexpr const char* kQwen4PatStr =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|"
+    "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+// Splits `text` into pre-tokens (byte ranges) per `kQwen4PatStr`. Exposed for tests.
+std::vector<std::string_view> qwen4_pretokenize(std::string_view text);
+
+// ---------------------------------------------------------------------------------------------------------
+class Qwen4StreamParser final : public StreamDeltaParser {
+public:
+    // `start_in_reasoning`: true when the prompt ended with `<think>` (default generation prompt);
+    // false when it ended with `</think>` (thinking disabled) -> output starts on the content channel.
+    Qwen4StreamParser(const Qwen4Tokenizer& tok, bool start_in_reasoning);
+
+    void reset() override;
+    void feed(int32_t token_id, std::vector<ParsedStreamDelta>* out) override;
+    void flush(std::vector<ParsedStreamDelta>* out) override;
+
+private:
+    enum class State : uint8_t { Reasoning, Content, ToolCall };
+    void emit_text(std::vector<ParsedStreamDelta>* out, bool final_flush);
+    void finish_tool_call(std::vector<ParsedStreamDelta>* out);
+
+    const Qwen4Tokenizer& tok_;
+    bool                  start_in_reasoning_;
+    State                 state_;
+    std::string           pending_;   // undelivered bytes (partial UTF-8 held back)
+    std::string           tool_buf_;  // raw text between <tool_call> and </tool_call>
+    uint32_t              next_tool_index_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------------------
+class Qwen4ChatEncoder final : public IChatEncoder {
+public:
+    explicit Qwen4ChatEncoder(const Qwen4Tokenizer& tok) : tok_(tok) {}
+
+    Status render(const std::vector<ChatMessage>& messages, const ChatRenderOptions& opts,
+                  std::vector<int32_t>* ids) const override;
+    Status render_text(const std::vector<ChatMessage>& messages, const ChatRenderOptions& opts,
+                       std::string* out) const override;
+
+    // Default parser assumes the prompt ended in `<think>` (reasoning first).
+    std::unique_ptr<StreamDeltaParser> make_stream_parser() const override;
+    // Parser whose initial channel matches how `render(messages, opts)` ended the prompt.
+    std::unique_ptr<StreamDeltaParser> make_stream_parser_for(const ChatRenderOptions& opts) const;
+
+    // True when `opts` disables thinking: `enable_thinking == false`, effort string "none"/"off", or effort 0.
+    // The generation prompt then ends with `<think></think>` instead of an open `<think>`.
+    static bool thinking_disabled(const ChatRenderOptions& opts);
+
+private:
+    struct Seg {
+        int32_t     special = -1; // >= 0: emit this id; else `text` is BPE-encoded with allow_special=false
+        std::string text;
+    };
+    Status build(const std::vector<ChatMessage>& messages, const ChatRenderOptions& opts, std::vector<Seg>* segs) const;
+
+    const Qwen4Tokenizer& tok_;
+};
+
+// ---------------------------------------------------------------------------------------------------------
+class Qwen4Tokenizer final : public ITokenizer {
+public:
+    // Loads `tiktoken.model` + `tokenizer_config.json` from `dir`.
+    static Status load(const std::string& dir, std::unique_ptr<Qwen4Tokenizer>* out);
+    // In-memory variant (tests): tiktoken text ("<base64> <rank>" lines) + tokenizer_config.json text.
+    static Status from_memory(std::string_view tiktoken_model, std::string_view tokenizer_config_json,
+                              std::unique_ptr<Qwen4Tokenizer>* out);
+
+    uint32_t                 vocab_size() const noexcept override { return vocab_size_; }
+    std::span<const int32_t> eos_token_ids() const noexcept override { return eos_; }
+    int32_t                  pad_token_id() const noexcept override { return pad_; }
+
+    Status      encode(std::string_view text, bool allow_special, std::vector<int32_t>* out_ids) const override;
+    std::string decode(std::span<const int32_t> ids, bool skip_special = false) const override;
+    std::string token_piece(int32_t token_id) const override;
+    const IChatEncoder& chat() const noexcept override { return chat_; }
+
+    uint32_t num_bpe_tokens() const noexcept { return uint32_t(id_to_bytes_.size()); }
+    bool     is_special(int32_t id) const noexcept { return specials_by_id_.count(id) != 0; }
+    // Special-token id by literal content (e.g. "<|im_end|>"), or -1.
+    int32_t  special_id(std::string_view content) const noexcept;
+    const Qwen4ChatEncoder& chat_encoder() const noexcept { return chat_; }
+
+private:
+    Qwen4Tokenizer() : chat_(*this) {}
+    void   encode_ordinary(std::string_view text, std::vector<int32_t>* out) const;
+    void   bpe_piece(std::string_view piece, std::vector<int32_t>* out) const;
+
+    std::unordered_map<std::string, int32_t>  ranks_;           // bytes -> id (base vocab)
+    std::vector<std::string>                  id_to_bytes_;     // base vocab by id
+    std::unordered_map<std::string, int32_t>  specials_by_text_;
+    std::unordered_map<int32_t, std::string>  specials_by_id_;
+    std::vector<std::string>                  special_list_;    // longest-first match order
+    uint32_t                                  vocab_size_ = 0;
+    std::array<int32_t, 2>                    eos_{248046, 248044};
+    int32_t                                   pad_ = 248044;
+    Qwen4ChatEncoder                          chat_;
+};
+
+// Concrete-class factory for callers that know the prompt's trailing think state.
+std::unique_ptr<Qwen4StreamParser> make_qwen4_stream_parser(const Qwen4Tokenizer& tok, bool start_in_reasoning);
+
+} // namespace magneto::qwen4
