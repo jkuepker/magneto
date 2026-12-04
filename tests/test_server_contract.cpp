@@ -691,6 +691,8 @@ void test_http_server_contract(const magneto::Tokenizer& tok, const std::string&
         CHECK(r.body.find("magneto_gpu_step_seconds_sum ") != std::string::npos);
         CHECK(r.body.find("magneto_gpu_step_seconds_count 100\n") != std::string::npos);
         CHECK(r.body.find("magneto_dp_size 1\n") != std::string::npos);
+        CHECK(r.body.find("magneto_ep_size 1\n") != std::string::npos);
+        CHECK(r.body.find("magneto_tp_size 1\n") != std::string::npos);
         CHECK(r.body.find("dynamo_") == std::string::npos);
 
         // CRITICAL localeval plain-lane invariant: ZERO spec_decode mentions when spec is off!
@@ -727,6 +729,9 @@ void test_http_server_contract(const magneto::Tokenizer& tok, const std::string&
         CHECK_EQ(el["hip_graphs_enabled"].get_bool().value(), true);
         CHECK_EQ(std::string(el["rocm_toolchain"].get_string().value()), "rocm10.2.0");
         CHECK_EQ(el["max_model_len"].get_uint64().value(), 65536u);
+        CHECK_EQ(el["ep_size"].get_uint64().value(), 1u);
+        CHECK_EQ(el["tp_size"].get_uint64().value(), 1u);
+        CHECK_EQ(el["dp_size"].get_uint64().value(), 1u);
     }
     {
         ::setenv("MAGNETO_DFLASH_MODE", "dflash", 1);
@@ -1537,6 +1542,26 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         CHECK_EQ(live_replicas.load(), 0);
         CHECK_EQ(magneto::server::get_prometheus_dp_size(), 1u);
 
+        // DP=2 x TP=2 is rejected up-front (every replica would claim the same peer GPU): the factory
+        // must never be invoked.
+        {
+            magneto::EngineConfig tp_cfg = base_cfg;
+            tp_cfg.tp_size = 2u;
+            std::atomic<int> factory_calls{0};
+            std::unique_ptr<magneto::DpRouterEngine> tp_dp;
+            const auto tp_st = magneto::DpRouterEngine::create_with_factory(
+                tp_cfg,
+                {0, 1},
+                [&](const magneto::EngineConfig&, std::unique_ptr<magneto::Engine>*) -> magneto::Status {
+                    factory_calls.fetch_add(1);
+                    return magneto::Status::Ok();
+                },
+                &tp_dp);
+            CHECK(tp_st.code == magneto::ErrorCode::InvalidArgument);
+            CHECK(tp_dp == nullptr);
+            CHECK_EQ(factory_calls.load(), 0);
+        }
+
         // Partial failure: replica 0 succeeds, replica 1 fails -> zero leaked replicas!
         std::unique_ptr<magneto::DpRouterEngine> failed_dp;
         st = magneto::DpRouterEngine::create_with_factory(
@@ -2085,6 +2110,8 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         CHECK(prom_off.find("vllm:prompt_tokens_total 3000\n") != std::string::npos);
         CHECK(prom_off.find("vllm:generation_tokens_total 600\n") != std::string::npos);
         CHECK(prom_off.find("magneto_dp_size 2\n") != std::string::npos);
+        CHECK(prom_off.find("magneto_tp_size 1\n") != std::string::npos);
+        CHECK_EQ(agg_off.tp_size, 1u);
         CHECK(prom_off.find("spec_decode") == std::string::npos);
 
         // Enable spec=dflash across both replicas and verify vllm:spec_decode_* emitted & summed!
@@ -2111,6 +2138,7 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         CHECK(prom_on.find("vllm:spec_decode_num_accepted_tokens_total 20\n") != std::string::npos);
         CHECK(prom_on.find("vllm:spec_decode_num_drafts_total 7\n") != std::string::npos);
         CHECK(prom_on.find("magneto_dp_size 2\n") != std::string::npos);
+        CHECK(prom_on.find("magneto_tp_size 1\n") != std::string::npos);
 
         // Restore spec=off for clean HTTP verification
         CHECK(dp->set_runtime_ab_flags(false, true, -1.0f).ok());
@@ -2144,6 +2172,7 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         // server_info(): aggregated max_num_seqs (16 + 16 = 32), min max_model_len
         const auto info = dp->server_info();
         CHECK_EQ(info.max_num_seqs, 32u);
+        CHECK_EQ(info.tp_size, 1u);
         CHECK_EQ(dp->max_model_len(), 65536u);
 
         // Live HTTP end-to-end check backed by DpRouterEngine!
@@ -2169,6 +2198,7 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
             auto r_metrics = http_request(dp_port, "GET", "/metrics");
             CHECK_EQ(r_metrics.status, 200);
             CHECK(r_metrics.body.find("magneto_dp_size 2\n") != std::string::npos);
+            CHECK(r_metrics.body.find("magneto_tp_size 1\n") != std::string::npos);
             CHECK(r_metrics.body.find("spec_decode") == std::string::npos);
             auto r_slots = http_request(dp_port, "GET", "/slots");
             CHECK_EQ(r_slots.status, 200);

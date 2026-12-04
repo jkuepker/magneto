@@ -481,9 +481,11 @@ Status SafetensorsIndex::stream_tensor_to_device(const SafetensorsTensorInfo& in
     }
 
     // Two staging halves; an event per half guards reuse while its upload may still be in flight.
+    // Events come from the stream itself (bound to `stream.device_id()`), never from whatever device
+    // happens to be current on this thread (GPU 1 streaming must not record GPU 0 events).
     std::unique_ptr<HipEvent> ev[2];
     for (auto& e : ev) {
-        if (Status st = HipEvent::create(false, &e); !st.ok()) return st;
+        if (Status st = stream.create_event(false, &e); !st.ok()) return st;
     }
     bool inflight[2] = {false, false};
 
@@ -513,6 +515,153 @@ Status SafetensorsIndex::stream_tensor_to_device(const SafetensorsTensorInfo& in
 
     // Always drain the stream before returning (staging must not be reused mid-flight).
     if (Status st = stream.synchronize(); !st.ok() && result.ok()) result = st;
+    return result;
+}
+
+Status SafetensorsIndex::stream_tensor_2d_cols_to_device(const SafetensorsTensorInfo& info,
+                                                         HipStream& stream,
+                                                         const PinnedView& staging,
+                                                         const DeviceView& dst,
+                                                         uint64_t row_begin,
+                                                         uint64_t row_count,
+                                                         uint64_t col_begin,
+                                                         uint64_t col_count,
+                                                         uint64_t elem_bytes) const {
+    auto bad = [&info](const std::string& what) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "stream_tensor_2d_cols_to_device: " + what + " (tensor '" + info.name + "')");
+    };
+    if (info.shape.size() != 2) {
+        return bad("tensor must be 2D [Rows, Cols], got rank " + std::to_string(info.shape.size()));
+    }
+    const uint64_t esz = safetensors_dtype_size(info.dtype);
+    if (elem_bytes == 0 || elem_bytes != esz) {
+        return bad("elem_bytes " + std::to_string(elem_bytes) + " != dtype size " + std::to_string(esz));
+    }
+    const uint64_t rows = info.shape[0];
+    const uint64_t cols = info.shape[1];
+    if (row_begin > rows || row_count > rows - row_begin) {
+        return bad("row range [" + std::to_string(row_begin) + ", +" + std::to_string(row_count) +
+                   ") exceeds Rows=" + std::to_string(rows));
+    }
+    if (col_begin > cols || col_count > cols - col_begin) {
+        return bad("col range [" + std::to_string(col_begin) + ", +" + std::to_string(col_count) +
+                   ") exceeds Cols=" + std::to_string(cols));
+    }
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (cols > kMax / esz) return bad("Cols * elem_bytes overflows");
+    const uint64_t src_row_bytes = cols * esz;
+    if (src_row_bytes != 0 && rows > kMax / src_row_bytes) return bad("Rows * row bytes overflows");
+    if (rows * src_row_bytes != info.nbytes()) return bad("shape is inconsistent with the tensor byte size");
+    if (row_count == 0 || col_count == 0) return Status::Ok();
+
+    // No overflow below: col_count <= cols and row_count <= rows, so every product is <= nbytes.
+    const uint64_t out_row_bytes = col_count * esz;
+    const uint64_t col_off_bytes = col_begin * esz;
+    const uint64_t total_bytes   = row_count * out_row_bytes;
+    if (!dst.valid() || dst.size < total_bytes) {
+        return bad("destination holds " + std::to_string(dst.size) + " B, needs " + std::to_string(total_bytes));
+    }
+
+    // Full-width window == one contiguous byte range of the tensor.
+    if (col_begin == 0 && col_count == cols) {
+        return stream_tensor_to_device(info, stream, staging, dst, row_begin * src_row_bytes, total_bytes);
+    }
+
+    const uint64_t half = staging.size / 2;
+    if (!staging.valid() || half == 0) return bad("staging buffer must hold >= 2 bytes");
+
+    // Mode selection:
+    //   block  : whole rows fit in one staging half and the window is narrow -> one large sequential
+    //            `pread` of `n` full rows, then in-place forward compaction of each row's window.
+    //   window : wide windows (>= 64 KiB/row, syscall cost negligible, avoids reading the unused columns)
+    //            or rows wider than a staging half -> `pread` each row's window directly into its packed
+    //            position (a window may be split across staging halves).
+    constexpr uint64_t kWindowReadMinBytes = 64ULL << 10;
+    const bool block_mode = (src_row_bytes <= half) && (out_row_bytes < kWindowReadMinBytes);
+
+    std::unique_ptr<HipEvent> ev[2];
+    for (auto& e : ev) {
+        if (Status st = stream.create_event(false, &e); !st.ok()) return st;
+    }
+    bool     inflight[2] = {false, false};
+    uint32_t h           = 0;
+    uint64_t out_done    = 0;  // bytes of dst already submitted
+    auto* const base     = static_cast<uint8_t*>(staging.host_ptr);
+
+    // Wait until half `h` is no longer read by an in-flight upload.
+    auto acquire_half = [&]() -> Status {
+        if (inflight[h]) {
+            if (Status st = ev[h]->synchronize(); !st.ok()) return st;
+            inflight[h] = false;
+        }
+        return Status::Ok();
+    };
+    // Upload the first `bytes` of half `h` to dst[out_done, +bytes) and flip halves.
+    auto flush_half = [&](uint64_t bytes) -> Status {
+        const PinnedView src = staging.slice(static_cast<uint64_t>(h) * half, bytes);
+        if (Status st = stream.upload_async(src, dst.slice(out_done, bytes), bytes); !st.ok()) return st;
+        if (Status st = stream.record_event(*ev[h]); !st.ok()) return st;
+        inflight[h] = true;
+        out_done += bytes;
+        h ^= 1u;
+        return Status::Ok();
+    };
+
+    Status result = Status::Ok();
+    if (block_mode) {
+        const uint64_t rows_per_chunk = half / src_row_bytes;  // >= 1
+        for (uint64_t r = 0; r < row_count;) {
+            const uint64_t n = std::min<uint64_t>(rows_per_chunk, row_count - r);
+            if (result = acquire_half(); !result.ok()) break;
+            uint8_t* buf = base + static_cast<uint64_t>(h) * half;
+            if (result = pread_tensor(info, buf, n * src_row_bytes, (row_begin + r) * src_row_bytes);
+                !result.ok()) {
+                break;
+            }
+            // Forward compaction: dst row i [i*out, (i+1)*out) never reaches an unread source row j > i,
+            // whose window starts at j*src + col_off >= (i+1)*out (memmove handles the i == 0 overlap).
+            for (uint64_t i = 0; i < n; ++i) {
+                std::memmove(buf + i * out_row_bytes, buf + i * src_row_bytes + col_off_bytes,
+                             static_cast<size_t>(out_row_bytes));
+            }
+            if (result = flush_half(n * out_row_bytes); !result.ok()) break;
+            r += n;
+        }
+    } else {
+        uint64_t fill     = 0;      // bytes packed into the current half
+        uint64_t win_off  = 0;      // progress inside the current row's window
+        bool     acquired = false;  // current half waited-for
+        for (uint64_t r = 0; r < row_count;) {
+            if (!acquired) {
+                if (result = acquire_half(); !result.ok()) break;
+                acquired = true;
+            }
+            uint8_t* buf = base + static_cast<uint64_t>(h) * half;
+            const uint64_t take = std::min<uint64_t>(out_row_bytes - win_off, half - fill);
+            const uint64_t src  = (row_begin + r) * src_row_bytes + col_off_bytes + win_off;
+            if (result = pread_tensor(info, buf + fill, take, src); !result.ok()) break;
+            fill += take;
+            win_off += take;
+            if (win_off == out_row_bytes) {
+                win_off = 0;
+                ++r;
+            }
+            if (fill == half || r == row_count) {
+                if (result = flush_half(fill); !result.ok()) break;
+                fill     = 0;
+                acquired = false;
+            }
+        }
+    }
+
+    // Always drain the stream before returning (staging must not be reused mid-flight).
+    if (Status st = stream.synchronize(); !st.ok() && result.ok()) result = st;
+    if (result.ok() && out_done != total_bytes) {
+        result = Status::Err(ErrorCode::IoError, "stream_tensor_2d_cols_to_device: packed " +
+                                                      std::to_string(out_done) + " of " +
+                                                      std::to_string(total_bytes) + " B");
+    }
     return result;
 }
 

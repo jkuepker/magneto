@@ -10,7 +10,8 @@
 //             `vllm:spec_decode_num_accepted_tokens_total`,
 //             `vllm:spec_decode_num_drafts_total`.
 //   - Always: `magneto_*` internal telemetry (never collides with `localeval` ENGINES prefixes),
-//             including `magneto_model_arch{arch="..."} 1`, `magneto_ep_size`, `magneto_dp_size`.
+//             including `magneto_model_arch{arch="..."} 1`, `magneto_ep_size`, `magneto_tp_size`,
+//             `magneto_dp_size`.
 //
 // `magneto_dp_size` is read from the process-wide accessor owned by `core/runtime` (the DP router
 // engine sets it); the runtime library never depends on the server library.
@@ -159,6 +160,10 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
     append_u64_metric(&out, "magneto_ep_size", "gauge",
                       "Expert-parallel group size (1 = single card, 2 = dual-card EP).",
                       static_cast<uint64_t>(snap.ep_size > 0u ? snap.ep_size : 1u));
+
+    append_u64_metric(&out, "magneto_tp_size", "gauge",
+                      "Tensor-parallel group size (1 = single card, 2 = dual-card TP over PCIe P2P).",
+                      static_cast<uint64_t>(snap.tp_size > 0u ? snap.tp_size : 1u));
 
     // Prefer the process-wide DP size set by the DP router; fall back to the snapshot field.
     const uint32_t proc_dp = get_prometheus_dp_size();

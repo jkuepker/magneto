@@ -1405,6 +1405,11 @@ Status create_inkling2_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* 
     if (cfg.model_path.empty()) {
         return Status::Err(ErrorCode::InvalidArgument, "inkling2::create_inkling2_engine: model_path is empty");
     }
+    if (cfg.tp_size > 1u) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "inkling2::create_inkling2_engine: tensor parallelism (tp_size > 1) is not supported "
+                           "for inkling2; use --ep 2 (expert parallel) or --dp 2");
+    }
 
     // Resolve QAT DFlash2 directory BEFORE KVCacheManager::create so per-slot `dflash_kv_rings`
     // (41.3 MiB/slot) are pre-allocated cleanly in VRAM when DFlash2 / DFlash2Tree / Cascade is active.

@@ -863,6 +863,8 @@ void OpenAiApiHandler::handle_server_info(HttpResponse* resp) {
     detail::append_json_string(info.model_type, &out);
     out.append(",\"ep_size\":");
     out.append(std::to_string(info.ep_size));
+    out.append(",\"tp_size\":");
+    out.append(std::to_string(info.tp_size > 0u ? info.tp_size : 1u));
     out.append(",\"dp_size\":");
     out.append(std::to_string(info.dp_size));
     out.append(",\"device_name\":");

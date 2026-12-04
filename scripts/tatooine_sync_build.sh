@@ -63,6 +63,8 @@ if [[ "${DO_SYNC}" -eq 1 ]]; then
             --exclude 'build-*/' \
             --exclude '.git/' \
             --exclude '.ccache/' \
+            --exclude '__pycache__/' \
+            --exclude '.pytest_cache/' \
             --exclude '.worktrees/' \
             --exclude '.DS_Store' \
             --exclude 'Dockerfile.used' \

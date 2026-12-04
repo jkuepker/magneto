@@ -15,6 +15,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -576,6 +577,115 @@ void test_state_layout() {
     CHECK(pool.legacy_slot_state(h) == nullptr);
 }
 
+// ---- SafetensorsIndex::stream_tensor_2d_cols_to_device (CPU fake stream; no HIP / /dev/kfd) ----
+
+class FakeEvent final : public HipEvent {
+public:
+    Status synchronize() const override { return Status::Ok(); }
+    bool   query_complete() const noexcept override { return true; }
+    void*  native_handle() const noexcept override { return nullptr; }
+};
+
+// "Device" memory is plain host memory: upload_async is a memcpy, so packed windows are verifiable.
+class FakeStream final : public HipStream {
+public:
+    int uploads = 0;
+    void*   native_handle() const noexcept override { return nullptr; }
+    int32_t device_id() const noexcept override { return 0; }
+    Status create_event(bool, std::unique_ptr<HipEvent>* out) const override {
+        *out = std::make_unique<FakeEvent>();
+        return Status::Ok();
+    }
+    Status upload_sync(const void* src, const DeviceView& dst, uint64_t n) override {
+        std::memcpy(dst.dev_ptr, src, n);
+        return Status::Ok();
+    }
+    Status upload_async(const PinnedView& src, const DeviceView& dst, uint64_t n) override {
+        ++uploads;
+        std::memcpy(dst.dev_ptr, src.host_ptr, n);
+        return Status::Ok();
+    }
+    Status download_sync(const DeviceView&, void*, uint64_t) override { return Status::Ok(); }
+    Status download_async(const DeviceView&, const PinnedView&, uint64_t) override { return Status::Ok(); }
+    Status copy_d2d_async(const DeviceView&, const DeviceView&, uint64_t) override { return Status::Ok(); }
+    Status memset_async(const DeviceView&, uint8_t, uint64_t) override { return Status::Ok(); }
+    Status record_event(const HipEvent&) override { return Status::Ok(); }
+    Status wait_event(const HipEvent&) override { return Status::Ok(); }
+    Status synchronize() override { return Status::Ok(); }
+    Status begin_capture() override { return Status::Ok(); }
+    Status end_capture(std::unique_ptr<HipGraphExec>*) override { return Status::Ok(); }
+    bool   is_capturing() const noexcept override { return false; }
+    Status launch_graph(const HipGraphExec&) override { return Status::Ok(); }
+};
+
+void test_safetensors_2d_cols(const fs::path& root) {
+    constexpr uint64_t R = 6, C = 8;
+    std::string data(R * C, '\0');
+    for (uint64_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i);
+    const fs::path f = root / "mat.safetensors";
+    write_file(f, make_safetensors(
+        "{\"m\":{\"dtype\":\"U8\",\"shape\":[6,8],\"data_offsets\":[0,48]},"
+        "\"v\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[48,52]}}", data + std::string(4, 'v')));
+    SafetensorsIndex idx;
+    CHECK(SafetensorsIndex::load_file_header(f.string(), &idx).ok());
+    const SafetensorsTensorInfo* m = idx.find("m");
+    const SafetensorsTensorInfo* v = idx.find("v");
+    CHECK(m != nullptr && v != nullptr);
+    if (m == nullptr || v == nullptr) return;
+    CHECK(m->shape.size() == 2 && m->shape[0] == R && m->shape[1] == C && m->nbytes() == R * C);
+
+    FakeStream stream;
+    std::vector<uint8_t> stage_buf(16), out(R * C, 0xEE);
+    const PinnedView stg{stage_buf.data(), stage_buf.size()};
+    const DeviceView dst{out.data(), out.size()};
+    auto code = [&](const SafetensorsTensorInfo& t, uint64_t rb, uint64_t rc, uint64_t cb, uint64_t cc,
+                    uint64_t eb, const PinnedView& s, const DeviceView& d) {
+        return idx.stream_tensor_2d_cols_to_device(t, stream, s, d, rb, rc, cb, cc, eb).code;
+    };
+    const auto IA = ErrorCode::InvalidArgument;
+
+    // Argument / range validation (all rejected before any I/O or upload).
+    CHECK(code(*v, 0, 1, 0, 1, 1, stg, dst) == IA);              // rank 1
+    CHECK(code(*m, 0, 1, 0, 1, 2, stg, dst) == IA);              // elem_bytes != dtype size
+    CHECK(code(*m, 0, 1, 0, 1, 0, stg, dst) == IA);              // elem_bytes == 0
+    CHECK(code(*m, 7, 0, 0, 1, 1, stg, dst) == IA);              // row_begin > rows
+    CHECK(code(*m, 5, 2, 0, 1, 1, stg, dst) == IA);              // rows overflow
+    CHECK(code(*m, 0, 1, 9, 0, 1, stg, dst) == IA);              // col_begin > cols
+    CHECK(code(*m, 0, 1, 6, 3, 1, stg, dst) == IA);              // cols overflow
+    CHECK(code(*m, UINT64_MAX, 2, 0, 1, 1, stg, dst) == IA);     // wraparound-safe
+    CHECK(code(*m, 0, 2, UINT64_MAX, 2, 1, stg, dst) == IA);
+    CHECK(code(*m, 0, 2, 0, UINT64_MAX, 1, stg, dst) == IA);
+    CHECK(code(*m, 0, 2, 2, 3, 1, stg, DeviceView{out.data(), 5}) == IA);        // dst too small (needs 6)
+    CHECK(code(*m, 0, 2, 2, 3, 1, stg, DeviceView{}) == IA);                     // invalid dst
+    CHECK(code(*m, 0, 2, 2, 3, 1, PinnedView{}, dst) == IA);                     // no staging
+    CHECK(code(*m, 0, 2, 2, 3, 1, PinnedView{stage_buf.data(), 1}, dst) == IA);  // staging < 2 B
+    CHECK(stream.uploads == 0);
+
+    // Empty windows are no-ops (even with invalid dst/staging).
+    CHECK(idx.stream_tensor_2d_cols_to_device(*m, stream, PinnedView{}, DeviceView{}, 1, 0, 0, 4, 1).ok());
+    CHECK(idx.stream_tensor_2d_cols_to_device(*m, stream, PinnedView{}, DeviceView{}, 1, 2, 3, 0, 1).ok());
+    CHECK(stream.uploads == 0);
+
+    auto expect_window = [&](uint64_t rb, uint64_t rc, uint64_t cb, uint64_t cc, uint64_t staging_bytes) {
+        std::fill(out.begin(), out.end(), 0xEE);
+        const PinnedView s{stage_buf.data(), staging_bytes};
+        Status st = idx.stream_tensor_2d_cols_to_device(*m, stream, s, dst, rb, rc, cb, cc, 1);
+        bool ok = st.ok();
+        for (uint64_t r = 0; ok && r < rc; ++r)
+            for (uint64_t c = 0; c < cc; ++c)
+                ok = ok && out[r * cc + c] == static_cast<uint8_t>((rb + r) * C + cb + c);
+        for (uint64_t i = rc * cc; ok && i < out.size(); ++i) ok = ok && out[i] == 0xEE;  // no overrun
+        CHECK(ok);
+    };
+    expect_window(0, 6, 4, 4, 16);   // TP rank-1 half (block mode, 1 row per staging half)
+    expect_window(0, 6, 0, 4, 16);   // TP rank-0 half
+    expect_window(1, 3, 2, 3, 16);   // interior window
+    expect_window(0, 6, 0, 8, 16);   // full width -> contiguous path
+    expect_window(2, 1, 7, 1, 16);   // single element
+    expect_window(0, 6, 2, 5, 8);    // row (8 B) > half (4 B): per-row window mode, split across halves
+    expect_window(0, 6, 1, 6, 4);    // tiny staging, windows split across halves
+}
+
 } // namespace
 
 int main() {
@@ -584,6 +694,7 @@ int main() {
     test_probe_model(root);
     test_registry_and_engine_create(root);
     test_safetensors(root);
+    test_safetensors_2d_cols(root);
     test_suffix_automaton();
     test_adaptive_spec();
     test_state_layout();

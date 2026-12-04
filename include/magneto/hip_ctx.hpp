@@ -204,11 +204,19 @@ class HipEvent {
 public:
     virtual ~HipEvent() = default;
 
+    // Creates the event on the CALLING THREAD'S CURRENT HIP device (legacy semantics, unchanged).
+    // Multi-GPU code should prefer `HipStream::create_event()` / `create_on_device()`, which bind the
+    // event to an explicit device so an event recorded on a GPU 1 stream is never a GPU 0 event.
     static Status create(bool enable_timing, std::unique_ptr<HipEvent>* out);
 
-    virtual Status synchronize() const = 0;
-    virtual bool   query_complete() const noexcept = 0;
-    virtual void*  native_handle() const noexcept = 0; // hipEvent_t cast to void*
+    // Creates the event on `device_id` (temporarily switching the current device, then restoring it).
+    // `device_id < 0` falls back to `create()` (current device).
+    static Status create_on_device(int32_t device_id, bool enable_timing, std::unique_ptr<HipEvent>* out);
+
+    virtual Status  synchronize() const = 0;
+    virtual bool    query_complete() const noexcept = 0;
+    virtual void*   native_handle() const noexcept = 0; // hipEvent_t cast to void*
+    virtual int32_t device_id() const noexcept { return -1; } // owning HIP device (-1 = unknown / fake)
 
     static Status elapsed_ms(const HipEvent& start, const HipEvent& end, float* out_ms);
 };
@@ -304,7 +312,15 @@ class HipStream {
 public:
     virtual ~HipStream() = default;
 
-    virtual void*  native_handle() const noexcept = 0; // hipStream_t cast to void*
+    virtual void*   native_handle() const noexcept = 0; // hipStream_t cast to void*
+    virtual int32_t device_id() const noexcept = 0;     // HIP device that owns this stream
+
+    // Creates an event bound to THIS stream's device (safe to `record_event` on this stream regardless
+    // of the calling thread's current device). Multi-GPU loaders (safetensors streaming to GPU 1, EP/TP
+    // peers) must use this instead of `HipEvent::create()`. Test doubles may override it.
+    virtual Status create_event(bool enable_timing, std::unique_ptr<HipEvent>* out) const {
+        return HipEvent::create_on_device(device_id(), enable_timing, out);
+    }
 
     // Explicit host <-> device and device <-> device transfers
     virtual Status upload_sync(const void* host_src, const DeviceView& dst, uint64_t bytes) = 0;
@@ -419,6 +435,15 @@ struct HipMemInfo {
     uint64_t pinned_cap_bytes          = 0;
 };
 
+// Single-process multi-GPU contract (DP=2 / EP=2 / TP=2 on `tatooine`):
+//   `magneto` drives BOTH R9700s from ONE process. There are deliberately NO IPC mem-handle helpers:
+//   after `a.enable_peer_access(b.id)` (and the reverse for bidirectional traffic), a device pointer
+//   owned by GPU b (e.g. a `DeviceBuffer` from `b.alloc_finegrained()`) is directly dereferenceable by
+//   kernels running on GPU a through the unified virtual address space — just pass `DeviceBuffer::view()`
+//   of the peer's buffer as a kernel argument. Recommended order: (1) `enable_peer_access` in both
+//   directions, (2) allocate peer-visible buffers, (3) exchange `DeviceView`s (e.g. `P2PAllReduceState`).
+//   Cross-device synchronization inside HipGraphs uses `__HIP_MEMORY_SCOPE_SYSTEM` posted-write flags in
+//   fine-grained memory, never cross-device `hipEvent` nodes.
 class HipDevice {
 public:
     virtual ~HipDevice() = default;
@@ -433,9 +458,25 @@ public:
     virtual Status                       enable_peer_access(int32_t /*peer_device_id*/) {
         return Status::Err(ErrorCode::Unsupported, "HipDevice::enable_peer_access: unsupported");
     }
+    // Reports whether this device can map `peer_device_id` memory (`hipDeviceCanAccessPeer`).
+    // `peer_device_id == caps().device_id` reports true.
+    virtual Status                       can_access_peer(int32_t /*peer_device_id*/, bool* out) const {
+        if (out != nullptr) *out = false;
+        return Status::Err(ErrorCode::Unsupported, "HipDevice::can_access_peer: unsupported");
+    }
 
     virtual Status alloc_device(uint64_t bytes, DeviceBuffer* out) = 0;
     virtual Status alloc_pinned(uint64_t bytes, PinnedBuffer* out) = 0;
+
+    // Fine-grained (coherent, uncached-across-PCIe) device VRAM via
+    // `hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)` on this device. Same ownership, >= 256 B
+    // alignment and per-device VRAM accounting as `alloc_device` (freed by `DeviceBuffer::reset`).
+    // Required for PCIe P2P posted-write payload slots and `__HIP_MEMORY_SCOPE_SYSTEM` flag words that a
+    // peer GPU writes and this GPU spin-reads (see `core/kernels/p2p_allreduce.hpp`).
+    virtual Status alloc_finegrained(uint64_t /*bytes*/, DeviceBuffer* out) {
+        if (out != nullptr) out->reset();
+        return Status::Err(ErrorCode::Unsupported, "HipDevice::alloc_finegrained: unsupported");
+    }
 
     virtual PinnedPool&       pinned_pool() noexcept = 0;
     virtual HipStream&        compute_stream() noexcept = 0;

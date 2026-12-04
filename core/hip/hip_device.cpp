@@ -148,6 +148,51 @@ public:
         return hip_detail::hip_status(err, "hipDeviceEnablePeerAccess");
     }
 
+    Status can_access_peer(int32_t peer_device_id, bool* out) const override {
+        if (out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "HipDevice::can_access_peer: out is null");
+        }
+        *out = false;
+        if (peer_device_id == caps_.device_id) {
+            *out = true;
+            return Status::Ok();
+        }
+        int can = 0;
+        const hipError_t err = hipDeviceCanAccessPeer(&can, caps_.device_id, peer_device_id);
+        if (err != hipSuccess) {
+            return hip_detail::hip_status(err, "hipDeviceCanAccessPeer");
+        }
+        *out = (can != 0);
+        return Status::Ok();
+    }
+
+    Status alloc_finegrained(uint64_t bytes, DeviceBuffer* out) override {
+        if (out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "HipDevice::alloc_finegrained: out is null");
+        }
+        if (bytes == 0) {
+            out->reset();
+            return Status::Ok();
+        }
+        hip_detail::ScopedHipDevice dev_guard(caps_.device_id);
+        void* ptr = nullptr;
+        hipError_t err = hipExtMallocWithFlags(&ptr, static_cast<size_t>(bytes), hipDeviceMallocFinegrained);
+        if (err != hipSuccess || ptr == nullptr) {
+            if (err != hipSuccess) {
+                return hip_detail::hip_status(err, "hipExtMallocWithFlags(hipDeviceMallocFinegrained)");
+            }
+            return Status::Err(ErrorCode::OutOfMemory, "hipExtMallocWithFlags returned null pointer");
+        }
+        if ((reinterpret_cast<uintptr_t>(ptr) & (kDeviceArenaAlign - 1u)) != 0u) {
+            (void)hipFree(ptr);
+            return Status::Err(ErrorCode::HipError,
+                               "HipDevice::alloc_finegrained: allocation is not 256 B aligned");
+        }
+        hip_detail::add_device_accounting(caps_.device_id, bytes);
+        *out = DeviceBuffer::adopt(ptr, bytes, caps_.device_id);  // freed via hipFree in DeviceBuffer::reset
+        return Status::Ok();
+    }
+
     Status alloc_device(uint64_t bytes, DeviceBuffer* out) override {
         if (out == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "HipDevice::alloc_device: out is null");

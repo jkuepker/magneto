@@ -108,6 +108,10 @@ public:
         return static_cast<void*>(ev_);
     }
 
+    int32_t device_id() const noexcept override {
+        return device_id_;
+    }
+
 private:
     hipEvent_t ev_        = nullptr;
     int32_t    device_id_ = -1;
@@ -165,6 +169,10 @@ public:
 
     void* native_handle() const noexcept override {
         return static_cast<void*>(stream_);
+    }
+
+    int32_t device_id() const noexcept override {
+        return device_id_;
     }
 
     Status upload_sync(const void* host_src, const DeviceView& dst, uint64_t bytes) override {
@@ -388,6 +396,34 @@ Status HipEvent::create(bool enable_timing, std::unique_ptr<HipEvent>* out) {
     return Status::Ok();
 }
 
+Status HipEvent::create_on_device(int32_t device_id, bool enable_timing, std::unique_ptr<HipEvent>* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "HipEvent::create_on_device: out is null");
+    }
+    if (device_id < 0) {
+        return HipEvent::create(enable_timing, out);
+    }
+    // hipEventCreate binds the event to the CURRENT device: switch to `device_id` for the call only.
+    hip_detail::ScopedHipDevice dev_guard(device_id);
+    int cur_dev = -1;
+    hipError_t err = hipGetDevice(&cur_dev);
+    if (err != hipSuccess || cur_dev != device_id) {
+        out->reset();
+        if (err != hipSuccess) return hip_detail::hip_status(err, "hipGetDevice");
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "HipEvent::create_on_device: cannot select device " + std::to_string(device_id));
+    }
+    const unsigned int flags = enable_timing ? hipEventDefault : hipEventDisableTiming;
+    hipEvent_t ev = nullptr;
+    err = hipEventCreateWithFlags(&ev, flags);
+    if (err != hipSuccess) {
+        out->reset();
+        return hip_detail::hip_status(err, "hipEventCreateWithFlags");
+    }
+    *out = std::make_unique<HipEventImpl>(ev, device_id);
+    return Status::Ok();
+}
+
 Status HipEvent::elapsed_ms(const HipEvent& start, const HipEvent& end, float* out_ms) {
     if (out_ms == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "HipEvent::elapsed_ms: out_ms is null");
@@ -433,6 +469,14 @@ Status HipEvent::create(bool /*enable_timing*/, std::unique_ptr<HipEvent>* out) 
     }
     out->reset();
     return hip_detail::unsupported_hip_status("HipEvent::create");
+}
+
+Status HipEvent::create_on_device(int32_t /*device_id*/, bool /*enable_timing*/, std::unique_ptr<HipEvent>* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "HipEvent::create_on_device: out is null");
+    }
+    out->reset();
+    return hip_detail::unsupported_hip_status("HipEvent::create_on_device");
 }
 
 Status HipEvent::elapsed_ms(const HipEvent& /*start*/, const HipEvent& /*end*/, float* out_ms) {

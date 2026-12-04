@@ -262,6 +262,43 @@ bool test_device_caps_and_mem_info(HipDevice& dev, uint64_t expected_pinned_cap)
     EXPECT_OK(dev.mem_info(&info2));
     EXPECT_TRUE(info2.allocated_by_engine_bytes == info0.allocated_by_engine_bytes);
 
+    // Fine-grained VRAM (P2P AllReduce slots / SYSTEM-scope flags): same accounting, >= 256 B aligned,
+    // round-trips through the stream like plain VRAM.
+    {
+        DeviceBuffer fg;
+        EXPECT_OK(dev.alloc_finegrained(kAllocBytes, &fg));
+        EXPECT_TRUE(fg.valid() && fg.size() == kAllocBytes && fg.device_id() == c.device_id);
+        EXPECT_TRUE((fg.view().gpu_addr() & (kDeviceArenaAlign - 1ULL)) == 0ULL);
+        HipMemInfo info3{};
+        EXPECT_OK(dev.mem_info(&info3));
+        EXPECT_TRUE(info3.allocated_by_engine_bytes == info0.allocated_by_engine_bytes + kAllocBytes);
+        std::vector<uint32_t> src(1024), dst(1024, 0u);
+        for (uint32_t i = 0; i < 1024u; ++i) src[i] = 0xA5000000u + i;
+        EXPECT_OK(dev.compute_stream().upload_sync(src.data(), fg.view(), 4096));
+        EXPECT_OK(dev.compute_stream().download_sync(fg.view(), dst.data(), 4096));
+        EXPECT_TRUE(src == dst);
+        DeviceBuffer empty;
+        EXPECT_OK(dev.alloc_finegrained(0, &empty));
+        EXPECT_TRUE(!empty.valid());
+    }
+    HipMemInfo info4{};
+    EXPECT_OK(dev.mem_info(&info4));
+    EXPECT_TRUE(info4.allocated_by_engine_bytes == info0.allocated_by_engine_bytes);
+
+    // Streams report their owning device; stream-bound events are created on that device.
+    EXPECT_TRUE(dev.compute_stream().device_id() == c.device_id);
+    EXPECT_TRUE(dev.transfer_stream().device_id() == c.device_id);
+    {
+        std::unique_ptr<HipEvent> ev;
+        EXPECT_OK(dev.transfer_stream().create_event(false, &ev));
+        EXPECT_TRUE(ev && ev->device_id() == c.device_id);
+        EXPECT_OK(dev.transfer_stream().record_event(*ev));
+        EXPECT_OK(ev->synchronize());
+        bool self_peer = false;
+        EXPECT_OK(dev.can_access_peer(c.device_id, &self_peer));
+        EXPECT_TRUE(self_peer);
+    }
+
     EXPECT_ERR(dev.mem_info(nullptr), ErrorCode::InvalidArgument);
 
     // Self peer-access is a defined no-op success.
@@ -962,6 +999,10 @@ int main() {
     std::unique_ptr<HipEvent> ev;
     if (HipEvent::create(false, &ev).code != ErrorCode::Unsupported) {
         std::cerr << "[FAIL] Expected HipEvent::create Unsupported when MAGNETO_ENABLE_HIP=0\n";
+        return 1;
+    }
+    if (HipEvent::create_on_device(0, false, &ev).code != ErrorCode::Unsupported) {
+        std::cerr << "[FAIL] Expected HipEvent::create_on_device Unsupported when MAGNETO_ENABLE_HIP=0\n";
         return 1;
     }
     std::cout << "[PASS] test_hip_runtime (CPU-only fallback: Unsupported verified)\n";

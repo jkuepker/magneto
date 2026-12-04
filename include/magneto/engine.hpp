@@ -92,6 +92,7 @@ struct PrometheusSnapshot {
     std::string model_arch;                // magneto_model_arch{arch="inkling2"|"qwen4"} 1
     uint32_t ep_size                  = 1; // magneto_ep_size
     uint32_t dp_size                  = 1; // magneto_dp_size
+    uint32_t tp_size                  = 1; // magneto_tp_size
 };
 
 // Per-slot snapshot serialized by `GET /slots` (llama.cpp-compatible idle check backup).
@@ -130,6 +131,7 @@ struct ServerInfo {
     std::string model_type;         // checkpoint model_type, e.g. "inkling2_loop" | "qwen4_moe"
     uint32_t    ep_size            = 1;
     uint32_t    dp_size            = 1;
+    uint32_t    tp_size            = 1;
 };
 
 // Stage-0 <5 us CPU Suffix-Automaton / Context-Copy Prompt-Lookup Drafter.

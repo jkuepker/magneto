@@ -349,6 +349,15 @@ Status DpRouterEngine::create_with_factory(const EngineConfig& base_cfg,
                            "DpRouterEngine::create: device_ids must not be empty");
     }
 
+    // A TP=2 replica owns a GPU pair (device_id + tp_peer_device_id). DP>1 x TP=2 would make every
+    // replica claim the same peer card, so reject it here instead of failing deep inside a model load.
+    if (device_ids.size() > 1u && base_cfg.tp_size > 1u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "DpRouterEngine::create: --dp/--devices with " + std::to_string(device_ids.size()) +
+                               " replicas cannot be combined with tp_size=" +
+                               std::to_string(base_cfg.tp_size) + " (each TP=2 replica owns a GPU pair)");
+    }
+
     std::unordered_set<int32_t> seen_devices;
     seen_devices.reserve(device_ids.size());
     for (int32_t dev_id : device_ids) {
@@ -763,6 +772,7 @@ PrometheusSnapshot DpRouterEngine::metrics_snapshot() const {
         const PrometheusSnapshot s = r->metrics_snapshot();
         agg.model_arch = s.model_arch;
         agg.ep_size    = s.ep_size;
+        agg.tp_size    = s.tp_size;
         break;
     }
     agg.dp_size = static_cast<uint32_t>(std::max<size_t>(1u, replicas_.size()));

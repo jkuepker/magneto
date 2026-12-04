@@ -888,6 +888,8 @@ void print_usage() {
         << "  --prompt-ids 1,2,3           Explicit CSV token IDs for `golden-dump`\n"
         << "  --top-k <N>                  Top-K logprobs per position (default: 20)\n"
         << "  --device <id>                R9700 device index (default: 0)\n"
+        << "  --ep <1|2> / --ep-peer-device <id>  Expert parallel GPU pair (default: 1 / device+1)\n"
+        << "  --tp <1|2> / --tp-peer-device <id>  Tensor parallel GPU pair, qwen4 (default: 1 / device+1)\n"
         << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
         << "  --kv-budget-mb <N>           KV VRAM budget in MiB (0 = auto)\n"
         << "  --pinned-staging-mb <N>      Pinned pool cap in MiB (default: 512)\n"
@@ -969,6 +971,18 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.ep_size = static_cast<uint32_t>(std::stoul(need(i, "--ep")));
         } else if (a == "--ep-peer-device") {
             c.engine_cfg.ep_peer_device_id = std::stoi(need(i, "--ep-peer-device"));
+        } else if (a == "--tp") {
+            const unsigned long tp = std::stoul(need(i, "--tp"));
+            if (tp != 1ul && tp != 2ul) {
+                throw std::invalid_argument("--tp must be 1 or 2");
+            }
+            c.engine_cfg.tp_size = static_cast<uint32_t>(tp);
+        } else if (a == "--tp-peer-device") {
+            const int pdev = std::stoi(need(i, "--tp-peer-device"));
+            if (pdev < 0) {
+                throw std::invalid_argument("--tp-peer-device must be >= 0");
+            }
+            c.engine_cfg.tp_peer_device_id = pdev;
         } else if (a == "--kv-dtype") {
             c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
         } else if (a == "--kv-budget-mb") {

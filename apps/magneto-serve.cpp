@@ -102,6 +102,10 @@ void print_usage(const char* argv0) {
         "  --device <id>               ROCm/HIP GPU device index honoring HIP_VISIBLE_DEVICES (default: 0)\n"
         "  --devices <id0,id1,...>     Comma-separated GPU device IDs for multi-card data parallelism (DP=N)\n"
         "  --dp <N>                    Data-parallel replica count shorthand for --devices 0,1,...,N-1\n"
+        "  --ep <1|2>                  Expert parallelism over a PCIe P2P GPU pair (default: 1)\n"
+        "  --ep-peer-device <id>       EP rank-1 GPU (default: --device + 1)\n"
+        "  --tp <1|2>                  Tensor parallelism over a PCIe P2P GPU pair (qwen4; default: 1)\n"
+        "  --tp-peer-device <id>       TP rank-1 GPU (default: --device + 1)\n"
         "  --quant <tier>              Weight tier label: auto|native|p12|fp8attn|turbo|exl3 (default: auto)\n"
         "  --max-model-len <N>         Maximum context length in tokens (default: 65536)\n"
         "  --max-num-seqs <N>          Maximum concurrent sequences / --max-batch (default: 16)\n"
@@ -359,6 +363,20 @@ int main(int argc, char** argv) {
                 return 2;
             }
             engine_cfg.ep_peer_device_id = pdev;
+        } else if (flag == "--tp") {
+            uint32_t tp = 1u;
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &tp) || (tp != 1u && tp != 2u)) {
+                fmt::print(stderr, "Error: invalid --tp (must be 1 or 2): {}\n", val);
+                return 2;
+            }
+            engine_cfg.tp_size = tp;
+        } else if (flag == "--tp-peer-device") {
+            int32_t pdev = -1;
+            if (!next_val(i, flag, eq_val, &val) || !parse_i32(val, &pdev) || pdev < 0) {
+                fmt::print(stderr, "Error: invalid --tp-peer-device (must be >= 0): {}\n", val);
+                return 2;
+            }
+            engine_cfg.tp_peer_device_id = pdev;
         } else if (flag == "--devices") {
             std::string parse_err;
             if (!next_val(i, flag, eq_val, &val) ||
@@ -653,6 +671,19 @@ int main(int argc, char** argv) {
     }
     engine_cfg.device_id = devices[0];
     const bool use_dp = (devices.size() > 1u);
+
+    if (engine_cfg.tp_size > 1u && engine_cfg.ep_size > 1u) {
+        fmt::print(stderr, "Error: --tp 2 and --ep 2 are mutually exclusive (both use the GPU pair)\n");
+        return 2;
+    }
+    if (engine_cfg.tp_size > 1u && use_dp) {
+        fmt::print(stderr, "Error: --tp 2 cannot be combined with --dp/--devices (each TP=2 replica owns a GPU pair)\n");
+        return 2;
+    }
+    if (engine_cfg.tp_size > 1u && engine_cfg.tp_peer_device_id == engine_cfg.device_id) {
+        fmt::print(stderr, "Error: --tp-peer-device must differ from --device ({})\n", engine_cfg.device_id);
+        return 2;
+    }
 
     constexpr uint32_t kMaxTreeVerifyRows = 16u;
     const bool is_dflash_mode = dflash_requested ||

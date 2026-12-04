@@ -180,12 +180,35 @@ public:
 
     // Streams one tensor (or byte sub-range) into VRAM: `pread` -> `staging` (double-buffered halves)
     // -> `upload_async` on `stream`. `staging` must come from `PinnedPool`. Synchronizes before return.
+    // Staging-reuse events are created via `stream.create_event()`, i.e. on `stream.device_id()`, so
+    // streaming to GPU 1 never records GPU 0 events on a GPU 1 stream (independent of the caller's
+    // current HIP device).
     Status stream_tensor_to_device(const SafetensorsTensorInfo& info,
                                    HipStream& stream,
                                    const PinnedView& staging,
                                    const DeviceView& dst,
                                    uint64_t offset_in_tensor = 0,
                                    uint64_t bytes = UINT64_MAX) const;
+
+    // 2D column-window streaming for TP column sharding of a row-major `shape == [Rows, Cols]` tensor
+    // (e.g. qwen4 TP=2 `o_proj [2048, 4096] -> [2048, 2048]`, `out_proj`, `down_proj`, FP8
+    // `weight_scale_inv`). Uploads the packed `[row_count, col_count]` window
+    //   dst[r * col_count + c] = tensor[row_begin + r, col_begin + c]
+    // (dst is `row_count * col_count * elem_bytes` dense bytes). `elem_bytes` must equal the tensor's
+    // dtype size (explicit so callers state the layout they expect). Zero mmap: rows are `pread` into
+    // pinned `staging` (either whole contiguous row blocks compacted in place, or per-row window reads
+    // for wide rows), double-buffered in two halves bounded by `staging.size`, then `upload_async`.
+    // A full-width window degenerates to one contiguous `stream_tensor_to_device`. Range checks are
+    // overflow-safe; `row_count == 0 || col_count == 0` is a no-op. Synchronizes `stream` before return.
+    Status stream_tensor_2d_cols_to_device(const SafetensorsTensorInfo& info,
+                                           HipStream& stream,
+                                           const PinnedView& staging,
+                                           const DeviceView& dst,
+                                           uint64_t row_begin,
+                                           uint64_t row_count,
+                                           uint64_t col_begin,
+                                           uint64_t col_count,
+                                           uint64_t elem_bytes) const;
 
     const std::vector<SafetensorsTensorInfo>& tensors() const noexcept { return tensors_; }
     const std::vector<SafetensorsFileInfo>&   files() const noexcept { return files_; }
