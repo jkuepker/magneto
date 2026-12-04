@@ -1,0 +1,76 @@
+# docker/Dockerfile.rocm-dev — Reproducible ROCm/HIP dev & runtime image (`magneto-rocm-dev:rocm10.2.0`)
+#
+# Verified on Ubuntu 24.04 Noble + ROCm 10.2.0 (AMD clang 24, HIP 7.x, hipBLASLt, rocBLAS, rocWMMA):
+#   - `libdw1t64` provides `libdw.so.1` for `rocprofv3 1.4.2` (`libdw1` has no Noble candidate).
+#   - `llhttp 9.4.3` built from upstream tarball (`libllhttp-dev` absent in Noble apt).
+#   - `simdjson 4.6.11` built from upstream tarball (Noble `3.6.4` fails AMD clang 24 `-std=c++20`).
+#
+# Pass your preferred ROCm 7+/10+ Ubuntu 24.04 dev image via `--build-arg BASE_IMAGE=...`.
+
+ARG BASE_IMAGE=rocm/dev-ubuntu-24.04:latest
+FROM ${BASE_IMAGE}
+
+ARG LLHTTP_VERSION=9.4.3
+ARG SIMDJSON_VERSION=4.6.11
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_PATH=/opt/rocm \
+    PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/rocm/llvm/bin \
+    LIBRARY_PATH=/usr/local/lib:/opt/rocm/lib \
+    LD_LIBRARY_PATH=/usr/local/lib:/opt/rocm/lib:/opt/rocm/lib64 \
+    PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig \
+    CMAKE_PREFIX_PATH=/opt/rocm:/usr/local
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake \
+        ninja-build \
+        ccache \
+        libdw1t64 \
+        libfmt-dev \
+        pkg-config \
+        python3-numpy \
+        curl \
+        ca-certificates \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build llhttp 9.4.3 into /usr/local (shared + static + pkg-config + CMake config)
+RUN set -euo pipefail; \
+    mkdir -p /tmp/src-deps && cd /tmp/src-deps; \
+    curl -fsSL "https://github.com/nodejs/llhttp/archive/refs/tags/release/v${LLHTTP_VERSION}.tar.gz" \
+        -o llhttp.tar.gz; \
+    tar -xzf llhttp.tar.gz; \
+    cmake -S "llhttp-release-v${LLHTTP_VERSION}" -B llhttp-build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_SHARED_LIBS=ON \
+        -DBUILD_STATIC_LIBS=ON; \
+    cmake --build llhttp-build -j "$(nproc)"; \
+    cmake --install llhttp-build; \
+    rm -rf /tmp/src-deps
+
+# Build simdjson 4.6.11 into /usr/local (fixes Noble 3.6.4 clang 24 C++20 CRTP failure)
+RUN set -euo pipefail; \
+    mkdir -p /tmp/src-deps && cd /tmp/src-deps; \
+    curl -fsSL "https://github.com/simdjson/simdjson/archive/refs/tags/v${SIMDJSON_VERSION}.tar.gz" \
+        -o simdjson.tar.gz; \
+    tar -xzf simdjson.tar.gz; \
+    cmake -S "simdjson-${SIMDJSON_VERSION}" -B simdjson-build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DSIMDJSON_DEVELOPER_MODE=OFF \
+        -DBUILD_SHARED_LIBS=ON; \
+    cmake --build simdjson-build -j "$(nproc)"; \
+    cmake --install simdjson-build; \
+    cmake -S "simdjson-${SIMDJSON_VERSION}" -B simdjson-build-static -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DSIMDJSON_DEVELOPER_MODE=OFF \
+        -DBUILD_SHARED_LIBS=OFF; \
+    cmake --build simdjson-build-static -j "$(nproc)"; \
+    cmake --install simdjson-build-static; \
+    echo "/usr/local/lib" > /etc/ld.so.conf.d/usr-local.conf; \
+    ldconfig; \
+    rm -rf /tmp/src-deps
+
+WORKDIR /workspace
