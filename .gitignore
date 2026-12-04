@@ -1,0 +1,36 @@
+# Build & tooling artifacts
+build/
+build-*/
+.ccache/
+compile_commands.json
+
+# Compiled object & shared libraries
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.hsaco
+*.co
+
+# Python / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# OS / editors
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Local model / golden dumps & profiler traces
+*.dynamo
+*.fitq
+*.safetensors
+*.rpd
+*.pftrace
+*.csv
+*.sqlite
