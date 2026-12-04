@@ -106,8 +106,8 @@ __global__ __launch_bounds__(kThreads) void k_ple_gate_gv(const uint16_t* __rest
 
     float dot = 0.0f;
     for (uint32_t c = threadIdx.x; c < hidden; c += kThreads) {
-        const float kn = rA_f32((bf2f(kp[base + c]) * rk) * (1.0f + bf2f(wk[c])));
-        const float qn = rA_f32((bf2f(h[base + c]) * rq) * (1.0f + bf2f(wq[c])));
+        const float kn = rA_f32((bf2f(kp[base + c]) * rk) * (1.0f + bf2f(wk[s * hidden + c])));
+        const float qn = rA_f32((bf2f(h[base + c]) * rq) * (1.0f + bf2f(wq[s * hidden + c])));
         dot = fmaf(kn, qn, dot);
     }
     dot = block_sum256(dot, red);
@@ -207,7 +207,8 @@ Status launch_ple_gate_gv(HipStream& stream, const DeviceView& k_proj, const Dev
     const uint64_t n = uint64_t(num_tokens) * hc * hidden;
     if (!fits(k_proj, n * 2u) || !fits(h, n * 2u) || !fits(gv_out, n * 2u)) return bad("k_proj/h/gv too small");
     if (!fits(v, uint64_t(num_tokens) * hidden * 2u)) return bad("v too small");
-    if (!fits(norm_key_w, uint64_t(hidden) * 2u) || !fits(norm_query_w, uint64_t(hidden) * 2u)) {
+    const uint64_t wbytes = uint64_t(hc) * hidden * 2u; // norm_key / norm_query weights are [hc * H]
+    if (!fits(norm_key_w, wbytes) || !fits(norm_query_w, wbytes)) {
         return bad("norm weights too small");
     }
     const auto st = static_cast<hipStream_t>(stream.native_handle());
@@ -234,7 +235,7 @@ Status launch_ple_dilated_conv_add(HipStream& stream, const Q4Batch& batch, cons
     const uint32_t C = hc * hidden;
     const uint64_t n = uint64_t(batch.num_tokens) * C;
     if (!fits(h, n * 2u) || !fits(gv, n * 2u)) return bad("h/gv too small");
-    if (!fits(norm_conv_w, uint64_t(hidden) * 2u)) return bad("norm_conv_w too small");
+    if (!fits(norm_conv_w, uint64_t(C) * 2u)) return bad("norm_conv_w too small");
     if (!fits(conv_w, uint64_t(C) * kQ4PleConvK * 2u)) return bad("conv_w too small");
     const uint64_t rec_bytes = uint64_t(kQ4PleConvHistory) * C * 2u;
     if (conv_state.base.dev_ptr == nullptr || conv_state.base.size < rec_bytes ||
@@ -244,7 +245,8 @@ Status launch_ple_dilated_conv_add(HipStream& stream, const Q4Batch& batch, cons
     if (!fits(workspace, ple_conv_workspace_bytes(batch.num_tokens, hidden, hc))) return bad("workspace too small");
 
     const DeviceView xn = workspace.slice(0, n * 2u);
-    Status s = launch_zero_centered_rmsnorm_bf16(stream, gv, norm_conv_w, xn, batch.num_tokens * hc, hidden, eps);
+    Status s = launch_zero_centered_rmsnorm_bf16(stream, gv, norm_conv_w, xn, batch.num_tokens * hc, hidden, eps,
+                                              hc);
     if (!s.ok()) return s;
     const auto st = static_cast<hipStream_t>(stream.native_handle());
     hipLaunchKernelGGL(k_ple_conv_add, dim3((C + 255u) / 256u, batch.num_seqs), dim3(256), 0, st,

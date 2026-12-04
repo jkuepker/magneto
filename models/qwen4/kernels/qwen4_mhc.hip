@@ -1,7 +1,7 @@
 // models/qwen4/kernels/qwen4_mhc.hip — Qwen4 4-stream manifold hyper-connections (mHC, §3.3), gfx1201 wave32.
 //
 //   enter : h[t, s, :] = x[t, :]
-//   read  : hn = hc_norm(h) (FP32, `launch_zero_centered_rmsnorm`), d = silu((W_down hn) / hc),
+//   read  : hn = hc_norm(h) (FP32, per-stream w[s*H + c], `launch_zero_centered_rmsnorm`, weight_groups = hc), d = silu((W_down hn) / hc),
 //           a = sigmoid(W_up d), x = mean_s(a[s] * hn[s]) -> BF16; inj = 2 sigmoid((W_inj hn) / hc) -> F32
 //   write : h = bf16(h + inj[s] * y)  (in place)
 //   mixer : read without inj (exit `hyper_connection_mixer`, use_combine = False)
@@ -167,7 +167,7 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const uint64_t K = uint64_t(S) * H;
     if (!fits(h, uint64_t(num_tokens) * K * 2u)) return bad("h too small");
     if (!fits(x_out, uint64_t(num_tokens) * H * 2u)) return bad("x_out too small");
-    if (!fits(w.norm_w, uint64_t(H) * 2u)) return bad("norm_w too small");
+    if (!fits(w.norm_w, uint64_t(S) * H * 2u)) return bad("norm_w too small (need [hc * H] BF16)");
     if (!fits(w.w_down, uint64_t(R) * K * 2u) || !aligned16(w.w_down)) return bad("w_down too small / unaligned");
     if (!fits(w.w_up, K * R * 2u) || !aligned16(w.w_up)) return bad("w_up too small / unaligned");
     if (inj_out != nullptr) {
@@ -182,7 +182,7 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     auto*            dws = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace.dev_ptr) + hn_bytes);
 
     Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
-                                            num_tokens * S, H, eps);
+                                            num_tokens * S, H, eps, /*weight_groups=*/S);
     if (!s.ok()) return s;
 
     const auto     st   = static_cast<hipStream_t>(stream.native_handle());

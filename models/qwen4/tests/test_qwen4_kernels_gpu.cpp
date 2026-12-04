@@ -399,7 +399,7 @@ void hc_reference(size_t T, const std::vector<uint16_t>& h, const std::vector<do
     for (size_t t = 0; t < T; ++t) {
         for (size_t s = 0; s < HC; ++s) {
             for (size_t i = 0; i < H; ++i) tmp[i] = static_cast<double>(b2f(h[(t * HC + s) * H + i]));
-            rms0c(tmp.data(), nw.data(), H, &hn[s * H]);
+            rms0c(tmp.data(), nw.data() + s * H, H, &hn[s * H]); // per-stream weights [hc * H]
         }
         for (size_t j = 0; j < LR; ++j) {
             double acc = 0;
@@ -447,7 +447,7 @@ void test_mhc() {
     }
 
     // --- weights ---
-    const auto nw_b = uni_bf16(r, H, -0.5, 1.0);
+    const auto nw_b = uni_bf16(r, N, -0.5, 1.0); // [hc * H]: distinct weights per stream
     const auto wd_b = rand_bf16(r, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
     const auto wu_b = rand_bf16(r, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
     const auto wi_b = rand_bf16(r, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
@@ -587,7 +587,8 @@ void test_ple_gate() {
     Rng r(303);
     const size_t H = kQ4Hidden, HC = kQ4HcCount, N = HC * H, T = 3;
     const auto kp = rand_bf16(r, T * N, 1.2), h = rand_bf16(r, T * N, 1.5), v = rand_bf16(r, T * H, 1.0);
-    const auto wk = uni_bf16(r, H, -0.5, 0.5), wq = uni_bf16(r, H, -0.5, 0.5);
+    // Real checkpoint layout: norm_key / norm_query are [hc * H]; stream s uses w[s * H + c] (distinct per stream).
+    const auto wk = uni_bf16(r, N, -0.5, 0.5), wq = uni_bf16(r, N, -0.5, 0.5);
     auto dkp = dup(kp), dh = dup(h), dv = dup(v), dwk = dup(wk), dwq = dup(wq);
     auto dgv = dalloc(T * N * 2);
     CHECK_OK(launch_ple_gate_gv(*gpu.st, dkp.view(), dh.view(), dv.view(), dwk.view(), dwq.view(), dgv.view(),
@@ -601,9 +602,9 @@ void test_ple_gate() {
     for (size_t t = 0; t < T; ++t)
         for (size_t s = 0; s < HC; ++s) {
             for (size_t i = 0; i < H; ++i) xs[i] = static_cast<double>(b2f(kp[t * N + s * H + i]));
-            rms0c(xs.data(), wkd.data(), H, kk.data());
+            rms0c(xs.data(), &wkd[s * H], H, kk.data());
             for (size_t i = 0; i < H; ++i) xs[i] = static_cast<double>(b2f(h[(t * HC + s) * H + i]));
-            rms0c(xs.data(), wqd.data(), H, qq.data());
+            rms0c(xs.data(), &wqd[s * H], H, qq.data());
             double g = 0;
             for (size_t i = 0; i < H; ++i) g += rb(kk[i]) * rb(qq[i]);
             g /= std::sqrt(static_cast<double>(H));
@@ -622,7 +623,7 @@ void test_ple_conv() {
     std::printf("[3c] PLE dilated conv (K=4, d=3, state 9 rows): prefill + decode + chunk\n");
     Rng r(304);
     const size_t H = kQ4Hidden, HC = kQ4HcCount, C = HC * H;
-    const auto nw = uni_bf16(r, H, -0.5, 0.5), cw = uni_bf16(r, C * 4, -0.6, 0.6);
+    const auto nw = uni_bf16(r, C, -0.5, 0.5), cw = uni_bf16(r, C * 4, -0.6, 0.6);
     auto dnw = dup(nw), dcw = dup(cw);
     const auto nwd = dec(nw), cwd = dec(cw);
     const uint64_t stride = static_cast<uint64_t>(kQ4PleConvHistory) * C * 2;
@@ -651,7 +652,7 @@ void test_ple_conv() {
         for (size_t i = 0; i < T; ++i) {
             for (size_t s = 0; s < HC; ++s) {
                 for (size_t d = 0; d < H; ++d) row[d] = static_cast<double>(b2f(gv[i * C + s * H + d]));
-                rms0c(row.data(), nwd.data(), H, nrm.data());
+                rms0c(row.data(), &nwd[s * H], H, nrm.data());
                 for (size_t d = 0; d < H; ++d) xn_hist.push_back(rb(nrm[d]));
             }
         }
@@ -1651,7 +1652,8 @@ void test_moe_shared() {
     auto drt2 = dup(routed);
     CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, drt2.view(), drt2.view(), Q4DType::F32, ws.view(), static_cast<uint32_t>(T)));
     sync();
-    const auto f32 = dl<float>(o_f32.view(), T * H), bf = dl<uint16_t>(o_bf.view(), T * H);
+    const auto f32 = dl<float>(o_f32.view(), T * H);
+    const auto bf = dl<uint16_t>(o_bf.view(), T * H);
     const auto nr = dl<float>(o_nr.view(), T * H), al = dl<float>(drt2.view(), T * H);
     Acc a1("shared_combine F32 out"), a2("shared_combine BF16 out"), a3("shared_combine routed=empty"), a4("shared_combine in-place F32");
     for (size_t i = 0; i < T * H; ++i) {

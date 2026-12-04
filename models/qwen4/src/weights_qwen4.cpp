@@ -131,16 +131,34 @@ struct Builder {
         if (!any) missing.push_back(prefix + "*");
     }
 
+    // Hyper-connection family (all BF16, replicated): hc_norm [hc*H], input_mix_weight_down [lowrank, hc*H],
+    // input_mix_weight_up [hc*H, lowrank]; per-layer ones also carry block_inject_weight [hc, hc*H].
+    void hyper(const std::string& p, bool inject) {
+        const uint64_t C = uint64_t(cfg.hc_count) * cfg.hidden_size, R = cfg.hc_lowrank;
+        const auto BF = SafetensorsDType::BF16;
+        want(p + "hc_norm.weight", Qwen4Shard::Replicate, BF, {C});
+        want(p + "input_mix_weight_down.weight", Qwen4Shard::Replicate, BF, {R, C});
+        want(p + "input_mix_weight_up.weight", Qwen4Shard::Replicate, BF, {C, R});
+        if (inject) want(p + "block_inject_weight.weight", Qwen4Shard::Replicate, BF, {cfg.hc_count, C});
+    }
+
     void layer(const std::string& base, bool full, int ple_layer) {
         const uint64_t H = cfg.hidden_size;
         const auto BF = SafetensorsDType::BF16;
         const auto F8 = SafetensorsDType::F8_E4M3;
         const auto F32 = SafetensorsDType::F32;
-        want_prefix(base + "attn_hyper_connection.");
-        want_prefix(base + "mlp_hyper_connection.");
+        hyper(base + "attn_hyper_connection.", /*inject=*/true);
+        hyper(base + "mlp_hyper_connection.", /*inject=*/true);
         if (ple_layer >= 0) {
-            host_prefix(base + "ple.ple_embedding.");
-            want_prefix(base + "ple."); // key_proj, value_proj, conv1d, norm_key, norm_query, norm_conv
+            const uint64_t C = uint64_t(cfg.hc_count) * H;
+            host_prefix(base + "ple.ple_embedding."); // layer_multipliers, ngram_heads_*, ngram_embedding.*
+            want(base + "ple.key_proj.weight", Qwen4Shard::Replicate, BF, {C, H});
+            want(base + "ple.value_proj.weight", Qwen4Shard::Replicate, BF, {H, H});
+            want(base + "ple.conv1d.weight", Qwen4Shard::Replicate, BF, {C, 1, cfg.ple_conv_kernel_size});
+            // ALL THREE PLE norms are [hc*H] (norm_conv included), not [H].
+            want(base + "ple.norm_key.weight", Qwen4Shard::Replicate, BF, {C});
+            want(base + "ple.norm_query.weight", Qwen4Shard::Replicate, BF, {C});
+            want(base + "ple.norm_conv.weight", Qwen4Shard::Replicate, BF, {C});
         }
         if (!full) {
             const uint64_t kd = cfg.linear_key_dim(), vd = cfg.linear_value_dim(), nv = cfg.linear_num_value_heads;
@@ -163,12 +181,18 @@ struct Builder {
             want(base + "self_attn.o_proj.weight", Qwen4Shard::ColSplit, BF, {H, qd});
             want(base + "self_attn.q_norm.weight", Qwen4Shard::Replicate, SafetensorsDType::Unknown, {cfg.head_dim});
             want(base + "self_attn.k_norm.weight", Qwen4Shard::Replicate, SafetensorsDType::Unknown, {cfg.head_dim});
-            if (cfg.indexer_n_heads > 0) want_prefix(base + "self_attn.indexer.");
+            if (cfg.indexer_n_heads > 0) {
+                const uint64_t ihd = cfg.indexer_head_dim;
+                want(base + "self_attn.indexer.index_qk_proj.weight", Qwen4Shard::Replicate, BF,
+                     {(uint64_t(cfg.indexer_n_heads) + cfg.indexer_kv_heads) * ihd, H});
+                want(base + "self_attn.indexer.q_layernorm.weight", Qwen4Shard::Replicate, BF, {ihd});
+                want(base + "self_attn.indexer.k_layernorm.weight", Qwen4Shard::Replicate, BF, {ihd});
+            }
         }
         // MoE
         const uint64_t E = cfg.num_experts, I = cfg.moe_intermediate_size, Is = cfg.shared_expert_intermediate_size;
         want(base + "mlp.gate.weight", Qwen4Shard::Replicate, BF, {E, H});
-        want(base + "mlp.shared_expert_gate.weight", Qwen4Shard::Replicate, BF, {});
+        want(base + "mlp.shared_expert_gate.weight", Qwen4Shard::Replicate, BF, {1, H});
         want(base + "mlp.shared_expert.gate_proj.weight", Qwen4Shard::RowSplit, BF, {Is, H});
         want(base + "mlp.shared_expert.up_proj.weight", Qwen4Shard::RowSplit, BF, {Is, H});
         want(base + "mlp.shared_expert.down_proj.weight", Qwen4Shard::ColSplit, BF, {H, Is});
@@ -210,16 +234,18 @@ Status build_qwen4_load_plan(const Qwen4Config& cfg, const SafetensorsIndex& ind
     const uint64_t H = cfg.hidden_size, V = cfg.vocab_size;
     b.want(kLm + "embed_tokens.weight", Qwen4Shard::Replicate, SafetensorsDType::BF16, {V, H});
     b.want("lm_head.weight", Qwen4Shard::RowSplit, SafetensorsDType::BF16, {V, H}); // vocab-parallel
-    b.want_prefix(kLm + "hyper_connection_mixer.");
+    b.hyper(kLm + "hyper_connection_mixer.", /*inject=*/false);
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l)
         b.layer(kLm + "layers." + std::to_string(l) + ".", cfg.layer_types[l] == Qwen4LayerType::FullAttention,
                 cfg.is_ple_layer(l) ? int(l) : -1);
     if (cfg.mtp_num_hidden_layers > 0) {
-        b.want_prefix("mtp.pre_fc_norm_embedding.");
-        b.want_prefix("mtp.fc_embedding.");
-        b.want_prefix("mtp.pre_fc_norm_hidden.");
-        b.want_prefix("mtp.fc_hidden.");
-        b.want_prefix("mtp.hyper_connection_mixer.");
+        const auto BF = SafetensorsDType::BF16;
+        const uint64_t C = uint64_t(cfg.hc_count) * H;
+        b.want("mtp.pre_fc_norm_embedding.weight", Qwen4Shard::Replicate, BF, {H});
+        b.want("mtp.fc_embedding.weight", Qwen4Shard::Replicate, BF, {H, H});
+        b.want("mtp.pre_fc_norm_hidden.weight", Qwen4Shard::Replicate, BF, {C});
+        b.want("mtp.fc_hidden.weight", Qwen4Shard::Replicate, BF, {H, H});
+        b.hyper("mtp.hyper_connection_mixer.", /*inject=*/false);
         for (uint32_t j = 0; j < cfg.mtp_num_hidden_layers; ++j)
             b.layer("mtp.layers." + std::to_string(j) + ".", /*full=*/true, -1); // QSA/GQA + MoE like a full layer
     }

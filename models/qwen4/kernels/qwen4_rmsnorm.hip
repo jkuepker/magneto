@@ -1,6 +1,6 @@
 // models/qwen4/kernels/qwen4_rmsnorm.hip — Qwen4 RMSNorm variants (§3.2), gfx1201 wave32, IEEE-strict.
 //
-//   zero-centered (Qwen4MoeTextRMSNorm):       y = x * rsqrt(mean_g(x^2) + eps) * (1 + w)
+//   zero-centered (Qwen4MoeTextRMSNorm):       y = x * rsqrt(mean_g(x^2) + eps) * (1 + w[(g % weight_groups) * gs + c])
 //   one-centered gated (Qwen4MoeTextRMSNormGated): y = (x * rsqrt(mean_g(x^2) + eps) * w) * sigmoid(z)
 //
 // One workgroup per group: a single wave32 for group_size <= 256, an 8-wave block above (LDS reduction in
@@ -62,11 +62,13 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 template <typename TIn, typename TOut, uint32_t kThreads, bool kGated>
 __global__ __launch_bounds__(kThreads) void k_rmsnorm(const TIn* x, const uint16_t* __restrict__ z,
                                                       const uint16_t* __restrict__ w, TOut* y,
-                                                      uint32_t num_groups, uint32_t group_size, float eps) {
+                                                      uint32_t num_groups, uint32_t group_size, float eps,
+                                                      uint32_t weight_groups) {
     __shared__ float red[kThreads / 32u];
     const uint32_t gidx = blockIdx.x;
     if (gidx >= num_groups) return;
-    const uint64_t base = uint64_t(gidx) * group_size;
+    const uint64_t base  = uint64_t(gidx) * group_size;
+    const uint64_t wbase = uint64_t(gidx % weight_groups) * group_size; // w[(group % weight_groups) * gs + c]
 
     float ss = 0.0f;
     for (uint32_t c = threadIdx.x; c < group_size; c += kThreads) {
@@ -82,9 +84,9 @@ __global__ __launch_bounds__(kThreads) void k_rmsnorm(const TIn* x, const uint16
         if constexpr (kGated) {
             const float zz = bf2f(z[base + c]);
             const float sg = 1.0f / (1.0f + expf(-zz));
-            o = ((v * r) * bf2f(w[c])) * sg;
+            o = ((v * r) * bf2f(w[wbase + c])) * sg;
         } else {
-            o = (v * r) * (1.0f + bf2f(w[c]));
+            o = (v * r) * (1.0f + bf2f(w[wbase + c]));
         }
         st_f(y, base + c, o);
     }
@@ -105,17 +107,17 @@ bool fits(const DeviceView& v, uint64_t bytes) { return v.dev_ptr != nullptr && 
 
 template <typename TIn, typename TOut, bool kGated>
 void launch_rms(hipStream_t st, const void* x, const void* z, const void* w, void* y,
-                uint32_t num_groups, uint32_t group_size, float eps) {
+                uint32_t num_groups, uint32_t group_size, float eps, uint32_t weight_groups) {
     const auto* xp = static_cast<const TIn*>(x);
     const auto* zp = static_cast<const uint16_t*>(z);
     const auto* wp = static_cast<const uint16_t*>(w);
     auto*       yp = static_cast<TOut*>(y);
     if (group_size <= 256u) {
         hipLaunchKernelGGL((k_rmsnorm<TIn, TOut, 32u, kGated>), dim3(num_groups), dim3(32), 0, st,
-                           xp, zp, wp, yp, num_groups, group_size, eps);
+                           xp, zp, wp, yp, num_groups, group_size, eps, weight_groups);
     } else {
         hipLaunchKernelGGL((k_rmsnorm<TIn, TOut, 256u, kGated>), dim3(num_groups), dim3(256), 0, st,
-                           xp, zp, wp, yp, num_groups, group_size, eps);
+                           xp, zp, wp, yp, num_groups, group_size, eps, weight_groups);
     }
 }
 
@@ -123,34 +125,37 @@ void launch_rms(hipStream_t st, const void* x, const void* z, const void* w, voi
 
 Status launch_zero_centered_rmsnorm(HipStream& stream, const DeviceView& x, Q4DType x_dtype,
                                     const DeviceView& w, const DeviceView& y, Q4DType y_dtype,
-                                    uint32_t num_groups, uint32_t group_size, float eps) {
+                                    uint32_t num_groups, uint32_t group_size, float eps, uint32_t weight_groups) {
     if (num_groups == 0u) return Status::Ok();
     if (group_size == 0u) return bad("group_size == 0");
+    if (weight_groups == 0u) return bad("weight_groups == 0");
     const uint64_t n = uint64_t(num_groups) * group_size;
     if (!fits(x, n * q4_dtype_bytes(x_dtype))) return bad("x too small");
     if (!fits(y, n * q4_dtype_bytes(y_dtype))) return bad("y too small");
-    if (!fits(w, uint64_t(group_size) * 2u)) return bad("w too small");
+    if (!fits(w, uint64_t(weight_groups) * group_size * 2u)) return bad("w too small");
     const auto st = static_cast<hipStream_t>(stream.native_handle());
     if (x_dtype == Q4DType::BF16) {
-        if (y_dtype == Q4DType::BF16) launch_rms<uint16_t, uint16_t, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps);
-        else                          launch_rms<uint16_t, float, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps);
+        if (y_dtype == Q4DType::BF16) launch_rms<uint16_t, uint16_t, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, weight_groups);
+        else                          launch_rms<uint16_t, float, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, weight_groups);
     } else {
-        if (y_dtype == Q4DType::BF16) launch_rms<float, uint16_t, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps);
-        else                          launch_rms<float, float, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps);
+        if (y_dtype == Q4DType::BF16) launch_rms<float, uint16_t, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, weight_groups);
+        else                          launch_rms<float, float, false>(st, x.dev_ptr, nullptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, weight_groups);
     }
     return hip_err(hipGetLastError(), "launch_zero_centered_rmsnorm");
 }
 
 Status launch_zero_centered_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w,
-                                         const DeviceView& y, uint32_t num_groups, uint32_t group_size, float eps) {
-    return launch_zero_centered_rmsnorm(stream, x, Q4DType::BF16, w, y, Q4DType::BF16, num_groups, group_size, eps);
+                                         const DeviceView& y, uint32_t num_groups, uint32_t group_size, float eps,
+                                         uint32_t weight_groups) {
+    return launch_zero_centered_rmsnorm(stream, x, Q4DType::BF16, w, y, Q4DType::BF16, num_groups, group_size, eps,
+                                        weight_groups);
 }
 
 Status launch_zero_centered_rmsnorm_f32(HipStream& stream, const DeviceView& x, const DeviceView& w,
                                         const DeviceView& y_f32, uint32_t num_groups, uint32_t group_size,
-                                        float eps) {
+                                        float eps, uint32_t weight_groups) {
     return launch_zero_centered_rmsnorm(stream, x, Q4DType::BF16, w, y_f32, Q4DType::F32, num_groups, group_size,
-                                        eps);
+                                        eps, weight_groups);
 }
 
 Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const DeviceView& z,
@@ -162,7 +167,7 @@ Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const D
     if (!fits(x, bytes) || !fits(z, bytes) || !fits(y, bytes)) return bad("x/z/y too small");
     if (!fits(w, uint64_t(group_size) * 2u)) return bad("w too small");
     const auto st = static_cast<hipStream_t>(stream.native_handle());
-    launch_rms<uint16_t, uint16_t, true>(st, x.dev_ptr, z.dev_ptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps);
+    launch_rms<uint16_t, uint16_t, true>(st, x.dev_ptr, z.dev_ptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, 1u);
     return hip_err(hipGetLastError(), "launch_gated_rmsnorm_bf16");
 }
 

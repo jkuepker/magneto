@@ -91,19 +91,21 @@ struct Q4Batch {
 // 1. RMSNorm variants (`qwen4_rmsnorm.hip`, §3.2) — FP32 math, eps = 1e-6, one rounding at the end.
 // ============================================================================
 // Zero-centered `Qwen4MoeTextRMSNorm`: y = x * rsqrt(mean_g(x^2) + eps) * (1 + w), per contiguous group of
-// `group_size` elements; `w` is BF16 [group_size] (shared by all groups). Any group size >= 1 (single wave
+// `group_size` elements; `w` is BF16 [weight_groups * group_size] and group g uses
+// w[(g % weight_groups) * group_size + c] (weight_groups = 1: one vector shared by all groups; = hc: per-stream). Any group size >= 1 (single wave
 // for group_size <= 256, 8-wave block + LDS reduction above). x: BF16|F32, y: BF16|F32 (may alias x when
 // the dtypes match).
 Status launch_zero_centered_rmsnorm(HipStream& stream, const DeviceView& x, Q4DType x_dtype,
                                     const DeviceView& w, const DeviceView& y, Q4DType y_dtype,
-                                    uint32_t num_groups, uint32_t group_size, float eps = kQ4RmsEps);
+                                    uint32_t num_groups, uint32_t group_size, float eps = kQ4RmsEps,
+                                    uint32_t weight_groups = 1u);
 // BF16 -> BF16 and BF16 -> F32 shorthands.
 Status launch_zero_centered_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w,
                                          const DeviceView& y, uint32_t num_groups, uint32_t group_size,
-                                         float eps = kQ4RmsEps);
+                                         float eps = kQ4RmsEps, uint32_t weight_groups = 1u);
 Status launch_zero_centered_rmsnorm_f32(HipStream& stream, const DeviceView& x, const DeviceView& w,
                                         const DeviceView& y_f32, uint32_t num_groups, uint32_t group_size,
-                                        float eps = kQ4RmsEps);
+                                        float eps = kQ4RmsEps, uint32_t weight_groups = 1u);
 
 // One-centered gated `Qwen4MoeTextRMSNormGated` (ONLY `linear_attn.norm`):
 //   y = (x * rsqrt(mean_g(x^2) + eps) * w) * sigmoid(z);  x, z, y BF16 [num_groups * group_size], w BF16 [group_size].
@@ -115,7 +117,7 @@ Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const D
 // 2. mHC 4-stream hyper-connections (`qwen4_mhc.hip`, §3.3)
 // ============================================================================
 struct HcWeights {
-    DeviceView norm_w;   // BF16 [H]                hc_norm (zero-centered, per stream)
+    DeviceView norm_w;   // BF16 [hc * H]           hc_norm (zero-centered; stream s reads w[s*H + c], weight_groups = hc)
     DeviceView w_down;   // BF16 [lowrank, hc * H]
     DeviceView w_up;     // BF16 [hc * H, lowrank]
     DeviceView w_inj;    // BF16 [hc, hc * H]       (ignored by launch_hc_mixer)
@@ -157,7 +159,8 @@ Status launch_hc_mixer(HipStream& stream, const HcWeights& w, const DeviceView& 
 Status launch_ple_fp8_to_bf16(HipStream& stream, const DeviceView& e_fp8, const DeviceView& e_bf16,
                               uint64_t num_elems, float weight_scale);
 
-// k = norm_key(key_proj_out.view(hc, H)); q = norm_query(h)   (zero-centered, group H, rounded to BF16)
+// k = norm_key(key_proj_out.view(hc, H)); q = norm_query(h)   (zero-centered, group H per stream, rounded to BF16)
+// norm_key_w / norm_query_w are BF16 [hc * H]: stream s uses w[s * H + c].
 // g = sum_d(k * q) / sqrt(H); g = sign(g) * sqrt(max(|g|, 1e-6)); gv[t, s, :] = sigmoid(g) * v[t, :].
 //   k_proj BF16 [T, hc*H], h BF16 [T, hc, H], v BF16 [T, H] -> gv BF16 [T, hc, H].
 Status launch_ple_gate_gv(HipStream& stream, const DeviceView& k_proj, const DeviceView& h,
@@ -171,7 +174,7 @@ constexpr uint64_t ple_conv_workspace_bytes(uint32_t num_tokens, uint32_t hidden
     return q4_align256(uint64_t(num_tokens) * hc * hidden * 2u);
 }
 
-// xn = norm_conv(gv) (zero-centered, group H, BF16); c = silu(conv1d_dilated(xn)) (depthwise causal over
+// xn = norm_conv(gv) (zero-centered, group H per stream, BF16; norm_conv_w BF16 [hc * H], stream s uses w[s * H + c]); c = silu(conv1d_dilated(xn)) (depthwise causal over
 // C = hc*H channels, K = 4, dilation 3, conv_w BF16 [C, 4], no bias); h += gv + c (FP32, one rounding).
 // conv_state records: BF16 [9, C] = the last 9 xn rows, oldest first (`batch.seq_state_in/tok_state_out`).
 Status launch_ple_dilated_conv_add(HipStream& stream, const Q4Batch& batch, const DeviceView& h,

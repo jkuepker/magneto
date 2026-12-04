@@ -337,10 +337,16 @@ static std::vector<TSpec> model_tensors(const Qwen4Config& c) {
                    Is = c.shared_expert_intermediate_size, b = 128;
     const std::string P = "model.language_model.";
     auto cd = [](uint64_t a, uint64_t d) { return (a + d - 1) / d; };
+    const uint64_t hc = c.hc_count, C = hc * H, R = c.hc_lowrank;
+    auto hyper = [&](const std::string& p) {
+        add(p + "hc_norm.weight", "BF16", {C});
+        add(p + "input_mix_weight_down.weight", "BF16", {R, C});
+        add(p + "input_mix_weight_up.weight", "BF16", {C, R});
+    };
     auto layer = [&](const std::string& base, bool full, bool ple) {
-        for (const char* n : {"norm.weight", "down_proj.weight", "up_proj.weight", "inj_proj.weight"}) {
-            add(base + "attn_hyper_connection." + n, "BF16", {8});
-            add(base + "mlp_hyper_connection." + n, "BF16", {8});
+        for (const char* hp : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+            hyper(base + hp);
+            add(base + hp + "block_inject_weight.weight", "BF16", {hc, C});
         }
         if (ple) {
             add(base + "ple.ple_embedding.layer_multipliers", "I64", {3});
@@ -349,8 +355,10 @@ static std::vector<TSpec> model_tensors(const Qwen4Config& c) {
             add(base + "ple.ple_embedding.ngram_embedding.weight_scale", "BF16", {1});
             for (uint32_t i = 0; i < c.split_ngram_parts; ++i)
                 add(base + "ple.ple_embedding.ngram_embedding.shard_" + std::to_string(i) + ".weight", "F8_E4M3", {5, 4});
-            for (const char* n : {"key_proj", "value_proj", "conv1d", "norm_key", "norm_query", "norm_conv"})
-                add(base + "ple." + n + ".weight", "BF16", {8});
+            add(base + "ple.key_proj.weight", "BF16", {C, H});
+            add(base + "ple.value_proj.weight", "BF16", {H, H});
+            add(base + "ple.conv1d.weight", "BF16", {C, 1, c.ple_conv_kernel_size});
+            for (const char* n : {"norm_key", "norm_query", "norm_conv"}) add(base + "ple." + n + ".weight", "BF16", {C}); // all [hc*H]
         }
         if (!full) {
             const uint64_t kd = c.linear_key_dim(), vd = c.linear_value_dim(), nv = c.linear_num_value_heads;
@@ -371,7 +379,10 @@ static std::vector<TSpec> model_tensors(const Qwen4Config& c) {
             add(base + "self_attn.o_proj.weight", "BF16", {H, qd});
             add(base + "self_attn.q_norm.weight", "BF16", {c.head_dim});
             add(base + "self_attn.k_norm.weight", "BF16", {c.head_dim});
-            for (const char* n : {"index_qk_proj", "q_layernorm", "k_layernorm"}) add(base + "self_attn.indexer." + n + ".weight", "BF16", {8});
+            const uint64_t ihd = c.indexer_head_dim;
+            add(base + "self_attn.indexer.index_qk_proj.weight", "BF16", {(uint64_t(c.indexer_n_heads) + c.indexer_kv_heads) * ihd, H});
+            add(base + "self_attn.indexer.q_layernorm.weight", "BF16", {ihd});
+            add(base + "self_attn.indexer.k_layernorm.weight", "BF16", {ihd});
         }
         add(base + "mlp.gate.weight", "BF16", {E, H});
         add(base + "mlp.shared_expert_gate.weight", "BF16", {1, H});
@@ -390,11 +401,14 @@ static std::vector<TSpec> model_tensors(const Qwen4Config& c) {
     };
     add(P + "embed_tokens.weight", "BF16", {V, H});
     add("lm_head.weight", "BF16", {V, H});
-    for (const char* n : {"norm.weight", "down_proj.weight", "up_proj.weight"}) add(P + "hyper_connection_mixer." + n, "BF16", {8});
+    hyper(P + "hyper_connection_mixer.");
     for (uint32_t l = 0; l < c.num_hidden_layers; ++l)
         layer(P + "layers." + std::to_string(l) + ".", c.layer_types[l] == Qwen4LayerType::FullAttention, c.is_ple_layer(l));
-    for (const char* n : {"pre_fc_norm_embedding", "fc_embedding", "pre_fc_norm_hidden", "fc_hidden"}) add(std::string("mtp.") + n + ".weight", "BF16", {8});
-    for (const char* n : {"norm.weight", "down_proj.weight", "up_proj.weight"}) add(std::string("mtp.hyper_connection_mixer.") + n, "BF16", {8});
+    add("mtp.pre_fc_norm_embedding.weight", "BF16", {H});
+    add("mtp.fc_embedding.weight", "BF16", {H, H});
+    add("mtp.pre_fc_norm_hidden.weight", "BF16", {C});
+    add("mtp.fc_hidden.weight", "BF16", {H, H});
+    hyper("mtp.hyper_connection_mixer.");
     layer("mtp.layers.0.", true, false);
     add("model.visual.blocks.0.attn.qkv.weight", "BF16", {4});
     add("model.visual.blocks.0.attn.proj.weight", "BF16", {4});
@@ -652,7 +666,7 @@ static void test_tokenizer_and_chat() {
         CHECK_OK(enc.render_text(h, o2, &text));
         CHECK(text ==
               "<|im_start|>user\nq<|im_end|>\n"
-              "<|im_start|>assistant\n<think>r</think>c\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
+              "<|im_start|>assistant\n<think>r</think>c<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
               "<parameter=b>\nx\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
               "<|im_start|>tool\nRES\n<|im_end|>\n");
         CHECK_OK(enc.render(h, o2, &r));
@@ -669,9 +683,39 @@ static void test_tokenizer_and_chat() {
         o3.tools.push_back(td);
         std::vector<ChatMessage> h = {msg("system", "be nice"), msg("user", "x")};
         CHECK_OK(enc.render_text(h, o3, &text));
-        CHECK(text.rfind("<|im_start|>system\n# Tools", 0) == 0);
-        CHECK(text.find("{\"type\": \"function\", \"function\": {\"name\": \"get\", \"description\": \"d\", \"parameters\": {\"type\": \"object\"}}}") != std::string::npos);
-        CHECK(text.find("\n\nbe nice<|im_end|>\n<|im_start|>user\nx<|im_end|>\n") != std::string::npos);
+        const std::string tools_block =
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+            "{\"type\": \"function\", \"function\": {\"name\": \"get\", \"description\": \"d\", \"parameters\": {\"type\": \"object\"}}}\n"
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n"
+            "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+        // system present: system content + "\n\n" + tools
+        CHECK(text == "<|im_start|>system\nbe nice\n\n" + tools_block +
+                          "<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>");
+        // no system message: tools only
+        std::vector<ChatMessage> h2 = {msg("user", "x")};
+        CHECK_OK(enc.render_text(h2, o3, &text));
+        CHECK(text == "<|im_start|>system\n" + tools_block +
+                          "<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>");
+        // two tool calls are concatenated with no separator
+        ChatMessage a2 = msg("assistant", "");
+        ToolCallSpec t1, t2;
+        t1.name = "f"; t1.arguments_json = "{}";
+        t2.name = "g"; t2.arguments_json = "{}";
+        a2.tool_calls = {t1, t2};
+        ChatRenderOptions o4;
+        o4.add_generation_prompt = false;
+        CHECK_OK(enc.render_text({a2}, o4, &text));
+        CHECK(text == "<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call>"
+                      "<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n");
+        // thinking disabled + empty reasoning: `</think>` is still rendered (Jinja only moves it out of {% generation %})
+        ChatRenderOptions o5;
+        o5.add_generation_prompt = false;
+        o5.enable_thinking = false;
+        CHECK_OK(enc.render_text({msg("assistant", "hello")}, o5, &text));
+        CHECK(text == "<|im_start|>assistant\n<think></think>hello<|im_end|>\n");
+        CHECK_OK(enc.render({msg("assistant", "hello")}, o5, &r));
+        CHECK(count_id(r, 248068) == 1 && count_id(r, 248069) == 1);
     }
     CHECK(!enc.render({msg("alien", "x")}, opts, &r).ok());
 
@@ -736,11 +780,11 @@ static void test_tokenizer_and_chat() {
         ChatRenderOptions off;
         off.enable_thinking = false;
         auto parser = enc.make_stream_parser_for(off);
-        auto d = feed_all(*parser, E("hi"));
-        CHECK(d.size() == 1 && d[0].channel == DeltaChannel::Content && d[0].text == "hi");
+        auto d = feed_all(*parser, E("he")); // single merged token in test vocab
+        CHECK(d.size() == 1 && d[0].channel == DeltaChannel::Content && d[0].text == "he");
         auto p2 = enc.make_stream_parser_for(ChatRenderOptions{});
-        auto d2 = feed_all(*p2, E("hi"));
-        CHECK(d2.size() == 1 && d2[0].channel == DeltaChannel::Reasoning);
+        auto d2 = feed_all(*p2, E("he"));
+        CHECK(d2.size() == 1 && d2[0].channel == DeltaChannel::Reasoning && d2[0].text == "he");
     }
     {   // explicit <think> re-enters reasoning; unterminated tool call surfaces as content on flush
         auto parser = make_qwen4_stream_parser(*tok, false);

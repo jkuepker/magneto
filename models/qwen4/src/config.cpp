@@ -23,19 +23,19 @@ bool get_num(const object& o, const char* key, double* out) {
     switch (e.type()) {
         case element_type::INT64: {
             int64_t v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return false;
             *out = double(v);
             return true;
         }
         case element_type::UINT64: {
             uint64_t v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return false;
             *out = double(v);
             return true;
         }
         case element_type::DOUBLE: {
             double v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return false;
             *out = v;
             return true;
         }
@@ -169,7 +169,7 @@ Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
         if ((*o)["eos_token_id"].get(e) != simdjson::SUCCESS) continue;
         if (e.type() == element_type::ARRAY) {
             simdjson::dom::array a;
-            (void)e.get(a);
+            if (e.get(a) != simdjson::SUCCESS) continue;
             for (element x : a) {
                 int64_t v = 0;
                 if (x.get(v) == simdjson::SUCCESS) c.eos_token_ids.push_back(int32_t(v));
@@ -192,8 +192,8 @@ Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
             simdjson::dom::array wb;
             if (q["weight_block_size"].get(wb) == simdjson::SUCCESS && wb.size() == 2) {
                 int64_t a = 0, b = 0;
-                (void)wb.at(0).get(a);
-                (void)wb.at(1).get(b);
+                if (wb.at(0).get(a) != simdjson::SUCCESS || wb.at(1).get(b) != simdjson::SUCCESS)
+                    return bad("invalid FP8 weight_block_size");
                 if (a != b || a <= 0) return bad("non-square FP8 weight_block_size unsupported");
                 c.fp8_block = uint32_t(a);
             }

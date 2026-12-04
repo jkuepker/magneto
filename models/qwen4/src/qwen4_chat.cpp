@@ -1,8 +1,8 @@
 // Qwen4 segment-based chat encoder + streaming reasoning / XML tool-call parser.
 //
-// UNVERIFIED AGAINST THE CHECKPOINT TEMPLATE: `tokenizer-compat/chat_template.jinja` was not available in this
-// worktree. Every literal (newlines, tool preamble, separators) is concentrated in the `kTpl*` constants below
-// so a parity run against the HF template only needs edits there.
+// Literals follow the Qwen/Qwen4-35B-A3B-FP8 `tokenizer-compat/chat_template.jinja` snippets (render_tools /
+// render_tool_calls) as supplied; the file itself was not available here, so they are not diffed against it.
+// All literals are concentrated in the `kTpl*` constants below.
 
 #include "qwen4/qwen4_tokenizer.hpp"
 
@@ -26,20 +26,14 @@ constexpr const char* kTplTool      = "tool\n";
 constexpr const char* kTplAfterEnd  = "\n";           // text after every <|im_end|>
 constexpr const char* kTplToolMsgTail = "\n";          // tool content is followed by "\n" before <|im_end|>
 constexpr const char* kTplToolsHead =
-    "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 constexpr const char* kTplToolsTail =
-    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
-    "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
-    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested "
-    "within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n"
-    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, "
-    "but NOT after\n- If there is no function call available, answer the question like normal with your current "
-    "knowledge and do not tell the user about function calls\n</IMPORTANT>";
-constexpr const char* kTplSysAfterTools = "\n\n";
-constexpr const char* kTplCallAfterContent = "\n\n"; // between non-empty content and the first <tool_call>
-constexpr const char* kTplCallBetween      = "\n";   // between consecutive tool calls
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n"
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+    "</tool_call>";
+constexpr const char* kTplSysAfterContent = "\n\n"; // system content, then render_tools(tools)
+// render_tool_calls: no separator after content and none between consecutive <tool_call> blocks.
 
 // ---- JSON helpers -------------------------------------------------------------------------------------------
 // Python `json.dumps` default separators (", ", ": "), ensure_ascii=false — what Jinja `tojson` emits.
@@ -48,7 +42,7 @@ void append_spaced(simdjson::dom::element e, std::string* out) {
     switch (e.type()) {
         case element_type::OBJECT: {
             simdjson::dom::object o;
-            (void)e.get(o);
+            if (e.get(o) != simdjson::SUCCESS) return;
             *out += '{';
             bool first = true;
             for (auto kv : o) {
@@ -63,7 +57,7 @@ void append_spaced(simdjson::dom::element e, std::string* out) {
         }
         case element_type::ARRAY: {
             simdjson::dom::array a;
-            (void)e.get(a);
+            if (e.get(a) != simdjson::SUCCESS) return;
             *out += '[';
             bool first = true;
             for (auto v : a) {
@@ -76,35 +70,36 @@ void append_spaced(simdjson::dom::element e, std::string* out) {
         }
         case element_type::STRING: {
             std::string_view s;
-            (void)e.get(s);
+            if (e.get(s) != simdjson::SUCCESS) return;
             detail::append_json_string(s, out);
             break;
         }
         case element_type::INT64: {
             int64_t v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return;
             *out += std::to_string(v);
             break;
         }
         case element_type::UINT64: {
             uint64_t v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return;
             *out += std::to_string(v);
             break;
         }
         case element_type::DOUBLE: {
             double v = 0;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return;
             *out += detail::format_python_float(v);
             break;
         }
         case element_type::BOOL: {
             bool v = false;
-            (void)e.get(v);
+            if (e.get(v) != simdjson::SUCCESS) return;
             *out += v ? "true" : "false";
             break;
         }
         case element_type::NULL_VALUE: *out += "null"; break;
+        default: break; // BIGINT (simdjson >= 4) and any future types
     }
 }
 
@@ -151,6 +146,10 @@ Status Qwen4ChatEncoder::build(const std::vector<ChatMessage>& msgs, const ChatR
     if (!opts.tools.empty()) {
         special(kTokImStart);
         text(kTplSystem);
+        if (has_sys) {
+            const std::string c = trim(msgs[0].content);
+            if (!c.empty()) { text(c); text(kTplSysAfterContent); }
+        }
         text(kTplToolsHead);
         for (const auto& t : opts.tools) {
             std::string params = "{}";
@@ -163,15 +162,10 @@ Status Qwen4ChatEncoder::build(const std::vector<ChatMessage>& msgs, const ChatR
             detail::append_json_string(t.name, &decl);
             decl += ", \"description\": ";
             detail::append_json_string(t.description, &decl);
-            decl += ", \"parameters\": " + params + "}}";
-            text("\n");
+            decl += ", \"parameters\": " + params + "}}\n";
             text(decl);
         }
         text(kTplToolsTail);
-        if (has_sys) {
-            const std::string c = trim(msgs[0].content);
-            if (!c.empty()) { text(kTplSysAfterTools); text(c); }
-        }
         special(kTokImEnd);
         text(kTplAfterEnd);
         if (has_sys) first = 1;
@@ -188,11 +182,12 @@ Status Qwen4ChatEncoder::build(const std::vector<ChatMessage>& msgs, const ChatR
             text(kTplAssistant);
             special(kTokThink);
             text(m.reasoning_content);
+            // HF template: '<think>' + reasoning + '</think>' + content in BOTH branches (when effort is off and
+            // reasoning is empty, Jinja only moves '</think>' outside {% generation %} for loss masking).
             special(kTokThinkEnd);
             text(m.content);
             for (size_t k = 0; k < m.tool_calls.size(); ++k) {
                 const ToolCallSpec& tc = m.tool_calls[k];
-                text(k == 0 ? (m.content.empty() ? "" : kTplCallAfterContent) : kTplCallBetween);
                 special(kTokToolCall);
                 std::string body = "\n<function=" + tc.name + ">\n";
                 simdjson::dom::parser p;
