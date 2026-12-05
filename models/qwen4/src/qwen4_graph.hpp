@@ -41,6 +41,7 @@
 #include "qwen4_state.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -70,8 +71,9 @@ struct Qwen4GraphOptions {
     uint32_t    spec_rows             = 0;       // K extra recurrent versions (MTP K <= 3); 0 = spec off
     bool        enable_snapshots      = true;
     bool        use_hip_graphs        = true;
+    bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
     uint32_t    graph_warmup_steps    = 1;       // eager executions of a graph shape before it is captured
-    uint32_t    p2p_blocks            = 0;       // 0 = k_p2p::kP2PDefaultBlocks
+    uint32_t    p2p_blocks            = 8;       // AllReduce blocks; 0 = k_p2p::kP2PDefaultBlocks (32)
     uint64_t    p2p_spin_limit        = 0;       // 0 = spin forever (production); tests should bound it
     uint64_t    pinned_cap_bytes      = kDefaultPinnedCapBytes; // TOTAL across ranks (split evenly per device)
     uint64_t    loader_staging_bytes  = 128ULL << 20;          // per rank, released after load
@@ -153,7 +155,11 @@ struct Qwen4ForwardRequest {
     std::span<const Qwen4SeqInput> seqs;
     bool              want_hc_states = false;  // copy h after the last layer into hc_states (MTP input)
     bool              force_eager    = false;
-    Qwen4HostLogitsFn host_logits;             // offline only: full-vocab F32 per requested row (no row cap)
+    // Caller only needs `greedy()` ids (every sequence temperature == 0, no logit_bias / prompt_logprobs / host
+    // logits). Enables the exact NVFP4 HeadScreen for <= 16 logits rows: no logits are materialized, so
+    // fetch_logits() / logits_row() / topk_row() / sample_row() are invalid after such a forward.
+    bool              greedy_only    = false;
+    Qwen4HostLogitsFn host_logits;            // offline only: full-vocab F32 per requested row (no row cap)
     Qwen4ChunkFn      on_chunk;
     Qwen4LayerHookFn  layer_hook;
 };
@@ -177,6 +183,8 @@ struct Qwen4GraphMetrics {
     uint64_t steps_graph            = 0;  // sub-batches replayed from (paired) HipGraphs
     uint64_t graph_captures         = 0;
     uint64_t graph_capture_failures = 0;
+    uint64_t mtp_steps_graph        = 0;  // batched MTP draft steps replayed from (paired) HipGraphs (served only)
+    uint64_t mtp_steps_eager        = 0;  // batched MTP draft steps executed eagerly (served only)
     uint64_t workspace_bytes_per_rank = 0;
     std::array<uint64_t, kQ4MaxTpRanks> weight_bytes{};
     Qwen4StateMetrics state;
@@ -192,6 +200,9 @@ struct Qwen4BatchDesc {
     std::span<const int32_t> tok_pos;        // [num_tokens] absolute positions
     std::span<const int32_t> tok_slot;       // [num_tokens] slot (page-table row / QSA record)
     std::span<const int32_t> token_ids;      // [num_tokens] embedding rows -> embed_rows(r) (may be empty)
+    // true : stage_batch gathers embed_tokens[token_ids] into embed_rows(r) (one kernel per rank; MTP drafter).
+    // false: ids ride the descriptor blob only; enter_residual fuses gather + hc_enter into one kernel.
+    bool gather_embed = true;
 };
 
 // Shape of one staged step for the layer / head building blocks.
@@ -219,6 +230,16 @@ public:
     // Prefill (any length; chunked at max_tokens), single / batched decode, and verify windows. Synchronous:
     // returns after every rank finished. Logits stay on device until `fetch_logits()` / the sampling helpers.
     Status forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardResult* out);
+
+    // Captures the steady-state HipGraph shapes at readiness (no-op when `use_hip_graphs` is off), so the first
+    // real step of every shape is a replay (100% hit rate, no capture latency in a benchmark warmup step):
+    //   Decode / BatchedDecode  B = 1..min(16, max_seqs_per_step, max_slots)   (logit mask = all rows)
+    //   VerifyChain             B = 1..8 sequences x R = 2..1 + spec_rows rows, B * R <= 16 (when spec_rows > 0)
+    //   each with want_hc_states = false, plus true when spec_rows > 0 (MTP taps).
+    // Dummy rows only (slot = pos = state records = -1, token 0): no KV / GDN / PLE state is touched, the StatePool
+    // is never consulted. TP = 2: capture is the paired interleaved capture of execute_sub_batch; every rank is
+    // drained (sync_all) before returning. Shapes that exceed max_tokens are skipped. Not counted in steps_*.
+    Status prewarm_graphs();
 
     // ---------------- logits / sampling (host merge across TP ranks) ----------------
     Status fetch_logits();                                                   // downloads the last result's rows
@@ -260,24 +281,70 @@ public:
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
-    // Uploads the batch descriptor (and embedding rows of `d.token_ids` into embed_rows(r)) on every rank.
+    // Uploads the batch descriptor + token ids in ONE H2D per rank; with `d.gather_embed` also gathers the embedding
+    // rows of `d.token_ids` into embed_rows(r) (one kernel per rank, no per-token copies).
     Status stage_batch(const Qwen4BatchDesc& d);
-    // residual(r)[0:T] = hc_enter(embed_rows(r)[0:T]).
+    // residual(r)[0:T] = hc_enter(embed_rows(r)[0:T]); when the last stage_batch had `gather_embed == false`, the
+    // fused gather+enter kernel also fills embed_rows(r) from the staged token ids.
     Status enter_residual(uint32_t num_tokens);
     // Full decoder layer (PLE if any, mixer + AllReduce + hc_write, MoE + AllReduce + hc_write) on residual(r).
     Status run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerExec& ex);
     // logits_shard(r)[row_offset + i] = lm_head(hc_mixer(residual(r)[rows[i]])) for i < rows.size()
     // (rows.size() <= logits_rows - row_offset). `mtp` selects the MTP hyper_connection_mixer.
     // `rows_exact` forces the exact SIMT dense GEMV for the lm_head (also forced for mtp / a single row).
-    Status run_logits_head(bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact);
-    // y[m, n] = x[m, k] @ w[n, k]^T on rank r's compute stream. `rows_exact` (and k % 8 == 0) dispatches the
-    // IEEE-strict SIMT `launch_dense_gemv_bf16` (per-row result independent of m: decode / verify / MTP parity);
-    // otherwise hipBLASLt. `f32_out` selects F32 vs BF16 output.
+    // `greedy_hs` (only valid when `greedy_hs_eligible(rows.size(), exact)`): instead of logits, the exact HeadScreen
+    // writes per-rank argmax (rank-local id, value) into am_ids/am_vals rows [row_offset + i]; greedy() merges them.
+    Status run_logits_head(bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
+                           bool greedy_hs = false);
+    // Runtime A/B switch: when false, greedy forwards use the logits head even if the HeadScreen is built.
+    void set_head_screen_enabled(bool on) noexcept { runtime_hs_.store(on, std::memory_order_relaxed); }
+    bool head_screen_enabled() const noexcept { return runtime_hs_.load(std::memory_order_relaxed); }
+    // True when the HeadScreen is built and `n` rows on the exact (SIMT-identical) head path can use it.
+    bool greedy_hs_eligible(uint32_t n, bool head_exact) const noexcept {
+        return hs_on_ && head_exact && n >= 1u && n <= 16u;
+    }
+    // y[m, n] = x[m, k] @ w[n, k]^T on rank r's compute stream. `rows_exact` (and k % 8 == 0) dispatches an
+    // exact, per-row-independent-of-m kernel (decode / verify / MTP parity): the BF16 WMMA twin when k % 64 == 0
+    // and `allow_wmma`, else the IEEE-strict SIMT `launch_dense_gemv_bf16`; otherwise hipBLASLt.
+    // `allow_wmma = false` pins the SIMT reduction order (lm_head: must match the HeadScreen exact rescore).
     Status linear_bf16(uint32_t r, const DeviceView& x, const DeviceView& w, const DeviceView& y, uint32_t m,
-                       uint32_t n, uint32_t k, bool f32_out, bool rows_exact);
+                       uint32_t n, uint32_t k, bool f32_out, bool rows_exact, bool allow_wmma = true);
+    // mHC collapse on rank r (`inj != nullptr`: read incl. inj; else the exit mixer) over `ws_[r].hc_ws`. Class X (strict
+    // SIMT, per-row independent of T) when `rows_exact`, T < 16 or the geometry is unsupported; else Class F
+    // (hipBLASLt hi/lo split GEMMs, prefill only).
+    Status hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView& h, const DeviceView& x_out,
+                       const DeviceView* inj, uint32_t T, float eps, bool rows_exact);
     // One TP AllReduce on rank r (caller interleaves ranks): out_bf16 = bf16(in0_f32 + in1_f32).
     Status allreduce_f32_to_bf16(uint32_t r, const DeviceView& in_f32, const DeviceView& out_bf16, uint32_t num_tokens);
     Status sync_all();
+
+    // Device argmax over rows [0, n) of logits_shard(r) (rank-local F32 shards) — independent of the last
+    // forward_tokens result. Runs `launch_q4_argmax_f32` per rank, downloads n * 8 B per rank (id + value) and merges
+    // the ranks exactly like greedy() (non-finite -> very negative, ascending rank, strict '>' => lowest id on ties).
+    // Synchronizes every rank stream (the downloads). It overwrites the argmax workspace (am_ids / am_vals), so it must
+    // not run between forward_tokens() and greedy() / sample_row() of that forward.
+    Status argmax_logits_rows(uint32_t n, std::span<int32_t> out_ids);
+
+    // Batched single-layer MTP draft step as ONE paired HipGraph (TP=2: g0 / g1) keyed GraphMode::MtpDraft x B
+    // (num_rows = num_seqs = B, one row per sequence). `body` enqueues the whole step on every rank (norms / fc /
+    // hc_write / run_decoder_layer(mtp) / chain copy / head) and MUST be identical across calls with the same `B`:
+    // it may not stage, synchronize or read per-step host scalars (those ride the staged blob / fixed device buffers).
+    // Same capture protocol as execute_sub_batch: graph_warmup_steps eager runs first (hipBLASLt shapes), paired
+    // interleaved capture, replay of g0 / g1 back-to-back before any sync, failed capture => shape stays eager.
+    // `used_graph` reports a replay. Steps are counted in mtp_steps_* (not steps_eager / steps_graph).
+    Status run_mtp_draft_graphed(uint32_t B, const std::function<Status()>& body, bool* used_graph);
+
+    // RAII: allows stage_batch() dummy rows (slot = pos = -1, state records -1) for prewarm-style shapes: every state
+    // kernel skips them, so no KV / recurrent / QSA state is touched. Also keeps prewarm steps out of the served counters.
+    class DummyRowsScope {
+    public:
+        explicit DummyRowsScope(Qwen4Graph& g) noexcept : g_(g) { g_.prewarm_rows_ = true; }
+        ~DummyRowsScope() { g_.prewarm_rows_ = false; }
+        DummyRowsScope(const DummyRowsScope&) = delete;
+        DummyRowsScope& operator=(const DummyRowsScope&) = delete;
+    private:
+        Qwen4Graph& g_;
+    };
 
     template <class F>
     Status for_each_rank(F&& f) {
@@ -297,13 +364,18 @@ private:
         Q4Batch    batch;
         // persistent
         DeviceView x_embed, h, x, inj, hc_ws, y_part, y, hc_states, h_gather, x_final, logits;
+    DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
+    // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
+    DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
+    DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
         std::vector<DeviceView> ple_fp8;          // per PLE table [max_T, bytes_per_token] U8
         // union scratch: PLE
         DeviceView p_e, p_k, p_v, p_gv, p_ws;
         // union scratch: GDN
-        DeviceView g_qkv, g_z, g_a, g_b, g_q, g_k, g_v, g_beta, g_g, g_ws, g_o, g_on;
+        DeviceView g_qkv, g_z, g_a, g_b, g_q, g_k, g_v, g_beta, g_g, g_ws, g_chunk_ws, g_o, g_on;
         // union scratch: GQA + QSA
-        DeviceView a_qg, a_k, a_v, a_iqk, a_q, a_gate, a_out, a_iq, a_ik, a_scores, a_sel_idx, a_sel_cnt;
+        DeviceView a_qg, a_k, a_v, a_iqk, a_q, a_gate, a_out, a_iq, a_ik, a_scores, a_sel_idx, a_sel_cnt,
+            a_attn_ws;  // split-K partials
         // union scratch: MoE
         DeviceView m_logits, m_ids, m_w, m_routed, m_routed_ws, m_shared_ws;
         // pinned staging
@@ -321,6 +393,7 @@ private:
     struct BodyParams {
         Qwen4LayerExec ex;
         bool           want_hc_states = false;
+        bool           greedy_hs      = false;  // logits head runs the exact HeadScreen (argmax ids/vals, no logits)
         bool           allow_hook     = false;
         const Qwen4LayerHookFn* hook  = nullptr;
     };
@@ -348,7 +421,9 @@ private:
     Status phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     Status phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     Status phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
-    Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact);
+    Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
+                     bool greedy_hs);
+    Status build_head_screen(uint32_t r);
     Status mark_poisoned(Status s);
 
     // ---- members (declaration order == reverse destruction order: devices outlive everything) ----
@@ -375,10 +450,15 @@ private:
     QsaDims  qsa_dims_;
     bool     has_qsa_ = false;
     uint32_t moe_topk_ = 0, moe_inter_local_ = 0, shared_inter_local_ = 0;
-    uint32_t blob_cu_ = 0, blob_in_ = 0, blob_out_ = 0, blob_pos_ = 0, blob_slot_ = 0, blob_ints_ = 0;
+    uint32_t blob_cu_ = 0, blob_in_ = 0, blob_out_ = 0, blob_pos_ = 0, blob_slot_ = 0, blob_tok_ = 0, blob_ints_ = 0;
+    bool     hs_on_        = false;  // per-rank NVFP4 lm_head HeadScreen buffers built (greedy fast path)
+    std::atomic<bool> runtime_hs_{true};  // runtime A/B switch (magneto-bench --abba): false => no greedy HeadScreen
+    bool     last_hs_      = false;  // the last forward wrote am_ids/am_vals (HeadScreen) instead of logits
+    bool     embed_fused_  = false;  // last stage_batch shipped ids only: enter_residual gathers + enters
     uint64_t workspace_bytes_ = 0;
     std::array<uint64_t, kQ4MaxTpRanks> weight_bytes_{};
     bool     poisoned_ = false;
+    bool     prewarm_rows_ = false;  // stage_batch accepts slot = pos = -1 dummy rows (prewarm_graphs only)
 
     // host scratch (capacity reserved in create(); never grows on the hot path)
     std::vector<Segment>       segs_;
@@ -390,6 +470,8 @@ private:
     std::vector<std::array<int32_t, kQ4MaxVerifyRows>> seq_vrec_;
     std::vector<int32_t>       embed_ids_;
     std::array<std::vector<float>, kQ4MaxTpRanks> host_logits_{};
+    std::array<std::vector<int32_t>, kQ4MaxTpRanks> am_ids_h_{};   // device argmax rows downloaded by greedy()
+    std::array<std::vector<float>, kQ4MaxTpRanks>   am_vals_h_{};
     std::vector<float>         row_scratch_;
     std::vector<int32_t>       idx_scratch_;
     uint32_t                   host_rows_valid_ = 0;

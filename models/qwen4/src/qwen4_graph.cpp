@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -142,7 +143,7 @@ Status check_kernel_geometry(const Qwen4Config& c, uint32_t tp) {
 }
 
 HipGraphKey make_graph_key(GraphMode mode, uint32_t T, uint32_t S, uint16_t logit_mask, bool want_hc, bool recurrent,
-                           bool verify) {
+                           bool verify, bool greedy_hs) {
     // Bit layout (Qwen4, D1): num_rows = T; split_k_bucket = logit-row mask (bit t = token row t has a
     // logits row); flags bit0 = verify; extra = {arch Qwen4, ep_rank 0, disc = S | want_hc << 8 | recurrent << 9}.
     HipGraphKey k;
@@ -153,7 +154,9 @@ HipGraphKey make_graph_key(GraphMode mode, uint32_t T, uint32_t S, uint16_t logi
     k.temp_zero      = 0;
     k.kv_dtype       = 0;
     k.flags          = verify ? uint8_t(1u) : uint8_t(0u);
-    const uint16_t disc = uint16_t(S | (want_hc ? 1u << 8 : 0u) | (recurrent ? 1u << 9 : 0u));
+    // bit 10: the logits head is the HeadScreen (argmax ids only) rather than the full-logits GEMV.
+    const uint16_t disc = uint16_t(S | (want_hc ? 1u << 8 : 0u) | (recurrent ? 1u << 9 : 0u) |
+                                   (greedy_hs ? 1u << 10 : 0u));
     k.extra = make_graph_key_extra(uint8_t(ModelArch::Qwen4), 0u, disc);
     return k;
 }
@@ -190,7 +193,20 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
     o.logits_rows       = std::max<uint32_t>(64u, o.max_seqs_per_step * (1u + o.spec_rows));
     o.enable_snapshots  = e.enable_ring_snapshots;
     o.use_hip_graphs    = e.use_hip_graphs;
-    o.pinned_cap_bytes  = uint64_t(e.pinned_staging_mb) << 20;
+    // The exact NVFP4 HeadScreen overflows its 64-candidate cap on Qwen4's BF16 lm_head and costs 1.2-2.3 ms vs
+    // ~0.8 ms dense GEMV + ~15 us device argmax: OFF by default. `MAGNETO_QWEN4_HEAD_SCREEN=1` builds it again
+    // (still subject to `--no-head-screen` == !spec.enable_head_screen).
+    const char* hs_env = std::getenv("MAGNETO_QWEN4_HEAD_SCREEN");
+    o.no_head_screen   = !(hs_env != nullptr && hs_env[0] == '1' && e.spec.enable_head_screen);
+    // 8 AllReduce blocks (kP2PDefaultBlocks = 32 costs 32 flag round-trips x 80 AllReduces / token).
+    // `MAGNETO_P2P_BLOCKS=n` (0 = kP2PDefaultBlocks, <= kP2PMaxBlocks) overrides.
+    o.p2p_blocks = 8u;
+    if (const char* pb = std::getenv("MAGNETO_P2P_BLOCKS"); pb != nullptr && pb[0] != 0) {
+        char*      end = nullptr;
+        const long v   = std::strtol(pb, &end, 10);
+        if (end != pb && *end == 0 && v >= 0 && v <= long(k_p2p::kP2PMaxBlocks)) o.p2p_blocks = uint32_t(v);
+    }
+    o.pinned_cap_bytes = uint64_t(e.pinned_staging_mb) << 20;
     return o;
 }
 
@@ -265,7 +281,10 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     g->blob_out_  = g->blob_in_ + align_ints(S);
     g->blob_pos_  = g->blob_out_ + align_ints(MT);
     g->blob_slot_ = g->blob_pos_ + align_ints(MT);
-    g->blob_ints_ = g->blob_slot_ + align_ints(MT);
+    g->blob_tok_  = g->blob_slot_ + align_ints(MT);  // token ids (gathered on device: no per-token copies)
+    g->blob_ints_ = g->blob_tok_ + align_ints(MT);
+    // Exact NVFP4 lm_head HeadScreen: only for shards the pipeline was validated on (V_local >= 4096, H % 64 == 0).
+    g->hs_on_ = !opts.no_head_screen && g->vocab_local_ >= 4096u && (g->H_ % 64u) == 0u;
 
     if (Status s = g->init_devices(devices); !s.ok()) return s;
     if (Status s = g->init_weights(); !s.ok()) return s;
@@ -284,6 +303,10 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     g->seq_vrec_.reserve(opts.max_slots);
     g->embed_ids_.assign(MT, 0);
     for (uint32_t r = 0; r < tp; ++r) g->host_logits_[r].assign(uint64_t(opts.logits_rows) * g->vocab_local_, 0.0f);
+    for (uint32_t r = 0; r < tp; ++r) {
+        g->am_ids_h_[r].assign(opts.logits_rows, 0);
+        g->am_vals_h_[r].assign(opts.logits_rows, 0.0f);
+    }
     g->row_scratch_.assign(g->vocab_, 0.0f);
     g->idx_scratch_.assign(g->vocab_, 0);
     g->graphs_.reserve(64);
@@ -597,13 +620,27 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
     w.h         = take(MT * C * 2u);
     w.x         = take(MT * H * 2u);
     w.inj       = take(MT * hc_ * 4u);
-    w.hc_ws     = take(hc_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_));  // hc_read + head mixer
+    // hc_read + head mixer: Class X scratch for max(MT, LR) rows, Class F (hipBLASLt hi/lo, prefill) scratch for MT rows.
+    w.hc_ws     = take(std::max(hc_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_),
+                                hc_class_f_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_)));
     w.y_part    = take(MT * H * 4u);
     w.y         = take(MT * H * 4u);       // F32 (mixer AllReduce) / BF16 view (MoE output)
     w.hc_states = take(MT * C * 2u);
     w.h_gather  = take(LR * C * 2u);
     w.x_final   = take(LR * H * 2u);
     w.logits    = take(LR * vocab_local_ * 4u);
+    w.tok_ids   = base.valid() ? w.blob.slice(uint64_t(blob_tok_) * 4u, MT * 4u) : DeviceView{};
+    w.am_ids    = take(LR * 4u);   // per-rank argmax (rank-local id) / value rows: HeadScreen or launch_q4_argmax_f32
+    w.am_vals   = take(LR * 4u);
+    if (hs_on_) {                  // exact NVFP4 lm_head HeadScreen (Vl x H -> ~0.27 B/elem) + pipeline scratch
+        const uint64_t Vl = vocab_local_;
+        w.hs_nv     = take(Vl * (H / 2u));
+        w.hs_scales = take(Vl * (H / 16u));
+        w.hs_gs     = take(Vl * 4u);
+        w.hs_beta   = take(Vl * 4u);
+        w.hs_abits  = take(uint64_t(kernels::kNvhsMaxRowsHost) * Vl * 4u);
+        w.hs_ws     = take(kernels::nvhs_workspace_bytes());
+    }
     w.ple_fp8.assign(ple_tables_.size(), DeviceView{});
     for (DeviceView& v : w.ple_fp8) v = take(MT * ple_bpt_);
 
@@ -632,6 +669,7 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.g_beta = take(MT * nv * 4u);
         w.g_g    = take(MT * nv * 4u);
         w.g_ws   = take(gdn_conv_workspace_bytes(uint32_t(MT), gdn_dims_));
+        w.g_chunk_ws = take(gdn_chunk64_workspace_bytes(uint32_t(MT), gdn_dims_));
         w.g_o    = take(MT * vd * 2u);
         w.g_on   = take(MT * vd * 2u);
     }
@@ -644,6 +682,7 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.a_q    = take(MT * nq * hd * 2u);
         w.a_gate = take(MT * nq * hd * 2u);
         w.a_out  = take(MT * nq * hd * 2u);
+        w.a_attn_ws = take(gqa_attn_workspace_bytes(uint32_t(MT), gqa_dims_));
         if (has_qsa_) {
             const uint64_t max_groups = (uint64_t(opts_.max_model_len) + kQ4QsaCompress - 1u) / kQ4QsaCompress;
             w.a_iqk     = take(MT * (kQ4QsaHeads + 1u) * kQ4QsaHeadDim * 2u);
@@ -661,8 +700,8 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.m_ids       = take(MT * K * 4u);
         w.m_w         = take(MT * K * 4u);
         w.m_routed    = take(MT * H * 4u);
-        w.m_routed_ws = take(moe_routed_workspace_bytes(uint32_t(MT), moe_topk_, moe_inter_local_));
-        w.m_shared_ws = take(moe_shared_workspace_bytes(uint32_t(MT), shared_inter_local_));
+        w.m_routed_ws = take(moe_routed_workspace_bytes(uint32_t(MT), moe_topk_, moe_inter_local_, H_));
+        w.m_shared_ws = take(moe_shared_workspace_bytes(uint32_t(MT), shared_inter_local_, H_));
     }
     end_union();
 
@@ -700,9 +739,24 @@ Status Qwen4Graph::init_workspaces() {
             }
         }
         w.batch = Q4Batch{};
+        if (hs_on_) Q4_TRY(build_head_screen(r));  // stream-ordered after the workspace zero-fill
         if (Status s = stream(r).synchronize(); !s.ok()) return s;
     }
     workspace_bytes_ = bytes;
+    return Status::Ok();
+}
+
+// Startup: quantize this rank's BF16 lm_head shard [Vl, H] into the exact-screen NVFP4 buffers (same builder the
+// inkling2 unembed uses; `QuantKind::None` == dense BF16 exact rescore, SIMT reduction identical to
+// `launch_dense_gemv_bf16`, ties -> lowest id, NaN never wins).
+Status Qwen4Graph::build_head_screen(uint32_t r) {
+    RankWs&           w  = ws_[r];
+    const DeviceView& lm = views_[r].lm_head;
+    if (lm.dev_ptr == nullptr || lm.size < uint64_t(vocab_local_) * H_ * 2u) {
+        return bad("build_head_screen: lm_head view too small");
+    }
+    kernels::launch_nvhs_build(stream(r).native_handle(), QuantKind::None, lm.dev_ptr, nullptr, false, w.hs_nv.dev_ptr,
+                               w.hs_scales.dev_ptr, w.hs_gs.dev_ptr, w.hs_beta.dev_ptr, vocab_local_, H_);
     return Status::Ok();
 }
 
@@ -758,8 +812,10 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
         if (d.seq_state_in[s] < -1 || d.seq_state_in[s] >= records) return bad("stage_batch: seq_state_in out of range");
     }
     for (uint32_t t = 0; t < T; ++t) {
-        if (d.tok_slot[t] < 0 || uint32_t(d.tok_slot[t]) >= pool_->num_slots()) return bad("stage_batch: tok_slot out of range");
-        if (d.tok_pos[t] < 0 || uint32_t(d.tok_pos[t]) >= opts_.max_model_len) return bad("stage_batch: tok_pos out of range");
+        // Prewarm rows (slot = pos = -1, state records -1) touch no KV / recurrent state: every state kernel skips them.
+        const bool dummy = prewarm_rows_ && d.tok_slot[t] < 0 && d.tok_pos[t] < 0;
+        if (!dummy && (d.tok_slot[t] < 0 || uint32_t(d.tok_slot[t]) >= pool_->num_slots())) return bad("stage_batch: tok_slot out of range");
+        if (!dummy && (d.tok_pos[t] < 0 || uint32_t(d.tok_pos[t]) >= opts_.max_model_len)) return bad("stage_batch: tok_pos out of range");
         if (d.tok_state_out[t] < -1 || d.tok_state_out[t] >= records) return bad("stage_batch: tok_state_out out of range");
         if (!d.token_ids.empty() && (d.token_ids[t] < 0 || uint32_t(d.token_ids[t]) >= vocab_)) {
             return bad("stage_batch: token id out of range");
@@ -777,7 +833,10 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
     put(blob_out_, d.tok_state_out);
     put(blob_pos_, d.tok_pos);
     put(blob_slot_, d.tok_slot);
-    const uint64_t bytes = (uint64_t(blob_slot_) + T) * 4u;  // one contiguous H2D per rank
+    const bool     has_ids = !d.token_ids.empty();
+    if (has_ids) put(blob_tok_, d.token_ids);
+    // one contiguous H2D per rank (token ids are the last section: shipped only when present)
+    const uint64_t bytes = (uint64_t(has_ids ? blob_tok_ : blob_slot_) + T) * 4u;
 
     Status s = for_each_rank([&](uint32_t r) -> Status {
         RankWs& w = ws_[r];
@@ -791,19 +850,15 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
         w.batch.tok_state_out = sec(blob_out_, T);
         w.batch.tok_pos       = sec(blob_pos_, T);
         w.batch.tok_slot      = sec(blob_slot_, T);
-        if (!d.token_ids.empty()) {
-            // No embedding-gather kernel: one d2d row copy per token into the fixed `x_embed` rows.
-            const DeviceView& E  = views_[r].embed_tokens;
-            const uint64_t    rb = uint64_t(H_) * 2u;
-            for (uint32_t t = 0; t < T; ++t) {
-                Q4_TRY(stream(r).copy_d2d_async(E.slice(uint64_t(d.token_ids[t]) * rb, rb), w.x_embed.slice(t * rb, rb), rb));
-            }
+        if (has_ids && d.gather_embed) {
+            // One gather kernel (ids read from the blob just uploaded) instead of T per-token d2d row copies.
+            Q4_TRY(launch_embed_gather(stream(r), views_[r].embed_tokens, w.tok_ids.slice(0, uint64_t(T) * 4u), w.x_embed, T, H_));
         }
         return Status::Ok();
     });
     if (!s.ok()) return mark_poisoned(wrap(s, "stage_batch"));
     m_.step_h2d_bytes += bytes * opts_.tp;
-    if (!d.token_ids.empty()) m_.embed_row_copies += uint64_t(T) * opts_.tp;
+    embed_fused_ = has_ids && !d.gather_embed;  // enter_residual runs the fused gather + enter kernel
     return Status::Ok();
 }
 
@@ -812,6 +867,11 @@ Status Qwen4Graph::enter_residual(uint32_t num_tokens) {
     const uint32_t T = num_tokens;
     if (T == 0u || T > opts_.max_tokens) return bad("enter_residual: num_tokens must be in [1, max_tokens]");
     Status s = for_each_rank([&](uint32_t r) {
+        if (embed_fused_) {
+            return launch_hc_enter_embed(stream(r), views_[r].embed_tokens, ws_[r].tok_ids.slice(0, uint64_t(T) * 4u),
+                                         rows_of(ws_[r].x_embed, T, uint64_t(H_) * 2u),
+                                         rows_of(ws_[r].h, T, uint64_t(C_) * 2u), T, H_, hc_);
+        }
         return launch_hc_enter(stream(r), rows_of(ws_[r].x_embed, T, uint64_t(H_) * 2u),
                                rows_of(ws_[r].h, T, uint64_t(C_) * 2u), T, H_, hc_);
     });
@@ -841,7 +901,8 @@ Status Qwen4Graph::run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerE
     return Status::Ok();
 }
 
-Status Qwen4Graph::run_logits_head(bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact) {
+Status Qwen4Graph::run_logits_head(bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
+                                   bool greedy_hs) {
     if (poisoned_) return poisoned_err();
     if (rows.empty()) return bad("run_logits_head: no rows");
     if (uint64_t(row_offset) + rows.size() > opts_.logits_rows) return bad("run_logits_head: rows exceed logits_rows");
@@ -849,7 +910,7 @@ Status Qwen4Graph::run_logits_head(bool mtp, std::span<const uint32_t> rows, uin
         if (r >= opts_.max_tokens) return bad("run_logits_head: row index >= max_tokens");
     }
     if (mtp && views_[0].mtp_layers.empty()) return bad("run_logits_head: checkpoint has no MTP head");
-    Status s = for_each_rank([&](uint32_t r) { return head_rank(r, mtp, rows, row_offset, rows_exact); });
+    Status s = for_each_rank([&](uint32_t r) { return head_rank(r, mtp, rows, row_offset, rows_exact, greedy_hs); });
     if (!s.ok()) return stream(0).is_capturing() ? s : mark_poisoned(wrap(s, "logits head"));
     return Status::Ok();
 }
@@ -872,7 +933,7 @@ Status Qwen4Graph::allreduce_f32_to_bf16(uint32_t r, const DeviceView& in_f32, c
 }
 
 Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView& w, const DeviceView& y, uint32_t m,
-                               uint32_t n, uint32_t k, bool f32_out, bool rows_exact) {
+                               uint32_t n, uint32_t k, bool f32_out, bool rows_exact, bool allow_wmma) {
     if (r >= devices_.size()) return bad("linear_bf16: rank out of range");
     if (m == 0u || n == 0u || k == 0u) return bad("linear_bf16: empty shape");
     if (rows_exact && (k & 7u) == 0u) {
@@ -887,12 +948,32 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
         // k % 8 == 0 (checked above) keeps every row 16-B aligned whenever the base pointer is.
         if ((reinterpret_cast<uintptr_t>(x.dev_ptr) & 15u) == 0u) gp.flags |= 2u;  // x_a16
         if ((reinterpret_cast<uintptr_t>(w.dev_ptr) & 15u) == 0u) gp.flags |= 4u;  // w_a16
+        // BF16 WMMA twin: every output element is one fixed-order WMMA chain over K (no split-K, M-tile / wave
+        // count only change which tiles a block owns), so a row is bit-identical for any m -- the same
+        // decode / verify / MTP parity as the SIMT kernel, at WMMA weight-streaming throughput.
+        // The SIMT kernel remains the path for K % 64 != 0 and for the lm_head (HeadScreen parity).
+        (void)allow_wmma;  // WMMA twin no longer dispatched; SIMT is the single rows-exact path.
         kernels::launch_dense_gemv_bf16(stream(r).native_handle(), w.dev_ptr, x.dev_ptr, nullptr, y.dev_ptr, f32_out, gp);
         return Status::Ok();
     }
     HipBlasLtContext& bl = devices_[r]->blaslt();
     return f32_out ? bl.gemm_bf16_to_f32(stream(r), x, w, y, m, n, k, false, true)
                    : bl.gemm_bf16_to_bf16(stream(r), x, w, y, m, n, k, false, true);
+}
+
+Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView& h, const DeviceView& x_out,
+                               const DeviceView* inj, uint32_t T, float eps, bool rows_exact) {
+    if (r >= devices_.size()) return bad("hc_collapse: rank out of range");
+    RankWs&    w = ws_[r];
+    HipStream& s = stream(r);
+    if (!rows_exact && hc_class_f_supported(T, hw.hidden, hw.hc, hw.lowrank)) {
+        HipBlasLtContext& bl = devices_[r]->blaslt();
+        const DeviceView  ws = w.hc_ws.slice(0, hc_class_f_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
+        return inj != nullptr ? launch_hc_read_f(s, bl, hw, h, x_out, *inj, ws, T, eps)
+                              : launch_hc_mixer_f(s, bl, hw, h, x_out, ws, T, eps);
+    }
+    const DeviceView ws = w.hc_ws.slice(0, hc_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
+    return inj != nullptr ? launch_hc_read(s, hw, h, x_out, *inj, ws, T, eps) : launch_hc_mixer(s, hw, h, x_out, ws, T, eps);
 }
 
 // ============================================================================
@@ -930,7 +1011,7 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
     const DeviceView  inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
     const DeviceView  yp = rows_of(w.y_part, T, uint64_t(H_) * 4u);
 
-    Q4_TRY(launch_hc_read(s, L.attn_hc, h, x, inj, w.hc_ws.slice(0, hc_workspace_bytes(T, H_, hc_, lowrank_)), T, eps));
+    Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
 
     if (!L.full) {
         // ---------------- Gated DeltaNet (head-parallel; out_proj column shard -> F32 partial) ----------------
@@ -947,16 +1028,24 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         const DeviceView g   = rows_of(w.g_g, T, uint64_t(nv) * 4u);
         const DeviceView o   = rows_of(w.g_o, T, uint64_t(vd) * 2u);
         const DeviceView on  = rows_of(w.g_on, T, uint64_t(vd) * 2u);
-        Q4_TRY(linear_bf16(r, x, L.gdn_in_qkv, qkv, T, cc, H_, false, ex.recurrent));
-        Q4_TRY(linear_bf16(r, x, L.gdn_in_z, z, T, vd, H_, false, ex.recurrent));
-        Q4_TRY(linear_bf16(r, x, L.gdn_in_a, a, T, nv, H_, false, ex.recurrent));
-        Q4_TRY(linear_bf16(r, x, L.gdn_in_b, b, T, nv, H_, false, ex.recurrent));
+        if (ex.recurrent && (H_ & 7u) == 0u) {
+            // Decode / verify: 4 input projections in ONE launch (same SIMT order as linear_bf16 -> bit-identical).
+            const MultiLinearTarget tg[4] = {{L.gdn_in_qkv, qkv, cc}, {L.gdn_in_z, z, vd},
+                                                         {L.gdn_in_a, a, nv}, {L.gdn_in_b, b, nv}};
+            Q4_TRY(launch_q4_multi_linear_bf16(s, x, tg, 4u, T, H_, false));
+        } else {
+            Q4_TRY(linear_bf16(r, x, L.gdn_in_qkv, qkv, T, cc, H_, false, ex.recurrent));
+            Q4_TRY(linear_bf16(r, x, L.gdn_in_z, z, T, vd, H_, false, ex.recurrent));
+            Q4_TRY(linear_bf16(r, x, L.gdn_in_a, a, T, nv, H_, false, ex.recurrent));
+            Q4_TRY(linear_bf16(r, x, L.gdn_in_b, b, T, nv, H_, false, ex.recurrent));
+        }
         Q4_TRY(launch_gdn_conv_qk_beta_g(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
                                          pool_->gdn_conv(r, lo), q, k, v, be, g,
                                          w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d))));
         const SlotStateView st = pool_->gdn_state(r, lo);
         if (ex.recurrent) Q4_TRY(launch_gdn_recurrent_step(s, w.batch, d, q, k, v, be, g, st, o));
-        else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o));
+        else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o,
+                                               w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
         Q4_TRY(launch_gated_rmsnorm_bf16(s, o, z, L.gdn_norm_w, on, T * nv, kQ4GdnHeadDim, eps));
         Q4_TRY(linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, ex.recurrent));
     } else {
@@ -970,19 +1059,26 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         const DeviceView  q   = rows_of(w.a_q, T, uint64_t(nq) * hd * 2u);
         const DeviceView  gt  = rows_of(w.a_gate, T, uint64_t(nq) * hd * 2u);
         const DeviceView  out = rows_of(w.a_out, T, uint64_t(nq) * hd * 2u);
-        Q4_TRY(linear_bf16(r, x, L.q_proj, qg, T, 2u * nq * hd, H_, false, ex.recurrent));
-        Q4_TRY(linear_bf16(r, x, L.k_proj, kr, T, nkv * hd, H_, false, ex.recurrent));
-        Q4_TRY(linear_bf16(r, x, L.v_proj, vr, T, nkv * hd, H_, false, ex.recurrent));
+        const bool       qsa      = has_qsa_ && L.idx_qk_proj.valid();
+        const uint32_t   iqk_dim  = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
+        const DeviceView iqk      = qsa ? rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u) : DeviceView{};
+        if (ex.recurrent && (H_ & 7u) == 0u) {
+            // Decode / verify: q/k/v (+ indexer qk) projections in ONE launch (bit-identical to linear_bf16).
+            const MultiLinearTarget tg[4] = {{L.q_proj, qg, 2u * nq * hd}, {L.k_proj, kr, nkv * hd},
+                                             {L.v_proj, vr, nkv * hd}, {L.idx_qk_proj, iqk, iqk_dim}};
+            Q4_TRY(launch_q4_multi_linear_bf16(s, x, tg, qsa ? 4u : 3u, T, H_, false));
+        } else {
+            Q4_TRY(linear_bf16(r, x, L.q_proj, qg, T, 2u * nq * hd, H_, false, ex.recurrent));
+            Q4_TRY(linear_bf16(r, x, L.k_proj, kr, T, nkv * hd, H_, false, ex.recurrent));
+            Q4_TRY(linear_bf16(r, x, L.v_proj, vr, T, nkv * hd, H_, false, ex.recurrent));
+            if (qsa) Q4_TRY(linear_bf16(r, x, L.idx_qk_proj, iqk, T, iqk_dim, H_, false, ex.recurrent));
+        }
         Q4_TRY(launch_gqa_split_q_gate_rope(s, w.batch, d, qg, kr, vr, L.q_norm, L.k_norm, kv, q, gt, eps));
 
-        const bool qsa = has_qsa_ && L.idx_qk_proj.valid();
         if (qsa) {
             // Always run: it maintains the per-slot compressed-key groups / pending ring even when the
             // attention below takes the exact-dense entry point.
             const QsaBuffers bufs = pool_->qsa(r, ko);
-            const uint32_t   iqk_dim = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
-            const DeviceView iqk = rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u);
-            Q4_TRY(linear_bf16(r, x, L.idx_qk_proj, iqk, T, iqk_dim, H_, false, ex.recurrent));
             Q4_TRY(launch_qsa_index_and_select(s, w.batch, qsa_dims_, iqk, L.idx_q_ln, L.idx_k_ln, bufs,
                                                rows_of(w.a_iq, T, uint64_t(kQ4QsaHeads) * kQ4QsaHeadDim * 2u),
                                                rows_of(w.a_ik, T, uint64_t(kQ4QsaHeadDim) * 2u),
@@ -991,10 +1087,12 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
                                                rows_of(w.a_sel_cnt, T, 4u), ex.max_ctx_tokens, eps));
         }
         if (!qsa || ex.dense_attn) {
-            Q4_TRY(launch_gqa_dense_attn_gate(s, w.batch, d, q, gt, kv, out));
+            Q4_TRY(launch_gqa_dense_attn_gate(s, w.batch, d, q, gt, kv, out,
+                                              w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
         } else {
             Q4_TRY(launch_gqa_paged_attn_gate(s, w.batch, d, q, gt, kv, rows_of(w.a_sel_idx, T, uint64_t(kQ4QsaMaxSelected) * 4u),
-                                              rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out));
+                                              rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out,
+                                              w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
         }
         Q4_TRY(linear_bf16(r, out, L.o_proj, yp, T, H_, nq * hd, true, ex.recurrent));
     }
@@ -1011,7 +1109,7 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
 Status Qwen4Graph::phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
     RankWs&           w   = ws_[r];
     HipStream&        s   = stream(r);
-    const uint32_t    T   = ex.num_tokens, E =cfg_.num_experts, K = moe_topk_;
+    const uint32_t    T   = ex.num_tokens, E = cfg_.num_experts, K = moe_topk_;
     const uint64_t    H2  = uint64_t(H_) * 2u, C2 = uint64_t(C_) * 2u;
     const float       eps = float(cfg_.rms_norm_eps);
     const DeviceView  h   = rows_of(w.h, T, C2);
@@ -1022,26 +1120,51 @@ Status Qwen4Graph::phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4La
     const DeviceView  wt  = rows_of(w.m_w, T, uint64_t(K) * 4u);
     const DeviceView  rt  = rows_of(w.m_routed, T, uint64_t(H_) * 4u);
     const DeviceView  y   = rows_of(w.y, T, H2);  // BF16 MoE output
-    const DeviceView  sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, shared_inter_local_));
+    const uint32_t    Is  = shared_inter_local_;
+    const DeviceView  sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, Is, H_));
 
-    Q4_TRY(launch_hc_read(s, L.mlp_hc, h, x, inj, w.hc_ws.slice(0, hc_workspace_bytes(T, H_, hc_, lowrank_)), T, eps));
+    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
     // Replicated router (F32 logits): identical inputs on both ranks => identical top-k.
     Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, ex.recurrent));
-    Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
-    Q4_TRY(launch_moe_fp8_routed(s, x, ids, wt, L.experts, rt,
-                                 w.m_routed_ws.slice(0, moe_routed_workspace_bytes(T, K, moe_inter_local_)), T, K));
-    if (opts_.tp == 2u) {
-        // F32 partial = routed_r + sigmoid(g . x) * shared_r; one AllReduce, one RNE rounding to BF16.
-        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, rt, Q4DType::F32, sws, T));
-        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(rt, y, uint64_t(T) * H_, k_p2p::P2PDType::BF16)));
+    const DeviceView rws = w.m_routed_ws.slice(0, moe_routed_workspace_bytes(T, K, moe_inter_local_, H_));
+    // Small batches (decode / verify): router + bucketing in ONE launch; the routed launcher then skips its bucket.
+    const bool fused_route = T <= kQ4MoeNSplitMaxTokens && K <= 8u && E <= kQ4MoeMaxExperts && (E % 32u) == 0u;
+    if (fused_route) {
+        Q4_TRY(launch_moe_topk_and_bucket(s, lg, ids, wt, rws, T, E, K, cfg_.norm_topk_prob));
     } else {
-        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, y, Q4DType::BF16, sws, T));
+        Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
+    }
+    // Class X (recurrent / decode / verify, rows_exact SIMT) vs Class F (prefill: grouped FP8 WMMA + hipBLASLt).
+    Q4_TRY(launch_moe_fp8_routed(s, x, ids, wt, L.experts, rt, rws, T, K, ex.recurrent, fused_route));
+    const bool      tp2 = opts_.tp == 2u;
+    const DeviceView sh_out = tp2 ? rt : y;
+    const Q4DType   sh_dt  = tp2 ? Q4DType::F32 : Q4DType::BF16;
+    if (ex.recurrent) {
+        // F32 partial = routed_r + sigmoid(g . x) * shared_r (scalar rows_exact GEMVs).
+        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, true));
+    } else {
+        // Prefill: shared gate/up/down on hipBLASLt (F32 outputs), only mid is rounded to BF16.
+        const uint64_t  TI4 = uint64_t(T) * Is * 4u;
+        const DeviceView gate = sws.slice(moe_shared_ws_off_gate_f32(T, Is), TI4);
+        const DeviceView up   = sws.slice(moe_shared_ws_off_up_f32(T, Is), TI4);
+        const DeviceView dn   = sws.slice(moe_shared_ws_off_down_f32(T, Is), uint64_t(T) * H_ * 4u);
+        const DeviceView mid  = sws.slice(0, uint64_t(T) * Is * 2u);
+        const DeviceView sg   = sws.slice(q4_align256(uint64_t(T) * Is * 2u), uint64_t(T) * 4u);
+        Q4_TRY(linear_bf16(r, x, L.shared.gate_w, gate, T, Is, H_, true, false));
+        Q4_TRY(linear_bf16(r, x, L.shared.up_w, up, T, Is, H_, true, false));
+        Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
+        Q4_TRY(linear_bf16(r, mid, L.shared.down_w, dn, T, H_, Is, true, false));
+        Q4_TRY(launch_moe_shared_scale_add(s, rt, dn, sg, sh_out, sh_dt, T, H_));
+    }
+    if (tp2) {
+        // One AllReduce of the F32 partials, one RNE rounding to BF16.
+        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(rt, y, uint64_t(T) * H_, k_p2p::P2PDType::BF16)));
     }
     return launch_hc_write(s, h, y, Q4DType::BF16, inj, T, H_, hc_);
 }
 
 Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel, uint32_t row_offset,
-                             bool rows_exact) {
+                             bool rows_exact, bool greedy_hs) {
     RankWs&        w  = ws_[r];
     HipStream&     s  = stream(r);
     const uint32_t n  = uint32_t(sel.size());
@@ -1064,12 +1187,29 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
     }
     const HcWeights& hc = mtp ? views_[r].mtp_final_hc : views_[r].final_hc;
     const DeviceView xf = rows_of(w.x_final, n, uint64_t(H_) * 2u);
-    Q4_TRY(launch_hc_mixer(s, hc, src, xf, w.hc_ws.slice(0, hc_workspace_bytes(n, H_, hc_, lowrank_)), n,
-                           float(cfg_.rms_norm_eps)));
+    // Single-row, MTP and decode / verify heads all share the same exact SIMT reduction order (mixer + lm_head).
+    const bool head_exact = rows_exact || mtp || n == 1u;
+    Q4_TRY(hc_collapse(r, hc, src, xf, nullptr, n, float(cfg_.rms_norm_eps), head_exact));
+    if (greedy_hs) {
+        // Exact HeadScreen: per-rank argmax of x @ lm_head_r^T without reading the 485 MiB BF16 shard (NVFP4 screen +
+        // exact SIMT BF16 rescore of <= 64 candidates; ties -> lowest id, NaN never wins, on-device full fallback).
+        if (!greedy_hs_eligible(n, head_exact) || uint64_t(row_offset) + n > opts_.logits_rows) {
+            return bad("head_rank: greedy HeadScreen not eligible for this head");
+        }
+        const DeviceView& lm = views_[r].lm_head;
+        kernels::launch_nvhs_multi_pipeline(
+            s.native_handle(), xf.dev_ptr, w.hs_nv.dev_ptr, w.hs_scales.dev_ptr, w.hs_gs.dev_ptr, w.hs_beta.dev_ptr,
+            QuantKind::None, lm.dev_ptr, nullptr, false, w.hs_abits.dev_ptr, w.hs_ws.dev_ptr,
+            w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
+            w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, H_,
+            /*ignore_eos=*/false, /*eos_token_id=*/-1, /*force_exact_fallback=*/false);
+        return Status::Ok();
+    }
     const uint64_t vb = uint64_t(vocab_local_) * 4u;
-    // Single-row, MTP and decode / verify heads all share the same exact SIMT reduction order.
+    // The lm_head stays on the SIMT reduction order (allow_wmma = false): the HeadScreen's exact rescore uses it,
+    // so greedy ids are identical whichever head path a step takes.
     return linear_bf16(r, xf, views_[r].lm_head, w.logits.slice(uint64_t(row_offset) * vb, n * vb), n, vocab_local_, H_,
-                       /*f32_out=*/true, rows_exact || mtp || n == 1u);
+                       /*f32_out=*/true, head_exact, /*allow_wmma=*/false);
 }
 
 // ============================================================================
@@ -1163,6 +1303,7 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
     d.tok_pos       = std::span<const int32_t>(pos, T);
     d.tok_slot      = std::span<const int32_t>(slt, T);
     d.token_ids     = std::span<const int32_t>(embed_ids_.data(), T);
+    d.gather_embed  = false;  // ids ride the blob; run_body's enter_residual gathers + enters in one kernel
     Q4_TRY(stage_batch(d));
 
     // ---- PLE rows: host gather (exact I64 hash) -> pinned slice (<= 8 MiB) -> one H2D per rank ----
@@ -1226,7 +1367,7 @@ Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logi
         });
         if (!s.ok()) return stream(0).is_capturing() ? s : mark_poisoned(wrap(s, "hc_states copy"));
     }
-    if (!logit_rows.empty()) Q4_TRY(run_logits_head(false, logit_rows, logit_offset, bp.ex.recurrent));
+    if (!logit_rows.empty()) Q4_TRY(run_logits_head(false, logit_rows, logit_offset, bp.ex.recurrent, bp.greedy_hs));
     return Status::Ok();
 }
 
@@ -1244,7 +1385,7 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
     uint16_t mask = 0;
     for (uint32_t row : logit_rows) mask = uint16_t(mask | (1u << row));
     const HipGraphKey key = make_graph_key(mode, bp.ex.num_tokens, bp.ex.num_seqs, mask, bp.want_hc_states,
-                                           bp.ex.recurrent, mode == GraphMode::VerifyChain);
+                                           bp.ex.recurrent, mode == GraphMode::VerifyChain, bp.greedy_hs);
 
     // Replay: g0 on s0 and g1 on s1 back-to-back, BEFORE either stream is synchronized (the AllReduce device
     // seq counters / SYSTEM-scope flags are the only cross-rank sync; zero cross-device hipEvent nodes).
@@ -1298,6 +1439,209 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
     return replay(ins.first->second);
 }
 
+Status Qwen4Graph::argmax_logits_rows(uint32_t n, std::span<int32_t> out_ids) {
+    if (poisoned_) return poisoned_err();
+    if (n == 0u || n > opts_.logits_rows) return bad("argmax_logits_rows: n must be in [1, logits_rows]");
+    if (out_ids.size() < n) return bad("argmax_logits_rows: out_ids too small");
+    const uint32_t Vl    = vocab_local_;
+    const uint64_t bytes = uint64_t(n) * 4u;
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        Q4_TRY(devices_[r]->set_current());
+        RankWs& w = ws_[r];
+        Q4_TRY(launch_q4_argmax_f32(stream(r), w.logits, w.am_ids, w.am_vals, n, Vl));
+        Q4_TRY(stream(r).download_sync(w.am_ids.slice(0, bytes), am_ids_h_[r].data(), bytes));
+        Q4_TRY(stream(r).download_sync(w.am_vals.slice(0, bytes), am_vals_h_[r].data(), bytes));
+    }
+    for (uint32_t row = 0; row < n; ++row) {
+        float   best = -std::numeric_limits<float>::infinity();
+        int32_t id   = 0;
+        bool    any  = false;
+        for (uint32_t r = 0; r < opts_.tp; ++r) {  // ascending rank == ascending global id: strict '>' keeps the lowest id
+            const float v   = sane(am_vals_h_[r][row]);
+            int32_t     lid = am_ids_h_[r][row];
+            if (lid < 0 || uint32_t(lid) >= Vl) lid = 0;
+            if (!any || v > best) {
+                best = v;
+                id   = int32_t(r * Vl) + lid;
+                any  = true;
+            }
+        }
+        out_ids[row] = id;
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Graph::run_mtp_draft_graphed(uint32_t B, const std::function<Status()>& body, bool* used_graph) {
+    if (poisoned_) return poisoned_err();
+    if (used_graph != nullptr) *used_graph = false;
+    if (B == 0u || B > kQ4GraphMaxRows || !body) return bad("run_mtp_draft_graphed: bad arguments");
+    const bool served = !prewarm_rows_;  // prewarm steps are not served traffic
+    auto       eager  = [&]() -> Status {
+        Q4_TRY(body());
+        if (served) ++m_.mtp_steps_eager;
+        return Status::Ok();
+    };
+    if (!opts_.use_hip_graphs) return eager();
+
+    // MtpDraft is a distinct GraphMode: it can never alias the 40-layer decode / verify keys. Rows = seqs = B; the head
+    // always produces one logits row per sequence (mask = rows 0..B-1); no hc taps, recurrent exec, full-logits head.
+    const uint16_t     mask = uint16_t((1u << B) - 1u);
+    const HipGraphKey  key  = make_graph_key(GraphMode::MtpDraft, B, B, mask, false, true, false, false);
+
+    auto replay = [&](const PairedGraph& pg) -> Status {
+        Status s = for_each_rank([&](uint32_t r) { return stream(r).launch_graph(*pg.g[r]); });
+        if (!s.ok()) return mark_poisoned(wrap(s, "launch_graph (mtp draft)"));
+        if (served) ++m_.mtp_steps_graph;
+        if (used_graph != nullptr) *used_graph = true;
+        return Status::Ok();
+    };
+    if (auto it = graphs_.find(key); it != graphs_.end()) return replay(it->second);
+
+    uint32_t&      seen = graph_seen_[key];
+    const uint32_t warm = std::max<uint32_t>(1u, opts_.graph_warmup_steps);
+    if (seen == kGraphDisabled) return eager();
+    if (seen < warm) {
+        ++seen;
+        return eager();
+    }
+
+    PairedGraph    pg;
+    uint32_t       begun        = 0;
+    Status         cs           = Status::Ok();
+    const bool     was_poisoned = poisoned_;
+    for (uint32_t r = 0; r < opts_.tp && cs.ok(); ++r) {
+        cs = devices_[r]->set_current();
+        if (cs.ok()) cs = stream(r).begin_capture();
+        if (cs.ok()) ++begun;
+    }
+    if (cs.ok()) cs = body();
+    for (uint32_t r = 0; r < begun; ++r) {
+        (void)devices_[r]->set_current();
+        const Status es = stream(r).end_capture(&pg.g[r]);
+        if (cs.ok() && !es.ok()) cs = es;
+        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+    }
+    poisoned_ = was_poisoned;  // nothing ran on the devices during capture
+    if (!cs.ok()) {
+        ++m_.graph_capture_failures;
+        seen = kGraphDisabled;
+        return eager();
+    }
+    ++m_.graph_captures;
+    auto ins = graphs_.emplace(key, std::move(pg));
+    return replay(ins.first->second);
+}
+
+Status Qwen4Graph::prewarm_graphs() {
+    if (poisoned_) return poisoned_err();
+    if (!opts_.use_hip_graphs) return Status::Ok();
+    constexpr uint32_t kPrewarmVerifyBatch = 8;  // matches the engine's speculative batch cap
+    const uint32_t     cap_rows = std::min<uint32_t>(opts_.max_tokens, kQ4GraphMaxRows);
+    const uint32_t     max_b    = std::min<uint32_t>({opts_.max_seqs_per_step, opts_.max_slots, cap_rows});
+    const uint32_t     warm     = std::max<uint32_t>(1u, opts_.graph_warmup_steps);
+    const bool         spec     = opts_.spec_rows > 0u;
+
+    // Dummy PLE rows must decode to finite values: zero the FP8 staging rows.
+    Status zs = for_each_rank([&](uint32_t r) -> Status {
+        for (const DeviceView& v : ws_[r].ple_fp8) Q4_TRY(stream(r).memset_async(v, 0u, v.size));
+        return Status::Ok();
+    });
+    if (!zs.ok()) return mark_poisoned(wrap(zs, "prewarm_graphs"));
+
+    // Prewarm steps are not served traffic: on every exit path (including early errors) restore the
+    // non-capture counters, keeping only the capture counters.
+    struct MetricsGuard {
+        Qwen4GraphMetrics& m;
+        Qwen4GraphMetrics  saved;
+        explicit MetricsGuard(Qwen4GraphMetrics& x) : m(x), saved(x) {}
+        ~MetricsGuard() {
+            Qwen4GraphMetrics restored      = saved;
+            restored.graph_captures         = m.graph_captures;
+            restored.graph_capture_failures = m.graph_capture_failures;
+            m                               = restored;
+        }
+    } metrics_guard(m_);
+    struct RowsGuard {
+        bool& f;
+        explicit RowsGuard(bool& x) : f(x) { f = true; }
+        ~RowsGuard() { f = false; }
+    } rows_guard(prewarm_rows_);
+
+    auto shape = [&](uint32_t S, uint32_t R, bool verify, bool want_hc, bool hs) -> Status {
+        const uint32_t T = S * R;
+        if (S == 0u || T == 0u || T > cap_rows || T > opts_.max_tokens || T > opts_.logits_rows || S > opts_.max_seqs_per_step) return Status::Ok();
+        std::vector<int32_t> cu(S + 1u), sin(S, -1), out(T, -1), pos(T, -1), slt(T, -1), ids(T, 0);
+        for (uint32_t k = 0; k <= S; ++k) cu[k] = int32_t(k * R);
+        Qwen4BatchDesc d;
+        d.num_tokens    = T;
+        d.num_seqs      = S;
+        d.cu_seqlens    = cu;
+        d.seq_state_in  = sin;
+        d.tok_state_out = out;
+        d.tok_pos       = pos;
+        d.tok_slot      = slt;
+        d.token_ids     = ids;
+        d.gather_embed  = false;  // same fused enter as served steps (captured graphs reference the blob ids)
+        BodyParams bp;
+        bp.ex.num_tokens     = T;
+        bp.ex.num_seqs       = S;
+        bp.ex.recurrent      = R <= kQ4RecurrentMaxSegment;
+        bp.ex.max_ctx_tokens = opts_.max_model_len;  // graph-eligible shapes always use the slot-capacity QSA grid
+        bp.ex.dense_attn     = false;
+        bp.want_hc_states    = want_hc;
+        // HeadScreen variant (greedy_only forwards): prewarm only the shapes the exact head can serve.
+        if (hs && !greedy_hs_eligible(T, bp.ex.recurrent)) return Status::Ok();
+        bp.greedy_hs = hs;
+        std::vector<uint32_t> rows(T);
+        uint16_t              mask = 0;
+        for (uint32_t i = 0; i < T; ++i) {
+            rows[i] = i;
+            mask    = uint16_t(mask | (1u << i));
+        }
+        const GraphMode mode = verify ? GraphMode::VerifyChain
+                                      : (R == 1u ? (S == 1u ? GraphMode::Decode : GraphMode::BatchedDecode)
+                                                 : GraphMode::Custom);
+        const HipGraphKey key = make_graph_key(mode, T, S, mask, want_hc, bp.ex.recurrent, verify, bp.greedy_hs);
+        for (uint32_t i = 0; i < warm + 2u; ++i) {  // warmup eager step(s), capture (+ replay), then done
+            if (graphs_.count(key) != 0u) break;
+            if (auto it = graph_seen_.find(key); it != graph_seen_.end() && it->second == kGraphDisabled) break;
+            Q4_TRY(stage_batch(d));
+            bool used = false;
+            Q4_TRY(execute_sub_batch(Qwen4ForwardRequest{}, bp, true, mode, rows, 0u, &used));
+            if (Status e = sync_all(); !e.ok()) return mark_poisoned(e);
+        }
+        return Status::Ok();
+    };
+
+    for (uint32_t hc_taps = 0; hc_taps <= (spec ? 1u : 0u); ++hc_taps) {
+        const bool want_hc = hc_taps != 0u;
+        for (uint32_t hs = 0; hs <= (hs_on_ ? 1u : 0u); ++hs) {  // full-logits head, then the greedy HeadScreen head
+            for (uint32_t b = 1; b <= max_b; ++b) Q4_TRY(shape(b, 1u, false, want_hc, hs != 0u));
+            if (spec) {
+                for (uint32_t R = 2; R <= std::min<uint32_t>(kQ4MaxVerifyRows, 1u + opts_.spec_rows); ++R) {
+                    for (uint32_t b = 1; b <= std::min(max_b, kPrewarmVerifyBatch); ++b) {
+                        Q4_TRY(shape(b, R, true, want_hc, hs != 0u));
+                    }
+                }
+            }
+        }
+    }
+    if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);
+    if (opts_.tp == 2u && opts_.p2p_spin_limit != 0u) {
+        for (uint32_t r = 0; r < 2u; ++r) {
+            uint32_t e  = 0;
+            Status   es = devices_[r]->set_current();
+            if (es.ok()) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_[r], &e);
+            if (!es.ok()) return mark_poisoned(es);
+            if (e != 0u) {
+                return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
+                                                                          std::to_string(r) + " (prewarm)"));
+            }
+        }
+    }
+    return Status::Ok();
+}
+
 Status Qwen4Graph::run_host_logits(const Qwen4ForwardRequest& req, uint32_t T, bool rows_exact) {
     (void)T;
     const uint32_t n = uint32_t(sub_logit_rows_.size()), LR = opts_.logits_rows, Vl = vocab_local_;
@@ -1328,6 +1672,7 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
     result_rows_.clear();
     last_rows_       = 0;
     host_rows_valid_ = 0;
+    last_hs_         = false;
     Q4_TRY(validate_request(req));
 
     const uint32_t n = uint32_t(req.seqs.size()), MT = opts_.max_tokens, MS = opts_.max_seqs_per_step;
@@ -1397,6 +1742,14 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
         bp.ex.max_ctx_tokens = graph_ok ? opts_.max_model_len : max_ctx;
         bp.ex.dense_attn     = !graph_ok && (!has_qsa_ || max_ctx <= kQ4QsaMaxSelected);
         bp.want_hc_states    = req.want_hc_states;
+        // Greedy HeadScreen head: only when this sub-batch is the whole request (logits row offset 0, one result
+        // buffer), the exact head path applies (same predicate as head_rank), and <= 16 rows need ids.
+        {
+            const uint32_t nrows = uint32_t(sub_logit_rows_.size());
+            bp.greedy_hs = runtime_hs_.load(std::memory_order_relaxed) && req.greedy_only &&!req.host_logits && subs == 0u && seq_i == n && nrows > 0u &&
+                           greedy_hs_eligible(nrows, recurrent || nrows == 1u);
+            last_hs_ = bp.greedy_hs;
+        }
         bp.allow_hook        = static_cast<bool>(req.layer_hook);
         bp.hook              = &req.layer_hook;
 
@@ -1472,7 +1825,7 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
     for (uint32_t r = 0; r < opts_.tp; ++r) {
         out->vocab_begin[r] = vocab_shard_begin(r);
         out->vocab_end[r]   = vocab_shard_begin(r) + vocab_local_;
-        if (logit_count > 0u) out->logits[r] = ws_[r].logits.slice(0, uint64_t(logit_count) * vocab_local_ * 4u);
+        if (logit_count > 0u && !last_hs_) out->logits[r] = ws_[r].logits.slice(0, uint64_t(logit_count) * vocab_local_ * 4u);
     }
     return Status::Ok();
 }
@@ -1483,6 +1836,7 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
 Status Qwen4Graph::fetch_logits() {
     if (poisoned_) return poisoned_err();
     if (last_rows_ == 0u) return bad("fetch_logits: the last forward produced no device logits rows");
+    if (last_hs_) return bad("fetch_logits: the last forward was greedy_only (HeadScreen): no logits were computed");
     const uint64_t bytes = uint64_t(last_rows_) * vocab_local_ * 4u;
     for (uint32_t r = 0; r < opts_.tp; ++r) {
         Q4_TRY(devices_[r]->set_current());
@@ -1493,9 +1847,40 @@ Status Qwen4Graph::fetch_logits() {
 }
 
 Status Qwen4Graph::greedy(std::span<int32_t> out_ids) {
-    if (host_rows_valid_ != last_rows_ || last_rows_ == 0u) Q4_TRY(fetch_logits());
+    if (poisoned_) return poisoned_err();
+    if (last_rows_ == 0u) return bad("greedy: the last forward produced no device logits rows");
     if (out_ids.size() < last_rows_) return bad("greedy: out_ids smaller than the result's logits rows");
     const uint32_t Vl = vocab_local_;
+    if (last_hs_ || host_rows_valid_ != last_rows_) {
+        // Device-reduced argmax: the HeadScreen already wrote per-rank (id, value) rows; otherwise reduce the F32
+        // logits on device. Only last_rows * 8 B per rank cross PCIe (instead of last_rows * vocab_local * 4 B).
+        const uint32_t n     = last_rows_;
+        const uint64_t bytes = uint64_t(n) * 4u;
+        for (uint32_t r = 0; r < opts_.tp; ++r) {
+            Q4_TRY(devices_[r]->set_current());
+            RankWs& w = ws_[r];
+            if (!last_hs_) Q4_TRY(launch_q4_argmax_f32(stream(r), w.logits, w.am_ids, w.am_vals, n, Vl));
+            Q4_TRY(stream(r).download_sync(w.am_ids.slice(0, bytes), am_ids_h_[r].data(), bytes));
+            Q4_TRY(stream(r).download_sync(w.am_vals.slice(0, bytes), am_vals_h_[r].data(), bytes));
+        }
+        for (uint32_t row = 0; row < n; ++row) {
+            float   best = -std::numeric_limits<float>::infinity();
+            int32_t id   = 0;
+            bool    any  = false;
+            for (uint32_t r = 0; r < opts_.tp; ++r) {  // ascending rank == ascending global id: strict '>' keeps the lowest id
+                const float v   = sane(am_vals_h_[r][row]);
+                int32_t     lid = am_ids_h_[r][row];
+                if (lid < 0 || uint32_t(lid) >= Vl) lid = 0;
+                if (!any || v > best) {
+                    best = v;
+                    id   = int32_t(r * Vl) + lid;
+                    any  = true;
+                }
+            }
+            out_ids[row] = id;
+        }
+        return Status::Ok();
+    }
     for (uint32_t row = 0; row < last_rows_; ++row) {
         float   best = -std::numeric_limits<float>::infinity();
         int32_t id   = 0;

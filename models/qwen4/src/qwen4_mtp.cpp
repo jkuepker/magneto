@@ -38,6 +38,23 @@ struct TapSrc {
     uint32_t   src_rank = 0;
 };
 
+// Stages a descriptor of `pos.size()` rows over `in.size()` sequences (cu_seqlens `cu`) with the embedding gather
+// (one H2D + one gather kernel per rank). The spans only need to stay valid for the call.
+Status stage_desc(Qwen4Graph& g, std::span<const int32_t> cu, std::span<const int32_t> in, std::span<const int32_t> out,
+                  std::span<const int32_t> pos, std::span<const int32_t> slot, std::span<const int32_t> ids) {
+    Qwen4BatchDesc d;
+    d.num_tokens    = uint32_t(pos.size());
+    d.num_seqs      = uint32_t(in.size());
+    d.cu_seqlens    = cu;
+    d.seq_state_in  = in;
+    d.tok_state_out = out;
+    d.tok_pos       = pos;
+    d.tok_slot      = slot;
+    d.token_ids     = ids;
+    d.gather_embed  = true;
+    return g.stage_batch(d);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------
@@ -82,7 +99,8 @@ Status Qwen4MtpDrafter::create(Qwen4Graph& graph, const Qwen4MtpOptions& opts, s
     d->vocab_local_ = graph.vocab_shard_size();
     d->rb_.resize(tp);
     d->slots_.assign(d->num_slots_, SlotInfo{});
-    const uint32_t rows = opts.scratch_rows;
+    const uint32_t rows       = opts.scratch_rows;
+    const uint32_t chain_rows = std::min<uint32_t>(rows, kMtpBatchMax);
     for (uint32_t r = 0; r < tp; ++r) {
         RankBuf& b = d->rb_[r];
         MTP_TRY(graph.device(r).set_current());
@@ -90,7 +108,7 @@ Status Qwen4MtpDrafter::create(Qwen4Graph& graph, const Qwen4MtpOptions& opts, s
         MTP_TRY(dev.alloc_device(uint64_t(d->num_slots_) * d->C_ * 2u, &b.hidden));
         MTP_TRY(dev.alloc_device(uint64_t(rows) * d->C_ * 2u, &b.hbuf));
         MTP_TRY(dev.alloc_device(uint64_t(rows) * d->H_ * 2u, &b.ebuf));
-        MTP_TRY(dev.alloc_device(uint64_t(d->C_) * 2u, &b.chain));
+        MTP_TRY(dev.alloc_device(uint64_t(chain_rows) * d->C_ * 2u, &b.chain));  // one chained residual per batched row
         MTP_TRY(dev.alloc_device(uint64_t(rows) * d->hc_ * 4u, &b.ones));
         HipStream& s = graph.stream(r);
         MTP_TRY(s.memset_async(b.hidden.view(), 0u, b.hidden.size()));
@@ -102,12 +120,18 @@ Status Qwen4MtpDrafter::create(Qwen4Graph& graph, const Qwen4MtpOptions& opts, s
         MTP_TRY(s.synchronize());
         d->host_logits_[r].assign(d->vocab_local_, 0.0f);
     }
-    d->cu_.reserve(2);
-    d->in_.reserve(1);
+    d->cu_.reserve(rows + 1u);
+    d->in_.reserve(rows);
     d->out_.reserve(rows);
     d->pos_.reserve(rows);
     d->slot_ids_.reserve(rows);
     d->ids_.reserve(rows);
+    d->rows_idx_.resize(rows);
+    for (uint32_t i = 0; i < rows; ++i) d->rows_idx_[i] = i;
+    d->work_.reserve(std::max<uint32_t>(rows, 64u));
+    d->cur_tok_.reserve(chain_rows);
+    d->nxt_tok_.reserve(chain_rows);
+    d->backed_up_.reserve(chain_rows);
     *out = std::move(d);
     return Status::Ok();
 }
@@ -122,31 +146,10 @@ Status Qwen4MtpDrafter::copy_rows_rank(uint32_t r, const DeviceView& src, uint32
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// One MTP sub-batch of `n` consecutive rows of ONE sequence. hbuf[r] holds the raw hidden rows [n, hc*H].
-Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, std::span<const int32_t> ids,
-                                 bool keep_chain, bool want_head) {
-    if (n == 0u || n > opts_.scratch_rows || ids.size() < n) return bad("run_rows: bad row count");
-    cu_.assign({0, int32_t(n)});
-    in_.assign({-1});
-    out_.assign(n, -1);
-    pos_.resize(n);
-    slot_ids_.assign(n, int32_t(slot));
-    for (uint32_t i = 0; i < n; ++i) pos_[i] = int32_t(first_pos + i);
-
-    Qwen4BatchDesc d;
-    d.num_tokens   = n;
-    d.num_seqs     = 1;
-    d.cu_seqlens   = cu_;
-    d.seq_state_in = in_;
-    d.tok_state_out = out_;
-    d.tok_pos      = pos_;
-    d.tok_slot     = slot_ids_;
-    d.token_ids    = ids.first(n);
-    // Uploads the descriptor and d2d-copies embed_tokens[ids[i]] into embed_rows(r)[i] on every rank.
-    MTP_TRY(g_.stage_batch(d));
-
+// pre-fc norms + fc_embedding / fc_hidden + broadcast add over `n` rows (in place on embed_rows / hbuf; writes residual).
+Status Qwen4MtpDrafter::pre_fc(uint32_t n) {
     const uint64_t eb = uint64_t(H_) * 2u, cb = uint64_t(C_) * 2u;
-    MTP_TRY(g_.for_each_rank([&](uint32_t r) -> Status {
+    return g_.for_each_rank([&](uint32_t r) -> Status {
         HipStream&            s = g_.stream(r);
         const Qwen4RankViews& v = g_.weights(r);
         RankBuf&              b = rb_[r];
@@ -162,7 +165,26 @@ Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, 
         MTP_TRY(g_.linear_bf16(r, h, v.mtp_fc_hidden, res, n * hc_, H_, H_, false, /*rows_exact=*/true));
         // residual[t, s, :] = bf16(hh + 1.0 * e[t, :])  (broadcast add, torch-exact BF16 rounding)
         return launch_hc_write(s, res, e, Q4DType::BF16, b.ones.view(), n, H_, hc_);
-    }));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// One MTP sub-batch of `n` consecutive rows of ONE sequence. hbuf[r] holds the raw hidden rows [n, hc*H].
+Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, std::span<const int32_t> ids,
+                                 bool keep_chain, bool want_head) {
+    if (n == 0u || n > opts_.scratch_rows || ids.size() < n) return bad("run_rows: bad row count");
+    cu_.assign({0, int32_t(n)});
+    in_.assign({-1});
+    out_.assign(n, -1);
+    pos_.resize(n);
+    slot_ids_.assign(n, int32_t(slot));
+    for (uint32_t i = 0; i < n; ++i) pos_[i] = int32_t(first_pos + i);
+
+    // Uploads the descriptor and gathers embed_tokens[ids[i]] into embed_rows(r)[i] on every rank.
+    MTP_TRY(stage_desc(g_, cu_, in_, out_, pos_, slot_ids_, ids.first(n)));
+
+    const uint64_t cb = uint64_t(C_) * 2u;
+    MTP_TRY(pre_fc(n));
 
     Qwen4LayerExec ex;
     ex.num_tokens     = n;
@@ -174,7 +196,7 @@ Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, 
 
     if (keep_chain) {  // pre-mixer residual of the last row = next chained step's hidden input
         MTP_TRY(g_.for_each_rank([&](uint32_t r) -> Status {
-            return g_.stream(r).copy_d2d_async(g_.residual(r).slice(uint64_t(n - 1u) * cb, cb), rb_[r].chain.view(), cb);
+            return g_.stream(r).copy_d2d_async(g_.residual(r).slice(uint64_t(n - 1u) * cb, cb), rb_[r].chain.view(0, cb), cb);
         }));
     }
     if (want_head) {
@@ -190,6 +212,15 @@ Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, 
 // Host merge of logits row 0 of the two vocab shards (the graph's own sampling helpers only know forward rows).
 Status Qwen4MtpDrafter::sample_row0(float temperature, uint64_t* rng_state, int32_t* out_id, float* out_p,
                                     bool need_p) {
+    if (temperature <= 0.0f && !need_p) {
+        // Device argmax of row 0 (8 B / rank over PCIe instead of the 1 MB shard + a 248K host scan). Safe here: the MTP
+        // head just wrote logits row 0 and no forward_tokens result is waiting for greedy() / sample_row().
+        int32_t id = 0;
+        MTP_TRY(g_.argmax_logits_rows(1u, std::span<int32_t>(&id, 1u)));
+        *out_id = id;
+        *out_p  = 1.0f;
+        return Status::Ok();
+    }
     const uint64_t vb = uint64_t(vocab_local_) * 4u;
     for (uint32_t r = 0; r < tp_; ++r) {
         MTP_TRY(g_.device(r).set_current());
@@ -375,7 +406,7 @@ Status Qwen4MtpDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_t a
     }
     for (uint32_t s = 1; s < k && chain_status.ok(); ++s) {
         chain_status = g_.for_each_rank([&](uint32_t r) -> Status {
-            return g_.stream(r).copy_d2d_async(rb_[r].chain.view(), rb_[r].hbuf.view(), cb);
+            return g_.stream(r).copy_d2d_async(rb_[r].chain.view(0, cb), rb_[r].hbuf.view(0, cb), cb);
         });
         if (!chain_status.ok()) break;
         ids_.assign(1, tok);
@@ -457,6 +488,336 @@ bool Qwen4MtpDrafter::has_pending(uint32_t slot) const noexcept {
     return slot < num_slots_ && slots_[slot].pending_valid;
 }
 
-Status Qwen4MtpDrafter::prewarm_graphs(IStatePool& /*pool*/) { return Status::Ok(); }
+// ===========================================================================================================
+// Batched greedy drafting
+// ===========================================================================================================
+
+// The whole batched step: identical for every call with the same (n, ex). No staging, no sync, no host scalars: only
+// fixed-address GPU work on rows [0, n) (this is what the paired HipGraph captures and replays).
+Status Qwen4MtpDrafter::draft_body(uint32_t n, const Qwen4LayerExec& ex) {
+    const uint64_t cb = uint64_t(C_) * 2u;
+    MTP_TRY(pre_fc(n));
+    MTP_TRY(g_.run_decoder_layer(/*mtp=*/true, 0u, ex));
+    // pre-mixer residual of every row = the next chained step's hidden input (head below reads residual, never writes it)
+    MTP_TRY(g_.for_each_rank([&](uint32_t r) -> Status {
+        return g_.stream(r).copy_d2d_async(g_.residual(r).slice(0, uint64_t(n) * cb), rb_[r].chain.view(0, uint64_t(n) * cb),
+                                           uint64_t(n) * cb);
+    }));
+    return g_.run_logits_head(/*mtp=*/true, std::span<const uint32_t>(rows_idx_.data(), n), 0u, /*rows_exact=*/true);
+}
+
+Status Qwen4MtpDrafter::draft_chunk(std::span<const Work> chunk, std::span<Qwen4MtpDraft> out) {
+    const uint32_t n = uint32_t(chunk.size());
+    if (n == 0u || n > std::min<uint32_t>(opts_.scratch_rows, kMtpBatchMax)) return bad("draft_chunk: bad chunk size");
+    const uint64_t cb    = uint64_t(C_) * 2u;
+    const uint32_t max_k = chunk[0].k;  // sorted by k descending
+    cur_tok_.resize(n);
+    nxt_tok_.resize(n);
+    backed_up_.assign(n, 0u);
+    for (uint32_t j = 0; j < n; ++j) cur_tok_[j] = chunk[j].anchor;
+
+    Qwen4LayerExec ex;
+    ex.recurrent      = true;
+    ex.max_ctx_tokens = g_.options().max_model_len;  // slot-capacity QSA grid, sparse path: same body eager / captured
+    ex.dense_attn     = false;
+
+    Status   st = Status::Ok();
+    uint32_t B  = n;
+    for (uint32_t step = 0; step < max_k && st.ok(); ++step) {
+        while (B > 1u && chunk[B - 1u].k <= step) --B;  // live rows stay the prefix [0, B)
+        cu_.resize(B + 1u);
+        for (uint32_t i = 0; i <= B; ++i) cu_[i] = int32_t(i);
+        in_.assign(B, -1);
+        out_.assign(B, -1);
+        pos_.resize(B);
+        slot_ids_.resize(B);
+        ids_.resize(B);
+        for (uint32_t j = 0; j < B; ++j) {
+            pos_[j]      = int32_t(chunk[j].anchor_pos - 1u + step);
+            slot_ids_[j] = int32_t(chunk[j].slot);
+            ids_[j]      = cur_tok_[j];
+        }
+        // ---- staging (outside the graph body) ----
+        st = stage_desc(g_, cu_, in_, out_, pos_, slot_ids_, ids_);
+        if (!st.ok()) break;
+        st = g_.for_each_rank([&](uint32_t r) -> Status {
+            if (step == 0u) {  // (pending hidden, anchor): FINAL write at anchor_pos - 1
+                for (uint32_t j = 0; j < B; ++j) {
+                    MTP_TRY(copy_rows_rank(r, rb_[r].hidden.view(uint64_t(chunk[j].slot) * cb, cb), r,
+                                           rb_[r].hbuf.view(uint64_t(j) * cb, cb), cb));
+                }
+                return Status::Ok();
+            }
+            return copy_rows_rank(r, rb_[r].chain.view(0, uint64_t(B) * cb), r, rb_[r].hbuf.view(0, uint64_t(B) * cb),
+                                  uint64_t(B) * cb);
+        });
+        if (!st.ok()) break;
+        // ---- one batched step: graph replay + device argmax ----
+        ex.num_tokens = B;
+        ex.num_seqs   = B;
+        bool used     = false;
+        st            = g_.run_mtp_draft_graphed(B, [&]() -> Status { return draft_body(B, ex); }, &used);
+        if (!st.ok()) break;
+        st = g_.argmax_logits_rows(B, std::span<int32_t>(nxt_tok_.data(), B));
+        if (!st.ok()) break;
+        stats_.mtp_rows += B;
+        for (uint32_t j = 0; j < B; ++j) {
+            Qwen4MtpDraft& o = out[chunk[j].idx];
+            o.ids[step]      = nxt_tok_[j];
+            o.probs[step]    = 1.0f;
+            o.num_draft      = step + 1u;
+            cur_tok_[j]      = nxt_tok_[j];
+        }
+        if (step == 0u) {
+            for (uint32_t j = 0; j < n; ++j) slots_[chunk[j].slot].consumed = true;
+            // Steps >= 1 write speculative MTP KV: protect the QSA pending ring (same bracket as propose_tokens: taken
+            // after the final step-0 write, repaired below).
+            for (uint32_t j = 0; j < n && st.ok(); ++j) {
+                if (chunk[j].k > 1u) {
+                    st            = g_.state_pool().backup_qsa_pending(chunk[j].slot);
+                    backed_up_[j] = st.ok() ? 1u : 0u;
+                }
+            }
+        }
+    }
+    for (uint32_t j = 0; j < n; ++j) {
+        if (backed_up_[j] == 0u) continue;
+        const Status rs = g_.state_pool().repair_qsa_pending(chunk[j].slot, chunk[j].anchor_pos, chunk[j].anchor_pos);
+        if (st.ok()) st = rs;
+    }
+    return st;
+}
+
+Status Qwen4MtpDrafter::propose_batch(std::span<const Qwen4MtpBatchItem> items, std::span<Qwen4MtpDraft> out) {
+    if (out.size() < items.size()) return bad("propose_batch: out smaller than items");
+    for (size_t i = 0; i < items.size(); ++i) out[i] = Qwen4MtpDraft{};
+    work_.clear();
+    const uint32_t max_len = g_.options().max_model_len;
+    const uint32_t vocab   = g_.config().vocab_size;
+    bool           synced  = false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Qwen4MtpBatchItem& it = items[i];
+        if (it.slot >= num_slots_ || !g_.state_pool().slot_active(it.slot)) {
+            out[i].invalid = true;
+            continue;
+        }
+        if (it.k == 0u) continue;
+        const SlotInfo si = slots_[it.slot];
+        if (it.anchor < 0 || uint32_t(it.anchor) >= vocab || it.anchor_pos == 0u || !si.pending_valid ||
+            si.pending_pos + 1u != it.anchor_pos || it.anchor_pos - 1u >= max_len) {
+            out[i].invalid = true;
+            continue;
+        }
+        bool dup = false;
+        for (const Work& w : work_) dup = dup || w.slot == it.slot;
+        if (dup) {
+            out[i].invalid = true;
+            continue;
+        }
+        const uint32_t k = std::min({it.k, max_k_, max_len - it.anchor_pos + 1u});
+        if (it.confidence_cut > 0.0f) {  // needs softmax probabilities: per-slot host path
+            uint64_t      rng = 0;
+            Qwen4MtpDraft d;
+            if (propose_tokens(it.slot, it.anchor, it.anchor_pos, k, 0.0f, &rng, it.confidence_cut, &d).ok()) out[i] = d;
+            else out[i].invalid = true;
+            continue;
+        }
+        if (!synced) {
+            MTP_TRY(g_.sync_all());
+            synced = true;
+        }
+        if (!g_.state_pool().ensure_capacity(it.slot, it.anchor_pos - 1u + k).ok()) {
+            out[i].invalid = true;
+            continue;
+        }
+        work_.push_back(Work{uint32_t(i), it.slot, it.anchor_pos, k, it.anchor});
+        ++stats_.proposals;
+    }
+    // k descending (stable: ties keep the item order) => within a chunk the rows still live at any step are a prefix.
+    std::stable_sort(work_.begin(), work_.end(), [](const Work& a, const Work& b) { return a.k > b.k; });
+    const size_t cap = std::min<uint32_t>(opts_.scratch_rows, kMtpBatchMax);
+    for (size_t off = 0; off < work_.size(); off += cap) {
+        const size_t n = std::min(cap, work_.size() - off);
+        MTP_TRY(draft_chunk(std::span<const Work>(work_.data() + off, n), out));
+        for (size_t j = 0; j < n; ++j) stats_.drafted_tokens += out[work_[off + j].idx].num_draft;
+    }
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Multi-sequence catch-up rows (no head): descriptor vectors + hbuf rows are laid out by the caller.
+Status Qwen4MtpDrafter::run_multi(uint32_t n_seqs, uint32_t n_rows, uint32_t max_pos_plus1) {
+    if (n_seqs == 0u || n_rows == 0u || n_rows > opts_.scratch_rows || cu_.size() != size_t(n_seqs) + 1u ||
+        in_.size() != n_seqs || out_.size() != n_rows || pos_.size() != n_rows || slot_ids_.size() != n_rows ||
+        ids_.size() != n_rows) {
+        return bad("run_multi: inconsistent descriptor");
+    }
+    MTP_TRY(stage_desc(g_, cu_, in_, out_, pos_, slot_ids_, ids_));
+    MTP_TRY(pre_fc(n_rows));
+    Qwen4LayerExec ex;
+    ex.num_tokens     = n_rows;
+    ex.num_seqs       = n_seqs;
+    ex.recurrent      = true;  // every segment <= kQ4MaxVerifyRows rows
+    ex.max_ctx_tokens = max_pos_plus1;
+    ex.dense_attn     = !g_.state_pool().config().qsa_enabled || ex.max_ctx_tokens <= kQ4QsaMaxSelected;
+    MTP_TRY(g_.run_decoder_layer(/*mtp=*/true, 0u, ex));
+    MTP_TRY(g_.sync_all());
+    stats_.mtp_rows += n_rows;
+    return Status::Ok();
+}
+
+Status Qwen4MtpDrafter::ingest_batch(std::span<const Qwen4MtpIngestItem> items,
+                                     const std::array<DeviceView, kQ4MaxTpRanks>& taps, std::span<uint8_t> failed) {
+    if (failed.size() < items.size()) return bad("ingest_batch: failed smaller than items");
+    std::fill(failed.begin(), failed.begin() + std::ptrdiff_t(items.size()), uint8_t{0});
+    if (items.empty()) return Status::Ok();
+    if (!taps[0].valid()) {  // same rejection as ingest_rows
+        std::fill(failed.begin(), failed.begin() + std::ptrdiff_t(items.size()), uint8_t{1});
+        return Status::Ok();
+    }
+    const uint64_t cb = uint64_t(C_) * 2u;
+    std::array<TapSrc, kQ4MaxTpRanks> src{};
+    for (uint32_t r = 0; r < tp_; ++r) {
+        if (r == 0u) src[0] = {taps[0], 0u};
+        else if (taps[r].valid()) src[r] = {taps[r], r};
+        else if (taps[0].dev_ptr == g_.hc_states(0).dev_ptr) src[r] = {g_.hc_states(r), r};
+        else src[r] = {taps[0], 0u};
+    }
+    const uint32_t max_len = g_.options().max_model_len;
+    MTP_TRY(g_.sync_all());
+
+    // Validation (== ingest_rows) + per-item plan. Work reuse: idx = item, slot, anchor_pos = first MTP position of the
+    // catch-up rows, k = catch-up row count (0: store pending only), anchor = 1 when the pending row leads the rows.
+    work_.clear();
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Qwen4MtpIngestItem& it = items[i];
+        if (it.slot >= num_slots_ || !g_.state_pool().slot_active(it.slot)) {
+            failed[i] = 1u;
+            continue;
+        }
+        if (it.num_rows == 0u) continue;
+        bool dup = false;
+        for (const Work& w : work_) dup = dup || w.slot == it.slot;
+        bool bad_taps = false;
+        for (uint32_t r = 0; r < tp_; ++r) {
+            bad_taps = bad_taps || src[r].view.size < (uint64_t(it.tap_row_offset) + it.num_rows) * cb;
+        }
+        if (dup || bad_taps || it.tokens.size() < it.num_rows || it.num_rows > kQ4MaxVerifyRows ||
+            uint64_t(it.pos0) + it.num_rows > max_len) {
+            failed[i] = 1u;
+            continue;
+        }
+        const SlotInfo& si          = slots_[it.slot];
+        const bool      use_pending = opts_.catchup && si.pending_valid && !si.consumed && si.pending_pos + 1u == it.pos0;
+        const uint32_t  total       = opts_.catchup ? (use_pending ? 1u : 0u) + (it.num_rows - 1u) : 0u;
+        const uint32_t  first_pos   = use_pending ? it.pos0 - 1u : it.pos0;
+        if (total > opts_.scratch_rows ||
+            (total != 0u && !g_.state_pool().ensure_capacity(it.slot, first_pos + total).ok())) {
+            failed[i] = 1u;
+            continue;
+        }
+        ++stats_.ingests;
+        work_.push_back(Work{uint32_t(i), it.slot, first_pos, total, use_pending ? 1 : 0});
+    }
+
+    Status st = Status::Ok();
+    // ---- catch-up: as few multi-sequence MTP forwards as fit scratch_rows / max_seqs_per_step ----
+    const uint32_t max_seqs = g_.options().max_seqs_per_step;
+    size_t         w        = 0;
+    while (w < work_.size() && st.ok()) {
+        cu_.assign(1u, 0);
+        in_.clear();
+        out_.clear();
+        pos_.clear();
+        slot_ids_.clear();
+        ids_.clear();
+        uint32_t rows = 0, seqs = 0, max_pp = 0;
+        for (; w < work_.size(); ++w) {
+            const Work& wk = work_[w];
+            if (wk.k == 0u) continue;
+            if (seqs >= max_seqs || rows + wk.k > opts_.scratch_rows) break;
+            const Qwen4MtpIngestItem& it   = items[wk.idx];
+            const uint32_t            pend = uint32_t(wk.anchor);
+            const uint32_t            tapc = wk.k - pend;
+            st = g_.for_each_rank([&](uint32_t r) -> Status {
+                if (pend != 0u) {
+                    MTP_TRY(copy_rows_rank(r, rb_[r].hidden.view(uint64_t(wk.slot) * cb, cb), r,
+                                           rb_[r].hbuf.view(uint64_t(rows) * cb, cb), cb));
+                }
+                if (tapc == 0u) return Status::Ok();
+                return copy_rows_rank(r, src[r].view.slice(uint64_t(it.tap_row_offset) * cb, uint64_t(tapc) * cb),
+                                      src[r].src_rank, rb_[r].hbuf.view(uint64_t(rows + pend) * cb, uint64_t(tapc) * cb),
+                                      uint64_t(tapc) * cb);
+            });
+            if (!st.ok()) break;
+            for (uint32_t j = 0; j < wk.k; ++j) {
+                ids_.push_back(it.tokens[pend != 0u ? j : j + 1u]);
+                pos_.push_back(int32_t(wk.anchor_pos + j));
+                slot_ids_.push_back(int32_t(wk.slot));
+                out_.push_back(-1);
+            }
+            in_.push_back(-1);
+            rows += wk.k;
+            ++seqs;
+            cu_.push_back(int32_t(rows));
+            max_pp = std::max(max_pp, wk.anchor_pos + wk.k);
+        }
+        if (!st.ok() || seqs == 0u) break;
+        st = run_multi(seqs, rows, max_pp);
+    }
+    // ---- pending store (the last committed row of every item) ----
+    if (st.ok()) {
+        st = g_.for_each_rank([&](uint32_t r) -> Status {
+            for (const Work& wk : work_) {
+                const Qwen4MtpIngestItem& it = items[wk.idx];
+                MTP_TRY(copy_rows_rank(r, src[r].view.slice(uint64_t(it.tap_row_offset + it.num_rows - 1u) * cb, cb),
+                                       src[r].src_rank, rb_[r].hidden.view(uint64_t(wk.slot) * cb, cb), cb));
+            }
+            return Status::Ok();
+        });
+    }
+    if (st.ok()) st = g_.sync_all();
+    if (!st.ok()) {
+        for (const Work& wk : work_) failed[wk.idx] = 1u;
+        return st;
+    }
+    for (const Work& wk : work_) {
+        const Qwen4MtpIngestItem& it = items[wk.idx];
+        slots_[wk.slot]              = SlotInfo{true, false, it.pos0 + it.num_rows - 1u};
+    }
+    return Status::Ok();
+}
+
+// Captures the paired draft-step graph of every B in [1, Bmax] with dummy rows (slot = pos = -1: no KV / QSA / pending
+// state touched; the prewarm steps are not served traffic).
+Status Qwen4MtpDrafter::prewarm_draft_graphs() {
+    if (!g_.options().use_hip_graphs) return Status::Ok();
+    const uint32_t bmax = std::min<uint32_t>({opts_.scratch_rows, kMtpBatchMax, g_.options().max_seqs_per_step, kQ4GraphMaxRows});
+    const uint32_t warm = std::max<uint32_t>(1u, g_.options().graph_warmup_steps);
+    const uint64_t cb   = uint64_t(C_) * 2u;
+    Qwen4Graph::DummyRowsScope scope(g_);
+    for (uint32_t B = 1; B <= bmax; ++B) {
+        std::vector<int32_t> cu(B + 1u), in(B, -1), out(B, -1), pos(B, -1), slot(B, -1), ids(B, 0);
+        for (uint32_t i = 0; i <= B; ++i) cu[i] = int32_t(i);
+        Qwen4LayerExec ex;
+        ex.num_tokens     = B;
+        ex.num_seqs       = B;
+        ex.recurrent      = true;
+        ex.max_ctx_tokens = g_.options().max_model_len;
+        ex.dense_attn     = false;
+        for (uint32_t iter = 0; iter < warm + 2u; ++iter) {  // `warm` eager runs, then capture + replay
+            MTP_TRY(stage_desc(g_, cu, in, out, pos, slot, ids));
+            MTP_TRY(g_.for_each_rank([&](uint32_t r) -> Status {
+                return g_.stream(r).memset_async(rb_[r].hbuf.view(0, uint64_t(B) * cb), 0u, uint64_t(B) * cb);
+            }));
+            bool used = false;
+            MTP_TRY(g_.run_mtp_draft_graphed(B, [&]() -> Status { return draft_body(B, ex); }, &used));
+            if (used) break;
+        }
+    }
+    return g_.sync_all();
+}
+
+Status Qwen4MtpDrafter::prewarm_graphs(IStatePool& /*pool*/) { return prewarm_draft_graphs(); }
 
 } // namespace magneto::qwen4

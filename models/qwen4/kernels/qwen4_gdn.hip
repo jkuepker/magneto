@@ -4,14 +4,16 @@
 //                       (one thread per (sequence, channel), rolling window in named registers).
 //   k_gdn_qk_norm     : repeat_interleave(Q, K) + FP32 L2-norm + q * 1/sqrt(128), beta = sigmoid(b),
 //                       g = -exp(A_log) * softplus(a + dt_bias).
-//   k_gdn_recurrent   : exact FP32 delta-rule step (decode / verify, rows_exact).
-//   k_gdn_chunk64     : chunk-64 parallel WY prefill (torch_chunk_gated_delta_rule), FP32 throughout.
+//   k_gdn_recurrent   : exact FP32 delta-rule step (decode / verify, rows_exact); one wave per (seq, v-head, v-tile).
+//   k_gdn_chunk64_ref : single-pass chunk-64 WY prefill reference (torch_chunk_gated_delta_rule), FP32 throughout.
+//   The parallel two-pass chunk-64 prefill (k_gdn_chunk_prep / k_gdn_chunk_scan, BF16 hi/lo WMMA) is the Class F
+//   path and lives in the fast-math TU qwen4_gdn_wmma.hip; this TU stays IEEE-strict.
 //
-// State discipline (PRIV = 0, LDS-only barriers): the recurrent and chunk kernels run one wave per
+// State discipline (PRIV = 0, LDS-only barriers): the recurrent kernel runs one wave per
 // (sequence, v-head, 32-column v tile). Lane l OWNS column v = 32 * tile + l of S [128(k), 128(v)]: its
-// column lives in LDS (`Ss[k][l]`), is read from the input record once and written to output records only
-// by that lane, so no global memory is ever exchanged between lanes. Values shared across lanes (q/k rows,
-// the 64x64 A / P tiles, cumulative gates) go through LDS behind `q4_lds_barrier()` (no global_inv).
+// column lives in LDS (`Ss[k][l]`). State is read from the input record once and written to output records only by
+// its owner, so no global memory is ever exchanged between lanes. Values shared across lanes (q/k rows,
+// the 64x64 A tile, cumulative gates) go through LDS behind `q4_lds_barrier()` (no global_inv).
 //
 // Chunk form used (algebraically identical to §3.5, avoids materializing U / W [64 x 128]):
 //   v' = U - W S = A (v_beta - (k_beta * e^G) S)       (A = (I - L)^-1 by forward substitution)
@@ -21,7 +23,7 @@
 // A tail chunk of n < 64 tokens is processed with n rows, which is exactly the zero-padding semantics
 // (padded g = k = v = beta = 0 contribute nothing and leave G_last unchanged).
 
-#include "qwen4_kernels.hpp"
+#include "qwen4_gdn_internal.hpp"
 
 #include "common.cuh"
 
@@ -226,9 +228,9 @@ __global__ __launch_bounds__(32) void k_gdn_recurrent(const float* __restrict__ 
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Chunk-64 WY prefill. grid (nv * 4, num_seqs), block 32 (one wave). LDS ~41 KB.
+// Chunk-64 WY prefill REFERENCE (single pass; G0-Q oracle). grid (nv * 4, num_seqs), block 32. LDS ~41 KB.
 // ---------------------------------------------------------------------------------------------------------
-__global__ __launch_bounds__(32) void k_gdn_chunk64(const float* __restrict__ q, const float* __restrict__ k,
+__global__ __launch_bounds__(32) void k_gdn_chunk64_ref(const float* __restrict__ q, const float* __restrict__ k,
                                                     const float* __restrict__ v, const float* __restrict__ beta,
                                                     const float* __restrict__ g, float* state, uint64_t rec_f32,
                                                     const int32_t* __restrict__ cu_seqlens,
@@ -377,45 +379,14 @@ Status hip_err(hipError_t err, const char* op) {
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 
-Status bad(const char* what) { return Status::Err(ErrorCode::InvalidArgument, std::string("qwen4_gdn: ") + what); }
-
-bool fits(const DeviceView& v, uint64_t bytes) { return v.dev_ptr != nullptr && v.size >= bytes; }
-
-bool aligned16(const DeviceView& v) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & 15u) == 0u; }
-
-Status check_batch(const Q4Batch& b) {
-    if (b.num_seqs == 0u || b.num_seqs > 65535u) return bad("num_seqs must be in [1, 65535]");
-    if (b.num_tokens > 65535u) return bad("num_tokens exceeds grid.y (65535)");
-    if (!fits(b.cu_seqlens, uint64_t(b.num_seqs + 1u) * 4u)) return bad("cu_seqlens too small");
-    if (!fits(b.seq_state_in, uint64_t(b.num_seqs) * 4u)) return bad("seq_state_in too small");
-    if (!fits(b.tok_state_out, uint64_t(b.num_tokens) * 4u)) return bad("tok_state_out too small");
-    return Status::Ok();
-}
-
-Status check_dims(const GdnDims& d) {
-    if (d.head_dim != kD) return bad("head_dim must be 128");
-    if (d.num_k_heads == 0u || d.num_v_heads == 0u || (d.num_v_heads % d.num_k_heads) != 0u) {
-        return bad("num_v_heads must be a non-zero multiple of num_k_heads");
-    }
-    return Status::Ok();
-}
-
-Status check_qkvbg(const Q4Batch& b, const GdnDims& d, const DeviceView& q, const DeviceView& k,
-                   const DeviceView& v, const DeviceView& beta, const DeviceView& g) {
-    const uint64_t vec = uint64_t(b.num_tokens) * d.v_dim() * 4u;
-    const uint64_t sca = uint64_t(b.num_tokens) * d.num_v_heads * 4u;
-    if (!fits(q, vec) || !fits(k, vec) || !fits(v, vec)) return bad("q/k/v too small");
-    if (!aligned16(q) || !aligned16(k) || !aligned16(v)) return bad("q/k/v must be 16 B aligned");
-    if (!fits(beta, sca) || !fits(g, sca)) return bad("beta/g too small");
-    return Status::Ok();
-}
-
-Status check_state(const SlotStateView& sv, uint64_t rec_bytes) {
-    if (sv.base.dev_ptr == nullptr) return bad("state base is null");
-    if (sv.stride_bytes < rec_bytes || (sv.stride_bytes % 4u) != 0u) return bad("state stride too small / unaligned");
-    if (sv.base.size < rec_bytes) return bad("state view too small");
-    return Status::Ok();
-}
+// Pure-C++ argument checks shared with the fast-math chunk-64 TU (qwen4_gdn_internal.hpp).
+using detail::gdn::aligned16;
+using detail::gdn::bad;
+using detail::gdn::check_batch;
+using detail::gdn::check_dims;
+using detail::gdn::check_qkvbg;
+using detail::gdn::check_state;
+using detail::gdn::fits;
 
 } // namespace
 
@@ -492,10 +463,12 @@ Status launch_gdn_recurrent_step(HipStream& stream, const Q4Batch& batch, const 
     return hip_err(hipGetLastError(), "launch_gdn_recurrent_step");
 }
 
-Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
-                                  const DeviceView& q, const DeviceView& k, const DeviceView& v,
-                                  const DeviceView& beta, const DeviceView& g,
-                                  const SlotStateView& state, const DeviceView& o_out) {
+// launch_gdn_chunk64_prefill (Class F WMMA) lives in qwen4_gdn_wmma.hip (fast-math TU).
+
+Status launch_gdn_chunk64_prefill_ref(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                      const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                                      const DeviceView& beta, const DeviceView& g,
+                                      const SlotStateView& state, const DeviceView& o_out) {
     if (batch.num_tokens == 0u) return Status::Ok();
     Status s = check_dims(dims);
     if (!s.ok()) return s;
@@ -508,7 +481,7 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
     if (!s.ok()) return s;
     if (!fits(o_out, uint64_t(batch.num_tokens) * dims.v_dim() * 2u)) return bad("o_out too small");
     const auto st = static_cast<hipStream_t>(stream.native_handle());
-    hipLaunchKernelGGL(k_gdn_chunk64, dim3(nv * (kD / kVTile), batch.num_seqs), dim3(32), 0, st,
+    hipLaunchKernelGGL(k_gdn_chunk64_ref, dim3(nv * (kD / kVTile), batch.num_seqs), dim3(32), 0, st,
                        static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
                        static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
                        static_cast<const float*>(g.dev_ptr), static_cast<float*>(state.base.dev_ptr),
@@ -516,7 +489,7 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
                        static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
                        static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
                        static_cast<uint16_t*>(o_out.dev_ptr), nv);
-    return hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill");
+    return hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill_ref");
 }
 
 } // namespace magneto::qwen4

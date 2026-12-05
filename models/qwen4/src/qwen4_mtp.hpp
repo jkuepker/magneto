@@ -61,6 +61,25 @@ struct Qwen4MtpDraft {
     uint32_t                             num_draft = 0;
     std::array<int32_t, kMaxDraftTokens> ids{};
     std::array<float, kMaxDraftTokens>   probs{};   // q(token): 1.0 when greedy, softmax prob when sampled
+    bool                                 invalid = false;  // propose_batch only: this item was rejected (caller drops MTP for it)
+};
+
+// One slot of a batched greedy proposal (propose_batch). Same contract as propose_tokens(temperature = 0).
+struct Qwen4MtpBatchItem {
+    uint32_t slot           = 0;
+    int32_t  anchor         = 0;
+    uint32_t anchor_pos     = 0;
+    uint32_t k              = 0;      // drafts wanted (clamped to max_draft())
+    float    confidence_cut = 0.0f;   // > 0 needs softmax probabilities: that item runs the per-slot host path
+};
+
+// One slot of a batched ingest (ingest_batch). Same contract as ingest_rows(); taps are shared by all items.
+struct Qwen4MtpIngestItem {
+    uint32_t                 slot           = 0;
+    std::span<const int32_t> tokens;                 // >= num_rows committed tokens, tokens[0] at pos0
+    uint32_t                 pos0           = 0;
+    uint32_t                 num_rows       = 0;
+    uint32_t                 tap_row_offset = 0;
 };
 
 struct Qwen4MtpStats {
@@ -95,7 +114,7 @@ public:
     Status propose(HipStream& stream, const DraftRequest& req, DraftProposal* out) override;
     void   on_verify(SlotHandle slot, uint32_t proposed, uint32_t accepted) override;
     void   reset_slot(SlotHandle slot) override;
-    // Eager-only path (no HipGraph capture): nothing to prewarm.
+    // Captures the batched MTP draft-step graphs (see prewarm_draft_graphs).
     Status prewarm_graphs(IStatePool& pool) override;
 
     // ---------------- standalone API for Qwen4Engine ----------------
@@ -115,6 +134,28 @@ public:
     // `confidence_cut` > 0 stops the chain (dropping the token) once the cumulative draft probability < cut.
     Status propose_tokens(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k, float temperature,
                           uint64_t* rng_state, float confidence_cut, Qwen4MtpDraft* out);
+
+    // Batched GREEDY drafting: all `items` advance in lockstep, ONE single-layer MTP forward (+ head + device argmax of B
+    // rows, 8 B per row per rank over PCIe) per draft step, replayed from a paired HipGraph keyed (MtpDraft, B).
+    // Items are processed in chunks of <= min(scratch_rows, kMtpBatchMax); within a chunk an item drops out once its k is
+    // reached (rows sorted by k descending, so the live rows are always a prefix). out[i] corresponds to items[i];
+    // an item that fails validation gets `invalid = true` (no state touched). A returned error means the chunk in
+    // flight failed: the caller should drop MTP for every item. Cascade-cut items (confidence_cut > 0) fall back to
+    // propose_tokens. Draft ids are NOT bit-identical to propose_tokens (batched kernels / graph); only draft
+    // quality may differ, the verified output never does.
+    Status propose_batch(std::span<const Qwen4MtpBatchItem> items, std::span<Qwen4MtpDraft> out);
+
+    // Batched catch-up + pending store for decode steps (`ingest_rows` for several slots in as few MTP forwards as
+    // fit scratch_rows). `failed[i] != 0` marks an item that was rejected / errored (caller drops MTP for it).
+    // `taps`: see ingest_rows. Rows of one item must be <= kQ4MaxVerifyRows (decode / verify windows).
+    Status ingest_batch(std::span<const Qwen4MtpIngestItem> items, const std::array<DeviceView, kQ4MaxTpRanks>& taps,
+                        std::span<uint8_t> failed);
+
+    // Captures the batched draft-step graphs (B = 1..min(kMtpBatchMax, ...)) with dummy rows (slot = pos = -1: no KV /
+    // QSA / pending state touched). No-op without HipGraphs. ISpecDrafter::prewarm_graphs forwards here.
+    Status prewarm_draft_graphs();
+
+    static constexpr uint32_t kMtpBatchMax = 8;
 
     // Drops the pending row if it is at or beyond `committed_len` (e.g. after restore_recurrent / truncation).
     void   rollback_slot(uint32_t slot, uint32_t committed_len) noexcept;
@@ -150,6 +191,22 @@ private:
     // and !need_p).
     Status sample_row0(float temperature, uint64_t* rng_state, int32_t* out_id, float* out_p, bool need_p);
 
+    // Shared head of run_rows / the batched step: pre-fc norms + fc_embedding / fc_hidden + broadcast add over `n` rows
+    // (embed_rows(r)[0:n] and hbuf[r][0:n] are consumed IN PLACE, residual(r)[0:n] is written). Capture-safe.
+    Status pre_fc(uint32_t n);
+    // The whole batched step body (pre_fc + layer + chain copy [n, C] + head rows 0..n-1): identical for every call
+    // with the same (n, ex), which is what the paired HipGraph replays.
+    Status draft_body(uint32_t n, const Qwen4LayerExec& ex);
+    // One lockstep chunk of propose_batch (sorted by k descending).
+    struct Work {
+        uint32_t idx = 0, slot = 0, anchor_pos = 0, k = 0;
+        int32_t  anchor = 0;
+    };
+    Status draft_chunk(std::span<const Work> chunk, std::span<Qwen4MtpDraft> out);
+    // Multi-sequence MTP rows (catch-up only, no head, eager): `n_rows` rows over `n_seqs` sequences already laid out in
+    // hbuf[r] (raw hidden rows) / cu_ / pos_ / slot_ids_ / ids_.
+    Status run_multi(uint32_t n_seqs, uint32_t n_rows, uint32_t max_pos_plus1);
+
     Qwen4Graph&                      g_;
     Qwen4MtpOptions                  opts_;
     uint32_t                         max_k_ = 1;
@@ -158,6 +215,10 @@ private:
     std::vector<SlotInfo>            slots_;
     std::array<std::vector<float>, kQ4MaxTpRanks> host_logits_{};
     std::vector<int32_t>             cu_, in_, out_, pos_, slot_ids_, ids_;   // descriptor scratch (reserved in create)
+    std::vector<uint32_t>            rows_idx_;       // iota [scratch_rows]: logits head row selection (stable storage)
+    std::vector<Work>                work_;
+    std::vector<int32_t>             cur_tok_, nxt_tok_;
+    std::vector<uint8_t>             backed_up_;
     Qwen4MtpStats                    stats_;
 };
 

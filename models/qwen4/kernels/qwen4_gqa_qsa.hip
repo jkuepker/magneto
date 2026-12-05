@@ -3,10 +3,12 @@
 //
 //   k_gqa_qk_norm_rope : q/k zero-centered RMSNorm (group 256) -> BF16 -> RoPE on dims [0, 64) at tok_pos;
 //                        q/gate split; k, v written to the paged BF16 KV cache.
-//   k_gqa_attn         : one wave32 per (token, Q head), zero LDS: FP32 online softmax over an ascending token
-//                        list (explicit QSA selection, or the implicit dense causal list [0, pos]), times
-//                        sigmoid(gate). Sparse and dense calls run the SAME code on the same token sequence,
-//                        so an all-selected sparse call is bit-identical to dense.
+//   k_gqa_attn_split / _combine : Class X split-K decode attention (<= 9 row-local splits, K/V LDS tiles shared by
+//                        the Q heads of a KV head, dense fast path skipping the `sel` indirection when the list is
+//                        exactly [0, pos]), times sigmoid(gate). Sparse and dense calls run the SAME code on the
+//                        same token sequence, so an all-selected sparse call is bit-identical to dense.
+//   k_gqa_attn_ref     : the serial one-wave32-per-(token, Q head) FP32 online softmax (G0-Q oracle).
+//   (qwen4_gqa_wmma.hip: Class F BF16 WMMA FlashAttention for dense prefill.)
 //   k_qsa_norm_rope    : indexer q_layernorm / k_layernorm (group 128); iq RoPE-64 at tok_pos.
 //   k_qsa_compress     : groups completed by this batch -> bf16(RoPE-64(bf16(mean of 4 ik), 4g)).
 //   k_qsa_pending      : stash ik of each sequence's trailing incomplete group (ring pos % 4).
@@ -18,12 +20,13 @@
 // lane-local; the attention/score kernels give lane l a contiguous dim slice for 16 B / 8 B loads.
 // No kernel holds a dynamically indexed private array (PRIV = 0); block-level exchange is LDS-only.
 
-#include "qwen4_kernels.hpp"
+#include "qwen4_gqa_internal.hpp"
 
 #include "common.cuh"
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -153,16 +156,16 @@ __global__ __launch_bounds__(256) void k_gqa_qk_norm_rope(const uint16_t* __rest
 // Paged attention * sigmoid(gate). grid (T, nkv), block (nq / nkv) * 32: wave -> Q head of this KV head.
 // Lane owns dims [8 lane, 8 lane + 8). `sel == nullptr` => implicit dense list [0, pos].
 // ---------------------------------------------------------------------------------------------------------
-__global__ __launch_bounds__(256) void k_gqa_attn(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
-                                                   const uint8_t* __restrict__ k_cache,
-                                                   const uint8_t* __restrict__ v_cache,
-                                                   const int32_t* __restrict__ page_table, uint32_t max_pages,
-                                                   uint32_t page_tokens, uint64_t page_stride,
-                                                   const int32_t* __restrict__ tok_pos,
-                                                   const int32_t* __restrict__ tok_slot,
-                                                   const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_count,
-                                                   uint32_t sel_stride, uint16_t* __restrict__ out,
-                                                   uint32_t nq, uint32_t nkv) {
+__global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
+                                                       const uint8_t* __restrict__ k_cache,
+                                                       const uint8_t* __restrict__ v_cache,
+                                                       const int32_t* __restrict__ page_table, uint32_t max_pages,
+                                                       uint32_t page_tokens, uint64_t page_stride,
+                                                       const int32_t* __restrict__ tok_pos,
+                                                       const int32_t* __restrict__ tok_slot,
+                                                       const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_count,
+                                                       uint32_t sel_stride, uint16_t* __restrict__ out,
+                                                       uint32_t nq, uint32_t nkv) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t t    = blockIdx.x;
     const uint32_t kvh  = blockIdx.y;
@@ -215,6 +218,208 @@ __global__ __launch_bounds__(256) void k_gqa_attn(const uint16_t* __restrict__ q
         acc[7] = acc[7] * corr + e * bf_hi(vu.w);
     }
 
+    const uint4 gu = *reinterpret_cast<const uint4*>(gate + qo);
+    float gv[8];
+    gv[0] = bf_lo(gu.x); gv[1] = bf_hi(gu.x); gv[2] = bf_lo(gu.y); gv[3] = bf_hi(gu.y);
+    gv[4] = bf_lo(gu.z); gv[5] = bf_hi(gu.z); gv[6] = bf_lo(gu.w); gv[7] = bf_hi(gu.w);
+    float o[8];
+#pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) o[m] = ((l > 0.0f) ? (acc[m] / l) : 0.0f) * sigmoid_f32(gv[m]);
+    *reinterpret_cast<uint4*>(out + qo) =
+        make_uint4(bf_pack2(o[0], o[1]), bf_pack2(o[2], o[3]), bf_pack2(o[4], o[5]), bf_pack2(o[6], o[7]));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Split-K attention (Class X). A row's list of `count` positions is cut into n_split <= 9 row-local splits
+// (a pure function of `count`, never of T / R / the host). Split kernel: grid (T, nkv, 9), block (nq / nkv) * 32;
+// the Q heads of one KV head share every 32-position K/V tile staged in LDS (one global read per KV head instead
+// of per Q head). Within a tile lane r of wave w computes s_r = q_w . K[r] (fixed 4-chain FMA order, no cross-lane
+// reduction), the tile softmax update is one wave32 max / sum, and P V walks the tile in ascending position with
+// the lane owning dims [8 lane, 8 lane + 8). Combine kernel: grid (T, nq), block 32, merges splits in ascending order.
+// ---------------------------------------------------------------------------------------------------------
+constexpr uint32_t kGqaTile    = 32u;
+constexpr uint32_t kGqaRowLds  = kGqaHd + 8u;     // bf16 elements per LDS row (528 B)
+constexpr uint32_t kGqaPartRow = kGqaHd + 2u;     // F32 per (t, hq, split): 256 acc + m + l
+constexpr uint32_t kGqaMaxR    = 8u;              // max Q heads per KV head
+
+__device__ __forceinline__ void gqa_split_geometry(uint32_t count, uint32_t& kS, uint32_t& n_split) {
+    kS = (count <= 256u * kQ4GqaMaxSplits)
+             ? 256u
+             : ((((count + kQ4GqaMaxSplits - 1u) / kQ4GqaMaxSplits) + 31u) & ~31u);
+    n_split = (count + kS - 1u) / kS;
+}
+
+__device__ __forceinline__ float wave32_max_f(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    return v;
+}
+
+__global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restrict__ q,
+                                                         const uint8_t* __restrict__ k_cache,
+                                                         const uint8_t* __restrict__ v_cache,
+                                                         const int32_t* __restrict__ page_table, uint32_t max_pages,
+                                                         uint32_t page_tokens, uint64_t page_stride,
+                                                         const int32_t* __restrict__ tok_pos,
+                                                         const int32_t* __restrict__ tok_slot,
+                                                         const int32_t* __restrict__ sel,
+                                                         const int32_t* __restrict__ sel_count, uint32_t sel_stride,
+                                                         float* __restrict__ part, uint32_t T, uint32_t nq,
+                                                         uint32_t nkv) {
+    __shared__ __attribute__((aligned(16))) uint16_t s_k[kGqaTile * kGqaRowLds];
+    __shared__ __attribute__((aligned(16))) uint16_t s_v[kGqaTile * kGqaRowLds];
+    __shared__ float s_q[kGqaMaxR * kGqaHd];
+
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t w     = tid >> 5;
+    const uint32_t kvh   = blockIdx.y;
+    const uint32_t split = blockIdx.z;
+    const uint32_t ratio = nq / nkv;
+    const uint32_t hq    = kvh * ratio + w;
+    const int32_t  pos   = tok_pos[t];
+    const int32_t  slot  = tok_slot[t];
+    const int32_t  count = (slot < 0 || pos < 0) ? 0 : ((sel != nullptr) ? sel_count[t] : (pos + 1));
+    float* const   prow  = part + ((uint64_t(t) * nq + hq) * kQ4GqaMaxSplits + split) * kGqaPartRow;
+
+    if (count <= 0) {  // block-uniform
+        if (split == 0u) {
+#pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) prow[lane * 8u + m] = 0.0f;
+            if (lane == 0u) {
+                prow[kGqaHd]      = __uint_as_float(0xFF800000u);
+                prow[kGqaHd + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+    uint32_t kS, n_split;
+    gqa_split_geometry(uint32_t(count), kS, n_split);
+    if (split >= n_split) return;  // block-uniform
+    const uint32_t start = split * kS;
+    const uint32_t end   = min(uint32_t(count), start + kS);
+    // sel is an ascending unique list inside [0, pos]: count == pos + 1 <=> the list is exactly [0 .. pos].
+    const bool dense_pfx = (sel == nullptr) || (count == pos + 1);
+    const int32_t* const selt = (sel != nullptr) ? (sel + uint64_t(t) * sel_stride) : nullptr;
+
+    for (uint32_t i = tid; i < ratio * kGqaHd; i += blockDim.x) {
+        s_q[i] = bf2f(q[(uint64_t(t) * nq + uint64_t(kvh) * ratio + (i >> 8)) * kGqaHd + (i & 255u)]);
+    }
+
+    float acc[8];
+#pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+    float mx = __uint_as_float(0xFF800000u);  // -inf
+    float l  = 0.0f;
+    const float* const qw = &s_q[w * kGqaHd];
+
+    for (uint32_t i0 = start; i0 < end; i0 += kGqaTile) {
+        const uint32_t n_tile = min(kGqaTile, end - i0);
+        // ---- stage K and V rows of this tile (coalesced 16 B loads; lane = 16 B chunk of a 512 B row) ----
+        for (uint32_t idx = tid; idx < kGqaTile * 32u; idx += blockDim.x) {
+            const uint32_t r = idx >> 5, c = idx & 31u;
+            uint4 ku = make_uint4(0u, 0u, 0u, 0u), vu = make_uint4(0u, 0u, 0u, 0u);
+            if (r < n_tile) {
+                const int32_t j = dense_pfx ? int32_t(i0 + r) : selt[i0 + r];
+                const uint16_t* kr = kv_row(k_cache, page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
+                const uint16_t* vr = kv_row(v_cache, page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
+                ku = *reinterpret_cast<const uint4*>(kr + c * 8u);
+                vu = *reinterpret_cast<const uint4*>(vr + c * 8u);
+            }
+            *reinterpret_cast<uint4*>(&s_k[r * kGqaRowLds + c * 8u]) = ku;
+            *reinterpret_cast<uint4*>(&s_v[r * kGqaRowLds + c * 8u]) = vu;
+        }
+        q4_lds_barrier();
+
+        // ---- scores: lane r <-> position i0 + r ----
+        float s = __uint_as_float(0xFF800000u);
+        if (lane < n_tile) {
+            const uint4* kp = reinterpret_cast<const uint4*>(&s_k[lane * kGqaRowLds]);
+            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+#pragma unroll
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                const uint4 ku = kp[c];
+                const float* qc = qw + c * 8u;
+                p0 = fmaf(qc[0], bf_lo(ku.x), p0);
+                p1 = fmaf(qc[1], bf_hi(ku.x), p1);
+                p2 = fmaf(qc[2], bf_lo(ku.y), p2);
+                p3 = fmaf(qc[3], bf_hi(ku.y), p3);
+                p0 = fmaf(qc[4], bf_lo(ku.z), p0);
+                p1 = fmaf(qc[5], bf_hi(ku.z), p1);
+                p2 = fmaf(qc[6], bf_lo(ku.w), p2);
+                p3 = fmaf(qc[7], bf_hi(ku.w), p3);
+            }
+            s = ((p0 + p1) + (p2 + p3)) * 0.0625f;  // 1 / sqrt(256), exact
+        }
+        const float m_new = fmaxf(mx, wave32_max_f(s));
+        const float corr  = expf(mx - m_new);
+        const float e     = (lane < n_tile) ? expf(s - m_new) : 0.0f;
+        l  = l * corr + wave32_sum(e);
+        mx = m_new;
+#pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) acc[m] *= corr;
+        for (uint32_t j = 0u; j < n_tile; ++j) {
+            const float  ej = __shfl(e, int(j), 32);
+            const uint4  vu = *reinterpret_cast<const uint4*>(&s_v[j * kGqaRowLds + lane * 8u]);
+            acc[0] = fmaf(ej, bf_lo(vu.x), acc[0]);
+            acc[1] = fmaf(ej, bf_hi(vu.x), acc[1]);
+            acc[2] = fmaf(ej, bf_lo(vu.y), acc[2]);
+            acc[3] = fmaf(ej, bf_hi(vu.y), acc[3]);
+            acc[4] = fmaf(ej, bf_lo(vu.z), acc[4]);
+            acc[5] = fmaf(ej, bf_hi(vu.z), acc[5]);
+            acc[6] = fmaf(ej, bf_lo(vu.w), acc[6]);
+            acc[7] = fmaf(ej, bf_hi(vu.w), acc[7]);
+        }
+        q4_lds_barrier();
+    }
+
+#pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) prow[lane * 8u + m] = acc[m];
+    if (lane == 0u) {
+        prow[kGqaHd]      = mx;
+        prow[kGqaHd + 1u] = l;
+    }
+}
+
+__global__ __launch_bounds__(32) void k_gqa_attn_combine(const uint16_t* __restrict__ gate,
+                                                          const int32_t* __restrict__ tok_pos,
+                                                          const int32_t* __restrict__ tok_slot,
+                                                          const int32_t* __restrict__ sel_count,
+                                                          const float* __restrict__ part, bool has_sel,
+                                                          uint16_t* __restrict__ out, uint32_t T, uint32_t nq) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t hq   = blockIdx.y;
+    const int32_t  pos  = tok_pos[t];
+    const int32_t  slot = tok_slot[t];
+    const int32_t  count = (slot < 0 || pos < 0) ? 0 : (has_sel ? sel_count[t] : (pos + 1));
+    const uint64_t qo   = (uint64_t(t) * nq + hq) * kGqaHd + lane * 8u;
+
+    float acc[8];
+#pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+    float mx = __uint_as_float(0xFF800000u);  // -inf
+    float l  = 0.0f;
+    if (count > 0) {
+        uint32_t kS, n_split;
+        gqa_split_geometry(uint32_t(count), kS, n_split);
+        for (uint32_t s = 0u; s < n_split; ++s) {
+            const float* row = part + ((uint64_t(t) * nq + hq) * kQ4GqaMaxSplits + s) * kGqaPartRow;
+            const float ms = row[kGqaHd], ls = row[kGqaHd + 1u];
+            const float m_new = fmaxf(mx, ms);
+            const float c0 = expf(mx - m_new), c1 = expf(ms - m_new);
+            l = l * c0 + ls * c1;
+#pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) acc[m] = acc[m] * c0 + c1 * row[lane * 8u + m];
+            mx = m_new;
+        }
+    }
     const uint4 gu = *reinterpret_cast<const uint4*>(gate + qo);
     float gv[8];
     gv[0] = bf_lo(gu.x); gv[1] = bf_hi(gu.x); gv[2] = bf_lo(gu.y); gv[3] = bf_hi(gu.y);
@@ -326,36 +531,40 @@ __global__ __launch_bounds__(256) void k_qsa_pending(const int32_t* __restrict__
     for (uint32_t m = 0u; m < 4u; ++m) dst[lane + 32u * m] = src[lane + 32u * m];
 }
 
-// Scores for complete groups. grid (ceil(gbound / 8), T), block 256: wave -> group g of token t.
+// Scores for complete groups. grid (min(ceil(gbound / 8), 256), >= T), block 256: wave -> group g of token t,
+// grid-stride over the groups (row t >= T are stall-avoidance padding rows and exit immediately).
+constexpr uint32_t kScoreMaxBlocksX = 256u;
 __global__ __launch_bounds__(256) void k_qsa_score(const int32_t* __restrict__ tok_pos,
                                                    const int32_t* __restrict__ tok_slot,
                                                    const uint16_t* __restrict__ iq_out,
                                                    const uint8_t* __restrict__ groups, uint64_t groups_stride,
-                                                   float* __restrict__ scores, uint32_t max_groups) {
+                                                   float* __restrict__ scores, uint32_t max_groups, uint32_t T) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t g    = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t t    = blockIdx.y;
+    if (t >= T) return;
     const int32_t  pos  = tok_pos[t];
     const int32_t  slot = tok_slot[t];
     if (slot < 0 || pos < 0) return;
     const uint32_t L = uint32_t(pos) + 1u;
     if (L <= kSelCap) return;
-    const uint32_t n_c = L / kCmp;
-    if (g >= n_c || g >= max_groups) return;
-    const auto* key = reinterpret_cast<const uint16_t*>(groups + uint64_t(slot) * groups_stride) + uint64_t(g) * kQsaHd;
-    const uint2 ku  = *reinterpret_cast<const uint2*>(key + lane * 4u);
-    const float k0 = bf_lo(ku.x), k1 = bf_hi(ku.x), k2 = bf_lo(ku.y), k3 = bf_hi(ku.y);
-    float sc = 0.0f;
-    for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
-        const uint2 qu = *reinterpret_cast<const uint2*>(iq_out + (uint64_t(t) * kQsaNh + hh) * kQsaHd + lane * 4u);
-        float p = bf_lo(qu.x) * k0;
-        p = fmaf(bf_hi(qu.x), k1, p);
-        p = fmaf(bf_lo(qu.y), k2, p);
-        p = fmaf(bf_hi(qu.y), k3, p);
-        const float d = wave32_sum(p);
-        sc += (d > 0.0f) ? d : 0.0f;
+    const uint32_t n_c   = L / kCmp;
+    const uint32_t limit = (n_c < max_groups) ? n_c : max_groups;
+    for (uint32_t g = blockIdx.x * 8u + (threadIdx.x >> 5); g < limit; g += gridDim.x * 8u) {
+        const auto* key = reinterpret_cast<const uint16_t*>(groups + uint64_t(slot) * groups_stride) + uint64_t(g) * kQsaHd;
+        const uint2 ku  = *reinterpret_cast<const uint2*>(key + lane * 4u);
+        const float k0 = bf_lo(ku.x), k1 = bf_hi(ku.x), k2 = bf_lo(ku.y), k3 = bf_hi(ku.y);
+        float sc = 0.0f;
+        for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
+            const uint2 qu = *reinterpret_cast<const uint2*>(iq_out + (uint64_t(t) * kQsaNh + hh) * kQsaHd + lane * 4u);
+            float p = bf_lo(qu.x) * k0;
+            p = fmaf(bf_hi(qu.x), k1, p);
+            p = fmaf(bf_lo(qu.y), k2, p);
+            p = fmaf(bf_hi(qu.y), k3, p);
+            const float d = wave32_sum(p);
+            sc += (d > 0.0f) ? d : 0.0f;
+        }
+        if (lane == 0u) scores[uint64_t(t) * max_groups + g] = sc / sqrtf(float(kQsaHd));
     }
-    if (lane == 0u) scores[uint64_t(t) * max_groups + g] = sc / sqrtf(float(kQsaHd));
 }
 
 __device__ __forceinline__ uint32_t block_count(uint32_t v, uint32_t* red) {
@@ -498,10 +707,8 @@ Status check_gqa(const GqaDims& d, const PagedKvView& kv) {
     return Status::Ok();
 }
 
-Status launch_attn(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& q,
-                   const DeviceView& gate, const PagedKvView& kv, const int32_t* sel, const int32_t* sel_count,
-                   uint32_t sel_stride, const DeviceView& out) {
-    if (batch.num_tokens == 0u) return Status::Ok();
+Status check_attn_args(const Q4Batch& batch, const GqaDims& dims, const DeviceView& q, const DeviceView& gate,
+                       const PagedKvView& kv, const DeviceView& out) {
     Status s = check_tokens(batch);
     if (!s.ok()) return s;
     s = check_gqa(dims, kv);
@@ -509,8 +716,49 @@ Status launch_attn(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
     const uint64_t n = uint64_t(batch.num_tokens) * dims.num_q_heads * kGqaHd * 2u;
     if (!fits(q, n) || !fits(gate, n) || !fits(out, n)) return bad("q/gate/out too small");
     if (!aligned16(q) || !aligned16(gate) || !aligned16(out)) return bad("q/gate/out must be 16 B aligned");
+    return Status::Ok();
+}
+
+// Class X split-K path (split kernel + ascending-split combine). `sel == nullptr` => implicit dense list [0, pos].
+Status launch_attn_split(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& q,
+                         const DeviceView& gate, const PagedKvView& kv, const int32_t* sel, const int32_t* sel_count,
+                         uint32_t sel_stride, const DeviceView& out, const DeviceView& workspace) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    Status s = check_attn_args(batch, dims, q, gate, kv, out);
+    if (!s.ok()) return s;
+    if (!fits(workspace, gqa_attn_workspace_bytes(batch.num_tokens, dims))) return bad("split-K workspace too small");
+    if (!aligned16(workspace)) return bad("split-K workspace must be 16 B aligned");
+    const uint32_t T     = batch.num_tokens;
+    const uint32_t ratio = dims.num_q_heads / dims.num_kv_heads;
+    const auto     st    = static_cast<hipStream_t>(stream.native_handle());
+    const auto*    pos   = static_cast<const int32_t*>(batch.tok_pos.dev_ptr);
+    const auto*    slot  = static_cast<const int32_t*>(batch.tok_slot.dev_ptr);
+    auto*          part  = static_cast<float*>(workspace.dev_ptr);
+    // Padded rows (x) avoid the 2048*k +- 64 wave stall windows; they exit on the device (t >= T).
+    const uint32_t gx = detail::moe_grid_avoid_stall(uint64_t(dims.num_kv_heads) * kQ4GqaMaxSplits, T, ratio);
+    hipLaunchKernelGGL(k_gqa_attn_split, dim3(gx, dims.num_kv_heads, kQ4GqaMaxSplits), dim3(ratio * 32u), 0, st,
+                       static_cast<const uint16_t*>(q.dev_ptr), static_cast<const uint8_t*>(kv.k.dev_ptr),
+                       static_cast<const uint8_t*>(kv.v.dev_ptr), static_cast<const int32_t*>(kv.page_table.dev_ptr),
+                       kv.max_pages, kv.page_tokens, kv.page_stride_bytes, pos, slot, sel, sel_count, sel_stride, part,
+                       T, dims.num_q_heads, dims.num_kv_heads);
+    s = hip_err(hipGetLastError(), "k_gqa_attn_split");
+    if (!s.ok()) return s;
+    const uint32_t gc = detail::moe_grid_avoid_stall(dims.num_q_heads, T, 1u);
+    hipLaunchKernelGGL(k_gqa_attn_combine, dim3(gc, dims.num_q_heads), dim3(32), 0, st,
+                       static_cast<const uint16_t*>(gate.dev_ptr), pos, slot, sel_count, static_cast<const float*>(part),
+                       sel != nullptr, static_cast<uint16_t*>(out.dev_ptr), T, dims.num_q_heads);
+    return hip_err(hipGetLastError(), "k_gqa_attn_combine");
+}
+
+// Serial reference kernel (one wave per (token, Q head)).
+Status launch_attn(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& q,
+                   const DeviceView& gate, const PagedKvView& kv, const int32_t* sel, const int32_t* sel_count,
+                   uint32_t sel_stride, const DeviceView& out) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    const Status s = check_attn_args(batch, dims, q, gate, kv, out);
+    if (!s.ok()) return s;
     const auto st = static_cast<hipStream_t>(stream.native_handle());
-    hipLaunchKernelGGL(k_gqa_attn, dim3(batch.num_tokens, dims.num_kv_heads),
+    hipLaunchKernelGGL(k_gqa_attn_ref, dim3(batch.num_tokens, dims.num_kv_heads),
                        dim3((dims.num_q_heads / dims.num_kv_heads) * 32u), 0, st,
                        static_cast<const uint16_t*>(q.dev_ptr), static_cast<const uint16_t*>(gate.dev_ptr),
                        static_cast<const uint8_t*>(kv.k.dev_ptr), static_cast<const uint8_t*>(kv.v.dev_ptr),
@@ -556,23 +804,77 @@ Status launch_gqa_split_q_gate_rope(HipStream& stream, const Q4Batch& batch, con
     return hip_err(hipGetLastError(), "launch_gqa_split_q_gate_rope");
 }
 
-Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
-                                  const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
-                                  const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
-                                  const DeviceView& out) {
-    if (batch.num_tokens == 0u) return Status::Ok();
+namespace {
+Status check_sel(const Q4Batch& batch, const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride) {
     if (sel_stride == 0u) return bad("sel_stride must be non-zero");
     if (!fits(sel_idx, uint64_t(batch.num_tokens) * sel_stride * 4u) ||
         !fits(sel_count, uint64_t(batch.num_tokens) * 4u)) {
         return bad("sel_idx / sel_count too small");
     }
-    return launch_attn(stream, batch, dims, q, gate, kv, static_cast<const int32_t*>(sel_idx.dev_ptr),
-                       static_cast<const int32_t*>(sel_count.dev_ptr), sel_stride, out);
+    return Status::Ok();
+}
+} // namespace
+
+Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
+                                  const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                  const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
+                                  const DeviceView& out, const DeviceView& workspace, bool rows_exact) {
+    (void)rows_exact;  // sparse lists always take the row-local split-K path
+    if (batch.num_tokens == 0u) return Status::Ok();
+    const Status s = check_sel(batch, sel_idx, sel_count, sel_stride);
+    if (!s.ok()) return s;
+    return launch_attn_split(stream, batch, dims, q, gate, kv, static_cast<const int32_t*>(sel_idx.dev_ptr),
+                             static_cast<const int32_t*>(sel_count.dev_ptr), sel_stride, out, workspace);
 }
 
 Status launch_gqa_dense_attn_gate(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                                   const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
-                                  const DeviceView& out) {
+                                  const DeviceView& out, const DeviceView& workspace, bool rows_exact) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    // Class F prefill: BF16 WMMA FlashAttention over contiguous per-sequence segments. Anything the segment
+    // table cannot describe (no / short cu_seqlens, rows outside every segment) takes the split-K path.
+    if (!rows_exact && batch.num_seqs > 0u && fits(batch.cu_seqlens, uint64_t(batch.num_seqs + 1u) * 4u)) {
+        const Status s = check_attn_args(batch, dims, q, gate, kv, out);
+        if (!s.ok()) return s;
+        // cu_seqlens lives in device memory: the host cannot validate cu_seqlens[num_seqs] == num_tokens, so that
+        // is a documented contract (the graph builds cu_seqlens and tok_pos / tok_slot from one batch descriptor).
+        detail::GqaClassFArgs a;
+        a.stream      = stream.native_handle();
+        a.q           = static_cast<const uint16_t*>(q.dev_ptr);
+        a.gate        = static_cast<const uint16_t*>(gate.dev_ptr);
+        a.k_cache     = static_cast<const uint8_t*>(kv.k.dev_ptr);
+        a.v_cache     = static_cast<const uint8_t*>(kv.v.dev_ptr);
+        a.page_table  = static_cast<const int32_t*>(kv.page_table.dev_ptr);
+        a.tok_pos     = static_cast<const int32_t*>(batch.tok_pos.dev_ptr);
+        a.tok_slot    = static_cast<const int32_t*>(batch.tok_slot.dev_ptr);
+        a.cu_seqlens  = static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr);
+        a.out         = static_cast<uint16_t*>(out.dev_ptr);
+        a.page_stride = kv.page_stride_bytes;
+        a.max_pages   = kv.max_pages;
+        a.page_tokens = kv.page_tokens;
+        a.num_tokens  = batch.num_tokens;
+        a.num_seqs    = batch.num_seqs;
+        a.nq          = dims.num_q_heads;
+        a.nkv         = dims.num_kv_heads;
+        return detail::gqa_class_f_run(a);
+    }
+    return launch_attn_split(stream, batch, dims, q, gate, kv, nullptr, nullptr, 0u, out, workspace);
+}
+
+Status launch_gqa_paged_attn_gate_ref(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
+                                      const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                      const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
+                                      const DeviceView& out) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    const Status s = check_sel(batch, sel_idx, sel_count, sel_stride);
+    if (!s.ok()) return s;
+    return launch_attn(stream, batch, dims, q, gate, kv, static_cast<const int32_t*>(sel_idx.dev_ptr),
+                       static_cast<const int32_t*>(sel_count.dev_ptr), sel_stride, out);
+}
+
+Status launch_gqa_dense_attn_gate_ref(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
+                                      const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                      const DeviceView& out) {
     return launch_attn(stream, batch, dims, q, gate, kv, nullptr, nullptr, 0u, out);
 }
 
@@ -636,9 +938,14 @@ Status launch_qsa_index_and_select(HipStream& stream, const Q4Batch& batch, cons
     if (ctx > kSelCap) {
         const uint64_t gb     = (ctx + kCmp - 1u) / kCmp;
         const uint32_t gbound = static_cast<uint32_t>(gb < bufs.max_groups ? gb : bufs.max_groups);
-        hipLaunchKernelGGL(k_qsa_score, dim3((gbound + 7u) / 8u, batch.num_tokens), dim3(256), 0, st, pos, slot,
+        const uint32_t gx = std::min<uint32_t>((gbound + 7u) / 8u, kScoreMaxBlocksX);
+        // Pad grid.y (rows) away from the 2048*k +- 64 wave stall windows; padded rows exit on `t >= T`.
+        const uint32_t gy = detail::moe_grid_avoid_stall(gx, batch.num_tokens, 8u);
+        if (gy > 65535u) return bad("score grid.y exceeds 65535");
+        hipLaunchKernelGGL(k_qsa_score, dim3(gx, gy), dim3(256), 0, st, pos, slot,
                            static_cast<const uint16_t*>(iq), static_cast<const uint8_t*>(grp),
-                           bufs.ik_groups.stride_bytes, static_cast<float*>(scores.dev_ptr), bufs.max_groups);
+                           bufs.ik_groups.stride_bytes, static_cast<float*>(scores.dev_ptr), bufs.max_groups,
+                           batch.num_tokens);
         s = hip_err(hipGetLastError(), "launch_qsa_index_and_select(score)");
         if (!s.ok()) return s;
     }

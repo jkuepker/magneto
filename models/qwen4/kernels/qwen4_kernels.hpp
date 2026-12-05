@@ -113,6 +113,27 @@ Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const D
                                  const DeviceView& w, const DeviceView& y, uint32_t num_groups,
                                  uint32_t group_size = kQ4GdnHeadDim, float eps = kQ4RmsEps);
 
+// Greedy argmax of F32 logits [num_rows, vocab_local] -> out_ids I32 [num_rows] (rank-local column index),
+// out_vals F32 [num_rows] (the winning value). NaN is treated as -inf (never beats a finite value), ties pick
+// the lowest index, an all-non-finite row yields index 0 -- identical to `Qwen4Graph::greedy()`'s host loop.
+// Graph-capturable. One workgroup per row.
+Status launch_q4_argmax_f32(HipStream& stream, const DeviceView& logits_f32, const DeviceView& out_ids,
+                            const DeviceView& out_vals, uint32_t num_rows, uint32_t vocab_local);
+
+// One output of a fused multi-projection launch: y[T, n] = x @ w[n, K]^T (BF16 w, BF16 or F32 y).
+struct MultiLinearTarget {
+    DeviceView w;
+    DeviceView y;
+    uint32_t   n = 0;
+};
+
+// Fused `y_i = x @ w_i^T` for 1..4 projections sharing one BF16 x [T, K] (K % 8 == 0): a single launch with the
+// EXACT `launch_dense_gemv_bf16` reduction order (2 rows / wave32, MB in {1,4,8,16}), so every output element is
+// bit-identical to the separate dense launches and rows_exact (row t of T rows == the row alone). All outputs
+// share `f32_out`. Graph-capturable.
+Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const MultiLinearTarget* targets,
+                                   uint32_t count, uint32_t T, uint32_t K, bool f32_out);
+
 // ============================================================================
 // 2. mHC 4-stream hyper-connections (`qwen4_mhc.hip`, §3.3)
 // ============================================================================
@@ -126,7 +147,7 @@ struct HcWeights {
     uint32_t   lowrank = kQ4HcLowrank;
 };
 
-// Scratch for launch_hc_read / launch_hc_mixer: hn F32 [T, hc*H] + d F32 [T, lowrank + hc].
+// Scratch for the Class X launch_hc_read / launch_hc_mixer: hn F32 [T, hc*H] + d F32 [T, lowrank + hc].
 constexpr uint64_t hc_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,
                                       uint32_t lowrank = kQ4HcLowrank) noexcept {
     return q4_align256(uint64_t(num_tokens) * hc * hidden * 4u) +
@@ -137,8 +158,22 @@ constexpr uint64_t hc_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4
 Status launch_hc_enter(HipStream& stream, const DeviceView& x, const DeviceView& h,
                        uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount);
 
+// Embedding gather (replaces per-token d2d row copies): x_out[t, :] = table[token_ids[t], :]. table BF16 [V, H],
+// token_ids I32 [T] (device, pre-validated < V by the host), x_out BF16 [T, H]. H % 8 == 0, 16 B aligned views.
+Status launch_embed_gather(HipStream& stream, const DeviceView& table, const DeviceView& token_ids,
+                           const DeviceView& x_out, uint32_t num_tokens, uint32_t hidden = kQ4Hidden);
+
+// Fused embedding gather + `enter`: x_out[t, :] = table[ids[t], :] AND h_out[t, s, :] = the same row for all s.
+// One launch, bit-identical to launch_embed_gather followed by launch_hc_enter.
+Status launch_hc_enter_embed(HipStream& stream, const DeviceView& table, const DeviceView& token_ids,
+                             const DeviceView& x_out, const DeviceView& h_out, uint32_t num_tokens,
+                             uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount);
+
 // hn = hc_norm(h) (FP32); d = silu((W_down @ hn) / hc); a = sigmoid(W_up @ d); x = mean_s(a[s] * hn[s]);
 // inj = 2 * sigmoid((W_inj @ hn) / hc).  h BF16 [T, hc, H] -> x BF16 [T, H], inj F32 [T, hc].
+// Class X (this function, IEEE-strict SIMT, multi-wave K-split, weight reuse over <= 16 tokens): a token row is
+// bit-identical for any num_tokens / position in the batch (decode, verify, MTP) and any geometry works.
+// Prefill uses the Class F twins below (launch_hc_read_f / launch_hc_mixer_f) when hc_class_f_supported().
 Status launch_hc_read(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                       const DeviceView& inj_out, const DeviceView& workspace, uint32_t num_tokens,
                       float eps = kQ4RmsEps);
@@ -151,6 +186,60 @@ Status launch_hc_write(HipStream& stream, const DeviceView& h, const DeviceView&
 // Exit collapse `hyper_connection_mixer` (use_combine=False): the read half without `inj`.
 Status launch_hc_mixer(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                        const DeviceView& workspace, uint32_t num_tokens, float eps = kQ4RmsEps);
+
+// ---- Class F (prefill, rows_exact == false): hipBLASLt hi/lo split GEMMs ------------------------------------
+// hn is split into hn_hi = bf16(hn), hn_lo = bf16(hn - hi); z = hi . W^T + lo . W^T as two BF16 -> F32 GEMMs into the
+// same F32 buffer (alpha = 1, beta = 0 then 1). The same split feeds d = silu(z / hc) -> W_up. inj uses a SIMT
+// F32 x BF16 kernel. ~1e-5 rel_l2 vs FP64 on x / inj. Row results depend on T (hipBLASLt tiling): never use for
+// decode / verify / MTP (rows_exact paths stay on Class X).
+inline constexpr uint32_t kQ4HcClassFMinTokens = 16;
+
+// True when Class F supports the geometry (hc == 4, hc*hidden and lowrank multiples of 16) and T >= 16.
+inline constexpr bool hc_class_f_supported(uint32_t num_tokens, uint32_t hidden, uint32_t hc,
+                                           uint32_t lowrank) noexcept {
+    return num_tokens >= kQ4HcClassFMinTokens && hc == 4u && hidden != 0u && lowrank != 0u &&
+           ((uint64_t(hc) * hidden) % 16u) == 0u && (lowrank % 16u) == 0u;
+}
+
+// Class F workspace layout (byte offsets, all 256-aligned): hn F32 [T, K] | hn_hi, hn_lo BF16 [T, K] (u_raw F32 [T, K]
+// aliases hi|lo: dead after the down GEMMs) | d_raw F32 [T, lowrank] | d_hi, d_lo BF16 [T, lowrank]; K = hc * hidden.
+struct HcClassFLayout {
+    uint64_t hn = 0, hi = 0, lo = 0, u = 0, draw = 0, dhi = 0, dlo = 0, total = 0;
+};
+constexpr HcClassFLayout hc_class_f_layout(uint32_t num_tokens, uint32_t hidden = kQ4Hidden,
+                                           uint32_t hc = kQ4HcCount, uint32_t lowrank = kQ4HcLowrank) noexcept {
+    HcClassFLayout l;
+    const uint64_t tk = uint64_t(num_tokens) * hc * hidden, tl = uint64_t(num_tokens) * lowrank;
+    uint64_t       off = 0;
+    l.hn = off;
+    off += q4_align256(tk * 4u);
+    l.hi = off;
+    l.u  = off;
+    const uint64_t half = q4_align256(tk * 2u), ub = q4_align256(tk * 4u);
+    l.lo = off + half;
+    off += (2u * half > ub) ? 2u * half : ub;
+    l.draw = off;
+    off += q4_align256(tl * 4u);
+    l.dhi = off;
+    off += q4_align256(tl * 2u);
+    l.dlo = off;
+    off += q4_align256(tl * 2u);
+    l.total = off;
+    return l;
+}
+constexpr uint64_t hc_class_f_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden,
+                                              uint32_t hc = kQ4HcCount, uint32_t lowrank = kQ4HcLowrank) noexcept {
+    return hc_class_f_layout(num_tokens, hidden, hc, lowrank).total;
+}
+
+// Same contract as launch_hc_read / launch_hc_mixer (BF16 h [T, hc, H] -> x BF16 [T, H], inj F32 [T, hc]); the caller
+// guarantees hc_class_f_supported(...). Enqueue-only, HipGraph-capturable.
+Status launch_hc_read_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                        const DeviceView& x_out, const DeviceView& inj_out, const DeviceView& workspace,
+                        uint32_t num_tokens, float eps = kQ4RmsEps);
+Status launch_hc_mixer_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                         const DeviceView& x_out, const DeviceView& workspace, uint32_t num_tokens,
+                         float eps = kQ4RmsEps);
 
 // ============================================================================
 // 3. PLE n-gram embedding GPU path (`qwen4_ple.hip`, §3.4). key_proj / value_proj run in hipBLASLt.
@@ -220,13 +309,28 @@ Status launch_gdn_recurrent_step(HipStream& stream, const Q4Batch& batch, const 
                                  const DeviceView& beta, const DeviceView& g,
                                  const SlotStateView& state, const DeviceView& o_out);
 
-// Chunk-64 parallel WY prefill (any T >= 1 per sequence; the tail chunk behaves exactly like padding with
-// g = k = v = beta = 0). Only `tok_state_out` of each sequence's LAST token is honored (chunked form has no
-// per-token states). Same state/output layouts as launch_gdn_recurrent_step.
+// Scratch for launch_gdn_chunk64_prefill: W, U F32 [T, nv, 128] and P F32 [T, nv, 64] (row of token t inside its
+// sequence chunk, chunk-relative columns j), laid out back to back.
+constexpr uint64_t gdn_chunk64_workspace_bytes(uint32_t num_tokens, const GdnDims& d) noexcept {
+    return q4_align256(uint64_t(num_tokens) * d.num_v_heads * (2u * d.head_dim + kQ4GdnChunk) * 4u);
+}
+
+// Chunk-64 parallel WY prefill (Class F; any T >= 1 per sequence; the tail chunk behaves exactly like padding with
+// g = k = v = beta = 0). Pass 1 computes L, A = (I-L)^-1, W, U, P for ALL chunks in parallel into `workspace`;
+// pass 2 sweeps the chunks per (sequence, head, 16-column v tile). Only `tok_state_out` of each sequence's LAST
+// token is honored (chunked form has no per-token states). Same state/output layouts as launch_gdn_recurrent_step.
+// Fixed-capacity grids (ceil(T/64) + num_seqs chunk slots, device-side early exit): HipGraph-safe.
 Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
                                   const DeviceView& q, const DeviceView& k, const DeviceView& v,
                                   const DeviceView& beta, const DeviceView& g,
-                                  const SlotStateView& state, const DeviceView& o_out);
+                                  const SlotStateView& state, const DeviceView& o_out,
+                                  const DeviceView& workspace);
+
+// Single-pass one-wave-per-tile reference of the same math (slow; G0-Q test oracle, no workspace).
+Status launch_gdn_chunk64_prefill_ref(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                      const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                                      const DeviceView& beta, const DeviceView& g,
+                                      const SlotStateView& state, const DeviceView& o_out);
 
 // ============================================================================
 // 5. GQA (full attention) + QSA sparse indexer (`qwen4_gqa_qsa.hip`, §3.6)
@@ -262,19 +366,46 @@ Status launch_gqa_split_q_gate_rope(HipStream& stream, const Q4Batch& batch, con
                                     const PagedKvView& kv, const DeviceView& q_out, const DeviceView& gate_out,
                                     float eps = kQ4RmsEps);
 
+// Split-K decode attention bounds: a row's token list is cut into at most kQ4GqaMaxSplits row-local splits
+// (length 256 while count <= 2304, else ceil(count / 9) rounded up to 32), merged in ascending split order.
+constexpr uint32_t kQ4GqaMaxSplits = 9u;
+
+// Scratch of the split-K path: part F32 [T, nq, kQ4GqaMaxSplits, 256 + 2] (256 accumulators, running max m, sum l).
+constexpr uint64_t gqa_attn_workspace_bytes(uint32_t num_tokens, const GqaDims& d) noexcept {
+    return q4_align256(uint64_t(num_tokens) * d.num_q_heads * kQ4GqaMaxSplits * (kQ4GqaHeadDim + 2u) * 4u);
+}
+
 // out = softmax(q k^T / sqrt(hd)) v * sigmoid(gate) over an explicit ascending token list
-// sel_idx[t, 0 .. sel_count[t]) (I32 [T, sel_stride], I32 [T]). One wave32 per Q head, zero LDS, FP32 online
-// softmax in list order. q, gate, out BF16 [T, nq, hd].
+// sel_idx[t, 0 .. sel_count[t]) (I32 [T, sel_stride], I32 [T]). q, gate, out BF16 [T, nq, hd].
+// Class X split-K (grid (T, nkv, 9), 32-position K/V LDS tiles shared by the nq/nkv Q heads of a KV head, FP32
+// online softmax, ascending-split combine): the result of a row depends only on its own (slot, pos, list), never
+// on T, R or the host (1 == R, eager == graph). `workspace` >= gqa_attn_workspace_bytes(T, dims) (required).
+// `rows_exact` is accepted for symmetry; a sparse list always takes the split-K path.
 Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                                   const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
                                   const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
-                                  const DeviceView& out);
+                                  const DeviceView& out, const DeviceView& workspace, bool rows_exact);
 
-// Exact dense causal entry point: the SAME kernel over the implicit list [0, tok_pos[t]]. A sparse call whose
-// list is [0 .. tok_pos[t]] (every QSA selection with L <= 2051) is bit-identical to this.
+// Dense causal entry point over the implicit list [0, tok_pos[t]].
+//   rows_exact == true : the SAME split-K kernel as the sparse entry point, so a sparse call whose list is
+//                        [0 .. tok_pos[t]] (every QSA selection with L <= 2051) is bit-identical to this.
+//   rows_exact == false: Class F prefill: BF16 WMMA FlashAttention (FP32 accumulation, 16 query rows x nq/nkv
+//                        heads per block, fused sigmoid(gate)); contract: batch.cu_seqlens covers every token
+//                        (cu_seqlens[num_seqs] == num_tokens; not host-checkable). With num_seqs == 0 it falls
+//                        back to split-K. Not bit-identical to the split-K path (same math, different fixed
+//                        accumulation order).
 Status launch_gqa_dense_attn_gate(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                                   const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
-                                  const DeviceView& out);
+                                  const DeviceView& out, const DeviceView& workspace, bool rows_exact);
+
+// Serial one-wave-per-(token, Q head) reference of the same math (slow; G0-Q oracle, no workspace).
+Status launch_gqa_paged_attn_gate_ref(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
+                                      const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                      const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
+                                      const DeviceView& out);
+Status launch_gqa_dense_attn_gate_ref(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
+                                      const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                      const DeviceView& out);
 
 struct QsaDims {
     uint32_t num_heads   = kQ4QsaHeads;     // must be 4
@@ -328,6 +459,18 @@ Status launch_moe_topk_softmax(HipStream& stream, const DeviceView& logits, cons
 Status launch_fp8_block_dequant_f32(HipStream& stream, const DeviceView& w_fp8, const DeviceView& scale_inv,
                                     const DeviceView& out_f32, uint32_t rows, uint32_t cols);
 
+// Fused router + bucketing for small batches (T <= kQ4MoeNSplitMaxTokens, E % 32 == 0, E <= 256, K <= 8): ONE launch
+// produces exactly what launch_moe_topk_softmax + the bucketing of launch_moe_fp8_routed produce: topk_ids / topk_w AND
+// the meta block (cnt / offsets / act / scal), pair_pos, sorted and tile list inside `workspace` (the same
+// moe_routed_workspace_bytes(T, K, ...) scratch later passed to launch_moe_fp8_routed with prebucketed = true, which
+// skips its own bucket launch). Slot order inside an expert may differ from the unfused path (LDS atomics);
+// consumers are slot-invariant.
+inline constexpr uint32_t kQ4MoeNSplitMaxTokens = 16;
+Status launch_moe_topk_and_bucket(HipStream& stream, const DeviceView& logits, const DeviceView& topk_ids,
+                                  const DeviceView& topk_w, const DeviceView& workspace, uint32_t num_tokens,
+                                  uint32_t num_experts = kQ4MoeMaxExperts, uint32_t topk = kQ4MoeTopk,
+                                  bool norm_topk_prob = true);
+
 // Routed experts, stacked per expert (TP-local intermediate I = moe_intermediate_size / tp):
 struct MoeFp8Experts {
     DeviceView gate_w;    // U8  [E, I, H]
@@ -341,17 +484,63 @@ struct MoeFp8Experts {
     uint32_t   inter       = 256;           // multiple of 128 (256 for TP=2, 512 for TP=1)
 };
 
-// Scratch for launch_moe_fp8_routed: mid BF16 [T, topk, I].
-constexpr uint64_t moe_routed_workspace_bytes(uint32_t num_tokens, uint32_t topk, uint32_t inter) noexcept {
-    return q4_align256(uint64_t(num_tokens) * topk * inter * 2u);
+// ---- routed-MoE scratch layout (shared by the launcher, graph carving and the G0-Q tests) ----
+// The launcher processes tokens in chunks of <= kQ4MoeChunkTokens, so scratch is sized for one chunk.
+inline constexpr uint32_t kQ4MoeChunkTokens = 2048;
+inline constexpr uint32_t kQ4MoeTileM       = 32;   // Class F M-tile (sorted pair rows per tile)
+// Meta block (u32): cnt[256] | offsets[257 (+3 pad)] | act_e[256] | scal[8] (scal[0] = n_act, [1] = num_tiles).
+inline constexpr uint32_t kQ4MoeMetaCnt  = 0;
+inline constexpr uint32_t kQ4MoeMetaOffs = 256;
+inline constexpr uint32_t kQ4MoeMetaAct  = 516;
+inline constexpr uint32_t kQ4MoeMetaScal = 772;
+inline constexpr uint32_t kQ4MoeMetaInts = 780;
+
+// Upper bound of the Class F tile list: sum_e ceil(cnt_e / BM) <= n_active + floor(pairs / BM).
+constexpr uint32_t moe_max_tiles(uint64_t pairs, uint32_t num_experts) noexcept {
+    const uint64_t na = pairs < num_experts ? pairs : num_experts;
+    return static_cast<uint32_t>(na + pairs / kQ4MoeTileM);
+}
+
+struct MoeRoutedWsLayout {
+    uint64_t meta, pair_pos, sorted, tiles, mid, part, total;
+};
+constexpr MoeRoutedWsLayout moe_routed_ws_layout(uint32_t num_tokens, uint32_t topk, uint32_t inter,
+                                                 uint32_t hidden = kQ4Hidden) noexcept {
+    const uint64_t tc    = num_tokens < kQ4MoeChunkTokens ? num_tokens : kQ4MoeChunkTokens;
+    const uint64_t pairs = tc * topk;
+    MoeRoutedWsLayout l{};
+    uint64_t off = 0;
+    l.meta     = off; off += q4_align256(uint64_t(kQ4MoeMetaInts) * 4u);
+    l.pair_pos = off; off += q4_align256(pairs * 4u);
+    l.sorted   = off; off += q4_align256(pairs * 4u);
+    l.tiles    = off; off += q4_align256(uint64_t(moe_max_tiles(pairs, kQ4MoeMaxExperts)) * 8u);
+    l.mid      = off; off += q4_align256(pairs * inter * 2u);                   // BF16 [pair, I]
+    l.part     = off; off += q4_align256(pairs * hidden * 4u);                  // F32 [pair, H] unweighted down
+    l.total    = off;
+    return l;
+}
+
+// Scratch for launch_moe_fp8_routed (one <= 2048-token chunk): device-side bucketing (cnt / offsets / active
+// experts / sorted pairs / Class F tile list), mid BF16 [pair, I], unweighted down partials F32 [pair, H]
+// (zero float atomics; combined in ascending k).
+constexpr uint64_t moe_routed_workspace_bytes(uint32_t num_tokens, uint32_t topk, uint32_t inter,
+                                              uint32_t hidden = kQ4Hidden) noexcept {
+    return moe_routed_ws_layout(num_tokens, topk, inter, hidden).total;
 }
 
 // out[t, :] = sum_k w_k * down_e(bf16(silu(gate_e . x) * (up_e . x)))  (FP32, k ascending).
-// Each dot accumulates FP32 per 128-wide K block, scaled by that block's weight_scale_inv. x BF16 [T, H],
-// out F32 [T, H] (the TP partial; AllReduce + shared expert follow).
+// x BF16 [T, H], out F32 [T, H] (the TP partial; AllReduce + shared expert follow). Tokens are processed in
+// <= 2048-row chunks; routing is bucketed on the device (no host readback), so the launch is capturable.
+//   rows_exact == true  (Class X, IEEE-strict SIMT, decode/verify): one wave per output row, weights cached in
+//     registers across all pairs of an expert; each dot accumulates FP32 per 128-wide K block scaled by that
+//     block's weight_scale_inv. Row t is bit-identical for every batch size. Requires H <= 2048, I <= 512.
+//   rows_exact == false (Class F, fast-math, prefill): grouped BF16 WMMA (v_wmma_f32_16x16x16_bf16) with exact in-register
+//     FP8->BF16 weight dequant; x / mid stay BF16, block scales applied in FP32.
+// Ids outside [0, E) are skipped (contribute 0).
 Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const DeviceView& topk_ids,
                              const DeviceView& topk_w, const MoeFp8Experts& experts, const DeviceView& out_f32,
-                             const DeviceView& workspace, uint32_t num_tokens, uint32_t topk = kQ4MoeTopk);
+                             const DeviceView& workspace, uint32_t num_tokens, uint32_t topk = kQ4MoeTopk,
+                             bool rows_exact = true, bool prebucketed = false);
 
 struct MoeSharedExpert {
     DeviceView gate_w;    // BF16 [I, H]
@@ -362,15 +551,60 @@ struct MoeSharedExpert {
     uint32_t   inter  = 256;                // TP-local, multiple of 8
 };
 
-// Scratch for launch_moe_shared_combine: mid BF16 [T, I] + gate F32 [T].
-constexpr uint64_t moe_shared_workspace_bytes(uint32_t num_tokens, uint32_t inter) noexcept {
+// Scratch for launch_moe_shared_combine: mid BF16 [T, I] + gate F32 [T]. The Class F (hipBLASLt) route
+// additionally uses gate/up F32 [T, I] and the shared-down output F32 [T, H] (offsets below).
+constexpr uint64_t moe_shared_ws_off_gate_f32(uint32_t num_tokens, uint32_t inter) noexcept {
     return q4_align256(uint64_t(num_tokens) * inter * 2u) + q4_align256(uint64_t(num_tokens) * 4u);
+}
+constexpr uint64_t moe_shared_ws_off_up_f32(uint32_t num_tokens, uint32_t inter) noexcept {
+    return moe_shared_ws_off_gate_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * inter * 4u);
+}
+constexpr uint64_t moe_shared_ws_off_down_f32(uint32_t num_tokens, uint32_t inter) noexcept {
+    return moe_shared_ws_off_up_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * inter * 4u);
+}
+constexpr uint64_t moe_shared_workspace_bytes(uint32_t num_tokens, uint32_t inter,
+                                              uint32_t hidden = kQ4Hidden) noexcept {
+    return moe_shared_ws_off_down_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * hidden * 4u);
 }
 
 // out = routed + sigmoid(gate_inp . x) * down_s(bf16(silu(gate_s . x) * (up_s . x)))  (FP32, one rounding
 // for BF16 output). routed F32 [T, H] (may be empty => 0); out BF16|F32 [T, H] (may alias routed for F32).
+// This entry point is the bitwise-exact scalar GEMV route (always rows_exact semantics; `rows_exact` is
+// accepted for API symmetry). Prefill (rows_exact == false) callers use the hipBLASLt route instead: three
+// GEMMs (F32 outputs) + launch_moe_shared_act + launch_moe_shared_scale_add below.
 Status launch_moe_shared_combine(HipStream& stream, const DeviceView& x, const MoeSharedExpert& shared,
                                  const DeviceView& routed_f32, const DeviceView& out, Q4DType out_dtype,
-                                 const DeviceView& workspace, uint32_t num_tokens);
+                                 const DeviceView& workspace, uint32_t num_tokens, bool rows_exact = true);
+
+// Class F shared-expert elementwise stages:
+//   mid[t, i] = bf16(silu(gate[t, i]) * up[t, i]);  sgate[t] = sigmoid(gate_inp . x[t]).
+// gate / up F32 [T, I]; x BF16 [T, H]; gate_inp BF16 [H]; mid BF16 [T, I]; sgate F32 [T].
+Status launch_moe_shared_act(HipStream& stream, const DeviceView& gate_f32, const DeviceView& up_f32,
+                             const DeviceView& x, const DeviceView& gate_inp, const DeviceView& mid,
+                             const DeviceView& sgate, uint32_t num_tokens, uint32_t hidden, uint32_t inter);
+// out = routed + sgate[t] * shared[t, :]  (FP32; routed may be empty => 0; out may alias routed).
+Status launch_moe_shared_scale_add(HipStream& stream, const DeviceView& routed_f32, const DeviceView& shared_f32,
+                                   const DeviceView& sgate, const DeviceView& out, Q4DType out_dtype,
+                                   uint32_t num_tokens, uint32_t hidden);
+
+namespace detail {
+
+// Fixed-capacity grids must avoid 2048*k +- 64 waves (ROCm/TheRock#8634): returns `rows' >= rows` such that
+// blocks_per_row * rows' * waves_per_block is outside every stall window. The extra rows early-exit on the
+// device. Deterministic in host shapes only, so it is HipGraph-safe.
+inline uint32_t moe_grid_avoid_stall(uint64_t blocks_per_row, uint32_t rows, uint32_t waves_per_block) noexcept {
+    if (rows == 0u) rows = 1u;
+    // If waves-per-row is a multiple of 2048, no row count can leave the window: nothing to fix by growing rows.
+    if (blocks_per_row == 0u || waves_per_block == 0u || ((blocks_per_row * waves_per_block) & 2047u) == 0u)
+        return rows;
+    for (uint32_t it = 0; it < 4096u; ++it, ++rows) {
+        const uint64_t waves = blocks_per_row * rows * waves_per_block;
+        const uint64_t r     = waves & 2047u;
+        if (waves < 1984u || (r > 64u && r < 1984u)) return rows;
+    }
+    return rows;
+}
+
+} // namespace detail
 
 } // namespace magneto::qwen4

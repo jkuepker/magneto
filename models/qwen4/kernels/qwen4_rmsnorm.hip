@@ -92,6 +92,63 @@ __global__ __launch_bounds__(kThreads) void k_rmsnorm(const TIn* x, const uint16
     }
 }
 
+// Greedy argmax over one F32 logits row per workgroup (512 threads = 16 waves, deterministic).
+//   - NaN -> -inf (exactly `Qwen4Graph::greedy()`'s `sane()`), so finite values always beat NaN.
+//   - Ties resolve to the lowest index: per-thread ascending scan + (value, then lower index) merges.
+//   - An all-(-inf / NaN) row returns index 0, like the host loop.
+__device__ __forceinline__ bool q4_arg_better(float v, uint32_t i, float bv, uint32_t bi) {
+    return (v > bv) || (v == bv && i < bi);
+}
+
+__global__ __launch_bounds__(512) void k_q4_argmax_f32(const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+                                                       float* __restrict__ out_vals, uint32_t num_rows,
+                                                       uint32_t vocab_local) {
+    __shared__ float    s_v[16];
+    __shared__ uint32_t s_i[16];
+    const uint32_t row = blockIdx.x;
+    if (row >= num_rows) return;
+    const float* p = logits + uint64_t(row) * vocab_local;
+
+    float    bv = -__builtin_inff();
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t j = threadIdx.x; j < vocab_local; j += 512u) {
+        float v = p[j];
+        v = (v != v) ? -__builtin_inff() : v;
+        if (q4_arg_better(v, j, bv, bi)) {
+            bv = v;
+            bi = j;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float    ov = __shfl_xor(bv, off, 32);
+        const uint32_t oi = __shfl_xor(bi, off, 32);
+        if (q4_arg_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wid  = threadIdx.x >> 5;
+    if (lane == 0u) {
+        s_v[wid] = bv;
+        s_i[wid] = bi;
+    }
+    q4_lds_barrier();
+    if (threadIdx.x == 0u) {
+        float    gv = s_v[0];
+        uint32_t gi = s_i[0];
+        for (uint32_t w = 1u; w < 16u; ++w) {
+            if (q4_arg_better(s_v[w], s_i[w], gv, gi)) {
+                gv = s_v[w];
+                gi = s_i[w];
+            }
+        }
+        out_ids[row]  = int32_t(gi == 0xFFFFFFFFu ? 0u : gi);
+        out_vals[row] = gv;
+    }
+}
+
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
@@ -169,6 +226,20 @@ Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const D
     const auto st = static_cast<hipStream_t>(stream.native_handle());
     launch_rms<uint16_t, uint16_t, true>(st, x.dev_ptr, z.dev_ptr, w.dev_ptr, y.dev_ptr, num_groups, group_size, eps, 1u);
     return hip_err(hipGetLastError(), "launch_gated_rmsnorm_bf16");
+}
+
+Status launch_q4_argmax_f32(HipStream& stream, const DeviceView& logits_f32, const DeviceView& out_ids,
+                            const DeviceView& out_vals, uint32_t num_rows, uint32_t vocab_local) {
+    if (num_rows == 0u) return Status::Ok();
+    if (vocab_local == 0u) return bad("argmax: vocab_local == 0");
+    if (!fits(logits_f32, uint64_t(num_rows) * vocab_local * 4u)) return bad("argmax: logits too small");
+    if (!fits(out_ids, uint64_t(num_rows) * 4u) || !fits(out_vals, uint64_t(num_rows) * 4u)) {
+        return bad("argmax: output too small");
+    }
+    hipLaunchKernelGGL(k_q4_argmax_f32, dim3(num_rows), dim3(512), 0, static_cast<hipStream_t>(stream.native_handle()),
+                       static_cast<const float*>(logits_f32.dev_ptr), static_cast<int32_t*>(out_ids.dev_ptr),
+                       static_cast<float*>(out_vals.dev_ptr), num_rows, vocab_local);
+    return hip_err(hipGetLastError(), "launch_q4_argmax_f32");
 }
 
 } // namespace magneto::qwen4

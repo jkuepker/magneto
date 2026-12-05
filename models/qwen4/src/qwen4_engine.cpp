@@ -258,6 +258,23 @@ public:
         spec_possible_ = (mtp_ != nullptr) || !suffix_.empty();
         runtime_spec_.store(spec_possible_, std::memory_order_relaxed);
 
+        // Capture the decode / verify HipGraph shapes now (dummy rows, StatePool untouched), so the first served step of
+        // every shape is a replay. A failed prewarm is non-fatal unless it poisoned the graph (shapes capture lazily).
+        if (cfg_.use_hip_graphs) {
+            const Status pw = graph_->prewarm_graphs();
+            if (!pw.ok() && graph_->poisoned()) return pw;
+            if (mtp_) {  // batched MTP draft-step graphs (dummy rows; after the main graph so warmup order is stable)
+                const Status mw = mtp_->prewarm_draft_graphs();
+                if (!mw.ok() && graph_->poisoned()) return mw;
+            }
+        }
+        mtp_req_.reserve(num_slots);
+        mtp_req_item_.reserve(num_slots);
+        mtp_out_.reserve(num_slots);
+        ing_items_.reserve(num_slots);
+        ing_seq_.reserve(num_slots);
+        ing_failed_.reserve(num_slots);
+
         seqs_.resize(num_slots);
         items_.reserve(num_slots);
         inputs_.reserve(num_slots);
@@ -391,7 +408,7 @@ public:
     }
 
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override {
-        (void)head_screen_enabled;  // inkling2-only FP8 head screen
+        graph_->set_head_screen_enabled(head_screen_enabled);
         runtime_spec_.store(spec_enabled && spec_possible_, std::memory_order_relaxed);
         cut_override_.store(cut_override, std::memory_order_relaxed);
         return Status::Ok();
@@ -744,6 +761,11 @@ private:
         Qwen4ForwardRequest fr;
         fr.seqs           = std::span<const Qwen4SeqInput>(&si, 1);
         fr.want_hc_states = s->use_mtp;
+        if (last) {  // the single logits row only feeds sample_all(): plain greedy can use the exact HeadScreen
+            std::optional<SamplingParams> eff_pre;
+            effective_params(*s, &eff_pre);
+            fr.greedy_only = is_plain_greedy(eff_pre ? *eff_pre : s->req.sampling);
+        }
         Qwen4ForwardResult res;
         const auto         t0 = Clock::now();
         Status             st = graph_->forward_tokens(fr, &res);
@@ -785,7 +807,6 @@ private:
         const uint32_t room      = cfg_.max_model_len > it.L + 1u ? cfg_.max_model_len - it.L - 1u : 0u;
         const uint32_t m_cap     = std::min({spec_k_, remaining > 0u ? remaining - 1u : 0u, room});
         if (m_cap == 0u) return;
-        const uint32_t vocab = graph_->config().vocab_size;
 
         std::array<int32_t, kMaxDraftTokens> buf{};
         uint32_t                             n = 0;
@@ -794,21 +815,29 @@ private:
             n      = suffix_[s.slot]->propose(buf.data(), m_cap);
             suffix = n > 0u;
         }
-        if (n == 0u && s.use_mtp && it.L >= 1u && mtp_->has_pending(s.slot)) {
+        if (n == 0u && s.use_mtp && it.L >= 1u && mtp_m_sel_ > 0u && mtp_->has_pending(s.slot)) {
+            // Greedy MTP proposal: deferred so every slot of the group drafts in lockstep (finish_mtp_drafts).
             float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
             if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
-            Qwen4MtpDraft d;
-            if (mtp_->propose_tokens(s.slot, s.anchor, it.L, m_cap, 0.0f, &s.rng, cut, &d).ok()) {
-                n = std::min<uint32_t>(d.num_draft, m_cap);
-                for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
-            } else {
-                mtp_failed(s);
-                n = 0;
-            }
+            Qwen4MtpBatchItem bi;
+            bi.slot           = s.slot;
+            bi.anchor         = s.anchor;
+            bi.anchor_pos     = it.L;
+            bi.k              = std::min(m_cap, mtp_m_sel_);
+            bi.confidence_cut = cut;
+            mtp_req_.push_back(bi);
+            mtp_req_item_.push_back(uint32_t(&it - items_.data()));
+            return;
         }
+        set_draft(it, buf.data(), n, m_cap, suffix);
+    }
+
+    // Stores `n` (<= m_cap) draft ids into the item (never feeds an out-of-range id to the embedding gather).
+    void set_draft(Item& it, const int32_t* buf, uint32_t n, uint32_t m_cap, bool suffix) {
+        const uint32_t vocab = graph_->config().vocab_size;
         n = std::min<uint32_t>(n, m_cap);
         for (uint32_t i = 0; i < n; ++i) {
-            if (buf[i] < 0 || uint32_t(buf[i]) >= vocab) {  // never feed an out-of-range id to the embedding gather
+            if (buf[i] < 0 || uint32_t(buf[i]) >= vocab) {
                 n = i;
                 break;
             }
@@ -816,6 +845,108 @@ private:
         it.m           = n;
         it.from_suffix = suffix && n > 0u;
         for (uint32_t i = 0; i < n; ++i) it.tok[1u + i] = buf[i];
+    }
+
+    // Runs the deferred greedy MTP proposals of the group as ONE batched draft (<= 8 rows per lockstep step).
+    void finish_mtp_drafts() {
+        if (mtp_req_.empty()) return;
+        mtp_out_.assign(mtp_req_.size(), Qwen4MtpDraft{});
+        const Status st = mtp_->propose_batch(mtp_req_, mtp_out_);
+        for (size_t i = 0; i < mtp_req_.size(); ++i) {
+            Item& it = items_[mtp_req_item_[i]];
+            std::array<int32_t, kMaxDraftTokens> buf{};
+            uint32_t                             n = 0;
+            if (!st.ok() || mtp_out_[i].invalid) {
+                mtp_failed(*it.s);  // drop MTP for this request (same as a failed propose_tokens)
+            } else {
+                n = std::min<uint32_t>(mtp_out_[i].num_draft, mtp_req_[i].k);
+                for (uint32_t j = 0; j < n; ++j) buf[j] = mtp_out_[i].ids[j];
+            }
+            set_draft(it, buf.data(), n, mtp_req_[i].k, false);
+        }
+        mtp_req_.clear();
+        mtp_req_item_.clear();
+    }
+
+    // ---- (B, m) profit gate ----------------------------------------------------------------------------------------
+    // A speculative step commits E[accepted + 1] tokens per sequence in t_ver(B, m); a plain step commits 1 in t_dec(B).
+    // MTP drafting stays on while EMA(acc) * t_dec(B) > 1.05 * t_ver(B, m) for the best measured m. Unmeasured cells are
+    // explored first; while gated off, every kGateProbeEvery steps the best cell is re-probed for kGateProbeLen steps, and
+    // while on, t_dec is refreshed every kGateRefreshEvery steps (kGateRefreshLen plain steps), so neither state is sticky.
+    static constexpr double   kGateAlpha = 0.2, kGateMargin = 1.05;
+    static constexpr uint32_t kGateMinSamples = 3, kGateProbeEvery = 64, kGateProbeLen = 4, kGateRefreshEvery = 256,
+                              kGateRefreshLen = 2;
+
+    struct GateCell {
+        double   ms  = 0.0;  // EMA of the whole group step (draft + forward + commit + ingest)
+        double   acc = 1.0;  // EMA of tokens committed per sequence (accepted + 1)
+        uint32_t n   = 0;
+    };
+    struct GateBucket {
+        GateCell cell[kQ4MaxSpecRows + 1];
+        uint32_t off_steps = 0, on_steps = 0, probe_left = 0, refresh_left = 0;
+    };
+    struct GroupOutcome {
+        bool     valid = false;
+        uint32_t seqs = 0, commits = 0;
+    };
+
+    uint32_t gate_best_m(const GateBucket& g) const noexcept {
+        uint32_t best = 1;
+        double   rate = -1.0;
+        for (uint32_t m = 1; m <= spec_k_; ++m) {
+            const GateCell& c = g.cell[m];
+            if (c.n == 0u || c.ms <= 0.0) continue;
+            if (const double r = c.acc / c.ms; r > rate) {
+                rate = r;
+                best = m;
+            }
+        }
+        return best;
+    }
+
+    uint32_t gate_choose(uint32_t B) {
+        GateBucket& g = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)];
+        if (g.refresh_left > 0u) {
+            --g.refresh_left;
+            return 0u;
+        }
+        if (g.probe_left > 0u) {
+            --g.probe_left;
+            return gate_best_m(g);
+        }
+        if (g.cell[0].n < kGateMinSamples) return 0u;
+        for (uint32_t m = 1; m <= spec_k_; ++m) {
+            if (g.cell[m].n < kGateMinSamples) return m;  // explore
+        }
+        const uint32_t  best = gate_best_m(g);
+        const GateCell& c    = g.cell[best];
+        if (c.acc * g.cell[0].ms > kGateMargin * c.ms) {
+            g.off_steps = 0;
+            if (++g.on_steps >= kGateRefreshEvery) {
+                g.on_steps      = 0;
+                g.refresh_left = kGateRefreshLen;
+            }
+            return best;
+        }
+        g.on_steps = 0;
+        if (++g.off_steps >= kGateProbeEvery) {
+            g.off_steps  = 0;
+            g.probe_left = kGateProbeLen;
+        }
+        return 0u;
+    }
+
+    void gate_record(uint32_t B, uint32_t m, double ms, double acc) {
+        GateCell& c = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)].cell[std::min<uint32_t>(m, kQ4MaxSpecRows)];
+        if (c.n == 0u) {
+            c.ms  = ms;
+            c.acc = acc;
+        } else {
+            c.ms += kGateAlpha * (ms - c.ms);
+            c.acc += kGateAlpha * (acc - c.acc);
+        }
+        ++c.n;
     }
 
     void run_decode_step() {
@@ -836,8 +967,22 @@ private:
         }
     }
 
+    // Times the whole group step and feeds the (B, m) profit gate (MTP builds only; B <= kSpecMaxBatch groups).
     void run_decode_group(std::span<Seq* const> grp, bool spec_batch) {
+        const bool     gated = mtp_ != nullptr && spec_batch && spec_k_ > 0u;
+        const uint32_t B     = uint32_t(grp.size());
+        mtp_m_sel_           = gated ? gate_choose(B) : spec_k_;
+        const uint32_t m_sel = mtp_m_sel_;
+        const auto     t0    = Clock::now();
+        GroupOutcome   oc;
+        run_decode_group_impl(grp, spec_batch, &oc);
+        if (gated && oc.valid && oc.seqs == B && B > 0u) gate_record(B, m_sel, ms_since(t0), double(oc.commits) / double(B));
+    }
+
+    void run_decode_group_impl(std::span<Seq* const> grp, bool spec_batch, GroupOutcome* oc) {
         items_.clear();
+        mtp_req_.clear();
+        mtp_req_item_.clear();
         for (Seq* sp : grp) {
             items_.emplace_back();
             Item& it  = items_.back();
@@ -845,6 +990,11 @@ private:
             it.L      = graph_->state_pool().seq_len(sp->slot);
             it.tok[0] = sp->anchor;
             if (spec_batch) draft(it);
+        }
+        finish_mtp_drafts();  // one batched greedy MTP draft for every deferred slot
+        for (size_t i = 0; i < items_.size();) {
+            Item& it = items_[i];
+            Seq*  sp = it.s;
             // Reserve KV pages per slot so one slot running out of pages cannot fail the whole group.
             auto& pool = graph_->state_pool();
             Status cap = pool.ensure_capacity(sp->slot, it.L + 1u + it.m);
@@ -854,8 +1004,10 @@ private:
                 cap = pool.ensure_capacity(sp->slot, it.L + 1u);
             }
             if (!cap.ok()) {
-                items_.pop_back();
+                items_.erase(items_.begin() + std::ptrdiff_t(i));
                 fail_seq(*sp, cap);
+            } else {
+                ++i;
             }
         }
         if (items_.empty()) return;
@@ -880,6 +1032,11 @@ private:
         Qwen4ForwardRequest fr;
         fr.seqs           = std::span<const Qwen4SeqInput>(inputs_.data(), inputs_.size());
         fr.want_hc_states = want_hc;
+        {  // every row is sampled by sample_all(): all rows plain greedy => exact HeadScreen / device argmax (no logits)
+            bool all_greedy = true;
+            for (const Item& it : items_) all_greedy = all_greedy && is_plain_greedy(it.eff ? *it.eff : it.s->req.sampling);
+            fr.greedy_only = all_greedy;
+        }
         Qwen4ForwardResult res;
         const auto         t0 = Clock::now();
         Status             st = graph_->forward_tokens(fr, &res);
@@ -913,6 +1070,9 @@ private:
 
         // ---- accept / commit / emit / ingest ----
         const auto taps = hc_taps();
+        uint32_t   commits = 0;
+        ing_items_.clear();
+        ing_seq_.clear();
         for (Item& it : items_) {
             Seq&           s = *it.s;
             uint32_t       a = 0;
@@ -941,14 +1101,34 @@ private:
             } else {
                 out[n_out++] = sampled_[it.row0];
             }
+            commits += n_out;
             const bool use_mtp = s.use_mtp;
             if (deliver(s, out.data(), n_out)) continue;  // finished: slot released
             if (use_mtp && s.use_mtp) {
                 // processed rows: [anchor, d_0 .. d_{a-1}] at positions L ..; hidden states at tap rows tok_off..
-                const std::span<const int32_t> proc(it.tok.data(), a + 1u);
-                if (!mtp_->ingest_rows(s.slot, proc, it.L, a + 1u, taps, it.tok_off).ok()) mtp_failed(s);
+                Qwen4MtpIngestItem ii;
+                ii.slot           = s.slot;
+                ii.tokens         = std::span<const int32_t>(it.tok.data(), a + 1u);
+                ii.pos0           = it.L;
+                ii.num_rows       = a + 1u;
+                ii.tap_row_offset = it.tok_off;
+                ing_items_.push_back(ii);
+                ing_seq_.push_back(&s);
             }
         }
+        // One batched catch-up + pending store for every MTP slot of the group.
+        if (!ing_items_.empty()) {
+            ing_failed_.assign(ing_items_.size(), uint8_t{0});
+            const Status ist = mtp_->ingest_batch(ing_items_, taps, ing_failed_);
+            for (size_t i = 0; i < ing_items_.size(); ++i) {
+                if (!ist.ok() || ing_failed_[i] != 0u) mtp_failed(*ing_seq_[i]);
+            }
+            ing_items_.clear();
+            ing_seq_.clear();
+        }
+        oc->valid   = true;
+        oc->seqs    = uint32_t(items_.size());
+        oc->commits = commits;
     }
 
     // ---------------------------------------------------------------- prompt logprobs
@@ -1026,6 +1206,18 @@ private:
     std::vector<RowSpec>      rowspec_;
     std::vector<int32_t>      sampled_;
     uint64_t                  next_order_ = 1;
+
+    // batched MTP drafting / ingest (worker-owned scratch, reserved in init())
+    std::vector<Qwen4MtpBatchItem>  mtp_req_;       // deferred greedy proposals of the current decode group
+    std::vector<uint32_t>           mtp_req_item_;  // items_ index of mtp_req_[i]
+    std::vector<Qwen4MtpDraft>      mtp_out_;
+    std::vector<Qwen4MtpIngestItem> ing_items_;
+    std::vector<Seq*>               ing_seq_;
+    std::vector<uint8_t>            ing_failed_;
+
+    // (B, m) profit gate state (types declared above gate_best_m).
+    GateBucket gate_[kQ4GraphMaxRows + 1];
+    uint32_t   mtp_m_sel_ = 0;  // draft cap chosen for the current group (0 = MTP drafting gated off)
 
     // shared state
     mutable std::mutex                  mu_;

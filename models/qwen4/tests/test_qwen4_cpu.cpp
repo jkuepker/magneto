@@ -8,6 +8,7 @@
 #include "qwen4/ple_host.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/weights_qwen4.hpp"
+#include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
 
 #include <unistd.h>
 
@@ -844,7 +845,35 @@ static void test_tokenizer_and_chat() {
     }
 }
 
+// moe_grid_avoid_stall must terminate and keep clear of 2048*k +- 64 waves (ROCm/TheRock#8634) wherever possible.
+static void test_moe_grid_avoid_stall() {
+    using namespace magneto::qwen4;
+    using detail::moe_grid_avoid_stall;
+    const auto in_window = [](uint64_t w) {
+        const uint64_t m = w & 2047u;
+        return w >= 1984u && (m <= 64u || m >= 1984u);
+    };
+    for (uint64_t bpr : {uint64_t(1), uint64_t(16), uint64_t(64)}) {
+        for (uint32_t r = 1; r <= 256; ++r) {
+            const uint32_t out = moe_grid_avoid_stall(bpr, r, 8);
+            CHECK(out >= r);
+            CHECK(!in_window(bpr * out * 8u));
+        }
+    }
+    for (uint32_t r = 1; r <= 256; ++r) {  // 256 * 8 == 2048 waves/row: no escape possible, must still terminate
+        CHECK(moe_grid_avoid_stall(256, r, 8) == r);
+    }
+    CHECK(moe_grid_avoid_stall(0, 5, 8) == 5 && moe_grid_avoid_stall(4, 0, 8) >= 1);
+    CHECK(moe_grid_avoid_stall(4, 3, 0) == 3);
+    // moe_max_tiles: n_active + pairs / tile
+    CHECK(magneto::qwen4::moe_max_tiles(0, 256) == 0);
+    CHECK(magneto::qwen4::moe_max_tiles(8, 256) == 8);
+    CHECK(magneto::qwen4::moe_max_tiles(64, 16) == 16 + 64 / kQ4MoeTileM);
+    CHECK(magneto::qwen4::moe_max_tiles(2048u * 8u, 256) == 256 + 2048u * 8u / kQ4MoeTileM);
+}
+
 int main() {
+    test_moe_grid_avoid_stall();
     test_config();
     test_ple();
     test_ple_padding_rows();

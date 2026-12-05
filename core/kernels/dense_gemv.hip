@@ -603,12 +603,16 @@ __global__ __launch_bounds__(128) void dense_gemv_bf16_p12_kernel(const uint8_t*
         #pragma unroll
         for (uint32_t q = 0u; q < 2u; ++q) {
             if (row0 + q < p.out_rows) {
-                for (uint32_t m = 0u; m < m_valid; ++m) {
-                    const uint64_t idx = static_cast<uint64_t>(m0 + m) * p.out_rows + (row0 + q);
-                    if constexpr (sizeof(OutT) == 2) {
-                        Y[idx] = f2bf_rne(totals[q * MB + m]);
-                    } else {
-                        Y[idx] = totals[q * MB + m];
+                // Compile-time bound keeps totals[] in registers (no scratch).
+                #pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    if (static_cast<uint32_t>(m) < m_valid) {
+                        const uint64_t idx = static_cast<uint64_t>(m0 + static_cast<uint32_t>(m)) * p.out_rows + (row0 + q);
+                        if constexpr (sizeof(OutT) == 2) {
+                            Y[idx] = f2bf_rne(totals[q * MB + m]);
+                        } else {
+                            Y[idx] = totals[q * MB + m];
+                        }
                     }
                 }
             }
@@ -4611,7 +4615,7 @@ __global__ __launch_bounds__(256) void inproj_unified_wmma_nvfp4_kernel(
 void launch_dense_gemv_bf16(void* stream, const void* w_bf16, const void* x, const void* gate,
                             void* y, bool f32_out, const DenseGemvParams& p) {
     auto hs = static_cast<hipStream_t>(stream);
-    const uint32_t mb = (p.num_rows == 1u) ? 1u : ((p.num_rows <= 4u) ? 4u : 8u);
+    const uint32_t mb = (p.num_rows == 1u) ? 1u : ((p.num_rows <= 4u) ? 4u : ((p.num_rows <= 8u) ? 8u : 16u));
     const uint32_t gy = ceil_div_u32(p.num_rows, mb);
     const uint32_t gx = avoid_2048_wave_stall(ceil_div_u32(p.out_rows, 8u), gy, 128u);
     dim3 grid(gx, gy, 1u), block(128u, 1u, 1u);
@@ -4622,12 +4626,14 @@ void launch_dense_gemv_bf16(void* stream, const void* w_bf16, const void* x, con
         auto* yp = static_cast<float*>(y);
         if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
         else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        else if (mb == 8u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<16, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
     } else {
         auto* yp = static_cast<uint16_t*>(y);
         if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
         else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        else if (mb == 8u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<16, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
     }
 }
 

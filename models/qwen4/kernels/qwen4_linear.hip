@@ -1,0 +1,189 @@
+// models/qwen4/kernels/qwen4_linear.hip — fused multi-output BF16 input projections (gfx1201 wave32, IEEE-strict).
+//
+// `launch_q4_multi_linear_bf16`: ONE launch computes up to 4 projections y_i = x @ w_i^T that share the same
+// BF16 activation x [T, K]. Every output element uses EXACTLY the `dense_gemv_bf16_p12_kernel` recipe:
+// 2 output rows per wave32, 4 waves / 128 threads per block, MB in {1, 4, 8, 16} token rows per block, lane l
+// accumulates 8-wide K chunks c = l, l+32, ... (bf_dot8_decoded, fma chain) and the lane partials are combined
+// by wave32_sum. Hence the result is bit-identical to `launch_dense_gemv_bf16` for every T (rows_exact: row t
+// of a T-row launch == the same row alone) -- verified by test_multi_linear. Zero private arrays (PRIV=0).
+
+#include "qwen4_kernels.hpp"
+
+#include "common.cuh"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <string>
+
+namespace magneto::qwen4 {
+namespace {
+
+using kernels::bf_dot8_decoded;
+using kernels::bf_hi;
+using kernels::bf_lo;
+using kernels::bf_load8;
+using kernels::f2bf_rne;
+using kernels::kWaveSize;
+using kernels::wave32_sum;
+
+constexpr uint32_t kMlMaxSeg = 4u;
+
+struct MlParams {
+    const uint16_t* w[kMlMaxSeg];
+    void*           y[kMlMaxSeg];
+    uint32_t        n[kMlMaxSeg];
+    uint32_t        pair_end[kMlMaxSeg];  // exclusive prefix sum of ceil(n_i / 2) over segments
+    uint32_t        nseg;
+    uint32_t        T;
+    uint32_t        K;
+    uint32_t        flags;  // bit0: x 16-B aligned; bit (1 + i): w_i 16-B aligned
+};
+
+template <int MB, typename OutT>
+__global__ __launch_bounds__(128) void k_q4_multi_linear(const uint16_t* __restrict__ X, MlParams p) {
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pair = blockIdx.x * 4u + sg;
+    const uint32_t m0   = blockIdx.y * static_cast<uint32_t>(MB);
+    if (pair >= p.pair_end[kMlMaxSeg - 1u] || m0 >= p.T) return;
+    const uint32_t m_valid = (p.T - m0 < static_cast<uint32_t>(MB)) ? (p.T - m0) : static_cast<uint32_t>(MB);
+
+    // Segment select (constant-bound unrolled walk: no dynamic kernarg indexing).
+    const uint16_t* wseg   = p.w[0];
+    OutT*           yseg   = static_cast<OutT*>(p.y[0]);
+    uint32_t        nseg_n = p.n[0];
+    uint32_t        base   = 0u;
+    bool            w_a16  = (p.flags & 2u) != 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < kMlMaxSeg; ++i) {
+        if (pair >= p.pair_end[i - 1u]) {
+            wseg   = p.w[i];
+            yseg   = static_cast<OutT*>(p.y[i]);
+            nseg_n = p.n[i];
+            base   = p.pair_end[i - 1u];
+            w_a16  = (p.flags & (2u << i)) != 0u;
+        }
+    }
+    const uint32_t row0  = (pair - base) * 2u;
+    const bool     x_a16 = (p.flags & 1u) != 0u;
+    const uint32_t K     = p.K;
+    const uint32_t k8    = K >> 3;
+
+    const uint16_t* wr[2];
+    #pragma unroll
+    for (uint32_t q = 0u; q < 2u; ++q) {
+        const uint32_t lr = (row0 + q < nseg_n) ? (row0 + q) : (nseg_n - 1u);
+        wr[q] = wseg + static_cast<uint64_t>(lr) * K;
+    }
+
+    float acc[2][MB];
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        #pragma unroll
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    const uint16_t* Xb = X + static_cast<uint64_t>(m0) * K;
+    for (uint32_t c = lane; c < k8; c += kWaveSize) {
+        float4 w0[2], w1[2];
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint4 wv = bf_load8(wr[q] + static_cast<uint64_t>(c) * 8ULL, w_a16);
+            w0[q] = make_float4(bf_lo(wv.x), bf_hi(wv.x), bf_lo(wv.y), bf_hi(wv.y));
+            w1[q] = make_float4(bf_lo(wv.z), bf_hi(wv.z), bf_lo(wv.w), bf_hi(wv.w));
+        }
+        #pragma unroll
+        for (int m = 0; m < MB; ++m) {
+            if (static_cast<uint32_t>(m) < m_valid) {
+                const uint4 xv = bf_load8(Xb + static_cast<uint64_t>(m) * K + static_cast<uint64_t>(c) * 8ULL, x_a16);
+                #pragma unroll
+                for (int q = 0; q < 2; ++q) acc[q][m] += bf_dot8_decoded(w0[q], w1[q], xv);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        #pragma unroll
+        for (int m = 0; m < MB; ++m) {
+            if (static_cast<uint32_t>(m) < m_valid) {
+                const float tot = wave32_sum(acc[q][m]);
+                if (lane == 0u && row0 + static_cast<uint32_t>(q) < nseg_n) {
+                    const uint64_t idx = static_cast<uint64_t>(m0 + static_cast<uint32_t>(m)) * nseg_n + (row0 + static_cast<uint32_t>(q));
+                    if constexpr (sizeof(OutT) == 2) yseg[idx] = f2bf_rne(tot);
+                    else yseg[idx] = tot;
+                }
+            }
+        }
+    }
+}
+
+Status hip_err(hipError_t err, const char* op) {
+    if (err == hipSuccess) return Status::Ok();
+    const char* name = hipGetErrorName(err);
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+                       std::string(op) + " failed: " + (name ? name : "unknown"));
+}
+
+Status bad(const char* what) {
+    return Status::Err(ErrorCode::InvalidArgument, std::string("qwen4_linear: ") + what);
+}
+
+template <typename OutT>
+void launch_ml(hipStream_t st, const uint16_t* x, const MlParams& p, uint32_t mb, dim3 grid) {
+    const dim3 block(128u, 1u, 1u);
+    if (mb == 1u)      hipLaunchKernelGGL((k_q4_multi_linear<1, OutT>), grid, block, 0, st, x, p);
+    else if (mb == 4u) hipLaunchKernelGGL((k_q4_multi_linear<4, OutT>), grid, block, 0, st, x, p);
+    else if (mb == 8u) hipLaunchKernelGGL((k_q4_multi_linear<8, OutT>), grid, block, 0, st, x, p);
+    else               hipLaunchKernelGGL((k_q4_multi_linear<16, OutT>), grid, block, 0, st, x, p);
+}
+
+}  // namespace
+
+Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const MultiLinearTarget* targets,
+                                   uint32_t count, uint32_t T, uint32_t K, bool f32_out) {
+    if (T == 0u) return Status::Ok();
+    if (targets == nullptr || count == 0u || count > kMlMaxSeg) return bad("count must be 1..4");
+    if (K == 0u || (K & 7u) != 0u) return bad("K must be a positive multiple of 8");
+    if (x.dev_ptr == nullptr || x.size < uint64_t(T) * K * 2u) return bad("x too small");
+
+    MlParams p{};
+    p.T     = T;
+    p.K     = K;
+    p.nseg  = count;
+    p.flags = ((reinterpret_cast<uintptr_t>(x.dev_ptr) & 15u) == 0u) ? 1u : 0u;
+    const uint64_t ob   = f32_out ? 4u : 2u;
+    uint32_t       cum  = 0u;
+    for (uint32_t i = 0u; i < kMlMaxSeg; ++i) {
+        if (i < count) {
+            const MultiLinearTarget& t = targets[i];
+            if (t.n == 0u) return bad("n == 0");
+            if (t.w.dev_ptr == nullptr || t.w.size < uint64_t(t.n) * K * 2u) return bad("w too small");
+            if (t.y.dev_ptr == nullptr || t.y.size < uint64_t(T) * t.n * ob) return bad("y too small");
+            p.w[i] = static_cast<const uint16_t*>(t.w.dev_ptr);
+            p.y[i] = t.y.dev_ptr;
+            p.n[i] = t.n;
+            if ((reinterpret_cast<uintptr_t>(t.w.dev_ptr) & 15u) == 0u) p.flags |= (2u << i);
+            cum += (t.n + 1u) / 2u;
+        }
+        p.pair_end[i] = cum;  // trailing (unused) segments repeat the total -> never selected
+    }
+    // Unused trailing slots must not be selected: with pair_end[i-1] == total they are unreachable (pair < total).
+    for (uint32_t i = count; i < kMlMaxSeg; ++i) {
+        p.w[i] = p.w[0];
+        p.y[i] = p.y[0];
+        p.n[i] = p.n[0];
+    }
+
+    const uint32_t mb = (T == 1u) ? 1u : ((T <= 4u) ? 4u : ((T <= 8u) ? 8u : 16u));
+    const uint32_t gy = (T + mb - 1u) / mb;
+    const uint32_t gx = kernels::avoid_2048_wave_stall((cum + 3u) / 4u, gy, 128u);
+    const auto     st = static_cast<hipStream_t>(stream.native_handle());
+    const auto*    xp = static_cast<const uint16_t*>(x.dev_ptr);
+    if (f32_out) launch_ml<float>(st, xp, p, mb, dim3(gx, gy, 1u));
+    else         launch_ml<uint16_t>(st, xp, p, mb, dim3(gx, gy, 1u));
+    return hip_err(hipGetLastError(), "launch_q4_multi_linear_bf16");
+}
+
+}  // namespace magneto::qwen4
