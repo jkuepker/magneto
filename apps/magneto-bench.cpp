@@ -19,8 +19,18 @@
 #include "magneto/types.hpp"
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
+#include "magneto/safetensors.hpp"
+#include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 #include "../models/inkling2/src/inkling_graph.hpp"
+
+// `qwen4-check` drives `Qwen4Graph` directly. Its headers include `p2p_allreduce.hpp` / `qwen4_kernels.hpp`, which
+// live in `core/kernels` / `models/qwen4/kernels` and are only on the include path of the model library and its tests.
+// Until the build adds them to `magneto-bench` (see `run_qwen4_check_unavailable`) the check compiles to a stub.
+#if __has_include("p2p_allreduce.hpp") && __has_include("qwen4_kernels.hpp")
+#include "../models/qwen4/src/qwen4_graph.hpp"
+#define MAGNETO_BENCH_HAS_QWEN4_GRAPH 1
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,7 +45,9 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -112,6 +124,7 @@ magneto::SpecMode parse_spec_mode(const std::string& s) {
     if (s == "cascade") return magneto::SpecMode::Cascade;
     if (s == "dflash" || s == "dflash2" || s == "dflash-chain") return magneto::SpecMode::DFlash2;
     if (s == "dflash-tree" || s == "dflash2-tree" || s == "tree") return magneto::SpecMode::DFlash2Tree;
+    if (s == "mtp") return magneto::SpecMode::Mtp;
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
@@ -155,15 +168,41 @@ std::vector<int32_t> parse_i32_list(const std::string& csv) {
     return out;
 }
 
-std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed) {
+// True when `model_path` probes as a qwen4 checkpoint (a failed probe is never fatal here).
+bool probe_is_qwen4(const std::string& model_path) {
+    if (model_path.empty()) return false;
+    magneto::ModelProbe probe{};
+    return magneto::probe_model(model_path, &probe).ok() && probe.arch == magneto::ModelArch::Qwen4;
+}
+
+// Arch-specific prompt framing. Nothing arch-specific is hardcoded in `PromptBuilder` itself: inkling2's ids are
+// only ever installed by `inkling2_specials()`, qwen4's come from the loaded tokenizer.
+struct PromptSpecials {
+    std::vector<int32_t> synthetic_prefix;  // leading ids of a synthetic prompt (may be empty)
+    int32_t              first_id = -1;     // sole token of a 1-token prompt (-1: none -> synthetic filler)
+    std::vector<int32_t> suffix;            // trailing ids closing the user turn
+    uint32_t             synthetic_vocab = 50100u;  // synthetic ids are drawn from [100, synthetic_vocab)
+};
+
+PromptSpecials inkling2_specials() {
+    PromptSpecials sp;
+    sp.synthetic_prefix = {magneto::inkling2::kTokMsgUser, magneto::inkling2::kTokContentText};
+    sp.first_id         = magneto::inkling2::kTokMsgUser;
+    sp.suffix           = {magneto::inkling2::kTokEndMessage};
+    return sp;
+}
+
+std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed, const PromptSpecials& sp) {
     std::vector<int32_t> ids;
     ids.reserve(n_tokens);
-    if (n_tokens >= 1u) ids.push_back(magneto::inkling2::kTokMsgUser);
-    if (n_tokens >= 2u) ids.push_back(magneto::inkling2::kTokContentText);
+    for (const int32_t t : sp.synthetic_prefix) {
+        if (ids.size() < n_tokens) ids.push_back(t);
+    }
+    const uint64_t span_ids = sp.synthetic_vocab > 100u ? (sp.synthetic_vocab - 100u) : 1u;
     uint64_t x = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-    for (uint32_t i = 2u; i < n_tokens; ++i) {
+    for (size_t i = ids.size(); i < n_tokens; ++i) {
         x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-        const int32_t tok = static_cast<int32_t>(100 + ((x >> 32) % 50000ULL));
+        const int32_t tok = static_cast<int32_t>(100 + ((x >> 32) % span_ids));
         ids.push_back(tok);
     }
     return ids;
@@ -173,11 +212,18 @@ std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::st
     auto looks_valid = [](const std::filesystem::path& p) -> bool {
         if (p.empty() || !std::filesystem::exists(p)) return false;
         return std::filesystem::exists(p / "tokenizer.json") ||
-               std::filesystem::exists(p / "tiktoken" / "tokenizer.model");
+               std::filesystem::exists(p / "tiktoken" / "tokenizer.model") ||
+               std::filesystem::exists(p / "tiktoken.model");
     };
     if (!explicit_dir.empty() && looks_valid(explicit_dir)) return explicit_dir;
     if (const char* env = std::getenv("MAGNETO_TOKENIZER_DIR"); env && env[0] != '\0') {
         if (looks_valid(env)) return std::string(env);
+    }
+    if (probe_is_qwen4(model_path)) {
+        // A qwen4 checkpoint directory carries its own tokenizer; never fall back to the Inkling directories.
+        const std::filesystem::path mp(model_path);
+        if (std::filesystem::is_directory(mp) && looks_valid(mp)) return mp.string();
+        return "";
     }
     static constexpr const char* kCandidates[] = {
         "./Inkling-2-Mini",
@@ -193,13 +239,37 @@ std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::st
     return "";
 }
 
+// Loads the tokenizer for a bench run. qwen4 (probe says Qwen4, or `tiktoken.model` sits at the directory root
+// without a `tiktoken/` subdirectory) -> `Qwen4Tokenizer`; everything else -> the inkling2 `Tokenizer`.
+magneto::Status load_bench_tokenizer(const std::string& dir, const std::string& model_path,
+                                     std::unique_ptr<magneto::ITokenizer>* out, bool* is_qwen4) {
+    const std::filesystem::path d(dir);
+    const bool root_tiktoken = std::filesystem::exists(d / "tiktoken.model") &&
+                               !std::filesystem::exists(d / "tiktoken" / "tokenizer.model");
+    const bool q4 = probe_is_qwen4(model_path) || root_tiktoken;
+    if (is_qwen4 != nullptr) *is_qwen4 = q4;
+    if (q4) {
+        std::unique_ptr<magneto::qwen4::Qwen4Tokenizer> tok;
+        magneto::Status st = magneto::qwen4::Qwen4Tokenizer::load(dir, &tok);
+        if (st.ok()) *out = std::move(tok);
+        return st;
+    }
+    std::unique_ptr<magneto::Tokenizer> tok;
+    magneto::Status st = magneto::Tokenizer::load(dir, &tok);
+    if (st.ok()) *out = std::move(tok);
+    return st;
+}
+
 // Constructs realistic English prose + C++20/Python systems prompts of exact token length
-// using the native Inkling-2-Mini tokenizer (falls back to synthetic tokens if unavailable).
+// using the checkpoint's own tokenizer (falls back to synthetic tokens if unavailable).
 class PromptBuilder {
 public:
     void init(const std::string& explicit_tok_dir,
               const std::string& model_path,
               const std::string& requested_style) {
+        // Synthetic fallback framing follows the probed architecture.
+        const bool model_is_qwen4 = probe_is_qwen4(model_path);
+        specials_ = model_is_qwen4 ? PromptSpecials{} : inkling2_specials();
         if (requested_style == "synthetic") {
             style_ = "synthetic";
             return;
@@ -209,8 +279,9 @@ public:
             style_ = "synthetic";
             return;
         }
-        std::unique_ptr<magneto::Tokenizer> tok;
-        const magneto::Status st = magneto::Tokenizer::load(dir, &tok);
+        std::unique_ptr<magneto::ITokenizer> tok;
+        bool tok_is_qwen4 = false;
+        const magneto::Status st = load_bench_tokenizer(dir, model_path, &tok, &tok_is_qwen4);
         if (!st.ok() || !tok) {
             style_ = "synthetic";
             return;
@@ -218,14 +289,27 @@ public:
         tok_       = std::move(tok);
         tok_dir_   = dir;
         style_     = "realistic";
+        specials_.synthetic_vocab = std::min<uint32_t>(std::max<uint32_t>(tok_->vocab_size(), 101u), 50100u);
 
-        // Exact Inkling chat template header (`Thinking effort level: 0` + user message opener).
-        const std::string hdr =
-            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
-            "<|message_user|><|content_text|>";
-        (void)tok_->encode(hdr, /*allow_special=*/true, &chat_prefix_);
-        if (chat_prefix_.empty()) {
-            chat_prefix_ = {magneto::inkling2::kTokMsgUser, magneto::inkling2::kTokContentText};
+        if (tok_is_qwen4) {
+            // ChatML user-turn opener / closer; ids come from the tokenizer (special tokens allowed).
+            (void)tok_->encode("<|im_start|>user\n", /*allow_special=*/true, &chat_prefix_);
+            (void)tok_->encode("<|im_end|>\n", /*allow_special=*/true, &specials_.suffix);
+            if (chat_prefix_.empty() || specials_.suffix.empty()) {
+                tok_.reset();
+                style_ = "synthetic";
+                return;
+            }
+            specials_.first_id = chat_prefix_.front();
+        } else {
+            // Exact Inkling chat template header (`Thinking effort level: 0` + user message opener).
+            const std::string hdr =
+                "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                "<|message_user|><|content_text|>";
+            (void)tok_->encode(hdr, /*allow_special=*/true, &chat_prefix_);
+            if (chat_prefix_.empty()) {
+                chat_prefix_ = {magneto::inkling2::kTokMsgUser, magneto::inkling2::kTokContentText};
+            }
         }
 
         const std::string closing =
@@ -367,15 +451,17 @@ public:
 
     std::vector<int32_t> make_prompt(uint32_t n_tokens, uint64_t seed) const {
         if (!tok_ || style_ != "realistic") {
-            return make_synthetic_prompt(n_tokens, seed);
+            return make_synthetic_prompt(n_tokens, seed, specials_);
         }
         if (n_tokens == 0u) return {};
-        if (n_tokens == 1u) return {magneto::inkling2::kTokMsgUser};
+        if (n_tokens == 1u) return {specials_.first_id};
+        // Prompts shorter than the closing suffix fall back to the synthetic generator (exact length guaranteed).
+        if (n_tokens <= specials_.suffix.size()) return make_synthetic_prompt(n_tokens, seed, specials_);
 
         std::vector<int32_t> ids;
         ids.reserve(n_tokens);
 
-        const uint32_t target_before_end = n_tokens - 1u;
+        const uint32_t target_before_end = n_tokens - static_cast<uint32_t>(specials_.suffix.size());
         const size_t copy_hdr = std::min<size_t>(chat_prefix_.size(), target_before_end);
         ids.insert(ids.end(), chat_prefix_.begin(), chat_prefix_.begin() + static_cast<std::ptrdiff_t>(copy_hdr));
 
@@ -423,12 +509,13 @@ public:
             ids.push_back(passages_[0][ids.size() % passages_[0].size()]);
         }
         ids.resize(target_before_end);
-        ids.push_back(magneto::inkling2::kTokEndMessage);
+        ids.insert(ids.end(), specials_.suffix.begin(), specials_.suffix.end());
         return ids;
     }
 
 private:
-    std::unique_ptr<magneto::Tokenizer> tok_;
+    std::unique_ptr<magneto::ITokenizer> tok_;
+    PromptSpecials                      specials_;
     std::string                         tok_dir_;
     std::string                         style_ = "synthetic";
     std::vector<int32_t>                chat_prefix_;
@@ -456,8 +543,14 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
 
     std::vector<std::vector<int32_t>> prompts;
     for (uint32_t idx = 0;; ++idx) {
-        const std::string key = "\"ids_" + std::to_string(idx) + "\"";
-        const size_t kpos = hdr.find(key);
+        std::string key = "\"ids_" + std::to_string(idx) + "\"";
+        size_t kpos = hdr.find(key);
+        // `golden_tiny.safetensors` (qwen4-tiny) stores its single prompt as `tokens`.
+        const bool tiny_layout = (idx == 0 && kpos == std::string::npos);
+        if (tiny_layout) {
+            key  = "\"tokens\"";
+            kpos = hdr.find(key);
+        }
         if (kpos == std::string::npos) {
             break;
         }
@@ -496,6 +589,7 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
             if (!in) throw std::runtime_error("Truncated I32 tensor payload for " + key);
         }
         prompts.push_back(std::move(ids));
+        if (tiny_layout) break;
     }
     if (prompts.empty()) {
         throw std::runtime_error("No ids_0.. tensors found in " + path);
@@ -861,7 +955,7 @@ struct BenchCli {
 };
 
 bool is_subcommand(const std::string& s) {
-    return s == "info" || s == "tiny-check" || s == "golden-dump" ||
+    return s == "info" || s == "tiny-check" || s == "qwen4-check" || s == "golden-dump" ||
            s == "decode-bench" || s == "prefill-bench" || s == "parity-check" ||
            s == "speed" || s == "g0" || s == "fitq-check" || s == "fitq-bench";
 }
@@ -873,6 +967,7 @@ void print_usage() {
         << "\nSubcommands:\n"
         << "  info            Inspect `.dynamo` v1 bundle header, flags, dims & tensor alignment\n"
         << "  tiny-check      Run Gate G1 `inkling2-tiny` FP32/BF16/chunked/decode parity check\n"
+        << "  qwen4-check     Gate G1-Q `qwen4-tiny` per-layer / logits / prefill==decode check (`--tiny-dir`, `--tp`)\n"
         << "  golden-dump     Dump teacher-forced `prompt_logprobs` JSON for `tools/verify_golden.py`\n"
         << "  decode-bench    Decode tok/s sweep (`--contexts 128,1024,4096,16384,32768 --batch 1,4,16`)\n"
         << "  prefill-bench   Prefill tok/s & TTFT sweep (`--contexts 1024,4096,16384,32768`)\n"
@@ -883,7 +978,8 @@ void print_usage() {
         << "  --model <path.dynamo>        Path to `.dynamo` v1 bundle\n"
         << "  --tokenizer-dir <dir>        Tokenizer directory (optional)\n"
         << "  --dflash-model <dir>         Optional QAT DFlash2 directory (alias: `--dflash-model-dir`)\n"
-        << "  --tiny-dir <dir>             `inkling2-tiny` directory (default: /models/magneto/golden/inkling2-tiny)\n"
+        << "  --tiny-dir <dir>             `inkling2-tiny` directory (default: /models/magneto/golden/inkling2-tiny);\n"
+        << "                               for qwen4-check: dir with `checkpoint/` + `golden_tiny.safetensors`\n"
         << "  --golden <top20.safetensors> Golden prompts file for `golden-dump`\n"
         << "  --prompt-ids 1,2,3           Explicit CSV token IDs for `golden-dump`\n"
         << "  --top-k <N>                  Top-K logprobs per position (default: 20)\n"
@@ -893,7 +989,7 @@ void print_usage() {
         << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
         << "  --kv-budget-mb <N>           KV VRAM budget in MiB (0 = auto)\n"
         << "  --pinned-staging-mb <N>      Pinned pool cap in MiB (default: 512)\n"
-        << "  --spec off|suffix|dspark|cascade|dflash|dflash-tree\n"
+        << "  --spec off|suffix|dspark|cascade|dflash|dflash-tree|mtp   (mtp: qwen4 only, --spec-k 1..3)\n"
         << "  --draft-tier bf16|fp8|nvfp4_sidecar  --spec-k <N>  --max-tree-rows <N>  --cut <f>  --no-adaptive-cut\n"
         << "  --contexts <csv>             Prompt lengths (alias: `--sizes`; decode: 128,1024,4096,16384)\n"
         << "  --batch <csv>                Batch/concurrency list (alias: --concurrency, e.g. 1,4,16)\n"
@@ -943,6 +1039,9 @@ BenchCli parse_cli(int argc, char** argv) {
         }
         return argv[++i];
     };
+
+    uint32_t raw_spec_k      = 0;      // `--spec-k` as typed (the inkling2 clamp must not hide an invalid MTP K)
+    bool     have_raw_spec_k = false;
 
     int start_idx = 1;
     if (argc >= 2 && is_subcommand(argv[1])) {
@@ -1001,6 +1100,8 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
         } else if (a == "--spec-k" || a == "--dflash-k") {
             const uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, a.c_str())));
+            raw_spec_k = sk;
+            have_raw_spec_k = true;
             c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, magneto::inkling2::kDFlashMaxDraft);
         } else if (a == "--max-tree-rows") {
             const uint32_t tr = static_cast<uint32_t>(std::stoul(need(i, "--max-tree-rows")));
@@ -1097,6 +1198,27 @@ BenchCli parse_cli(int argc, char** argv) {
         }
     }
 
+    // qwen4: MTP replaces DFlash2 as the native drafter; K is 1..3 (verify window <= 4 rows).
+    const bool model_is_qwen4 = c.mode != "qwen4-check" && probe_is_qwen4(c.engine_cfg.model_path);
+    constexpr uint32_t kQwen4MtpMaxK = 3u;
+    if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp && !model_is_qwen4) {
+        throw std::invalid_argument("--spec mtp requires a qwen4 checkpoint (--model probe did not detect qwen4)");
+    }
+    if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp) {
+        if (have_raw_spec_k && (raw_spec_k < 1u || raw_spec_k > kQwen4MtpMaxK)) {
+            throw std::invalid_argument("--spec-k must be 1..3 for --spec mtp");
+        }
+        c.engine_cfg.spec.max_draft_k = have_raw_spec_k
+                                            ? raw_spec_k
+                                            : std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, kQwen4MtpMaxK);
+    }
+    if (c.engine_cfg.tp_size > 1u && c.engine_cfg.ep_size > 1u) {
+        throw std::invalid_argument("--tp 2 and --ep 2 are mutually exclusive");
+    }
+    if (c.engine_cfg.tp_size > 1u && c.engine_cfg.tp_peer_device_id == c.engine_cfg.device_id) {
+        throw std::invalid_argument("--tp-peer-device must differ from --device");
+    }
+
     if (c.mode == "prefill-bench") {
         if (!c.sizes_explicit) c.sizes = {1024, 4096, 16384};
         if (!c.gen_explicit)   c.gen_tokens = 1u;
@@ -1104,13 +1226,19 @@ BenchCli parse_cli(int argc, char** argv) {
         if (!c.sizes_explicit) c.sizes = {128, 1024, 4096, 16384};
         if (!c.gen_explicit)   c.gen_tokens = 32u;
         if (!c.spec_explicit || c.engine_cfg.spec.mode == magneto::SpecMode::Off) {
-            c.engine_cfg.spec.mode = magneto::SpecMode::DFlash2;
+            c.engine_cfg.spec.mode = model_is_qwen4 ? magneto::SpecMode::Mtp : magneto::SpecMode::DFlash2;
+            if (model_is_qwen4) {
+                c.engine_cfg.spec.max_draft_k = have_raw_spec_k
+                                                    ? std::clamp<uint32_t>(raw_spec_k, 1u, kQwen4MtpMaxK)
+                                                    : std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, kQwen4MtpMaxK);
+            }
         }
         c.engine_cfg.enable_prefix_cache = false;
         c.temperature = 0.0f;
     }
 
-    if (c.mode != "tiny-check" && c.mode != "fitq-bench" && c.engine_cfg.model_path.empty()) {
+    if (c.mode != "tiny-check" && c.mode != "qwen4-check" && c.mode != "fitq-bench" &&
+        c.engine_cfg.model_path.empty()) {
         throw std::invalid_argument("--model is required for mode '" + c.mode + "'");
     }
 
@@ -1295,6 +1423,354 @@ int run_tiny_check_mode(const BenchCli& cli) {
     }
     return rep.passed ? 0 : 6;
 }
+
+// ============================================================================
+// Subcommand 2b: `qwen4-check` (Gate G1-Q `qwen4-tiny`: per-layer / logits / prefill==decode parity)
+// ============================================================================
+// True when `--tiny-dir` (or `--model`) points at a qwen4 checkpoint, i.e. `tiny-check` must run the G1-Q check.
+bool tiny_check_targets_qwen4(const BenchCli& cli) {
+    if (cli.mode == "qwen4-check") return true;
+    if (!cli.engine_cfg.model_path.empty() && probe_is_qwen4(cli.engine_cfg.model_path)) return true;
+    if (cli.tiny_dir.empty()) return false;
+    const std::filesystem::path ckpt = std::filesystem::path(cli.tiny_dir) / "checkpoint";
+    return probe_is_qwen4(ckpt.string()) || probe_is_qwen4(cli.tiny_dir);
+}
+
+#if defined(MAGNETO_BENCH_HAS_QWEN4_GRAPH)
+
+// Frozen G1-Q tolerances.
+constexpr double kQ4LayerRelL2Tol  = 5.0e-3;  // per-layer relative L2 of the [S, hc*H] residual stream
+constexpr double kQ4LogitMaxAbsTol = 5.0e-2;  // final logits (and prefill-vs-decode logits) max |diff|
+
+// Resolves the `qwen4-tiny` directory (`checkpoint/` + `golden_tiny.safetensors`). Empty when unspecified.
+std::string resolve_qwen4_tiny_dir(const std::string& explicit_dir) {
+    if (!explicit_dir.empty()) return explicit_dir;
+    if (const char* env = std::getenv("MAGNETO_QWEN4_TINY_DIR"); env && env[0] != '\0') return std::string(env);
+    return "";
+}
+
+float q4_bf16_to_f32(uint16_t v) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(v) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+template <class T>
+magneto::Status q4_read_tensor(const magneto::SafetensorsIndex& idx, const char* name,
+                               magneto::SafetensorsDType dtype, size_t rank, std::vector<T>* out,
+                               std::vector<uint64_t>* shape) {
+    const magneto::SafetensorsTensorInfo* info = idx.find(name);
+    if (info == nullptr) {
+        return magneto::Status::Err(magneto::ErrorCode::InvalidArgument,
+                                    std::string("golden: missing tensor '") + name + "'");
+    }
+    if (info->dtype != dtype || info->shape.size() != rank || info->nbytes() != info->numel() * sizeof(T)) {
+        return magneto::Status::Err(magneto::ErrorCode::FormatError,
+                                    std::string("golden: tensor '") + name + "' has unexpected dtype/rank");
+    }
+    out->resize(static_cast<size_t>(info->numel()));
+    if (shape != nullptr) *shape = info->shape;
+    return idx.pread_tensor(*info, out->data(), info->nbytes());
+}
+
+int32_t q4_argmax(const float* row, size_t n) noexcept {
+    size_t best = 0;
+    for (size_t i = 1; i < n; ++i) {
+        if (row[i] > row[best]) best = i;  // strict: lowest id wins ties
+    }
+    return static_cast<int32_t>(best);
+}
+
+struct Q4CheckReport {
+    uint32_t num_tokens = 0, num_layers = 0, vocab = 0, tp = 1;
+    double   max_layer_rel_l2 = 0.0;
+    uint32_t worst_layer = 0;
+    std::vector<double> layer_rel_l2;
+    double   logit_max_abs = 0.0;
+    uint32_t top1_matches = 0;
+    uint64_t nonfinite = 0;
+    uint32_t decode_start = 0;
+    double   decode_max_abs = 0.0;
+    uint32_t decode_top1_matches = 0, decode_rows = 0;
+    bool     has_mtp_logits = false;
+    bool     passed = false;
+    double   eval_ms = 0.0;
+};
+
+// Runs prefill (all rows + per-layer hook) and a prefill->decode split on one slot; compares with the golden.
+magneto::Status run_qwen4_check_impl(const BenchCli& cli, const std::string& checkpoint,
+                                     const std::string& golden_path, Q4CheckReport* rep) {
+    using magneto::ErrorCode;
+    using magneto::Status;
+    using magneto::SafetensorsDType;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    magneto::SafetensorsIndex gidx;
+    if (Status s = magneto::SafetensorsIndex::load_file_header(golden_path, &gidx); !s.ok()) return s;
+    std::vector<int32_t> tokens;
+    std::vector<float>   ref_h, ref_logits;
+    std::vector<uint64_t> shp_tok, shp_h, shp_lg;
+    if (Status s = q4_read_tensor(gidx, "tokens", SafetensorsDType::I32, 1, &tokens, &shp_tok); !s.ok()) return s;
+    if (Status s = q4_read_tensor(gidx, "per_layer_h", SafetensorsDType::F32, 3, &ref_h, &shp_h); !s.ok()) return s;
+    if (Status s = q4_read_tensor(gidx, "final_logits", SafetensorsDType::F32, 2, &ref_logits, &shp_lg); !s.ok()) {
+        return s;
+    }
+    rep->has_mtp_logits = gidx.find("mtp_logits") != nullptr;  // optional; MTP head is checked by its own test
+
+    const uint32_t S = static_cast<uint32_t>(shp_tok[0]);
+    const uint64_t V = shp_lg[1];
+    if (S < 2u || shp_h[1] != S || shp_lg[0] != S) {
+        return Status::Err(ErrorCode::FormatError, "golden: inconsistent [S] across tokens / per_layer_h / final_logits");
+    }
+
+    magneto::qwen4::Qwen4GraphOptions opts;
+    opts.model_dir     = checkpoint;
+    opts.tp            = cli.engine_cfg.tp_size == 2u ? 2u : 1u;
+    opts.device_ids[0] = cli.engine_cfg.device_id;
+    opts.device_ids[1] = cli.engine_cfg.tp_peer_device_id >= 0 ? cli.engine_cfg.tp_peer_device_id
+                                                               : cli.engine_cfg.device_id + 1;
+    opts.max_slots         = 2;
+    opts.max_seqs_per_step = 2;
+    opts.max_model_len = ((S + 64u + 255u) / 256u) * 256u;
+    opts.max_tokens    = std::max<uint32_t>(S, 16u);  // one sub-batch: the layer hook carries no token offset
+    opts.use_hip_graphs   = false;
+    opts.enable_snapshots = false;
+    opts.spec_rows        = 0;
+    opts.p2p_spin_limit   = opts.tp == 2u ? (1ULL << 31) : 0ULL;  // a broken P2P path must fail, not hang
+
+    std::unique_ptr<magneto::qwen4::Qwen4Graph> graph;
+    if (Status s = magneto::qwen4::Qwen4Graph::create(opts, {}, &graph); !s.ok()) return s;
+
+    const magneto::qwen4::Qwen4Config& mc = graph->config();
+    const uint32_t L  = mc.num_hidden_layers;
+    const uint64_t hcH = static_cast<uint64_t>(mc.hc_count) * mc.hidden_size;
+    if (shp_h[0] != static_cast<uint64_t>(L) + 1u || shp_h[2] != hcH || V != mc.vocab_size) {
+        return Status::Err(ErrorCode::FormatError,
+                           "golden does not match checkpoint geometry (per_layer_h [L+1,S,hc*H] / final_logits [S,V])");
+    }
+    rep->num_tokens = S;
+    rep->num_layers = L;
+    rep->vocab      = static_cast<uint32_t>(V);
+    rep->tp         = opts.tp;
+    rep->layer_rel_l2.assign(L, 0.0);
+
+    uint32_t slot = 0;
+    if (Status s = graph->state_pool().acquire_any_slot(&slot); !s.ok()) return s;
+
+    // ---- (1) full prefill: per-layer residual stream + all-row logits ----
+    std::vector<double>   sq_diff(L, 0.0), sq_ref(L, 0.0);
+    std::vector<uint32_t> layer_seen(L, 0u);
+    std::vector<float>    got_logits(static_cast<size_t>(S) * V, 0.0f);
+    std::vector<uint8_t>  row_seen(S, 0u);
+    std::vector<uint16_t> h_host;
+
+    magneto::qwen4::Qwen4SeqInput seq;
+    seq.slot        = slot;
+    seq.tokens      = std::span<const int32_t>(tokens);
+    seq.pos0        = 0;
+    seq.want_logits = true;
+    seq.all_logits  = true;
+
+    magneto::qwen4::Qwen4ForwardRequest req;
+    req.seqs        = std::span<const magneto::qwen4::Qwen4SeqInput>(&seq, 1);
+    req.force_eager = true;
+    req.host_logits = [&](const magneto::qwen4::Qwen4LogitRow& row, std::span<const float> lg) -> Status {
+        if (row.seq != 0u || row.token >= S || lg.size() < V) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: unexpected host_logits row");
+        }
+        std::memcpy(got_logits.data() + static_cast<size_t>(row.token) * V, lg.data(), V * sizeof(float));
+        row_seen[row.token] = 1u;
+        return Status::Ok();
+    };
+    req.layer_hook = [&](uint32_t layer, const magneto::DeviceView& h, uint32_t num_tokens,
+                         magneto::HipStream& stream0) -> Status {
+        if (layer >= L) return Status::Ok();
+        if (num_tokens != S) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: layer hook saw a partial sub-batch");
+        }
+        const uint64_t n = static_cast<uint64_t>(S) * hcH;
+        h_host.resize(static_cast<size_t>(n));
+        if (Status s = stream0.download_sync(h, h_host.data(), n * sizeof(uint16_t)); !s.ok()) return s;
+        const float* ref = ref_h.data() + (static_cast<uint64_t>(layer) + 1u) * n;  // per_layer_h[layer + 1]
+        double d2 = 0.0, r2 = 0.0;
+        for (uint64_t i = 0; i < n; ++i) {
+            const float g = q4_bf16_to_f32(h_host[static_cast<size_t>(i)]);
+            if (!std::isfinite(g)) {
+                ++rep->nonfinite;
+                continue;
+            }
+            const double d = static_cast<double>(g) - static_cast<double>(ref[i]);
+            d2 += d * d;
+            r2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        sq_diff[layer] = d2;
+        sq_ref[layer]  = r2;
+        layer_seen[layer] = 1u;
+        return Status::Ok();
+    };
+
+    magneto::qwen4::Qwen4ForwardResult res;
+    if (Status s = graph->forward_tokens(req, &res); !s.ok()) return s;
+    for (uint32_t l = 0; l < L; ++l) {
+        if (layer_seen[l] == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: layer hook never fired");
+        const double rel = std::sqrt(sq_diff[l]) / std::max(std::sqrt(sq_ref[l]), 1e-30);
+        rep->layer_rel_l2[l] = rel;
+        if (rel > rep->max_layer_rel_l2) {
+            rep->max_layer_rel_l2 = rel;
+            rep->worst_layer      = l;
+        }
+    }
+    for (uint32_t t = 0; t < S; ++t) {
+        if (row_seen[t] == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: missing logits row");
+        const float* g = got_logits.data() + static_cast<size_t>(t) * V;
+        const float* r = ref_logits.data() + static_cast<size_t>(t) * V;
+        for (uint64_t v = 0; v < V; ++v) {
+            if (!std::isfinite(g[v])) {
+                ++rep->nonfinite;
+                continue;
+            }
+            rep->logit_max_abs = std::max(rep->logit_max_abs, std::fabs(static_cast<double>(g[v]) - r[v]));
+        }
+        if (q4_argmax(g, V) == q4_argmax(r, V)) ++rep->top1_matches;
+    }
+
+    // ---- (2) prefill == decode: prefill the first P tokens, then decode the rest one token per step ----
+    if (Status s = graph->state_pool().reset_slot(slot); !s.ok()) return s;
+    const uint32_t P = std::max<uint32_t>(1u, S / 2u);
+    rep->decode_start = P;
+    {
+        magneto::qwen4::Qwen4SeqInput pre;
+        pre.slot        = slot;
+        pre.tokens      = std::span<const int32_t>(tokens.data(), P);
+        pre.pos0        = 0;
+        pre.want_logits = false;
+        magneto::qwen4::Qwen4ForwardRequest preq;
+        preq.seqs        = std::span<const magneto::qwen4::Qwen4SeqInput>(&pre, 1);
+        preq.force_eager = true;
+        magneto::qwen4::Qwen4ForwardResult pres;
+        if (Status s = graph->forward_tokens(preq, &pres); !s.ok()) return s;
+    }
+    std::vector<float> dec_row(static_cast<size_t>(V), 0.0f);
+    for (uint32_t t = P; t < S; ++t) {
+        bool got = false;
+        magneto::qwen4::Qwen4SeqInput one;
+        one.slot        = slot;
+        one.tokens      = std::span<const int32_t>(tokens.data() + t, 1);
+        one.pos0        = t;
+        one.want_logits = true;
+        magneto::qwen4::Qwen4ForwardRequest dreq;
+        dreq.seqs        = std::span<const magneto::qwen4::Qwen4SeqInput>(&one, 1);
+        dreq.force_eager = true;
+        dreq.host_logits = [&](const magneto::qwen4::Qwen4LogitRow&, std::span<const float> lg) -> Status {
+            if (lg.size() < V) return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: short decode logits row");
+            std::memcpy(dec_row.data(), lg.data(), V * sizeof(float));
+            got = true;
+            return Status::Ok();
+        };
+        magneto::qwen4::Qwen4ForwardResult dres;
+        if (Status s = graph->forward_tokens(dreq, &dres); !s.ok()) return s;
+        if (!got) return Status::Err(ErrorCode::InvalidArgument, "qwen4-check: decode step produced no logits");
+        const float* pf = got_logits.data() + static_cast<size_t>(t) * V;
+        for (uint64_t v = 0; v < V; ++v) {
+            if (!std::isfinite(dec_row[v])) {
+                ++rep->nonfinite;
+                continue;
+            }
+            rep->decode_max_abs = std::max(rep->decode_max_abs, std::fabs(static_cast<double>(dec_row[v]) - pf[v]));
+        }
+        if (q4_argmax(dec_row.data(), V) == q4_argmax(pf, V)) ++rep->decode_top1_matches;
+        ++rep->decode_rows;
+    }
+    graph->state_pool().free_slot(slot);
+
+    rep->passed = rep->max_layer_rel_l2 <= kQ4LayerRelL2Tol && rep->logit_max_abs <= kQ4LogitMaxAbsTol &&
+                  rep->top1_matches == S && rep->nonfinite == 0 &&
+                  rep->decode_max_abs <= kQ4LogitMaxAbsTol && rep->decode_top1_matches == rep->decode_rows;
+    rep->eval_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return Status::Ok();
+}
+
+int run_qwen4_check_mode(const BenchCli& cli) {
+    const std::string tiny_dir = resolve_qwen4_tiny_dir(cli.tiny_dir);
+    std::string checkpoint = cli.engine_cfg.model_path;
+    if (checkpoint.empty() && !tiny_dir.empty()) checkpoint = (std::filesystem::path(tiny_dir) / "checkpoint").string();
+    std::string golden = cli.golden_path;
+    if (golden.empty() && !tiny_dir.empty()) golden = (std::filesystem::path(tiny_dir) / "golden_tiny.safetensors").string();
+    if (checkpoint.empty() || golden.empty()) {
+        std::cerr << "qwen4-check: specify --tiny-dir <dir> (checkpoint/ + golden_tiny.safetensors) "
+                     "or both --model <checkpoint dir> and --golden <golden_tiny.safetensors>\n";
+        return 2;
+    }
+
+    Q4CheckReport rep;
+    const magneto::Status st = run_qwen4_check_impl(cli, checkpoint, golden, &rep);
+    if (!st.ok()) {
+        std::cerr << "qwen4-check failed (" << checkpoint << "): " << st.message << "\n";
+        return 4;
+    }
+
+    std::cout << "GATE G1-Q QWEN4-CHECK " << (rep.passed ? "PASS" : "FAIL") << "\n"
+              << "  checkpoint:        " << checkpoint << "\n"
+              << "  golden:            " << golden << "\n"
+              << "  tp / tokens / L:   " << rep.tp << " / " << rep.num_tokens << " / " << rep.num_layers
+              << " (vocab=" << rep.vocab << ")\n"
+              << "  per-layer rel_l2:  max=" << std::scientific << std::setprecision(3) << rep.max_layer_rel_l2
+              << " (layer " << rep.worst_layer << ", tol " << kQ4LayerRelL2Tol << ")\n"
+              << "  final logits:      max_abs=" << rep.logit_max_abs << " (tol " << kQ4LogitMaxAbsTol << ")"
+              << " top1=" << rep.top1_matches << "/" << rep.num_tokens << " nonfinite=" << rep.nonfinite << "\n"
+              << "  prefill==decode:   rows " << rep.decode_start << ".." << rep.num_tokens - 1u
+              << " max_abs=" << rep.decode_max_abs << " top1=" << rep.decode_top1_matches << "/" << rep.decode_rows << "\n"
+              << "  mtp_logits:        " << (rep.has_mtp_logits ? "present (not checked here)" : "absent") << "\n"
+              << "  qsa:               S=" << rep.num_tokens << (rep.num_tokens <= 2051u ? " <= 2051: exact-dense path" : " > 2051: sparse path")
+              << " (sparse==dense bitwise: G0-Q [5b] in test_qwen4_kernels_gpu)\n"
+              << "  eval_ms:           " << std::fixed << std::setprecision(2) << rep.eval_ms << " ms\n";
+
+    if (!cli.json_out.empty()) {
+        std::ostringstream js;
+        js << "{\n"
+           << "  \"mode\": \"qwen4-check\",\n"
+           << "  \"checkpoint\": \"" << json_escape(checkpoint) << "\",\n"
+           << "  \"golden\": \"" << json_escape(golden) << "\",\n"
+           << "  \"passed\": " << (rep.passed ? "true" : "false") << ",\n"
+           << "  \"tp\": " << rep.tp << ",\n"
+           << "  \"num_tokens\": " << rep.num_tokens << ",\n"
+           << "  \"num_layers\": " << rep.num_layers << ",\n"
+           << "  \"vocab_size\": " << rep.vocab << ",\n"
+           << "  \"max_layer_rel_l2\": " << rep.max_layer_rel_l2 << ",\n"
+           << "  \"worst_layer\": " << rep.worst_layer << ",\n"
+           << "  \"layer_rel_l2\": [";
+        for (size_t l = 0; l < rep.layer_rel_l2.size(); ++l) js << (l ? "," : "") << rep.layer_rel_l2[l];
+        js << "],\n"
+           << "  \"layer_rel_l2_tol\": " << kQ4LayerRelL2Tol << ",\n"
+           << "  \"logit_max_abs\": " << rep.logit_max_abs << ",\n"
+           << "  \"logit_max_abs_tol\": " << kQ4LogitMaxAbsTol << ",\n"
+           << "  \"top1_matches\": " << rep.top1_matches << ",\n"
+           << "  \"nonfinite\": " << rep.nonfinite << ",\n"
+           << "  \"decode_start\": " << rep.decode_start << ",\n"
+           << "  \"decode_rows\": " << rep.decode_rows << ",\n"
+           << "  \"decode_max_abs\": " << rep.decode_max_abs << ",\n"
+           << "  \"decode_top1_matches\": " << rep.decode_top1_matches << ",\n"
+           << "  \"mtp_logits_present\": " << (rep.has_mtp_logits ? "true" : "false") << ",\n"
+           << "  \"qsa_dense_path\": " << (rep.num_tokens <= 2051u ? "true" : "false") << ",\n"
+           << "  \"eval_ms\": " << rep.eval_ms << "\n"
+           << "}\n";
+        write_json_file(cli.json_out, js.str());
+    }
+    return rep.passed ? 0 : 6;
+}
+
+#else  // !MAGNETO_BENCH_HAS_QWEN4_GRAPH
+
+// `Qwen4Graph`'s headers are not reachable from `apps/`. Never report PASS from here.
+int run_qwen4_check_mode(const BenchCli&) {
+    std::cerr << "qwen4-check: this magneto-bench was built without Qwen4Graph access, so the G1-Q check cannot run.\n"
+                 "  Fix (one line in CMakeLists.txt, after the magneto-bench target):\n"
+                 "    target_include_directories(magneto-bench PRIVATE core/kernels models/qwen4/kernels models/qwen4/src)\n";
+    return 4;
+}
+
+#endif  // MAGNETO_BENCH_HAS_QWEN4_GRAPH
 
 // ============================================================================
 // Subcommand 3: `golden-dump` (Exact Schema for `tools/verify_golden.py`)
@@ -1973,6 +2449,9 @@ int main(int argc, char** argv) {
         }
         if (cli.mode == "fitq-bench") {
             return magneto::run_fitq_gpu_benchmark(cli.engine_cfg.device_id);
+        }
+        if (cli.mode == "qwen4-check" || (cli.mode == "tiny-check" && tiny_check_targets_qwen4(cli))) {
+            return run_qwen4_check_mode(cli);
         }
         if (cli.mode == "tiny-check") {
             return run_tiny_check_mode(cli);

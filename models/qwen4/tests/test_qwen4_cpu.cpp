@@ -328,6 +328,47 @@ static void test_ple() {
     }
 }
 
+// Real shards carry trailing alignment rows: rows > want_rows loads, rows < want_rows is an error.
+static void test_ple_padding_rows() {
+    const uint32_t parts = 2, hpn = 2, dim = 16; // 4 heads x row_dim 4
+    Qwen4Config    cfg;
+    CHECK_OK(Qwen4Config::parse(cfg_json(parts, hpn, dim), &cfg));
+    const std::string          base   = "model.language_model.layers.1.ple.ple_embedding.";
+    const std::vector<int64_t> vocabs = {10, 9, 9, 8};
+    const std::vector<int64_t> offs   = {0, 10, 19, 28}; // want_rows == 36
+    auto build = [&](uint32_t rows_per_shard, const char* file) {
+        std::vector<TSpec> ts;
+        for (uint32_t i = 0; i < parts; ++i) {
+            TSpec s;
+            s.name  = base + "ngram_embedding.shard_" + std::to_string(i) + ".weight";
+            s.dtype = "F8_E4M3";
+            s.shape = {rows_per_shard, 4};
+            s.data.assign(size_t(rows_per_shard) * 4, uint8_t(i + 1));
+            ts.push_back(std::move(s));
+        }
+        ts.push_back({base + "layer_multipliers", "I64", {3}, i64_bytes({1, 3, 5})});
+        ts.push_back({base + "ngram_heads_offsets", "I64", {4}, i64_bytes(offs)});
+        ts.push_back({base + "ngram_heads_vocab_sizes", "I64", {4}, i64_bytes(vocabs)});
+        ts.push_back({base + "ngram_embedding.weight_scale", "BF16", {1}, {0x00, 0x40}});
+        const std::string path = tmp_dir() + "/" + file;
+        CHECK(write_safetensors(path, ts));
+        return path;
+    };
+    {   // 2 x 20 = 40 rows > 36: trailing padding accepted, all rows loaded.
+        SafetensorsIndex idx;
+        CHECK_OK(SafetensorsIndex::load_file_header(build(20, "ple_pad.safetensors"), &idx));
+        std::unique_ptr<PleHostTables> t;
+        CHECK_OK(PleHostTables::load(idx, cfg, 1, &t));
+        if (t) CHECK(t->total_rows() == 40);
+    }
+    {   // 2 x 17 = 34 rows < 36: error.
+        SafetensorsIndex idx;
+        CHECK_OK(SafetensorsIndex::load_file_header(build(17, "ple_short.safetensors"), &idx));
+        std::unique_ptr<PleHostTables> t;
+        CHECK(!PleHostTables::load(idx, cfg, 1, &t).ok());
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Load plan
 static std::vector<TSpec> model_tensors(const Qwen4Config& c) {
@@ -806,6 +847,7 @@ static void test_tokenizer_and_chat() {
 int main() {
     test_config();
     test_ple();
+    test_ple_padding_rows();
     test_plan();
     test_pretokenize();
     test_tokenizer_and_chat();

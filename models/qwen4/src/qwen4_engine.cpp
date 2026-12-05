@@ -1,0 +1,1076 @@
+// models/qwen4/src/qwen4_engine.cpp — `Qwen4Engine` (TP=1 / TP=2) behind `Engine::create()`.
+//
+// Pure C++20 (ZERO <hip/...>): everything GPU-side goes through `Qwen4Graph`, `Qwen4MtpDrafter` and the
+// `HipDevice` abstraction.
+//
+// Threading: one worker thread owns the graph, the state pool and the drafters. Public methods only touch
+// `mu_`-guarded queues, atomics and the (mutex-guarded) slot snapshot. User callbacks are invoked from the
+// worker thread with NO engine lock held.
+//
+// Request lifecycle (per pool slot): admit -> chunked prefill (chunk boundaries are a function of the prompt
+// length only) -> first token sampled from the last prompt row -> decode steps. A "decode step" feeds the last
+// sampled-but-unprocessed token (the ANCHOR, at position L = seq_len(slot)).
+//
+// Speculative decoding (greedy only, T == 0):
+//   drafts d_0..d_{m-1} (suffix automaton and/or MTP) are verified in the same forward as the anchor:
+//   tokens = [anchor, d_0, .., d_{m-1}], `verify = true`, `all_logits = true`. Row i's argmax is the token the
+//   plain decode would have produced after tokens[0..i]. Accept d_i while argmax_i == d_i; the emitted tokens are
+//   d_0..d_{a-1} plus the bonus argmax_a; `commit_verify(slot, a + 1)` keeps exactly the accepted rows (recurrent
+//   record, seq_len, PLE context, QSA pending ring). Zero drafts => the plain non-verify 1-row decode path (spec on
+//   with no draft is literally the spec-off code path). T > 0 requests, requests under `min_tokens` and requests
+//   near `max_tokens` / `max_model_len` never draft.
+//   MTP bookkeeping: after every step (verify or plain) `ingest_rows` is fed the processed rows
+//   [anchor, d_0..d_{a-1}] and their hidden states, so the MTP KV layer is complete and the next anchor (the
+//   bonus token) finds its pending hidden state at anchor_pos - 1.
+//
+// Order of operations per step (the MTP head reuses `Qwen4Graph::logits_shard`): forward -> host-sample ALL rows ->
+// commit_verify -> ingest_rows -> (next step) propose -> forward.
+
+#include "qwen4/constants.hpp"
+#include "qwen4/qwen4_tokenizer.hpp"
+#include "qwen4/register_model.hpp"
+
+#include "qwen4_graph.hpp"
+#include "qwen4_mtp.hpp"
+
+#include "magneto/engine.hpp"
+#include "magneto/hip_ctx.hpp"
+#include "magneto/model.hpp"
+#include "magneto/tokenizer.hpp"
+#include "magneto/types.hpp"
+
+#include "../../../core/runtime/suffix_automaton.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace magneto::qwen4 {
+
+// Engine factory registered by register_model.cpp (no public header).
+Status create_qwen4_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out);
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "qwen4_engine: " + m); }
+Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsupported, "qwen4_engine: " + m); }
+
+#define Q4E_TRY(expr)                           \
+    do {                                        \
+        ::magneto::Status q4e_s_ = (expr);      \
+        if (!q4e_s_.ok()) return q4e_s_;        \
+    } while (0)
+
+// Spec decoding is only profitable at small batch (each verify forward must stay a single captured step).
+constexpr uint32_t kSpecMaxBatch = 8;
+constexpr float    kMaskBias     = -1.0e30f;
+
+const char* spec_mode_str(SpecMode m) noexcept {
+    switch (m) {
+        case SpecMode::Off:         return "off";
+        case SpecMode::SuffixOnly:  return "suffix";
+        case SpecMode::DSpark:      return "dspark";
+        case SpecMode::Cascade:     return "cascade";
+        case SpecMode::DFlash2:     return "dflash2";
+        case SpecMode::DFlash2Tree: return "dflash2_tree";
+        case SpecMode::Mtp:         return "mtp";
+    }
+    return "unknown";
+}
+
+bool is_plain_greedy(const SamplingParams& p) noexcept { return !(p.temperature > 0.0f) && p.logit_bias.empty(); }
+
+float sane(float x) noexcept { return std::isfinite(x) ? x : kMaskBias; }
+
+// Exact temperature-1 log-softmax row + top-K (ties -> lowest id) + the actual target token entry (no softcap).
+void fill_logprob_row(std::span<const float> lg, int32_t target, uint32_t top_k, std::vector<LogprobEntry>* out) {
+    const size_t V = lg.size();
+    float        mx = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < V; ++i) mx = std::max(mx, sane(lg[i]));
+    double sum = 0.0;
+    for (size_t i = 0; i < V; ++i) sum += std::exp(double(sane(lg[i]) - mx));
+    const double lse = double(mx) + std::log(sum);
+
+    const size_t K = std::min<size_t>(top_k, V);
+    std::vector<std::pair<float, int32_t>> best;  // sorted desc by value, ascending id among equals
+    best.reserve(K + 1u);
+    if (K > 0u) {
+        for (size_t i = 0; i < V; ++i) {
+            const float v = sane(lg[i]);
+            if (best.size() >= K && !(v > best.back().first)) continue;
+            size_t pos = best.size();
+            while (pos > 0u && best[pos - 1u].first < v) --pos;
+            best.insert(best.begin() + std::ptrdiff_t(pos), {v, int32_t(i)});
+            if (best.size() > K) best.pop_back();
+        }
+    }
+    out->clear();
+    out->reserve(best.size() + 1u);
+    bool have_target = false;
+    for (size_t r = 0; r < best.size(); ++r) {
+        LogprobEntry e;
+        e.token_id = best[r].second;
+        e.logprob  = float(double(best[r].first) - lse);
+        e.rank     = int32_t(r + 1u);
+        out->push_back(e);
+        have_target = have_target || best[r].second == target;
+    }
+    if (!have_target && target >= 0 && size_t(target) < V) {
+        const float vt   = sane(lg[size_t(target)]);
+        int32_t     rank = 1;
+        for (size_t i = 0; i < V; ++i) {
+            const float v = sane(lg[i]);
+            if (v > vt || (v == vt && int32_t(i) < target)) ++rank;
+        }
+        LogprobEntry e;
+        e.token_id = target;
+        e.logprob  = float(double(vt) - lse);
+        e.rank     = rank;
+        out->push_back(e);
+    }
+}
+
+struct PendingRequest {
+    GenerationRequest req;
+    TokenCallback     cb;
+};
+
+struct PlpJob {
+    const std::vector<int32_t>* tokens = nullptr;
+    uint32_t                    top_k  = 20;
+    PromptLogprobsResult*       out    = nullptr;
+    std::promise<Status>        done;
+};
+
+struct Seq {
+    enum class Phase : uint8_t { Prefill, Decode };
+
+    bool              active      = false;
+    uint32_t          slot        = 0;
+    uint64_t          order       = 0;   // admission order (prefill FIFO)
+    GenerationRequest req;
+    TokenCallback     cb;
+    Phase             phase       = Phase::Prefill;
+    uint32_t          prefill_pos = 0;
+    uint32_t          completion  = 0;
+    int32_t           anchor      = 0;   // last sampled token, not yet processed by the model
+    uint64_t          rng         = 0;
+    bool              use_mtp     = false;
+    bool              use_suffix  = false;
+    bool              first_done  = false;
+    RequestMetrics    m;
+    Clock::time_point t_admit;
+    Clock::time_point t_first;
+};
+
+class Qwen4Engine final : public Engine {
+public:
+    explicit Qwen4Engine(const EngineConfig& cfg) : cfg_(cfg) {}
+
+    ~Qwen4Engine() override { stop(); }
+
+    // ------------------------------------------------------------------------------------------------
+    Status init(const ModelProbe& probe) {
+        probe_ = probe;
+
+        // ---- tokenizer + chat encoder (best effort unless the user pointed at a directory explicitly) ----
+        {
+            const bool        explicit_dir = !cfg_.tokenizer_dir.empty();
+            const std::string dir          = explicit_dir ? cfg_.tokenizer_dir : probe.root;
+            Status            st           = Qwen4Tokenizer::load(dir, &tokenizer_);
+            if (!st.ok()) {
+                tokenizer_.reset();
+                if (explicit_dir) return st;
+            }
+        }
+
+        // ---- speculation plan ----
+        const SpecMode mode = cfg_.spec.mode;
+        if (mode == SpecMode::DSpark || mode == SpecMode::DFlash2 || mode == SpecMode::DFlash2Tree) {
+            return unsupported(std::string("spec mode '") + spec_mode_str(mode) + "' is an inkling2 drafter; use off|suffix|mtp|cascade");
+        }
+        const bool want_suffix = mode == SpecMode::SuffixOnly || mode == SpecMode::Cascade;
+        bool       want_mtp    = mode == SpecMode::Mtp || mode == SpecMode::Cascade;
+        spec_k_                = mode == SpecMode::Off ? 0u : std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MaxSpecRows);
+
+        // ---- graph options (from_engine only sizes spec rows for Mtp; suffix / cascade need them too) ----
+        Qwen4GraphOptions qopts = Qwen4GraphOptions::from_engine(cfg_);
+        qopts.model_dir         = probe.root;
+        qopts.spec_rows         = spec_k_;
+        qopts.logits_rows       = std::max<uint32_t>(64u, qopts.max_seqs_per_step * (1u + qopts.spec_rows));
+
+        // ---- devices (rank 0 = device_id, rank 1 = tp peer); the graph enables P2P itself ----
+        const uint32_t tp  = qopts.tp;
+        const uint64_t cap = (uint64_t(cfg_.pinned_staging_mb) << 20) / tp;
+        std::vector<HipDevice*> dev_ptrs;
+        for (uint32_t r = 0; r < tp; ++r) {
+            std::unique_ptr<HipDevice> d;
+            Q4E_TRY(HipDevice::create(qopts.device_ids[r], cap, &d));
+            dev_ptrs.push_back(d.get());
+            devices_.push_back(std::move(d));
+        }
+        Q4E_TRY(Qwen4Graph::create(qopts, std::span<HipDevice* const>(dev_ptrs.data(), dev_ptrs.size()), &graph_));
+
+        // ---- drafters ----
+        if (want_mtp) {
+            if (graph_->config().mtp_num_hidden_layers == 0u) {
+                if (mode == SpecMode::Mtp) return unsupported("spec mode 'mtp' requested but the checkpoint has no MTP head");
+                want_mtp = false;  // cascade degrades to suffix-only
+            } else {
+                Qwen4MtpOptions mo;
+                mo.max_k        = spec_k_;
+                mo.scratch_rows = std::min<uint32_t>(128u, graph_->max_tokens());
+                Q4E_TRY(Qwen4MtpDrafter::create(*graph_, mo, &mtp_));
+            }
+        }
+        const uint32_t num_slots = graph_->state_pool().num_slots();
+        if (want_suffix) {
+            suffix_.resize(num_slots);
+            for (auto& s : suffix_) {
+                s = create_suffix_automaton_with_stop(cfg_.spec.suffix_min_ngram, cfg_.spec.suffix_confident_match,
+                                                      std::min<uint32_t>(cfg_.spec.suffix_max_k, spec_k_),
+                                                      cfg_.spec.suffix_cooldown_steps,
+                                                      std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()));
+            }
+        }
+        spec_possible_ = (mtp_ != nullptr) || !suffix_.empty();
+        runtime_spec_.store(spec_possible_, std::memory_order_relaxed);
+
+        seqs_.resize(num_slots);
+        items_.reserve(num_slots);
+        inputs_.reserve(num_slots);
+        rowspec_.reserve(std::max<size_t>(64u, size_t(num_slots) * (1u + spec_k_)));
+        sampled_.reserve(rowspec_.capacity());
+        slot_view_.resize(num_slots);
+        for (uint32_t i = 0; i < num_slots; ++i) slot_view_[i].id = i;
+
+        const Qwen4StateMetrics sm = graph_->state_pool().metrics();
+        kv_pages_total_.store(sm.num_pages, std::memory_order_relaxed);
+        kv_pages_free_.store(sm.free_pages, std::memory_order_relaxed);
+
+        // ---- server info ----
+        const auto& caps = graph_->device(0).caps();
+        server_info_.model_id           = cfg_.served_model_name;
+        server_info_.model_root         = cfg_.model_path;
+        server_info_.git_sha            = "magneto-dev";
+        server_info_.system_fingerprint = "magneto-dev-qwen4-" + graph_->config().model_type + "-tp" + std::to_string(tp);
+        server_info_.device_name        = caps.name;
+        server_info_.gcn_arch           = caps.gcn_arch_name;
+        server_info_.weight_tier        = graph_->config().fp8_block != 0u ? "fp8" : "bf16";
+        server_info_.draft_tier         = mtp_ ? "bf16" : "";
+        server_info_.kv_dtype           = "bf16";
+        server_info_.spec_mode          = spec_mode_str(mode);
+        server_info_.max_model_len      = cfg_.max_model_len;
+        server_info_.max_num_seqs       = cfg_.max_num_seqs;
+        server_info_.prefill_chunk      = prefill_chunk();
+        server_info_.busy_chunk         = cfg_.busy_chunk;
+        server_info_.spec_max_k         = spec_k_;
+        server_info_.device_id          = cfg_.device_id;
+        server_info_.hip_graphs_enabled = cfg_.use_hip_graphs;
+        server_info_.ssd_cache_on       = false;
+        server_info_.model_arch         = "qwen4";
+        server_info_.model_type         = graph_->config().model_type.empty() ? probe.model_type : graph_->config().model_type;
+        server_info_.ep_size            = 1u;
+        server_info_.dp_size            = 1u;
+        server_info_.tp_size            = tp;
+
+        ready_.store(true, std::memory_order_release);
+        return Status::Ok();
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    Status start() override {
+        std::lock_guard<std::mutex> life(life_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_) return Status::Ok();
+            stop_req_ = false;
+            running_  = true;
+        }
+        worker_ = std::thread(&Qwen4Engine::worker_loop, this);
+        return Status::Ok();
+    }
+
+    void stop() override {
+        std::lock_guard<std::mutex> life(life_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_) return;
+            stop_req_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+
+        // The worker exited: cancel everything still in flight (no engine lock held while callbacks run).
+        std::deque<PendingRequest>        queued;
+        std::deque<std::shared_ptr<PlpJob>> jobs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queued.swap(queue_);
+            jobs.swap(plp_);
+            running_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> g(gpu_mu_);
+            for (Seq& s : seqs_) {
+                if (s.active) finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "");
+            }
+            publish_slots();
+        }
+        for (PendingRequest& p : queued) fire_terminal(p.cb, FinishReason::Cancelled, p.req, "engine stopped");
+        for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::Cancelled, "Engine stopped"));
+    }
+
+    bool is_ready() const noexcept override { return ready_.load(std::memory_order_acquire); }
+
+    Status submit(GenerationRequest req, TokenCallback on_event) override {
+        if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
+        if (req.prompt_tokens.empty()) return bad("submit: prompt_tokens cannot be empty");
+        if (req.prompt_tokens.size() > cfg_.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "qwen4_engine: prompt exceeds max_model_len");
+        }
+        const uint32_t vocab = graph_->config().vocab_size;
+        for (int32_t t : req.prompt_tokens) {
+            if (t < 0 || uint32_t(t) >= vocab) return bad("submit: prompt token id out of range");
+        }
+        if (!req.json_schema.empty()) return unsupported("json_schema constrained decoding is not implemented for qwen4");
+        if (req.request_id == 0) req.request_id = next_id_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(PendingRequest{std::move(req), std::move(on_event)});
+        }
+        cv_.notify_one();
+        return Status::Ok();
+    }
+
+    Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
+                                PromptLogprobsResult* out) override {
+        if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
+        if (out == nullptr || prompt_tokens.empty()) return bad("eval_prompt_logprobs: invalid args");
+        std::shared_ptr<PlpJob> job;
+        std::future<Status>     fut;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_ && !stop_req_) {
+                job         = std::make_shared<PlpJob>();
+                job->tokens = &prompt_tokens;
+                job->top_k  = top_k;
+                job->out    = out;
+                fut         = job->done.get_future();
+                plp_.push_back(job);
+            }
+        }
+        if (job) {
+            cv_.notify_one();
+            return fut.get();
+        }
+        std::lock_guard<std::mutex> g(gpu_mu_);
+        return run_plp(prompt_tokens, top_k, out);
+    }
+
+    Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override {
+        (void)head_screen_enabled;  // inkling2-only FP8 head screen
+        runtime_spec_.store(spec_enabled && spec_possible_, std::memory_order_relaxed);
+        cut_override_.store(cut_override, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+
+    PrometheusSnapshot metrics_snapshot() const override {
+        PrometheusSnapshot s;
+        s.requests_running        = active_.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            s.requests_waiting = queue_.size();
+        }
+        s.prompt_tokens_total     = prompt_tokens_total_.load(std::memory_order_relaxed);
+        s.generation_tokens_total = generation_tokens_total_.load(std::memory_order_relaxed);
+        s.spec_enabled            = runtime_spec_.load(std::memory_order_relaxed);
+        s.spec_draft_tokens_total = spec_proposed_total_.load(std::memory_order_relaxed);
+        s.spec_accepted_total     = spec_accepted_total_.load(std::memory_order_relaxed);
+        s.spec_drafts_total       = spec_steps_total_.load(std::memory_order_relaxed);
+        s.suffix_draft_tokens_tot = suffix_proposed_total_.load(std::memory_order_relaxed);
+        s.suffix_accepted_tot     = suffix_accepted_total_.load(std::memory_order_relaxed);
+        const uint64_t total      = kv_pages_total_.load(std::memory_order_relaxed);
+        const uint64_t freep      = kv_pages_free_.load(std::memory_order_relaxed);
+        s.kv_pages_total          = total;
+        s.kv_pages_used           = total >= freep ? total - freep : 0u;
+        s.hip_graph_hits_total    = graph_hits_.load(std::memory_order_relaxed);
+        s.hip_graph_misses_total  = graph_misses_.load(std::memory_order_relaxed);
+        s.gpu_step_seconds_sum    = double(gpu_step_ns_.load(std::memory_order_relaxed)) * 1e-9;
+        s.gpu_step_count          = gpu_steps_.load(std::memory_order_relaxed);
+        s.model_arch              = "qwen4";
+        s.ep_size                 = 1u;
+        s.dp_size                 = 1u;
+        s.tp_size                 = graph_ ? graph_->tp() : 1u;
+        if (graph_) {
+            HipMemInfo mi{};
+            if (graph_->device(0).mem_info(&mi).ok()) {
+                s.vram_total_bytes = mi.total_bytes;
+                s.vram_used_bytes  = mi.total_bytes >= mi.free_bytes ? mi.total_bytes - mi.free_bytes
+                                                                     : mi.allocated_by_engine_bytes;
+            }
+        }
+        return s;
+    }
+
+    std::vector<SlotStatus> slots_status() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return slot_view_;
+    }
+
+    ServerInfo server_info() const override { return server_info_; }
+
+private:
+    struct Item {
+        Seq*                                       s = nullptr;
+        std::array<int32_t, kQ4MaxVerifyRows>      tok{};   // [anchor, d_0 .. d_{m-1}]
+        uint32_t                                   m = 0;   // drafts
+        bool                                       from_suffix = false;
+        uint32_t                                   L = 0;   // anchor position (== seq_len before the step)
+        uint32_t                                   tok_off = 0;  // first token row inside the forward
+        uint32_t                                   row0 = std::numeric_limits<uint32_t>::max();
+        std::optional<SamplingParams>              eff;     // min_tokens stop-token mask
+    };
+    struct RowSpec {
+        const SamplingParams* p;
+        uint64_t*             rng;
+    };
+
+    uint32_t prefill_chunk() const noexcept {
+        return std::max<uint32_t>(1u, std::min<uint32_t>(cfg_.prefill_chunk, graph_->max_tokens()));
+    }
+
+    static bool is_eos(int32_t t) noexcept { return t == kTokImEnd || t == kTokEndOfText; }
+
+    // ---------------------------------------------------------------- callbacks / finishing
+    static void fire_terminal(const TokenCallback& cb, FinishReason r, const GenerationRequest& req,
+                              const std::string& err) {
+        if (!cb) return;
+        TokenStreamEvent ev;
+        ev.finish_reason            = r;
+        ev.error_message            = err;
+        ev.metrics.prompt_tokens    = uint32_t(req.prompt_tokens.size());
+        cb(ev);
+    }
+
+    // Releases the slot and delivers the terminal event (optionally carrying the last tokens).
+    void finish_seq(Seq& s, FinishReason r, const int32_t* toks, uint32_t n, const std::string& err) {
+        TokenStreamEvent ev;
+        if (toks != nullptr) ev.token_ids.assign(toks, toks + n);
+        ev.finish_reason = r;
+        ev.error_message = err;
+        s.m.completion_tokens = s.completion;
+        if (s.first_done) {
+            s.m.decode_ms = ms_since(s.t_first);
+        } else {
+            s.m.prompt_ms = ms_since(s.t_admit);
+        }
+        ev.metrics = s.m;
+        const uint32_t slot = s.slot;
+        TokenCallback  cb   = std::move(s.cb);
+        graph_->state_pool().free_slot(slot);
+        if (mtp_) mtp_->rollback_slot(slot, 0u);
+        s = Seq{};
+        active_.fetch_sub(1u, std::memory_order_relaxed);
+        if (cb) cb(ev);
+    }
+
+    void fail_seq(Seq& s, const Status& st) { finish_seq(s, FinishReason::Error, nullptr, 0u, st.message); }
+
+    // Applies stop / length rules to freshly sampled tokens, streams them, and ingests them into the suffix
+    // automaton. Returns true when the request finished (slot released, terminal event delivered).
+    bool deliver(Seq& s, const int32_t* toks, uint32_t n) {
+        const SamplingParams& sp = s.req.sampling;
+        std::vector<int32_t>  used;
+        used.reserve(n);
+        FinishReason fin = FinishReason::None;
+        for (uint32_t i = 0; i < n && fin == FinishReason::None; ++i) {
+            const int32_t  t   = toks[i];
+            const uint32_t gen = ++s.completion;
+            used.push_back(t);
+            s.anchor = t;
+            bool stop = false;
+            if (!sp.ignore_eos && gen >= sp.min_tokens) {
+                stop = is_eos(t) || std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), t) != sp.stop_token_ids.end();
+            }
+            if (stop) {
+                fin = FinishReason::Stop;
+            } else if (gen >= sp.max_tokens || s.m.prompt_tokens + gen >= cfg_.max_model_len) {
+                fin = FinishReason::Length;
+            }
+        }
+        generation_tokens_total_.fetch_add(used.size(), std::memory_order_relaxed);
+        if (!s.first_done) {
+            s.first_done   = true;
+            s.t_first      = Clock::now();
+            s.m.prompt_ms  = ms_since(s.t_admit);
+        }
+        if (s.use_suffix && fin == FinishReason::None) suffix_[s.slot]->ingest(used.data(), used.size());
+        if (fin != FinishReason::None) {
+            finish_seq(s, fin, used.data(), uint32_t(used.size()), "");
+            return true;
+        }
+        if (s.cb) {
+            TokenStreamEvent ev;
+            ev.token_ids = std::move(used);
+            s.cb(ev);
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- worker
+    void worker_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (!stop_req_ && queue_.empty() && plp_.empty() && active_.load(std::memory_order_relaxed) == 0u) {
+                    cv_.wait(lk, [&] { return stop_req_ || !queue_.empty() || !plp_.empty(); });
+                }
+                if (stop_req_) break;
+            }
+            std::lock_guard<std::mutex> g(gpu_mu_);
+            iteration();
+        }
+    }
+
+    void iteration() {
+        if (graph_->poisoned()) {
+            fail_everything("qwen4 graph poisoned (a TP step failed); engine must be recreated");
+            return;
+        }
+        run_plp_jobs();
+        admit();
+        check_cancel();
+        run_prefill_chunk();
+        run_decode_step();
+        refresh_gauges();
+        publish_slots();
+    }
+
+    void fail_everything(const std::string& why) {
+        ready_.store(false, std::memory_order_release);
+        for (Seq& s : seqs_) {
+            if (s.active) finish_seq(s, FinishReason::Error, nullptr, 0u, why);
+        }
+        std::deque<PendingRequest>          queued;
+        std::deque<std::shared_ptr<PlpJob>> jobs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queued.swap(queue_);
+            jobs.swap(plp_);
+        }
+        for (PendingRequest& p : queued) fire_terminal(p.cb, FinishReason::Error, p.req, why);
+        for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::HipError, why));
+        publish_slots();
+    }
+
+    void refresh_gauges() {
+        const Qwen4GraphMetrics gm = graph_->metrics();
+        graph_hits_.store(gm.steps_graph, std::memory_order_relaxed);
+        graph_misses_.store(gm.steps_eager, std::memory_order_relaxed);
+        kv_pages_free_.store(gm.state.free_pages, std::memory_order_relaxed);
+        kv_pages_total_.store(gm.state.num_pages, std::memory_order_relaxed);
+    }
+
+    void publish_slots() {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint32_t i = 0; i < seqs_.size(); ++i) {
+            const Seq&  s  = seqs_[i];
+            SlotStatus& v  = slot_view_[i];
+            v.id           = i;
+            v.is_processing = s.active;
+            v.n_ctx        = cfg_.max_model_len;
+            v.prompt_tokens = s.active ? s.m.prompt_tokens : 0u;
+            v.cached_tokens = s.active ? s.m.cached_tokens : 0u;
+            v.decoded_tokens = s.active ? s.completion : 0u;
+        }
+    }
+
+    void record_step(Clock::time_point t0) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+        gpu_step_ns_.fetch_add(uint64_t(ns), std::memory_order_relaxed);
+        gpu_steps_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    // ---------------------------------------------------------------- admission
+    void admit() {
+        auto& pool = graph_->state_pool();
+        for (;;) {
+            if (active_.load(std::memory_order_relaxed) >= seqs_.size()) break;
+            PendingRequest p;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (queue_.empty()) break;
+                if (active_.load(std::memory_order_relaxed) > 0u) {
+                    const uint64_t need = (queue_.front().req.prompt_tokens.size() + 1u + cfg_.kv_page_tokens - 1u) /
+                                          cfg_.kv_page_tokens;
+                    if (need > pool.free_pages()) break;  // wait for running requests to release KV pages
+                }
+                p = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            begin_request(std::move(p));
+        }
+    }
+
+    void begin_request(PendingRequest p) {
+        auto&          pool = graph_->state_pool();
+        const uint32_t P    = uint32_t(p.req.prompt_tokens.size());
+        if (p.req.cancel_flag && p.req.cancel_flag->load(std::memory_order_acquire)) {
+            fire_terminal(p.cb, FinishReason::Cancelled, p.req, "");
+            return;
+        }
+        if (p.req.sampling.max_tokens == 0u) {
+            fire_terminal(p.cb, FinishReason::Length, p.req, "");
+            return;
+        }
+        uint32_t slot = 0;
+        if (Status st = pool.acquire_any_slot(&slot); !st.ok()) {
+            fire_terminal(p.cb, FinishReason::Error, p.req, st.message);
+            return;
+        }
+        Seq& s = seqs_[slot];
+        s      = Seq{};
+        s.active          = true;
+        s.slot            = slot;
+        s.order           = next_order_++;
+        s.req             = std::move(p.req);
+        s.cb              = std::move(p.cb);
+        s.phase           = Seq::Phase::Prefill;
+        s.m.prompt_tokens = P;
+        s.t_admit         = Clock::now();
+        s.rng             = s.req.sampling.has_seed ? s.req.sampling.seed ^ 0x9E3779B97F4A7C15ULL
+                                                    : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+        const bool spec   = runtime_spec_.load(std::memory_order_relaxed);
+        s.use_mtp         = spec && mtp_ != nullptr;
+        s.use_suffix      = spec && !suffix_.empty();
+        if (mtp_) mtp_->rollback_slot(slot, 0u);
+        if (s.use_suffix) {
+            suffix_[slot]->reset();
+            suffix_[slot]->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+        }
+        active_.fetch_add(1u, std::memory_order_relaxed);
+        prompt_tokens_total_.fetch_add(P, std::memory_order_relaxed);
+    }
+
+    void check_cancel() {
+        for (Seq& s : seqs_) {
+            if (s.active && s.req.cancel_flag && s.req.cancel_flag->load(std::memory_order_acquire)) {
+                finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- sampling
+    // Builds the effective sampling params of the NEXT token (min_tokens masks stop tokens).
+    static void effective_params(const Seq& s, std::optional<SamplingParams>* eff) {
+        const SamplingParams& sp = s.req.sampling;
+        eff->reset();
+        if (sp.ignore_eos || s.completion + 1u >= sp.min_tokens) return;
+        SamplingParams e = sp;
+        e.logit_bias.push_back({kTokImEnd, kMaskBias});
+        e.logit_bias.push_back({kTokEndOfText, kMaskBias});
+        for (int32_t id : sp.stop_token_ids) e.logit_bias.push_back({id, kMaskBias});
+        *eff = std::move(e);
+    }
+
+    // Samples every row of the last forward (`rowspec_[r]` describes row r) into `sampled_`.
+    Status sample_all() {
+        const size_t n = rowspec_.size();
+        sampled_.assign(n, 0);
+        bool any_plain = false;
+        for (const RowSpec& r : rowspec_) any_plain = any_plain || is_plain_greedy(*r.p);
+        if (any_plain) Q4E_TRY(graph_->greedy(std::span<int32_t>(sampled_.data(), n)));
+        for (size_t r = 0; r < n; ++r) {
+            if (is_plain_greedy(*rowspec_[r].p)) continue;
+            Q4E_TRY(graph_->sample_row(uint32_t(r), *rowspec_[r].p, rowspec_[r].rng, &sampled_[r]));
+        }
+        return Status::Ok();
+    }
+
+    std::array<DeviceView, kQ4MaxTpRanks> hc_taps() const {
+        std::array<DeviceView, kQ4MaxTpRanks> t{};
+        for (uint32_t r = 0; r < graph_->tp(); ++r) t[r] = graph_->hc_states(r);
+        return t;
+    }
+
+    // Non-fatal MTP failure: stop using MTP for this request (a poisoned graph is handled at the next iteration).
+    void mtp_failed(Seq& s) {
+        s.use_mtp = false;
+        if (mtp_) mtp_->rollback_slot(s.slot, 0u);
+    }
+
+    // ---------------------------------------------------------------- prefill
+    void run_prefill_chunk() {
+        Seq* s = nullptr;
+        for (Seq& c : seqs_) {
+            if (c.active && c.phase == Seq::Phase::Prefill && (s == nullptr || c.order < s->order)) s = &c;
+        }
+        if (s == nullptr) return;
+
+        const uint32_t P     = uint32_t(s->req.prompt_tokens.size());
+        const uint32_t pos   = s->prefill_pos;
+        const uint32_t n     = std::min<uint32_t>(prefill_chunk(), P - pos);
+        const bool     last  = pos + n == P;
+        const std::span<const int32_t> toks(s->req.prompt_tokens.data() + pos, n);
+
+        Qwen4SeqInput si;
+        si.slot        = s->slot;
+        si.tokens      = toks;
+        si.pos0        = pos;
+        si.want_logits = last;
+        Qwen4ForwardRequest fr;
+        fr.seqs           = std::span<const Qwen4SeqInput>(&si, 1);
+        fr.want_hc_states = s->use_mtp;
+        Qwen4ForwardResult res;
+        const auto         t0 = Clock::now();
+        Status             st = graph_->forward_tokens(fr, &res);
+        record_step(t0);
+        if (!st.ok()) {
+            fail_seq(*s, st);
+            return;
+        }
+        s->prefill_pos = pos + n;
+
+        int32_t first = 0;
+        if (last) {
+            std::optional<SamplingParams> eff;
+            effective_params(*s, &eff);
+            rowspec_.assign(1, RowSpec{eff ? &*eff : &s->req.sampling, &s->rng});
+            st = sample_all();
+            if (!st.ok()) {
+                fail_seq(*s, st);
+                return;
+            }
+            first = sampled_[0];
+        }
+        if (s->use_mtp) {
+            if (!mtp_->ingest_rows(s->slot, toks, pos, n, hc_taps(), 0u).ok()) mtp_failed(*s);
+        }
+        if (!last) return;
+        s->phase = Seq::Phase::Decode;
+        deliver(*s, &first, 1u);
+    }
+
+    // ---------------------------------------------------------------- decode
+    void draft(Item& it) {
+        Seq&                  s  = *it.s;
+        const SamplingParams& sp = s.req.sampling;
+        if (!(s.use_mtp || s.use_suffix)) return;
+        if (sp.temperature > 0.0f) return;                  // greedy only (exact T=0 parity)
+        if (!sp.ignore_eos && s.completion + 1u < sp.min_tokens) return;  // stop-token masking active
+        const uint32_t remaining = sp.max_tokens > s.completion ? sp.max_tokens - s.completion : 0u;
+        const uint32_t room      = cfg_.max_model_len > it.L + 1u ? cfg_.max_model_len - it.L - 1u : 0u;
+        const uint32_t m_cap     = std::min({spec_k_, remaining > 0u ? remaining - 1u : 0u, room});
+        if (m_cap == 0u) return;
+        const uint32_t vocab = graph_->config().vocab_size;
+
+        std::array<int32_t, kMaxDraftTokens> buf{};
+        uint32_t                             n = 0;
+        bool                                 suffix = false;
+        if (s.use_suffix) {
+            n      = suffix_[s.slot]->propose(buf.data(), m_cap);
+            suffix = n > 0u;
+        }
+        if (n == 0u && s.use_mtp && it.L >= 1u && mtp_->has_pending(s.slot)) {
+            float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
+            if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
+            Qwen4MtpDraft d;
+            if (mtp_->propose_tokens(s.slot, s.anchor, it.L, m_cap, 0.0f, &s.rng, cut, &d).ok()) {
+                n = std::min<uint32_t>(d.num_draft, m_cap);
+                for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
+            } else {
+                mtp_failed(s);
+                n = 0;
+            }
+        }
+        n = std::min<uint32_t>(n, m_cap);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (buf[i] < 0 || uint32_t(buf[i]) >= vocab) {  // never feed an out-of-range id to the embedding gather
+                n = i;
+                break;
+            }
+        }
+        it.m           = n;
+        it.from_suffix = suffix && n > 0u;
+        for (uint32_t i = 0; i < n; ++i) it.tok[1u + i] = buf[i];
+    }
+
+    void run_decode_step() {
+        std::vector<Seq*> dec;
+        dec.reserve(seqs_.size());
+        for (Seq& s : seqs_) {
+            if (s.active && s.phase == Seq::Phase::Decode) dec.push_back(&s);
+        }
+        if (dec.empty()) return;
+        const bool     spec_batch = dec.size() <= kSpecMaxBatch && spec_k_ > 0u;
+        const uint32_t cap_rows   = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
+        const uint32_t rows_max   = 1u + (spec_batch ? spec_k_ : 0u);
+        const uint32_t per_group  = std::max<uint32_t>(1u, std::min<uint32_t>(graph_->options().max_seqs_per_step, cap_rows / rows_max));
+        for (size_t i = 0; i < dec.size(); i += per_group) {
+            if (graph_->poisoned()) return;
+            const size_t cnt = std::min<size_t>(per_group, dec.size() - i);
+            run_decode_group(std::span<Seq* const>(dec.data() + i, cnt), spec_batch);
+        }
+    }
+
+    void run_decode_group(std::span<Seq* const> grp, bool spec_batch) {
+        items_.clear();
+        for (Seq* sp : grp) {
+            items_.emplace_back();
+            Item& it  = items_.back();
+            it.s      = sp;
+            it.L      = graph_->state_pool().seq_len(sp->slot);
+            it.tok[0] = sp->anchor;
+            if (spec_batch) draft(it);
+            // Reserve KV pages per slot so one slot running out of pages cannot fail the whole group.
+            auto& pool = graph_->state_pool();
+            Status cap = pool.ensure_capacity(sp->slot, it.L + 1u + it.m);
+            if (!cap.ok() && it.m > 0u) {
+                it.m = 0u;
+                it.from_suffix = false;
+                cap = pool.ensure_capacity(sp->slot, it.L + 1u);
+            }
+            if (!cap.ok()) {
+                items_.pop_back();
+                fail_seq(*sp, cap);
+            }
+        }
+        if (items_.empty()) return;
+        // `items_` is complete: stable addresses for the token spans.
+        inputs_.clear();
+        uint32_t row_off = 0;
+        bool     want_hc = false;
+        for (Item& it : items_) {
+            Qwen4SeqInput si;
+            si.slot        = it.s->slot;
+            si.tokens      = std::span<const int32_t>(it.tok.data(), 1u + it.m);
+            si.pos0        = it.L;
+            si.want_logits = true;
+            si.all_logits  = it.m > 0u;
+            si.verify      = it.m > 0u;
+            inputs_.push_back(si);
+            it.tok_off = row_off;
+            row_off += 1u + it.m;
+            want_hc = want_hc || it.s->use_mtp;
+            effective_params(*it.s, &it.eff);
+        }
+        Qwen4ForwardRequest fr;
+        fr.seqs           = std::span<const Qwen4SeqInput>(inputs_.data(), inputs_.size());
+        fr.want_hc_states = want_hc;
+        Qwen4ForwardResult res;
+        const auto         t0 = Clock::now();
+        Status             st = graph_->forward_tokens(fr, &res);
+        record_step(t0);
+        if (!st.ok()) {
+            for (Item& it : items_) {
+                // A verify window may be open if the forward failed mid-way; the graph is poisoned then.
+                if (it.s->active) fail_seq(*it.s, st);
+            }
+            return;
+        }
+        if (want_hc && res.sub_batches != 1u) {
+            for (Item& it : items_) mtp_failed(*it.s);  // hidden-state taps only hold the last sub-batch
+        }
+
+        // ---- sample every logits row ----
+        rowspec_.clear();
+        for (uint32_t r = 0; r < res.num_logit_rows; ++r) {
+            Item& it = items_[res.rows[r].seq];
+            if (it.row0 == std::numeric_limits<uint32_t>::max()) it.row0 = r;
+            rowspec_.push_back(RowSpec{it.eff ? &*it.eff : &it.s->req.sampling, &it.s->rng});
+        }
+        st = sample_all();
+        if (!st.ok()) {
+            for (Item& it : items_) {
+                if (it.m > 0u) (void)graph_->state_pool().commit_verify(it.s->slot, 1u);
+                fail_seq(*it.s, st);
+            }
+            return;
+        }
+
+        // ---- accept / commit / emit / ingest ----
+        const auto taps = hc_taps();
+        for (Item& it : items_) {
+            Seq&           s = *it.s;
+            uint32_t       a = 0;
+            std::array<int32_t, kQ4MaxVerifyRows> out{};
+            uint32_t       n_out = 0;
+            if (it.m > 0u) {
+                while (a < it.m && sampled_[it.row0 + a] == it.tok[1u + a]) ++a;
+                for (uint32_t i = 0; i < a; ++i) out[n_out++] = it.tok[1u + i];
+                out[n_out++] = sampled_[it.row0 + a];
+                if (Status cs = graph_->state_pool().commit_verify(s.slot, a + 1u); !cs.ok()) {
+                    fail_seq(s, cs);
+                    continue;
+                }
+                s.m.spec_proposed += it.m;
+                s.m.spec_accepted += a;
+                s.m.spec_steps += 1u;
+                spec_proposed_total_.fetch_add(it.m, std::memory_order_relaxed);
+                spec_accepted_total_.fetch_add(a, std::memory_order_relaxed);
+                spec_steps_total_.fetch_add(1u, std::memory_order_relaxed);
+                if (it.from_suffix) {
+                    suffix_proposed_total_.fetch_add(it.m, std::memory_order_relaxed);
+                    suffix_accepted_total_.fetch_add(a, std::memory_order_relaxed);
+                    suffix_[s.slot]->record_outcome(it.m, a);
+                }
+                if (mtp_ && s.use_mtp) mtp_->note_verify(s.slot, it.m, a);
+            } else {
+                out[n_out++] = sampled_[it.row0];
+            }
+            const bool use_mtp = s.use_mtp;
+            if (deliver(s, out.data(), n_out)) continue;  // finished: slot released
+            if (use_mtp && s.use_mtp) {
+                // processed rows: [anchor, d_0 .. d_{a-1}] at positions L ..; hidden states at tap rows tok_off..
+                const std::span<const int32_t> proc(it.tok.data(), a + 1u);
+                if (!mtp_->ingest_rows(s.slot, proc, it.L, a + 1u, taps, it.tok_off).ok()) mtp_failed(s);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- prompt logprobs
+    void run_plp_jobs() {
+        for (;;) {
+            if (active_.load(std::memory_order_relaxed) >= seqs_.size()) return;  // no free slot: defer
+            std::shared_ptr<PlpJob> job;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (plp_.empty()) return;
+                job = std::move(plp_.front());
+                plp_.pop_front();
+            }
+            job->done.set_value(run_plp(*job->tokens, job->top_k, job->out));
+        }
+    }
+
+    Status run_plp(const std::vector<int32_t>& toks, uint32_t top_k, PromptLogprobsResult* out) {
+        const uint32_t N = uint32_t(toks.size());
+        if (N > cfg_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "qwen4_engine: prompt exceeds max_model_len");
+        const uint32_t vocab = graph_->config().vocab_size;
+        for (int32_t t : toks) {
+            if (t < 0 || uint32_t(t) >= vocab) return bad("eval_prompt_logprobs: token id out of range");
+        }
+        auto&    pool = graph_->state_pool();
+        uint32_t slot = 0;
+        Q4E_TRY(pool.acquire_any_slot(&slot));
+        const auto t0 = Clock::now();
+        out->prompt_token_ids = toks;
+        out->rows.assign(N, {});
+        Status         st    = Status::Ok();
+        const uint32_t chunk = prefill_chunk();
+        for (uint32_t pos0 = 0; pos0 < N && st.ok(); pos0 += chunk) {
+            const uint32_t n = std::min(chunk, N - pos0);
+            Qwen4SeqInput  si;
+            si.slot        = slot;
+            si.tokens      = std::span<const int32_t>(toks.data() + pos0, n);
+            si.pos0        = pos0;
+            si.want_logits = false;
+            si.all_logits  = true;
+            Qwen4ForwardRequest fr;
+            fr.seqs        = std::span<const Qwen4SeqInput>(&si, 1);
+            fr.host_logits = [&](const Qwen4LogitRow& row, std::span<const float> lg) -> Status {
+                const uint32_t j = pos0 + row.token;  // logits after token j predict token j + 1
+                if (j + 1u < N) fill_logprob_row(lg, toks[j + 1u], top_k, &out->rows[j + 1u]);
+                return Status::Ok();
+            };
+            Qwen4ForwardResult res;
+            st = graph_->forward_tokens(fr, &res);
+        }
+        pool.free_slot(slot);
+        if (st.ok()) out->eval_ms = ms_since(t0);
+        return st;
+    }
+
+    // ---------------------------------------------------------------- members
+    EngineConfig cfg_;
+    ModelProbe   probe_;
+
+    // Declaration order == reverse destruction order: devices outlive the graph, the graph outlives the drafter.
+    std::vector<std::unique_ptr<HipDevice>>       devices_;
+    std::unique_ptr<Qwen4Tokenizer>               tokenizer_;
+    std::unique_ptr<Qwen4Graph>                   graph_;
+    std::unique_ptr<Qwen4MtpDrafter>              mtp_;
+    std::vector<std::unique_ptr<SuffixAutomaton>> suffix_;   // per slot (empty when no suffix drafting)
+
+    uint32_t spec_k_        = 0;
+    bool     spec_possible_ = false;
+    ServerInfo server_info_;
+
+    // worker-owned state
+    std::vector<Seq>          seqs_;
+    std::vector<Item>         items_;
+    std::vector<Qwen4SeqInput> inputs_;
+    std::vector<RowSpec>      rowspec_;
+    std::vector<int32_t>      sampled_;
+    uint64_t                  next_order_ = 1;
+
+    // shared state
+    mutable std::mutex                  mu_;
+    std::condition_variable             cv_;
+    std::deque<PendingRequest>          queue_;
+    std::deque<std::shared_ptr<PlpJob>> plp_;
+    std::vector<SlotStatus>             slot_view_;
+    bool                                running_  = false;
+    bool                                stop_req_ = false;
+    std::mutex                          life_mu_;
+    std::mutex                          gpu_mu_;
+    std::thread                         worker_;
+
+    std::atomic<bool>     ready_{false};
+    std::atomic<bool>     runtime_spec_{false};
+    std::atomic<float>    cut_override_{-1.0f};
+    std::atomic<uint64_t> next_id_{1};
+    std::atomic<uint32_t> active_{0};
+    std::atomic<uint64_t> prompt_tokens_total_{0}, generation_tokens_total_{0};
+    std::atomic<uint64_t> spec_proposed_total_{0}, spec_accepted_total_{0}, spec_steps_total_{0};
+    std::atomic<uint64_t> suffix_proposed_total_{0}, suffix_accepted_total_{0};
+    std::atomic<uint64_t> kv_pages_total_{0}, kv_pages_free_{0};
+    std::atomic<uint64_t> graph_hits_{0}, graph_misses_{0};
+    std::atomic<uint64_t> gpu_step_ns_{0}, gpu_steps_{0};
+};
+
+} // namespace
+
+Status create_qwen4_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "create_qwen4_engine: null out");
+    out->reset();
+    ModelProbe probe;
+    Q4E_TRY(probe_model(cfg.model_path, &probe));
+    if (probe.arch != ModelArch::Qwen4) return unsupported("checkpoint '" + cfg.model_path + "' is not a qwen4 model");
+    if (probe.kind != CheckpointKind::HfSafetensors) {
+        return unsupported("qwen4 loads HF safetensors directories only (got " + std::string(checkpoint_kind_name(probe.kind)) + ")");
+    }
+    if (cfg.ep_size > 1u) return unsupported("qwen4 uses tensor parallelism (tp_size=2); ep_size must be 1");
+    if (cfg.tp_size != 1u && cfg.tp_size != 2u) return bad("tp_size must be 1 or 2");
+    auto eng = std::make_unique<Qwen4Engine>(cfg);
+    Q4E_TRY(eng->init(probe));
+    *out = std::move(eng);
+    return Status::Ok();
+}
+
+} // namespace magneto::qwen4
+
+#undef Q4E_TRY

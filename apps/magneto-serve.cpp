@@ -9,6 +9,7 @@
 #include "magneto/tokenizer.hpp"
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
+#include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 #include "../core/runtime/dp_router_engine.hpp"
 #include "../core/server/server_internal.hpp"
@@ -30,6 +31,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -98,7 +100,7 @@ void print_usage(const char* argv0) {
         "Model & Runtime:\n"
         "  --model <path>              Path to packed .dynamo v1 bundle (required)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: model dir, MAGNETO_TOKENIZER_DIR, or HF cache)\n"
-        "  --served-model-name <name>  Model ID reported on /v1/models (default: inkling-2-mini)\n"
+        "  --served-model-name <name>  Model ID reported on /v1/models (default: inkling-2-mini; qwen4: Qwen/Qwen4-35B-A3B)\n"
         "  --device <id>               ROCm/HIP GPU device index honoring HIP_VISIBLE_DEVICES (default: 0)\n"
         "  --devices <id0,id1,...>     Comma-separated GPU device IDs for multi-card data parallelism (DP=N)\n"
         "  --dp <N>                    Data-parallel replica count shorthand for --devices 0,1,...,N-1\n"
@@ -117,14 +119,14 @@ void print_usage(const char* argv0) {
         "  --pinned-staging-mb <MiB>   Hard cap on hipHostMalloc pinned staging pool in MiB (default: 512)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dflash|dflash-tree|dspark|cascade (default: off)\n"
+        "  --spec <mode>               off|suffix|dflash|dflash-tree|dspark|cascade|mtp (mtp: qwen4 only; default: off)\n"
         "  --dflash-model <dir>        Path to QAT DFlash2 directory (e.g. dflash2-nvfp4-qat/)\n"
         "  --dflash-k <N>              Max DFlash2 block-diffusion draft tokens (1..16)\n"
         "  --dflash-prec <prec>        DFlash2 precision label: nvfp4|bf16|int8|int4_g32 (default: nvfp4)\n"
         "  --dflash-tree [0|1]         Enable/disable DFlash2 tree verification\n"
         "  --no-dflash-tree            Disable DFlash2 tree verification (linear chain)\n"
         "  --draft-tier <tier>         bf16|fp8|nvfp4 (default: nvfp4)\n"
-        "  --spec-k <N>                Max draft tokens (0..16, default: 7)\n"
+        "  --spec-k <N>                Max draft tokens (0..16, default: 7; --spec mtp: 1..3, default: 3)\n"
         "  --spec-cut <adaptive|float> Adaptive cutoff or fixed threshold in [0, 1] (default: adaptive)\n"
         "  --head-screen               Enable greedy exact FP8 unembed screen (default: on)\n"
         "  --no-head-screen            Disable greedy exact FP8 unembed screen\n"
@@ -224,7 +226,8 @@ std::filesystem::path resolve_hf_hub_dir() {
 
 bool has_tokenizer_files(const std::filesystem::path& dir) {
     return std::filesystem::exists(dir / "tiktoken" / "tokenizer.model") ||
-           std::filesystem::exists(dir / "tokenizer.json");
+           std::filesystem::exists(dir / "tokenizer.json") ||
+           std::filesystem::exists(dir / "tiktoken.model");
 }
 
 bool has_dflash_files(const std::filesystem::path& dir) {
@@ -269,6 +272,16 @@ bool parse_device_list(std::string_view sv,
     return !out->empty();
 }
 
+std::string format_eos_list(std::span<const int32_t> ids) {
+    std::string out = "[";
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) out.append(", ");
+        out.append(std::to_string(ids[i]));
+    }
+    out.push_back(']');
+    return out;
+}
+
 std::string format_device_list(const std::vector<int32_t>& devices) {
     std::string out;
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -293,6 +306,7 @@ int main(int argc, char** argv) {
     bool has_pending_spec_k = false;
     std::vector<int32_t> explicit_devices;
     bool has_devices_flag = false;
+    bool served_model_name_explicit = false;
     uint32_t dp_shorthand = 0;
     bool has_dp_flag = false;
 
@@ -333,6 +347,7 @@ int main(int argc, char** argv) {
             if (!next_val(i, flag, eq_val, &engine_cfg.tokenizer_dir)) return 2;
         } else if (flag == "--served-model-name") {
             if (!next_val(i, flag, eq_val, &engine_cfg.served_model_name)) return 2;
+            served_model_name_explicit = true;
         } else if (flag == "--host") {
             if (!next_val(i, flag, eq_val, &http_cfg.host)) return 2;
         } else if (flag == "--port") {
@@ -431,12 +446,15 @@ int main(int argc, char** argv) {
                 engine_cfg.spec.mode = magneto::SpecMode::DFlash2Tree;
                 dflash_requested = true;
                 launch_meta.dflash_tree = 1;
+            } else if (val == "mtp") {
+                engine_cfg.spec.mode = magneto::SpecMode::Mtp;
+                dflash_requested = false;
             } else if (val == "dflash-cascade") {
                 engine_cfg.spec.mode = magneto::SpecMode::Cascade;
                 dflash_requested = true;
             } else {
                 fmt::print(stderr,
-                           "Error: unknown --spec mode (expected off|suffix|dflash|dflash-tree|dspark|cascade): {}\n",
+                           "Error: unknown --spec mode (expected off|suffix|dflash|dflash-tree|dspark|cascade|mtp): {}\n",
                            val);
                 return 2;
             }
@@ -647,6 +665,25 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Architecture probe (qwen4 vs inkling2). A failed probe is not fatal here: `Engine::create` reports it.
+    bool is_qwen4 = false;
+    {
+        magneto::ModelProbe probe{};
+        if (magneto::probe_model(engine_cfg.model_path, &probe).ok() &&
+            probe.arch == magneto::ModelArch::Qwen4) {
+            is_qwen4 = true;
+            if (!served_model_name_explicit) {
+                engine_cfg.served_model_name = "Qwen/Qwen4-35B-A3B";
+            }
+        }
+    }
+    const bool is_mtp_mode = engine_cfg.spec.mode == magneto::SpecMode::Mtp;
+    if (is_mtp_mode && !is_qwen4) {
+        fmt::print(stderr, "Error: --spec mtp requires a qwen4 checkpoint (probe of {} did not detect qwen4)\n",
+                   engine_cfg.model_path);
+        return 2;
+    }
+
     // Resolve target GPU device list: `--devices` > `--dp` > single `--device`.
     std::vector<int32_t> devices;
     if (has_devices_flag) {
@@ -689,7 +726,17 @@ int main(int argc, char** argv) {
     const bool is_dflash_mode = dflash_requested ||
                                 engine_cfg.spec.mode == magneto::SpecMode::DFlash2 ||
                                 engine_cfg.spec.mode == magneto::SpecMode::DFlash2Tree;
-    if (has_pending_spec_k) {
+    constexpr uint32_t kQwen4MtpMaxK = 3u;
+    if (is_mtp_mode) {
+        // qwen4 MTP: K chained drafts, 1..3 (verify window <= 4 rows). No DFlash limits / auto-discovery.
+        if (has_pending_spec_k && (pending_spec_k < 1u || pending_spec_k > kQwen4MtpMaxK)) {
+            fmt::print(stderr, "Error: invalid --spec-k for --spec mtp (must be 1..{}): {}\n",
+                       kQwen4MtpMaxK, pending_spec_k);
+            return 2;
+        }
+        engine_cfg.spec.max_draft_k =
+            has_pending_spec_k ? pending_spec_k : std::min<uint32_t>(engine_cfg.spec.max_draft_k, kQwen4MtpMaxK);
+    } else if (has_pending_spec_k) {
         if (!is_dflash_mode && pending_spec_k > magneto::inkling2::kDFlashMaxDraft) {
             fmt::print(stderr, "Error: invalid --spec-k (must be 0..{}): {}\n",
                        magneto::inkling2::kDFlashMaxDraft, pending_spec_k);
@@ -773,8 +820,11 @@ int main(int argc, char** argv) {
             if (const char* env_tok = std::getenv("MAGNETO_TOKENIZER_DIR"); env_tok && env_tok[0] != '\0') {
                 default_toks.emplace_back(env_tok);
             }
-            default_toks.emplace_back("./Inkling-2-Mini");
-            default_toks.emplace_back("/models/Inkling-2-Mini");
+            // Never fall back to the Inkling tokenizer for a qwen4 checkpoint (a wrong vocab would load silently).
+            if (!is_qwen4) {
+                default_toks.emplace_back("./Inkling-2-Mini");
+                default_toks.emplace_back("/models/Inkling-2-Mini");
+            }
             bool found_tok = false;
             for (const auto& dt : default_toks) {
                 if (has_tokenizer_files(dt)) {
@@ -783,7 +833,7 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            if (!found_tok) {
+            if (!found_tok && !is_qwen4) {
                 const std::filesystem::path hf_hub = resolve_hf_hub_dir();
                 const std::filesystem::path snaps_dir =
                     hf_hub / "models--thinkingmachines--Inkling-2-Mini" / "snapshots";
@@ -834,15 +884,25 @@ int main(int argc, char** argv) {
     }
 
     fmt::print(stderr, "[magneto-serve] Loading tokenizer from {}\n", engine_cfg.tokenizer_dir);
-    std::unique_ptr<magneto::Tokenizer> tokenizer;
-    magneto::Status st = magneto::Tokenizer::load(engine_cfg.tokenizer_dir, &tokenizer);
-    if (!st.ok()) {
+    std::unique_ptr<magneto::ITokenizer> tok_base;
+    magneto::Status st;
+    if (is_qwen4) {
+        std::unique_ptr<magneto::qwen4::Qwen4Tokenizer> q4_tok;
+        st = magneto::qwen4::Qwen4Tokenizer::load(engine_cfg.tokenizer_dir, &q4_tok);
+        if (st.ok()) tok_base = std::move(q4_tok);
+    } else {
+        std::unique_ptr<magneto::Tokenizer> tokenizer;
+        st = magneto::Tokenizer::load(engine_cfg.tokenizer_dir, &tokenizer);
+        if (st.ok()) tok_base = std::move(tokenizer);
+    }
+    if (!st.ok() || !tok_base) {
         fmt::print(stderr, "[magneto-serve] Tokenizer load failed: {}\n", st.message);
         cleanup_sig_pipe();
         return 1;
     }
-    fmt::print(stderr, "[magneto-serve] Tokenizer ready (vocab_real={}, eos={}, pad={})\n",
-               tokenizer->vocab_size_real(), tokenizer->eos_token_id(), tokenizer->pad_token_id());
+    fmt::print(stderr, "[magneto-serve] Tokenizer ready (arch={}, vocab={}, eos={}, pad={})\n",
+               is_qwen4 ? "qwen4" : "inkling2", tok_base->vocab_size(),
+               format_eos_list(tok_base->eos_token_ids()), tok_base->pad_token_id());
 
     std::unique_ptr<magneto::Engine> engine;
     const magneto::DpRouterEngine* dp_view = nullptr;
@@ -885,7 +945,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    magneto::server::OpenAiApiHandler api(*engine, *tokenizer, launch_meta);
+    magneto::server::OpenAiApiHandler api(*engine, *tok_base, launch_meta);
     magneto::server::HttpServer server(
         http_cfg,
         [&api](const magneto::server::HttpRequest& req,

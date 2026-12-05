@@ -1,0 +1,554 @@
+// models/qwen4/src/qwen4_state.cpp — Qwen4StatePool (Slice D1). See qwen4_state.hpp for the layout contract.
+// Pure C++20 host TU: zero HIP headers.
+
+#include "qwen4_state.hpp"
+
+#include <algorithm>
+#include <string>
+#include <utility>
+
+namespace magneto::qwen4 {
+
+namespace {
+
+Status bad(const std::string& what) { return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: " + what); }
+
+Status alloc_zeroed(HipDevice& dev, uint64_t bytes, DeviceBuffer* out) {
+    out->reset();
+    if (bytes == 0) return Status::Ok();
+    Status s = dev.alloc_device(bytes, out);
+    if (!s.ok()) return s;
+    return dev.compute_stream().memset_async(out->view(), 0u, bytes);
+}
+
+} // namespace
+
+// ============================================================================
+// Qwen4StateConfig
+// ============================================================================
+Status Qwen4StateConfig::from_model(const Qwen4Config& cfg, uint32_t tp_size, Qwen4StateConfig* inout) {
+    if (inout == nullptr) return bad("from_model: null out");
+    if (tp_size != 1u && tp_size != 2u) return bad("tp must be 1 or 2");
+    if (Status s = cfg.validate_tp(tp_size); !s.ok()) return s;
+    if (cfg.layer_types.size() != cfg.num_hidden_layers) return bad("layer_types / num_hidden_layers mismatch");
+
+    Qwen4StateConfig& c = *inout;
+    c.tp = tp_size;
+    c.num_linear_layers = 0;
+    c.num_full_layers   = 0;
+    for (Qwen4LayerType t : cfg.layer_types) {
+        if (t == Qwen4LayerType::LinearAttention) ++c.num_linear_layers;
+        else ++c.num_full_layers;
+    }
+    c.gdn_nk_local   = cfg.linear_num_key_heads / tp_size;
+    c.gdn_nv_local   = cfg.linear_num_value_heads / tp_size;
+    c.gdn_head_dim   = cfg.linear_key_head_dim;
+    if (c.num_linear_layers > 0 && cfg.linear_value_head_dim != cfg.linear_key_head_dim) {
+        return bad("GDN key/value head dims must match");
+    }
+    c.num_ple_layers = uint32_t(cfg.ple_layer_ids.size());
+    c.ple_channels   = cfg.hc_count * cfg.hidden_size;
+    c.num_mtp_layers = cfg.mtp_num_hidden_layers;
+    c.nkv_local      = cfg.num_key_value_heads / tp_size;
+    c.head_dim       = cfg.head_dim;
+    c.qsa_enabled    = cfg.indexer_n_heads > 0;
+    c.qsa_head_dim   = c.qsa_enabled ? cfg.indexer_head_dim : kQ4QsaHeadDim;
+    c.qsa_compress   = c.qsa_enabled ? cfg.indexer_compress_ratio : kQ4QsaCompress;
+    c.ple_eos        = cfg.ple_eos();
+    return Status::Ok();
+}
+
+Status Qwen4StateConfig::validate() const {
+    if (tp != 1u && tp != 2u) return bad("tp must be 1 or 2");
+    if (num_slots == 0u || num_slots > 65535u) return bad("num_slots must be in [1, 65535]");
+    if (max_model_len == 0u) return bad("max_model_len must be > 0");
+    if (page_tokens == 0u) return bad("page_tokens must be > 0");
+    if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 3 (QSA pending-ring rollback invariant)");
+    if (num_linear_layers > 0u) {
+        if (gdn_head_dim != kQ4GdnHeadDim) return bad("GDN head_dim must be 128");
+        if (gdn_nk_local == 0u || gdn_nv_local == 0u || gdn_nv_local % gdn_nk_local != 0u) {
+            return bad("GDN local head counts invalid");
+        }
+    }
+    if (num_ple_layers > 0u && ple_channels == 0u) return bad("ple_channels must be > 0");
+    if (num_kv_layers() > 0u) {
+        if (head_dim != kQ4GqaHeadDim) return bad("GQA head_dim must be 256");
+        if (nkv_local == 0u) return bad("nkv_local must be > 0");
+    }
+    if (qsa_enabled) {
+        if (qsa_head_dim != kQ4QsaHeadDim) return bad("QSA head_dim must be 128");
+        if (qsa_compress != kQ4QsaCompress) return bad("QSA compress_ratio must be 4");
+    }
+    return Status::Ok();
+}
+
+// ============================================================================
+// Qwen4StatePool: creation
+// ============================================================================
+Qwen4StatePool::~Qwen4StatePool() = default;
+
+Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* const> devices,
+                              std::unique_ptr<Qwen4StatePool>* out) {
+    if (out == nullptr) return bad("create: null out");
+    out->reset();
+    if (Status s = cfg.validate(); !s.ok()) return s;
+    if (devices.size() != cfg.tp) return bad("devices.size() must equal tp");
+    for (HipDevice* d : devices) {
+        if (d == nullptr) return bad("null device");
+    }
+
+    std::unique_ptr<Qwen4StatePool> p(new Qwen4StatePool());
+    p->cfg_ = cfg;
+    p->devices_.assign(devices.begin(), devices.end());
+
+    const uint64_t R         = cfg.total_records();
+    const uint64_t L         = cfg.num_kv_layers();
+    const uint64_t S         = cfg.num_slots;
+    const uint64_t max_pages = cfg.max_pages_per_slot();
+
+    const uint64_t gdn_state_bytes = R * cfg.gdn_state_record_bytes();
+    const uint64_t gdn_conv_bytes  = R * cfg.gdn_conv_record_bytes();
+    const uint64_t ple_conv_bytes  = R * cfg.ple_conv_record_bytes();
+    const uint64_t pt_bytes        = q4_align256(S * max_pages * 4u);
+    const uint64_t qsa_g_bytes     = cfg.qsa_enabled ? S * L * cfg.qsa_groups_layer_bytes() : 0u;
+    const uint64_t qsa_p_bytes     = cfg.qsa_enabled ? S * L * cfg.qsa_pending_layer_bytes() : 0u;
+    const uint64_t qsa_p_total     = qsa_p_bytes * (2u + (cfg.enable_snapshots ? 1u : 0u));
+    const uint64_t non_kv_bytes    = gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + pt_bytes + qsa_g_bytes + qsa_p_total;
+
+    // ---- KV page count ----
+    const uint64_t page_all  = cfg.kv_page_bytes_all_layers();
+    const uint64_t full_need = S * max_pages;
+    uint64_t       num_pages = cfg.num_pages;
+    if (num_pages == 0u) {
+        if (page_all == 0u) {
+            num_pages = full_need;
+        } else if (cfg.kv_budget_bytes > 0u) {
+            num_pages = std::min<uint64_t>(full_need, cfg.kv_budget_bytes / page_all);
+        } else {
+            uint64_t best = full_need;
+            for (HipDevice* d : devices) {
+                HipMemInfo mi;
+                if (Status s = d->mem_info(&mi); !s.ok()) return s;
+                const uint64_t need = non_kv_bytes + cfg.vram_reserve_bytes;
+                const uint64_t avail = mi.free_bytes > need ? mi.free_bytes - need : 0u;
+                best = std::min<uint64_t>(best, avail / page_all);
+            }
+            num_pages = best;
+        }
+    }
+    if (num_pages == 0u) {
+        return Status::Err(ErrorCode::OutOfMemory, "qwen4_state: no VRAM left for a single KV page");
+    }
+    if (num_pages > uint64_t(INT32_MAX)) return bad("num_pages too large");
+    p->cfg_.num_pages = uint32_t(num_pages);
+
+    const uint64_t kv_bytes = num_pages * page_all;
+    p->bytes_per_rank_ = non_kv_bytes + kv_bytes;
+
+    // ---- per-rank allocation (zero-filled) ----
+    p->ranks_.resize(cfg.tp);
+    for (uint32_t r = 0; r < cfg.tp; ++r) {
+        HipDevice&   dev = *devices[r];
+        RankBuffers& rb  = p->ranks_[r];
+        if (Status s = dev.set_current(); !s.ok()) return s;
+        Status s;
+        if (s = alloc_zeroed(dev, gdn_state_bytes, &rb.gdn_state); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, gdn_conv_bytes, &rb.gdn_conv); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, ple_conv_bytes, &rb.ple_conv); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, kv_bytes, &rb.kv); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, pt_bytes, &rb.page_table); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, qsa_g_bytes, &rb.qsa_groups); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending); !s.ok()) return s;
+        if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending_backup); !s.ok()) return s;
+        if (cfg.enable_snapshots) {
+            if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending_snap); !s.ok()) return s;
+        }
+        if (s = dev.compute_stream().synchronize(); !s.ok()) return s;
+    }
+
+    // ---- host bookkeeping (all capacity reserved here) ----
+    p->slots_.resize(cfg.num_slots);
+    for (SlotHost& sh : p->slots_) {
+        sh.pages.reserve(max_pages);
+        p->clear_slot(sh);
+    }
+    p->free_pages_.reserve(num_pages);
+    for (uint64_t i = num_pages; i-- > 0;) p->free_pages_.push_back(int32_t(i));
+    p->pt_host_.assign(S * max_pages, 0);
+
+    *out = std::move(p);
+    return Status::Ok();
+}
+
+// ============================================================================
+// Slot lifecycle
+// ============================================================================
+Status Qwen4StatePool::check_slot(uint32_t slot, const char* what) const {
+    if (slot >= cfg_.num_slots) return bad(std::string(what) + ": slot out of range");
+    if (!slots_[slot].active) return bad(std::string(what) + ": slot not allocated");
+    return Status::Ok();
+}
+
+void Qwen4StatePool::release_pages(SlotHost& s) noexcept {
+    for (auto it = s.pages.rbegin(); it != s.pages.rend(); ++it) free_pages_.push_back(*it);
+    s.pages.clear();
+}
+
+void Qwen4StatePool::clear_slot(SlotHost& s) noexcept {
+    s.state_valid      = false;
+    s.seq_len          = 0;
+    s.cur              = 0;
+    s.ple              = PleContext::initial(cfg_.ple_eos);
+    s.verify_open      = false;
+    s.verify_rows      = 0;
+    s.verify_base      = 0;
+    s.snap_valid       = false;
+    s.snap_state_valid = false;
+    s.snap_len         = 0;
+    s.snap_ple         = PleContext::initial(cfg_.ple_eos);
+}
+
+Status Qwen4StatePool::allocate_slot(uint32_t slot) {
+    if (slot >= cfg_.num_slots) return bad("allocate_slot: slot out of range");
+    SlotHost& s = slots_[slot];
+    if (s.active) return Status::Err(ErrorCode::Busy, "qwen4_state: slot already allocated");
+    release_pages(s);
+    clear_slot(s);
+    s.active = true;
+    return Status::Ok();
+}
+
+Status Qwen4StatePool::acquire_any_slot(uint32_t* out_slot) {
+    if (out_slot == nullptr) return bad("acquire_any_slot: null out");
+    for (uint32_t i = 0; i < cfg_.num_slots; ++i) {
+        if (!slots_[i].active) {
+            *out_slot = i;
+            return allocate_slot(i);
+        }
+    }
+    return Status::Err(ErrorCode::Busy, "qwen4_state: no free slot");
+}
+
+void Qwen4StatePool::free_slot(uint32_t slot) noexcept {
+    if (slot >= cfg_.num_slots) return;
+    SlotHost& s = slots_[slot];
+    release_pages(s);
+    clear_slot(s);
+    s.active = false;
+}
+
+Status Qwen4StatePool::reset_slot(uint32_t slot) {
+    if (Status st = check_slot(slot, "reset_slot"); !st.ok()) return st;
+    SlotHost& s = slots_[slot];
+    release_pages(s);
+    clear_slot(s);
+    return Status::Ok();
+}
+
+bool Qwen4StatePool::slot_active(uint32_t slot) const noexcept {
+    return slot < cfg_.num_slots && slots_[slot].active;
+}
+
+uint32_t Qwen4StatePool::seq_len(uint32_t slot) const noexcept {
+    return slot < cfg_.num_slots ? slots_[slot].seq_len : 0u;
+}
+
+bool Qwen4StatePool::state_valid(uint32_t slot) const noexcept {
+    return slot < cfg_.num_slots && slots_[slot].state_valid;
+}
+
+// ============================================================================
+// KV pages
+// ============================================================================
+Status Qwen4StatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
+    if (Status st = check_slot(slot, "ensure_capacity"); !st.ok()) return st;
+    if (target_len > cfg_.max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "qwen4_state: target_len exceeds max_model_len");
+    }
+    SlotHost&      s    = slots_[slot];
+    const uint32_t need = (target_len + cfg_.page_tokens - 1u) / cfg_.page_tokens;
+    const uint32_t have = uint32_t(s.pages.size());
+    if (need <= have) return Status::Ok();
+    if (need - have > free_pages_.size()) {
+        return Status::Err(ErrorCode::OutOfMemory, "qwen4_state: out of KV pages");
+    }
+    const uint64_t row = uint64_t(slot) * cfg_.max_pages_per_slot();
+    for (uint32_t i = have; i < need; ++i) {
+        const int32_t pid = free_pages_.back();
+        free_pages_.pop_back();
+        s.pages.push_back(pid);
+        pt_host_[row + i] = pid;
+    }
+    const uint64_t off   = (row + have) * 4u;
+    const uint64_t bytes = uint64_t(need - have) * 4u;
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        if (Status st = devices_[r]->set_current(); !st.ok()) return st;
+        const DeviceView dst = ranks_[r].page_table.view(off, bytes);
+        if (Status st = devices_[r]->compute_stream().upload_sync(&pt_host_[row + have], dst, bytes); !st.ok()) {
+            return st;
+        }
+    }
+    return Status::Ok();
+}
+
+// ============================================================================
+// Records
+// ============================================================================
+int32_t Qwen4StatePool::state_in_record(uint32_t slot) const noexcept {
+    const SlotHost& s = slots_[slot];
+    return s.state_valid ? record_index(slot, s.cur) : -1;
+}
+
+int32_t Qwen4StatePool::current_record(uint32_t slot) const noexcept {
+    return record_index(slot, slots_[slot].cur);
+}
+
+void Qwen4StatePool::commit_tokens(uint32_t slot, uint32_t new_len, const PleContext& ple) noexcept {
+    SlotHost& s   = slots_[slot];
+    s.seq_len     = new_len;
+    s.ple         = ple;
+    s.state_valid = s.state_valid || new_len > 0u;
+}
+
+Status Qwen4StatePool::copy_record(uint32_t slot, uint32_t src_j, uint32_t dst_j) {
+    const uint64_t src = uint64_t(record_index(slot, src_j));
+    const uint64_t dst = uint64_t(record_index(slot, dst_j));
+    struct Kind {
+        const DeviceBuffer RankBuffers::* buf;
+        uint64_t                          rec_bytes;
+    };
+    const Kind kinds[3] = {
+        {&RankBuffers::gdn_state, cfg_.gdn_state_record_bytes()},
+        {&RankBuffers::gdn_conv, cfg_.gdn_conv_record_bytes()},
+        {&RankBuffers::ple_conv, cfg_.ple_conv_record_bytes()},
+    };
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        HipStream& st = devices_[r]->compute_stream();
+        for (const Kind& k : kinds) {
+            if (k.rec_bytes == 0u) continue;
+            const DeviceBuffer& b = ranks_[r].*(k.buf);
+            if (Status s = st.copy_d2d_async(b.view(src * k.rec_bytes, k.rec_bytes), b.view(dst * k.rec_bytes, k.rec_bytes),
+                                             k.rec_bytes);
+                !s.ok()) {
+                return s;
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status Qwen4StatePool::copy_qsa_pending(uint32_t slot, const DeviceBuffer RankBuffers::*src,
+                                        const DeviceBuffer RankBuffers::*dst, uint32_t first_entry,
+                                        uint32_t num_entries) {
+    if (!cfg_.qsa_enabled || cfg_.num_kv_layers() == 0u || num_entries == 0u) return Status::Ok();
+    const uint64_t L         = cfg_.num_kv_layers();
+    const uint64_t layer_b   = cfg_.qsa_pending_layer_bytes();
+    const uint64_t entry_b   = uint64_t(cfg_.qsa_head_dim) * 2u;
+    const uint64_t slot_base = uint64_t(slot) * L * layer_b;
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        HipStream&          st = devices_[r]->compute_stream();
+        const DeviceBuffer& sb = ranks_[r].*src;
+        const DeviceBuffer& db = ranks_[r].*dst;
+        if (first_entry == 0u && num_entries == kQ4QsaPendingSlots) {
+            const uint64_t n = L * layer_b; // whole slot region in one copy
+            if (Status s = st.copy_d2d_async(sb.view(slot_base, n), db.view(slot_base, n), n); !s.ok()) return s;
+            continue;
+        }
+        const uint64_t n = uint64_t(num_entries) * entry_b;
+        for (uint64_t l = 0; l < L; ++l) {
+            const uint64_t off = slot_base + l * layer_b + uint64_t(first_entry) * entry_b;
+            if (Status s = st.copy_d2d_async(sb.view(off, n), db.view(off, n), n); !s.ok()) return s;
+        }
+    }
+    return Status::Ok();
+}
+
+// ============================================================================
+// Speculative verify
+// ============================================================================
+Status Qwen4StatePool::backup_qsa_pending(uint32_t slot) {
+    if (Status st = check_slot(slot, "backup_qsa_pending"); !st.ok()) return st;
+    return copy_qsa_pending(slot, &RankBuffers::qsa_pending, &RankBuffers::qsa_pending_backup, 0u, kQ4QsaPendingSlots);
+}
+
+Status Qwen4StatePool::repair_qsa_pending(uint32_t slot, uint32_t old_len, uint32_t new_len) {
+    if (Status st = check_slot(slot, "repair_qsa_pending"); !st.ok()) return st;
+    const uint32_t c = cfg_.qsa_compress ? cfg_.qsa_compress : kQ4QsaCompress;
+    // Only the committed entries [c * (old_len / c), old_len) of a still-incomplete group can be stale.
+    if (new_len / c != old_len / c || old_len % c == 0u) return Status::Ok();
+    return copy_qsa_pending(slot, &RankBuffers::qsa_pending_backup, &RankBuffers::qsa_pending, 0u, old_len % c);
+}
+
+Status Qwen4StatePool::begin_verify(uint32_t slot, uint32_t rows, std::span<int32_t> out_row_records) {
+    if (Status st = check_slot(slot, "begin_verify"); !st.ok()) return st;
+    SlotHost& s = slots_[slot];
+    if (!s.state_valid) return bad("begin_verify: slot has no committed state (prefill first)");
+    const uint32_t max_rows = std::min<uint32_t>(kQ4MaxVerifyRows, cfg_.working_records());
+    if (rows == 0u || rows > max_rows) {
+        return bad("begin_verify: rows must be in [1, " + std::to_string(max_rows) + "] (spec_rows = " +
+                   std::to_string(cfg_.spec_rows) + ")");
+    }
+    if (out_row_records.size() < rows) return bad("begin_verify: out_row_records too small");
+    s.verify_j[0] = s.cur;
+    uint32_t n    = 1;
+    for (uint32_t j = 0; j < cfg_.working_records() && n < rows; ++j) {
+        if (j != s.cur) s.verify_j[n++] = j;
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+        out_row_records[r] = record_index(slot, s.verify_j[r]);
+        s.verify_ple[r]    = s.ple;
+    }
+    s.verify_open = true;
+    s.verify_rows = rows;
+    s.verify_base = s.seq_len;
+    return copy_qsa_pending(slot, &RankBuffers::qsa_pending, &RankBuffers::qsa_pending_backup, 0u, kQ4QsaPendingSlots);
+}
+
+void Qwen4StatePool::set_verify_ple(uint32_t slot, uint32_t row, const PleContext& ctx) noexcept {
+    if (slot < cfg_.num_slots && row < kQ4MaxVerifyRows) slots_[slot].verify_ple[row] = ctx;
+}
+
+Status Qwen4StatePool::commit_verify(uint32_t slot, uint32_t rows_kept) {
+    if (Status st = check_slot(slot, "commit_verify"); !st.ok()) return st;
+    SlotHost& s = slots_[slot];
+    if (!s.verify_open) return bad("commit_verify: no open verify window");
+    if (rows_kept == 0u || rows_kept > s.verify_rows) return bad("commit_verify: rows_kept out of range");
+    const uint32_t old_len = s.verify_base;
+    const uint32_t new_len = old_len + rows_kept;
+    s.cur         = s.verify_j[rows_kept - 1u];
+    s.ple         = s.verify_ple[rows_kept - 1u];
+    s.seq_len     = new_len;
+    s.verify_open = false;
+    s.verify_rows = 0;
+    return repair_qsa_pending(slot, old_len, new_len);
+}
+
+// ============================================================================
+// Snapshots
+// ============================================================================
+Status Qwen4StatePool::snapshot_recurrent(uint32_t slot) {
+    if (Status st = check_slot(slot, "snapshot_recurrent"); !st.ok()) return st;
+    if (!cfg_.enable_snapshots) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
+    SlotHost& s = slots_[slot];
+    if (s.verify_open) return bad("snapshot_recurrent: verify window open");
+    if (s.state_valid) {
+        if (Status st = copy_record(slot, s.cur, cfg_.snapshot_record_j()); !st.ok()) return st;
+    }
+    if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending, &RankBuffers::qsa_pending_snap, 0u,
+                                     kQ4QsaPendingSlots);
+        !st.ok()) {
+        return st;
+    }
+    s.snap_valid       = true;
+    s.snap_state_valid = s.state_valid;
+    s.snap_len         = s.seq_len;
+    s.snap_ple         = s.ple;
+    return Status::Ok();
+}
+
+Status Qwen4StatePool::restore_recurrent(uint32_t slot) {
+    if (Status st = check_slot(slot, "restore_recurrent"); !st.ok()) return st;
+    if (!cfg_.enable_snapshots) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
+    SlotHost& s = slots_[slot];
+    if (!s.snap_valid) return bad("restore_recurrent: no snapshot");
+    if (s.snap_state_valid) {
+        if (Status st = copy_record(slot, cfg_.snapshot_record_j(), s.cur); !st.ok()) return st;
+    }
+    if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending_snap, &RankBuffers::qsa_pending, 0u,
+                                     kQ4QsaPendingSlots);
+        !st.ok()) {
+        return st;
+    }
+    s.state_valid = s.snap_state_valid;
+    s.seq_len     = s.snap_len;
+    s.ple         = s.snap_ple;
+    s.verify_open = false;
+    s.verify_rows = 0;
+    return Status::Ok();
+}
+
+// ============================================================================
+// Kernel views
+// ============================================================================
+SlotStateView Qwen4StatePool::gdn_state(uint32_t rank, uint32_t i) const noexcept {
+    SlotStateView v;
+    v.base         = ranks_[rank].gdn_state.view(uint64_t(i) * cfg_.gdn_state_layer_bytes());
+    v.stride_bytes = cfg_.gdn_state_record_bytes();
+    return v;
+}
+
+SlotStateView Qwen4StatePool::gdn_conv(uint32_t rank, uint32_t i) const noexcept {
+    SlotStateView v;
+    v.base         = ranks_[rank].gdn_conv.view(uint64_t(i) * cfg_.gdn_conv_layer_bytes());
+    v.stride_bytes = cfg_.gdn_conv_record_bytes();
+    return v;
+}
+
+SlotStateView Qwen4StatePool::ple_conv(uint32_t rank, uint32_t i) const noexcept {
+    SlotStateView v;
+    v.base         = ranks_[rank].ple_conv.view(uint64_t(i) * cfg_.ple_conv_layer_bytes());
+    v.stride_bytes = cfg_.ple_conv_record_bytes();
+    return v;
+}
+
+PagedKvView Qwen4StatePool::kv(uint32_t rank, uint32_t kv_layer) const noexcept {
+    const uint64_t slab = uint64_t(cfg_.num_pages) * cfg_.kv_page_layer_bytes();
+    PagedKvView    v;
+    v.k                 = ranks_[rank].kv.view(2u * kv_layer * slab, slab);
+    v.v                 = ranks_[rank].kv.view((2u * kv_layer + 1u) * slab, slab);
+    v.page_stride_bytes = cfg_.kv_page_layer_bytes();
+    v.page_tokens       = cfg_.page_tokens;
+    v.page_table        = ranks_[rank].page_table.view();
+    v.max_pages         = cfg_.max_pages_per_slot();
+    return v;
+}
+
+QsaBuffers Qwen4StatePool::qsa(uint32_t rank, uint32_t kv_layer) const noexcept {
+    QsaBuffers b;
+    if (!cfg_.qsa_enabled) return b;
+    const uint64_t L  = cfg_.num_kv_layers();
+    const uint64_t gb = cfg_.qsa_groups_layer_bytes();
+    const uint64_t pb = cfg_.qsa_pending_layer_bytes();
+    b.ik_groups.base          = ranks_[rank].qsa_groups.view(uint64_t(kv_layer) * gb);
+    b.ik_groups.stride_bytes  = L * gb;
+    b.ik_pending.base         = ranks_[rank].qsa_pending.view(uint64_t(kv_layer) * pb);
+    b.ik_pending.stride_bytes = L * pb;
+    b.max_groups              = cfg_.qsa_max_groups();
+    return b;
+}
+
+// ============================================================================
+// Metrics
+// ============================================================================
+Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
+    Qwen4StateMetrics m;
+    const uint64_t    R = cfg_.total_records();
+    const uint64_t    S = cfg_.num_slots;
+    const uint64_t    L = cfg_.num_kv_layers();
+    m.tp                = cfg_.tp;
+    m.num_slots         = cfg_.num_slots;
+    m.records_per_slot  = cfg_.records_per_slot();
+    m.gdn_state_bytes   = R * cfg_.gdn_state_record_bytes();
+    m.gdn_conv_bytes    = R * cfg_.gdn_conv_record_bytes();
+    m.ple_conv_bytes    = R * cfg_.ple_conv_record_bytes();
+    m.kv_bytes          = uint64_t(cfg_.num_pages) * cfg_.kv_page_bytes_all_layers();
+    m.page_table_bytes  = q4_align256(S * cfg_.max_pages_per_slot() * 4u);
+    m.qsa_groups_bytes  = cfg_.qsa_enabled ? S * L * cfg_.qsa_groups_layer_bytes() : 0u;
+    m.qsa_pending_bytes = cfg_.qsa_enabled
+                              ? S * L * cfg_.qsa_pending_layer_bytes() * (2u + (cfg_.enable_snapshots ? 1u : 0u))
+                              : 0u;
+    m.total_bytes_per_rank = bytes_per_rank_;
+    m.recurrent_bytes_per_slot =
+        uint64_t(cfg_.records_per_slot()) *
+        (cfg_.gdn_state_record_bytes() + cfg_.gdn_conv_record_bytes() + cfg_.ple_conv_record_bytes());
+    m.kv_bytes_per_token  = cfg_.kv_token_layer_bytes() * L;
+    m.qsa_bytes_per_token = cfg_.qsa_enabled ? (uint64_t(cfg_.qsa_head_dim) * 2u * L) / cfg_.qsa_compress : 0u;
+    m.page_tokens         = cfg_.page_tokens;
+    m.num_pages           = cfg_.num_pages;
+    m.free_pages          = uint32_t(free_pages_.size());
+    m.kv_capacity_tokens  = uint64_t(cfg_.num_pages) * cfg_.page_tokens;
+    for (const SlotHost& s : slots_) m.slots_active += s.active ? 1u : 0u;
+    return m;
+}
+
+} // namespace magneto::qwen4

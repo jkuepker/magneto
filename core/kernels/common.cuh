@@ -7,6 +7,7 @@
 // Safe to include from both `.hip` device TUs (`__HIPCC__`) and pure C++20 host TUs
 // (`src/kernels/moe_dispatch.cpp`) with ZERO `<hip/hip_runtime.h>` leakage into host `.cpp`.
 
+#include "dense_gemv.hpp"
 #include "magneto/format.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/kernels.hpp"
@@ -56,16 +57,7 @@ struct UnionEntry {
 };
 static_assert(sizeof(UnionEntry) == 24, "UnionEntry must be 24 B");
 
-// Dense GEMV launch parameters (passed by value to HIP kernels).
-struct DenseGemvParams {
-    uint32_t num_rows;      // M
-    uint32_t out_rows;      // N
-    uint32_t in_cols;       // K
-    uint32_t flags;         // bit0: fuse_gate, bit1: x_a16, bit2: w_a16, bit3: g_a16,
-                            // bit4: amax_per_row, bit5: scale_per_row
-    uint32_t cand_cap;      // >0 for HeadScreen candidate gather
-    float    outer_denom;   // 2688.0f for NVFP4
-};
+// DenseGemvParams / launch_dense_gemv_bf16 live in dense_gemv.hpp (pure C++, included above).
 
 // Stacked / Split InProj launch parameters.
 struct InProjParams {
@@ -596,8 +588,6 @@ __device__ __forceinline__ bool ink_argmax_better(float x, uint32_t ix, float bv
 // ============================================================================
 
 // --- Dense GEMV (`kernels/dense_gemv.hip`) ---
-void launch_dense_gemv_bf16(void* stream, const void* w_bf16, const void* x, const void* gate,
-                            void* y, bool f32_out, const DenseGemvParams& p);
 void launch_dense_gemv_p12(void* stream, const void* w_codes, const void* p12_aux,
                            const void* x, const void* gate, void* y, bool f32_out,
                            const DenseGemvParams& p);

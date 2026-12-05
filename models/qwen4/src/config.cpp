@@ -102,6 +102,10 @@ Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
     double d;
     if (get_num(tc, "max_position_embeddings", &d)) c.max_position_embeddings = uint64_t(d);
     if (get_num(tc, "rms_norm_eps", &d)) c.rms_norm_eps = d;
+    {
+        bool nt = true;
+        if (tc["norm_topk_prob"].get(nt) == simdjson::SUCCESS) c.norm_topk_prob = nt;
+    }
     (void)get_u32(tc, "hc_count", &c.hc_count);
     (void)get_u32(tc, "hc_lowrank", &c.hc_lowrank);
     (void)get_u32(tc, "ngram_size", &c.ngram_size);

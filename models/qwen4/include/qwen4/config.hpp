@@ -62,6 +62,7 @@ struct Qwen4Config {
     // MoE
     uint32_t num_experts                     = 0;
     uint32_t num_experts_per_tok             = 0;
+    bool     norm_topk_prob                  = true; // renormalize top-k router weights (HF default)
     uint32_t moe_intermediate_size           = 0;
     uint32_t shared_expert_intermediate_size = 0;
 

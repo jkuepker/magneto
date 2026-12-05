@@ -317,8 +317,8 @@ __global__ __launch_bounds__(256) void k_qsa_pending(const int32_t* __restrict__
     const int32_t pos  = tok_pos[t];
     const int32_t slot = tok_slot[t];
     if (slot < 0 || pos < 0 || (uint32_t(pos) % kCmp) == kCmp - 1u) return;
-    const int32_t pend_pos = int32_t((uint32_t(pos) / kCmp) * kCmp + (kCmp - 1u));
-    if (batch_row_of(tok_slot, tok_pos, T, t, slot, pos, pend_pos) >= 0) return;  // completed in this batch
+    // Skip only if a strictly later row with the same (pos % 4) in this segment overwrites it cleanly in-batch.
+    if (batch_row_of(tok_slot, tok_pos, T, t, slot, pos, pos + int32_t(kCmp)) >= 0) return;
     auto* dst = reinterpret_cast<uint16_t*>(pending + uint64_t(slot) * pending_stride) +
                 uint64_t(uint32_t(pos) % kCmp) * kQsaHd;
     const uint16_t* src = ik_out + uint64_t(t) * kQsaHd;

@@ -99,8 +99,9 @@ Status PleHostTables::load(const SafetensorsIndex& index, const Qwen4Config& cfg
         shards.push_back(s);
     }
     const uint64_t want_rows = uint64_t(t->offsets_.back() + t->vocabs_.back());
-    if (rows != want_rows)
-        return err(ErrorCode::FormatError, "summed shard rows " + std::to_string(rows) + " != offsets.back()+vocab_sizes.back() " + std::to_string(want_rows));
+    // Real shards carry trailing alignment rows (rows > want_rows); only too few rows is an error.
+    if (rows < want_rows)
+        return err(ErrorCode::FormatError, "summed shard rows " + std::to_string(rows) + " < offsets.back()+vocab_sizes.back() " + std::to_string(want_rows));
     for (uint32_t h = 0; h < nh; ++h) {
         if (t->offsets_[h] < 0 || uint64_t(t->offsets_[h] + t->vocabs_[h]) > rows)
             return err(ErrorCode::FormatError, "head " + std::to_string(h) + " range exceeds table rows");

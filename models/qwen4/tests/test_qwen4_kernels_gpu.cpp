@@ -1352,6 +1352,89 @@ void test_qsa_large(bool ties) {
     }
 }
 
+// Regression: every verify row with pos % 4 != 3 must be stashed into the QSA pending ring, so that a partial
+// commit (+ ring repair of [0, old_len % 4)) followed by decode is bit-identical to purely sequential decode.
+void test_qsa_verify_pending_ring() {
+    std::printf("[5e] QSA verify pending ring: partial commit + repair + decode == sequential (L%%4 = 0 and 1)\n");
+    Rng r(540);
+    const QsaDims qd{};
+    constexpr size_t maxg = 16, kPend = 1024, kEntry = 256;
+    const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
+    auto dqlw = dup(qlw), dklw = dup(klw);
+
+    struct Last {
+        std::vector<uint16_t> iq, ik;
+        std::vector<int32_t> sel;
+        int32_t cnt = 0;
+    };
+    // One ragged launch of rows.size() consecutive tokens (slot 0) starting at pos0; returns the last row's outputs.
+    auto step = [&](DeviceBuffer& dpend, DeviceBuffer& dgroups, int32_t pos0, const std::vector<const uint16_t*>& rows) {
+        const size_t T = rows.size();
+        std::vector<uint16_t> in;
+        for (const uint16_t* p : rows) in.insert(in.end(), p, p + 640);
+        std::vector<int32_t> pos(T);
+        for (size_t i = 0; i < T; ++i) pos[i] = pos0 + static_cast<int32_t>(i);
+        auto diqk = dup(in);
+        QsaBuffers bufs;
+        bufs.ik_pending = SlotStateView{dpend.view(), kPend};
+        bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
+        bufs.max_groups = static_cast<uint32_t>(maxg);
+        auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
+        auto dsel = dalloc(T * kSelStride * 4), dcnt = dalloc(T * 4);
+        auto b = make_batch({0, static_cast<int32_t>(T)}, {-1}, std::vector<int32_t>(T, -1), pos, std::vector<int32_t>(T, 0));
+        CHECK_OK(launch_qsa_index_and_select(*gpu.st, b.b, qd, diqk.view(), dqlw.view(), dklw.view(), bufs, diq.view(),
+                                             dik.view(), dscores.view(), dsel.view(), dcnt.view()));
+        sync();
+        Last o;
+        const auto iq = dl<uint16_t>(diq.view(), T * 512), ik = dl<uint16_t>(dik.view(), T * 128);
+        const auto sel = dl<int32_t>(dsel.view(), T * kSelStride), cnt = dl<int32_t>(dcnt.view(), T);
+        o.iq.assign(iq.end() - 512, iq.end());
+        o.ik.assign(ik.end() - 128, ik.end());
+        o.sel.assign(sel.end() - static_cast<long>(kSelStride), sel.end());
+        o.cnt = cnt.back();
+        return o;
+    };
+
+    for (const int L : {8, 9}) {
+        const int last = L + 3; // verify window [L, L + 3]
+        const auto iqk  = rand_bf16(r, static_cast<size_t>(last + 1) * 640, 1.2);
+        const auto junk = rand_bf16(r, 4 * 640, 1.2); // rejected rows carry different tokens
+        std::vector<const uint16_t*> pre;
+        for (int p = 0; p < L; ++p) pre.push_back(&iqk[static_cast<size_t>(p) * 640]);
+
+        auto sp = dalloc(kPend), sg = dalloc(maxg * 256);
+        step(sp, sg, 0, pre);
+        Last ref;
+        for (int p = L; p <= last; ++p) ref = step(sp, sg, p, {&iqk[static_cast<size_t>(p) * 640]});
+        const auto ref_groups = dl<uint16_t>(sg.view(), maxg * 128);
+        CHECK(ref.cnt == last + 1);
+
+        for (int kept = 1; kept <= 4; ++kept) {
+            const std::string tag = " L=" + std::to_string(L) + " rows_kept=" + std::to_string(kept);
+            auto vp = dalloc(kPend), vg = dalloc(maxg * 256);
+            step(vp, vg, 0, pre);
+            const auto backup = dl<uint8_t>(vp.view(), kPend);
+            std::vector<const uint16_t*> vrows;
+            for (int j = 0; j < 4; ++j)
+                vrows.push_back(j < kept ? &iqk[static_cast<size_t>(L + j) * 640] : &junk[static_cast<size_t>(j) * 640]);
+            Last cur = step(vp, vg, L, vrows);
+            if ((L + kept) / 4 == L / 4 && L % 4 != 0) { // group did not complete: restore committed ring entries
+                auto pend = dl<uint8_t>(vp.view(), kPend);
+                std::memcpy(pend.data(), backup.data(), static_cast<size_t>(L % 4) * kEntry);
+                upload_bytes(vp.view(), pend.data(), kPend);
+            }
+            for (int p = L + kept; p <= last; ++p) cur = step(vp, vg, p, {&iqk[static_cast<size_t>(p) * 640]});
+            const auto groups = dl<uint16_t>(vg.view(), maxg * 128);
+            check_bits(("qsa verify ring: ik_groups" + tag).c_str(), groups.data(), ref_groups.data(), groups.size() * 2);
+            check_bits(("qsa verify ring: final iq_out" + tag).c_str(), cur.iq.data(), ref.iq.data(), cur.iq.size() * 2);
+            check_bits(("qsa verify ring: final ik_out" + tag).c_str(), cur.ik.data(), ref.ik.data(), cur.ik.size() * 2);
+            CHECK(cur.cnt == ref.cnt);
+            check_bits(("qsa verify ring: final selection" + tag).c_str(), cur.sel.data(), ref.sel.data(),
+                       static_cast<size_t>(ref.cnt) * 4);
+        }
+    }
+}
+
 void test_gqa_sparse_large() {
     std::printf("[5d] GQA paged attention over explicit sparse lists (positions up to 2303, multi-page)\n");
     Rng r(530);
@@ -1716,6 +1799,7 @@ int main() {
     test_qsa_gqa_small(70);
     test_qsa_large(false);
     test_qsa_large(true);
+    test_qsa_verify_pending_ring();
     test_gqa_sparse_large();
     test_topk(256, true);
     test_topk(64, true);
