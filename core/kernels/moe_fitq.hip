@@ -1642,7 +1642,8 @@ void k_fitq_moe_w13_a8_simt(const int8_t* __restrict__ a_i8,
                             uint32_t rot_out,
                             float unit,
                             float gate_cap,
-                            float up_cap) {
+                            float up_cap,
+                            uint32_t act) {
     const uint32_t nb   = blockIdx.x;
     const uint32_t pair = blockIdx.y;
     const uint32_t row0 = nb * 128u;
@@ -1748,7 +1749,7 @@ void k_fitq_moe_w13_a8_simt(const int8_t* __restrict__ a_i8,
                     vg *= fitq_sign_at(os_e, g_col);
                     vu *= fitq_sign_at(os_e, I + g_col);
                 }
-                dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
             }
         }
     }
@@ -2447,7 +2448,8 @@ void k_fitq_moe_w13_het_a8_simt_all(const int8_t* __restrict__ a_i8,
                                     uint32_t I,
                                     uint32_t rot_out,
                                     float gate_cap,
-                                    float up_cap) {
+                                    float up_cap,
+                                    uint32_t act) {
     const uint32_t nb   = blockIdx.x;
     const uint32_t pair = blockIdx.y;
     const uint32_t row0 = nb * 128u;
@@ -2529,7 +2531,7 @@ void k_fitq_moe_w13_het_a8_simt_all(const int8_t* __restrict__ a_i8,
                     vg *= fitq_sign_at(os_e, g_col);
                     vu *= fitq_sign_at(os_e, I + g_col);
                 }
-                dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
             }
         }
     }
@@ -3486,7 +3488,8 @@ void launch_fitq_moe_w13_a8_simt(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.num_rows, p.topk, p.hidden_size, p.inter_size,
-                           p.rot_out, p.unit, p.gate_cap, p.up_cap);
+                           p.rot_out, p.unit, p.gate_cap, p.up_cap,
+                           static_cast<uint32_t>(p.activation));
     };
     if (p.kind == FitqStorageKind::Plain8) {
         run.template operator()<0, true>();
@@ -3623,6 +3626,8 @@ void launch_fitq_moe_w13_het_a8_simt(void* stream,
     const uint32_t total_pairs = p.num_rows * p.topk;
     const uint32_t gx = (p.inter_size + 127u) / 128u;
     if (splitk_ws != nullptr && p.num_rows <= 5u && p.inter_size == 1152u &&
+        p.activation == FitqMoeActivation::SituCapped && // p2_quant epilogue is SiTU-only
+
         p.rot_out == 128u && w2_rot_in == 128u &&
         w13_osigns_u32 != nullptr && w2_sign_in_u32 != nullptr) {
         static const uint32_t kR1Splits = []() {
@@ -3672,7 +3677,7 @@ void launch_fitq_moe_w13_het_a8_simt(void* stream,
                        static_cast<const uint32_t*>(w13_osigns_u32),
                        static_cast<uint16_t*>(mid_bf16_tmp),
                        p.num_rows, p.topk, p.hidden_size, p.inter_size,
-                       p.rot_out, p.gate_cap, p.up_cap);
+                       p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
 
     launch_fitq_rotate_quant_a8_expert(stream, mid_bf16_tmp, expert_ids_i32,
                                        /*is_grouped_off=*/false, p.num_experts,

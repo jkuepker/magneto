@@ -223,6 +223,8 @@ std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::st
         // A qwen4 checkpoint directory carries its own tokenizer; never fall back to the Inkling directories.
         const std::filesystem::path mp(model_path);
         if (std::filesystem::is_directory(mp) && looks_valid(mp)) return mp.string();
+        // FITQ passed as a regular `.fitq` file: tokenizer files sit next to it.
+        if (std::filesystem::is_regular_file(mp) && looks_valid(mp.parent_path())) return mp.parent_path().string();
         return "";
     }
     static constexpr const char* kCandidates[] = {
@@ -292,9 +294,10 @@ public:
         specials_.synthetic_vocab = std::min<uint32_t>(std::max<uint32_t>(tok_->vocab_size(), 101u), 50100u);
 
         if (tok_is_qwen4) {
-            // ChatML user-turn opener / closer; ids come from the tokenizer (special tokens allowed).
+            // ChatML user-turn opener / assistant turn opener (non-thinking mode matching Qwen4ChatEncoder).
             (void)tok_->encode("<|im_start|>user\n", /*allow_special=*/true, &chat_prefix_);
-            (void)tok_->encode("<|im_end|>\n", /*allow_special=*/true, &specials_.suffix);
+            (void)tok_->encode("<|im_end|>\n<|im_start|>assistant\n<think></think>", /*allow_special=*/true,
+                               &specials_.suffix);
             if (chat_prefix_.empty() || specials_.suffix.empty()) {
                 tok_.reset();
                 style_ = "synthetic";
@@ -1226,8 +1229,16 @@ BenchCli parse_cli(int argc, char** argv) {
         if (!c.sizes_explicit) c.sizes = {128, 1024, 4096, 16384};
         if (!c.gen_explicit)   c.gen_tokens = 32u;
         if (!c.spec_explicit || c.engine_cfg.spec.mode == magneto::SpecMode::Off) {
-            c.engine_cfg.spec.mode = model_is_qwen4 ? magneto::SpecMode::Mtp : magneto::SpecMode::DFlash2;
-            if (model_is_qwen4) {
+            // qwen4: a DFlash2 drafter `.fitq` (--dflash-model / MAGNETO_DFLASH_DIR) selects DFlash2 (K up to 7, the
+            // default max_draft_k); otherwise the MTP head (K 1..3).
+            const char* df_env = std::getenv("MAGNETO_DFLASH_DIR");
+            const bool  qwen4_dflash = model_is_qwen4 && (!c.engine_cfg.dflash_model_dir.empty() ||
+                                                          (df_env != nullptr && df_env[0] != '\0'));
+            c.engine_cfg.spec.mode = model_is_qwen4 ? (qwen4_dflash ? magneto::SpecMode::DFlash2 : magneto::SpecMode::Mtp)
+                                                    : magneto::SpecMode::DFlash2;
+            if (qwen4_dflash) {
+                if (have_raw_spec_k) c.engine_cfg.spec.max_draft_k = std::clamp<uint32_t>(raw_spec_k, 1u, 7u);
+            } else if (model_is_qwen4) {
                 c.engine_cfg.spec.max_draft_k = have_raw_spec_k
                                                     ? std::clamp<uint32_t>(raw_spec_k, 1u, kQwen4MtpMaxK)
                                                     : std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, kQwen4MtpMaxK);

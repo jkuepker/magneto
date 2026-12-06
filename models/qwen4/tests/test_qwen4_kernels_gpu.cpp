@@ -28,11 +28,16 @@
 
 #include "../kernels/qwen4_kernels.hpp"
 #include "dense_gemv.hpp"
+#include "dflash_launchers.hpp"
+#include "fitq_launchers.hpp"
+#include "magneto/fitq.hpp"
 
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
+#include "qwen4_state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +45,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1507,9 +1513,9 @@ void test_qsa_gqa_small(uint32_t L) {
     const auto iqk = rand_bf16(r, T * 640, 1.2);
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto diqk = dup(iqk), dqlw = dup(qlw), dklw = dup(klw);
-    auto dpend = dalloc(1024), dgroups = dalloc(maxg * 256);
+    auto dpend = dalloc(2048), dgroups = dalloc(maxg * 256);  // 8-entry pending ring (pos & 7) x 256 B
     QsaBuffers bufs;
-    bufs.ik_pending = SlotStateView{dpend.view(), 1024};
+    bufs.ik_pending = SlotStateView{dpend.view(), 2048};
     bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
     bufs.max_groups = static_cast<uint32_t>(maxg);
     auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1587,9 +1593,9 @@ void test_qsa_large(bool ties) {
             for (size_t d = 0; d < 128; ++d) iqk[t * 640 + 512 + d] = 0;
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto diqk = dup(iqk), dqlw = dup(qlw), dklw = dup(klw);
-    auto dpend = dalloc(1024), dgroups = dalloc(maxg * 256);
+    auto dpend = dalloc(2048), dgroups = dalloc(maxg * 256);  // 8-entry pending ring (pos & 7) x 256 B
     QsaBuffers bufs;
-    bufs.ik_pending = SlotStateView{dpend.view(), 1024};
+    bufs.ik_pending = SlotStateView{dpend.view(), 2048};
     bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
     bufs.max_groups = static_cast<uint32_t>(maxg);
     auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1714,9 +1720,9 @@ void test_qsa_score_multipass() {
         std::vector<uint16_t> iq;
     };
     const auto run = [&](uint32_t max_ctx) {
-        auto dpend = dalloc(1024);
+        auto dpend = dalloc(2048);
         QsaBuffers bufs;
-        bufs.ik_pending = SlotStateView{dpend.view(), 1024};
+        bufs.ik_pending = SlotStateView{dpend.view(), 2048};
         bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
         bufs.max_groups = static_cast<uint32_t>(maxg);
         auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1782,12 +1788,13 @@ void test_qsa_score_multipass() {
 }
 
 // Regression: every verify row with pos % 4 != 3 must be stashed into the QSA pending ring, so that a partial
-// commit (+ ring repair of [0, old_len % 4)) followed by decode is bit-identical to purely sequential decode.
+// commit (+ ring repair of the committed entries: ring indices [(old_len - old_len % 4) & 7, +old_len % 4), 8-entry
+// pos & 7 ring) followed by decode is bit-identical to purely sequential decode.
 void test_qsa_verify_pending_ring() {
     std::printf("[5e] QSA verify pending ring: partial commit + repair + decode == sequential (L%%4 = 0 and 1)\n");
     Rng r(540);
     const QsaDims qd{};
-    constexpr size_t maxg = 16, kPend = 1024, kEntry = 256;
+    constexpr size_t maxg = 16, kPend = 2048, kEntry = 256;  // 8-entry ring (pos & 7)
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto dqlw = dup(qlw), dklw = dup(klw);
 
@@ -1849,7 +1856,8 @@ void test_qsa_verify_pending_ring() {
             Last cur = step(vp, vg, L, vrows);
             if ((L + kept) / 4 == L / 4 && L % 4 != 0) { // group did not complete: restore committed ring entries
                 auto pend = dl<uint8_t>(vp.view(), kPend);
-                std::memcpy(pend.data(), backup.data(), static_cast<size_t>(L % 4) * kEntry);
+                const size_t gstart = static_cast<size_t>((L - L % 4) & 7); // ring index of the group's first token
+                std::memcpy(pend.data() + gstart * kEntry, backup.data() + gstart * kEntry, static_cast<size_t>(L % 4) * kEntry);
                 upload_bytes(vp.view(), pend.data(), kPend);
             }
             for (int p = L + kept; p <= last; ++p) cur = step(vp, vg, p, {&iqk[static_cast<size_t>(p) * 640]});
@@ -3113,6 +3121,590 @@ void test_moe_prebucketed() {
     }
 }
 
+// ============================================================================
+// FITQ kernels (core/kernels/fitq_launchers.hpp): Qwen4 SiLU-SwiGLU heterogeneous MoE, Plain8 dense (F32 out),
+// Int8Row embedding lookup. Host references: `fitq_matmul_a8_ref` (§9.3 integer-form GEMM) + FP32 SiLU SwiGLU.
+// ============================================================================
+
+// Positive normal fp16 encoder (test scales only; v in [2^-14, 65504)).
+uint16_t f2h_pos(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    const uint32_t e = ((u >> 23) & 0xFFu) - 127u + 15u;
+    return static_cast<uint16_t>((e << 10) | ((u >> 13) & 0x3FFu));
+}
+
+uint32_t rand_u32(Rng& r) { return static_cast<uint32_t>(r.u64() >> 16); }
+
+void report_rel(const char* what, double rel, double tol) {
+    ++g_checks;
+    if (!(rel < tol)) {
+        ++g_failures;
+        std::fprintf(stderr, "CHECK FAILED %s: rel_l2 %.3e >= %.1e\n", what, rel, tol);
+    } else {
+        std::printf("  ok  %-52s rel_l2 %.3e (< %.1e)\n", what, rel, tol);
+    }
+}
+
+void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in) {
+    constexpr uint32_t E = 16, topk = 8, I = 256, rot_out = 128, w2_rot_in = 256;
+    namespace fk = magneto::kernels;
+    Rng r(0xF1710ULL + H);
+    const FitqCodeType cts[kFitqNumCodeTypes] = {FitqCodeType::T2, FitqCodeType::T2P5, FitqCodeType::T3,  FitqCodeType::T3P5,
+                                                 FitqCodeType::T4, FitqCodeType::T5,   FitqCodeType::T6};
+    const float units[kFitqNumCodeTypes] = {0.0188f, 0.0205f, 0.0209f, 0.1455f, 0.1202f, 0.0330f, 0.0368f};
+
+    // ---- heterogeneous per-expert weights (random payload words; code types differ per expert / per matrix) ----
+    std::vector<uint32_t> slab13, slab2, ect13(E), ect2(E);
+    std::vector<fk::FitqExpertDesc> d13(E), d2(E);
+    std::vector<int32_t> b13[kFitqNumCodeTypes], b2[kFitqNumCodeTypes];
+    uint32_t mask13 = 0u, mask2 = 0u;
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t c13 = e % 7u, c2 = (e * 3u + 1u) % 7u;
+        ect13[e] = c13;
+        ect2[e]  = c2;
+        while (slab13.size() % 16u != 0u) slab13.push_back(0u);
+        while (slab2.size() % 16u != 0u) slab2.push_back(0u);
+        d13[e].payload_offset_u32 = slab13.size();
+        d13[e].unit               = units[c13];
+        d13[e].code_type          = c13;
+        d2[e].payload_offset_u32  = slab2.size();
+        d2[e].unit                = units[c2];
+        d2[e].code_type           = c2;
+        mask13 |= 1u << c13;
+        mask2 |= 1u << c2;
+        b13[c13].push_back(static_cast<int32_t>(e));
+        b2[c2].push_back(static_cast<int32_t>(e));
+        const size_t n13 = size_t(2u * I / 16u) * (H / 16u) * fitq_code_spec(cts[c13])->W;
+        const size_t n2  = size_t(H / 16u) * (I / 16u) * fitq_code_spec(cts[c2])->W;
+        for (size_t i = 0; i < n13; ++i) slab13.push_back(rand_u32(r));
+        for (size_t i = 0; i < n2; ++i) slab2.push_back(rand_u32(r));
+    }
+    const uint32_t w13_os_words = (2u * I + 31u) / 32u, w2_os_words = (H + 31u) / 32u, w2_sin_words = (I + 31u) / 32u;
+    std::vector<uint16_t> sr13(size_t(E) * 2u * I), sr2(size_t(E) * H);
+    for (auto& v : sr13) v = f2h_pos(0.05f + 0.2f * static_cast<float>(r.uni()));
+    for (auto& v : sr2) v = f2h_pos(0.05f + 0.2f * static_cast<float>(r.uni()));
+    std::vector<uint32_t> sin13((H + 31u) / 32u), os13(size_t(E) * w13_os_words), sin2(size_t(E) * w2_sin_words),
+        os2(size_t(E) * w2_os_words);
+    for (auto& w : sin13) w = rand_u32(r);
+    for (auto& w : os13) w = rand_u32(r);
+    for (auto& w : sin2) w = rand_u32(r);
+    for (auto& w : os2) w = rand_u32(r);
+
+    auto d_slab13 = dup(slab13), d_slab2 = dup(slab2), d_d13 = dup(d13), d_d2 = dup(d2), d_sr13 = dup(sr13),
+         d_sr2 = dup(sr2), d_sin13 = dup(sin13), d_os13 = dup(os13), d_sin2 = dup(sin2), d_os2 = dup(os2);
+    const auto* p13 = static_cast<const fk::FitqExpertDesc*>(d_d13.dev_ptr());
+    const auto* p2  = static_cast<const fk::FitqExpertDesc*>(d_d2.dev_ptr());
+
+    DeviceBuffer d_b13[kFitqNumCodeTypes], d_b2[kFitqNumCodeTypes];
+    uint32_t     n13[kFitqNumCodeTypes]{}, n2[kFitqNumCodeTypes]{};
+    const void*  q13[kFitqNumCodeTypes]{};
+    const void*  q2[kFitqNumCodeTypes]{};
+    for (uint32_t c = 0; c < kFitqNumCodeTypes; ++c) {
+        n13[c] = static_cast<uint32_t>(b13[c].size());
+        n2[c]  = static_cast<uint32_t>(b2[c].size());
+        if (n13[c] != 0u) { d_b13[c] = dup(b13[c]); q13[c] = d_b13[c].dev_ptr(); }
+        if (n2[c] != 0u) { d_b2[c] = dup(b2[c]); q2[c] = d_b2[c].dev_ptr(); }
+    }
+
+    void* st = gpu.st->native_handle();
+    for (const uint32_t T : {1u, 5u, 6u, 32u}) {
+        const uint32_t P = T * topk;
+        const auto     x = rand_bf16(r, size_t(T) * H, 1.0);
+        std::vector<float> xf(x.size());
+        for (size_t i = 0; i < x.size(); ++i) xf[i] = b2f(x[i]);
+        std::vector<int32_t> eids(P);
+        std::vector<float>   ewts(P);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t k = 0; k < topk; ++k) {  // 8 distinct experts per token (stride 2 mod 16 + parity offset)
+                eids[t * topk + k] = static_cast<int32_t>((t * 5u + k * 2u + (t & 1u)) % E);
+                ewts[t * topk + k] = 0.125f + 0.01f * static_cast<float>(k);
+            }
+        }
+        auto d_x = dup(x), d_eids = dup(eids), d_ewts = dup(ewts);
+        auto d_a = dalloc(size_t(T) * H), d_amax = dalloc(T * 4u), d_suma = dalloc(T * 4u);
+        auto d_mid = dalloc(size_t(P) * I * 2u), d_mid8 = dalloc(size_t(P) * I), d_midmax = dalloc(P * 4u),
+             d_midsum = dalloc(P * 4u);
+        auto d_out = dalloc(size_t(T) * H * 2u);
+        fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin13.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                        d_suma.dev_ptr(), T, H, rot_in);
+        fk::FitqMoeParams mp{};
+        mp.num_rows    = T;
+        mp.num_experts = E;
+        mp.topk        = topk;
+        mp.hidden_size = H;
+        mp.inter_size  = I;
+        mp.rot_in      = rot_in;
+        mp.rot_out     = rot_out;
+        mp.activation  = fk::FitqMoeActivation::SiluSwiglu;
+
+        auto run_simt_pairs = [&](DeviceBuffer& d_y_pair) {
+            fk::launch_fitq_moe_w13_het_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_eids.dev_ptr(),
+                                                d_ewts.dev_ptr(), d_slab13.dev_ptr(), p13, mask13, d_sr13.dev_ptr(),
+                                                d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
+                                                d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), mp, nullptr);
+            fk::launch_fitq_moe_w2_het_a8_simt(st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(),
+                                               d_eids.dev_ptr(), d_slab2.dev_ptr(), p2, mask2, d_sr2.dev_ptr(),
+                                               d_os2.dev_ptr(), d_y_pair.dev_ptr(), mp);
+        };
+
+        std::vector<uint16_t> out_simt;
+        if (T <= 5u) {  // decode / small verify: SIMT w13 + split-K w2 with fused top-k combine
+            auto d_ws = dalloc(size_t(16u) * P * H * 4u);
+            fk::launch_fitq_moe_w13_het_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_eids.dev_ptr(),
+                                                d_ewts.dev_ptr(), d_slab13.dev_ptr(), p13, mask13, d_sr13.dev_ptr(),
+                                                d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
+                                                d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), mp, nullptr);
+            fk::launch_fitq_moe_w2_het_a8_simt_combine(st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(),
+                                                       d_eids.dev_ptr(), d_slab2.dev_ptr(), p2, mask2, d_sr2.dev_ptr(),
+                                                       d_os2.dev_ptr(), d_ws.dev_ptr(), d_out.dev_ptr(), mp, false);
+            sync();
+        } else {  // prefill / large verify: grouped INT8 WMMA with deterministic scatter-combine
+            if (T <= 16u) {  // SIMT cross-check (R <= 16)
+                auto d_ypair = dalloc(size_t(P) * H * 2u), d_osimt = dalloc(size_t(T) * H * 2u);
+                run_simt_pairs(d_ypair);
+                fk::launch_fitq_moe_combine_bf16(st, d_ypair.dev_ptr(), d_osimt.dev_ptr(), T, topk, H);
+                sync();
+                out_simt = dl<uint16_t>(d_osimt.view(), size_t(T) * H);
+            }
+            auto d_cnt = dalloc(E * 4u), d_off = dalloc((E + 1u) * 4u), d_tpos = dalloc(P * 4u), d_src = dalloc(P * 4u);
+            auto d_as = dalloc(size_t(P) * H), d_ams = dalloc(P * 4u), d_sms = dalloc(P * 4u), d_wts = dalloc(P * 4u);
+            auto d_yp = dalloc(size_t(P) * H * 2u);
+            fk::launch_fitq_moe_group_prep(st, d_eids.dev_ptr(), d_cnt.dev_ptr(), d_off.dev_ptr(), d_tpos.dev_ptr(),
+                                           d_src.dev_ptr(), T, E, topk);
+            fk::launch_fitq_moe_gather_a8(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_ewts.dev_ptr(),
+                                          d_src.dev_ptr(), d_as.dev_ptr(), d_ams.dev_ptr(), d_sms.dev_ptr(),
+                                          d_wts.dev_ptr(), P, topk, H);
+            fk::launch_fitq_moe_w13_het_a8_wmma(st, d_as.dev_ptr(), d_ams.dev_ptr(), d_sms.dev_ptr(), d_wts.dev_ptr(),
+                                                d_off.dev_ptr(), d_slab13.dev_ptr(), p13, n13, q13, d_sr13.dev_ptr(),
+                                                d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
+                                                d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), P, T, mp);
+            fk::launch_fitq_moe_w2_het_a8_wmma(st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(),
+                                               d_off.dev_ptr(), d_slab2.dev_ptr(), p2, n2, q2, d_sr2.dev_ptr(),
+                                               d_os2.dev_ptr(), d_yp.dev_ptr(), T, mp);
+            fk::launch_fitq_moe_scatter_combine_bf16(st, d_yp.dev_ptr(), d_tpos.dev_ptr(), d_out.dev_ptr(), T, topk, H);
+            sync();
+        }
+        const auto out = dl<uint16_t>(d_out.view(), size_t(T) * H);
+
+        // ---- host reference (SiLU SwiGLU, wt baked into mid, unweighted combine) for a few rows ----
+        double num = 0, den = 0;
+        const uint32_t rows[3] = {0u, T > 2u ? 1u : 0u, T - 1u};
+        for (const uint32_t t : rows) {
+            std::vector<double> ref(H, 0.0);
+            for (uint32_t k = 0; k < topk; ++k) {
+                const uint32_t p = t * topk + k;
+                const uint32_t e = static_cast<uint32_t>(eids[p]);
+                std::vector<float> gu(2u * I), mid(I), y(H);
+                fitq_matmul_a8_ref(xf.data() + size_t(t) * H, 1, 2u * I, H, FitqStorageKind::Packed, cts[ect13[e]],
+                                   units[ect13[e]], slab13.data() + d13[e].payload_offset_u32, sr13.data() + size_t(e) * 2u * I,
+                                   rot_in, sin13.data(), rot_out, os13.data() + size_t(e) * w13_os_words, gu.data());
+                for (uint32_t i = 0; i < I; ++i) {
+                    const float g = gu[i], u = gu[I + i];
+                    mid[i]        = b2f(f2b((g / (1.0f + std::exp(-g))) * u * ewts[p]));
+                }
+                fitq_matmul_a8_ref(mid.data(), 1, H, I, FitqStorageKind::Packed, cts[ect2[e]], units[ect2[e]],
+                                   slab2.data() + d2[e].payload_offset_u32, sr2.data() + size_t(e) * H, w2_rot_in,
+                                   sin2.data() + size_t(e) * w2_sin_words, rot_out, os2.data() + size_t(e) * w2_os_words,
+                                   y.data());
+                for (uint32_t c = 0; c < H; ++c) ref[c] += static_cast<double>(b2f(f2b(y[c])));
+            }
+            for (uint32_t c = 0; c < H; ++c) {
+                const double g = static_cast<double>(b2f(out[size_t(t) * H + c]));
+                num += (g - ref[c]) * (g - ref[c]);
+                den += ref[c] * ref[c];
+            }
+        }
+        const std::string nm = std::string("fitq silu moe ") + (T <= 5u ? "simt+combine" : "wmma") + " H=" + std::to_string(H) +
+                               " T=" + std::to_string(T) + " vs host";
+        report_rel(nm.c_str(), std::sqrt(num / std::max(den, 1e-30)), 3e-2);
+        if (!out_simt.empty()) {
+            report_rel((std::string("fitq silu moe wmma vs simt H=") + std::to_string(H) + " T=" + std::to_string(T)).c_str(),
+                       rel_l2(out.data(), out_simt.data(), out.size()) , 1e-3);
+        }
+    }
+}
+
+void test_fitq_silu_moe_and_dense() {
+    test_fitq_silu_moe_cfg(256u, 256u);
+    test_fitq_silu_moe_cfg(2048u, 2048u);
+}
+
+void test_fitq_dense_plain8_and_embed() {
+    namespace fk = magneto::kernels;
+    Rng        r(0xF1711ULL);
+    void*      st = gpu.st->native_handle();
+
+    // ---- Plain8 dense, F32 output (lm_head style), N not a multiple of 128, rot_out == 1 ----
+    {
+        const uint32_t N = 520, K = 512, rot_in = 512;
+        std::vector<uint8_t> w(size_t(N) * K);
+        for (auto& b : w) b = static_cast<uint8_t>(r.u64() >> 24);
+        std::vector<uint16_t> sr(N);
+        for (auto& v : sr) v = f2h_pos(0.05f + 0.3f * static_cast<float>(r.uni()));
+        std::vector<uint32_t> sin(K / 32u);
+        for (auto& v : sin) v = rand_u32(r);
+        auto d_w = dup(w), d_sr = dup(sr), d_sin = dup(sin);
+        auto d_scr = dalloc(4ull << 20);
+        for (const bool wmma : {false, true}) {
+            for (const uint32_t M : wmma ? std::vector<uint32_t>{20u, 64u} : std::vector<uint32_t>{1u, 5u, 16u}) {
+                const auto x = rand_bf16(r, size_t(M) * K, 1.0);
+                std::vector<float> xf(x.size());
+                for (size_t i = 0; i < x.size(); ++i) xf[i] = b2f(x[i]);
+                auto d_x = dup(x);
+                auto d_a = dalloc(size_t(M) * K), d_amax = dalloc(M * 4u), d_suma = dalloc(M * 4u);
+                auto d_y = dalloc(size_t(M) * N * 4u);
+                fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                                d_suma.dev_ptr(), M, K, rot_in);
+                fk::FitqDenseParams dp;
+                dp.M          = M;
+                dp.N          = N;
+                dp.K          = K;
+                dp.rot_in     = rot_in;
+                dp.rot_out    = 1u;
+                dp.kind       = FitqStorageKind::Plain8;
+                dp.out_is_f32 = true;
+                if (wmma) {
+                    fk::launch_fitq_dense_a8_wmma(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_w.dev_ptr(),
+                                                  d_sr.dev_ptr(), nullptr, d_y.dev_ptr(), dp);
+                } else {
+                    fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_w.dev_ptr(),
+                                                  d_sr.dev_ptr(), nullptr, d_y.dev_ptr(), dp, d_scr.dev_ptr());
+                }
+                sync();
+                const auto y = dl<float>(d_y.view(), size_t(M) * N);
+                std::vector<float> ref(size_t(M) * N);
+                fitq_matmul_a8_ref(xf.data(), M, N, K, FitqStorageKind::Plain8, FitqCodeType::T2, 1.0f, w.data(), sr.data(),
+                                   rot_in, sin.data(), 1u, nullptr, ref.data());
+                const std::string nm = std::string("fitq plain8 dense f32 ") + (wmma ? "wmma" : "simt") + " M=" +
+                                       std::to_string(M);
+                report_rel(nm.c_str(), rel_l2(y.data(), ref.data(), y.size()), 5e-3);
+            }
+        }
+    }
+
+    // ---- Int8Row embedding lookup: out = f16_scale[id] * (u8 - 128), invalid ids -> row 0 ----
+    for (const uint32_t d : {256u, 2048u}) {
+        const uint32_t V = 64;
+        std::vector<uint8_t> tbl(size_t(V) * d);
+        for (auto& b : tbl) b = static_cast<uint8_t>(r.u64() >> 24);
+        std::vector<uint16_t> sc(V);
+        for (auto& v : sc) v = f2h_pos(0.01f + 0.1f * static_cast<float>(r.uni()));
+        const std::vector<int32_t> ids = {0, 3, 63, 7, -1, 64 + 5, 12};
+        const uint32_t nt = static_cast<uint32_t>(ids.size());
+        auto d_tbl = dup(tbl), d_sc = dup(sc), d_ids = dup(ids);
+        auto d_o16 = dalloc(size_t(nt) * d * 2u), d_o32 = dalloc(size_t(nt) * d * 4u);
+        fk::launch_fitq_embed_lookup(st, d_ids.dev_ptr(), d_tbl.dev_ptr(), d_sc.dev_ptr(), d_o16.dev_ptr(), nt, V, d,
+                                     FitqStorageKind::Int8Row, FitqCodeType::T2, 1.0f, false);
+        fk::launch_fitq_embed_lookup(st, d_ids.dev_ptr(), d_tbl.dev_ptr(), d_sc.dev_ptr(), d_o32.dev_ptr(), nt, V, d,
+                                     FitqStorageKind::Int8Row, FitqCodeType::T2, 1.0f, true);
+        sync();
+        const auto o16 = dl<uint16_t>(d_o16.view(), size_t(nt) * d);
+        const auto o32 = dl<float>(d_o32.view(), size_t(nt) * d);
+        size_t bad = 0;
+        for (uint32_t t = 0; t < nt; ++t) {
+            const uint32_t id = (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= V) ? 0u : static_cast<uint32_t>(ids[t]);
+            const float    s  = fitq_f16_to_f32(sc[id]);
+            for (uint32_t c = 0; c < d; ++c) {
+                const float ref = s * static_cast<float>(static_cast<int32_t>(tbl[size_t(id) * d + c]) - 128);
+                if (o32[size_t(t) * d + c] != ref || o16[size_t(t) * d + c] != f2b(ref)) ++bad;
+            }
+        }
+        ++g_checks;
+        if (bad != 0) {
+            ++g_failures;
+            std::fprintf(stderr, "CHECK FAILED fitq int8row embed d=%u: %zu mismatches\n", d, bad);
+        } else {
+            std::printf("  ok  fitq int8row embed d=%u (bf16 + f32, invalid ids -> row 0) exact\n", d);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Qwen4StatePool: shared verify lanes (tp == 1, spec_rows == 7) + 8-entry QSA pending ring rollback
+// ============================================================================
+uint32_t sp_mix(uint32_t slot, uint32_t pos, uint32_t what, bool junk) {
+    uint64_t x = (uint64_t(slot) << 40) ^ (uint64_t(pos) << 8) ^ (uint64_t(what) << 1) ^ (junk ? 1u : 0u);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return static_cast<uint32_t>(x);
+}
+
+std::vector<uint32_t> sp_words(size_t n, uint32_t seed) {
+    std::vector<uint32_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = seed + static_cast<uint32_t>(i) * 0x9E3779B1u;
+    return v;
+}
+
+void test_state_pool_spec_k7_and_qsa_ring_rollback() {
+    std::printf("[7] Qwen4StatePool: spec_rows=7 shared lanes (tp=1) + QSA pending ring (pos & 7) commit/rollback\n");
+    constexpr uint32_t kSlots      = 5;
+    constexpr size_t   kW          = 32; // words (128 B) of every record / layer that the emulated "kernels" write
+    constexpr size_t   kEntryWords = 64; // one QSA ring entry = 128 BF16 = 256 B
+
+    Qwen4StateConfig cfg;
+    cfg.tp                = 1;
+    cfg.num_slots         = kSlots;
+    cfg.max_model_len     = 128;
+    cfg.page_tokens       = 16;
+    cfg.num_pages         = 16;
+    cfg.spec_rows         = 7; // 8-row verify window
+    cfg.num_linear_layers = 3; // 3 GDN + 1 QSA layer = 4 layers
+    cfg.gdn_nk_local      = 1;
+    cfg.gdn_nv_local      = 1;
+    cfg.num_ple_layers    = 1;
+    cfg.ple_channels      = 8;
+    cfg.num_full_layers   = 1;
+    cfg.num_mtp_layers    = 0;
+    cfg.nkv_local         = 1;
+    cfg.qsa_enabled       = true;
+    CHECK(cfg.spec_pool_slots() == 4u); // tp == 1 && spec_rows > 3 -> shared pool of 4 verify lanes (< 5 slots)
+    CHECK(cfg.working_records() == 8u);
+
+    HipDevice* devs[1] = {gpu.dev.get()};
+    std::unique_ptr<Qwen4StatePool> pool;
+    CHECK_OK(Qwen4StatePool::create(cfg, std::span<HipDevice* const>(devs, 1), &pool));
+    if (!pool) return;
+    CHECK(pool->max_verify_slots() == 4u);
+    CHECK(pool->metrics().verify_lanes_free == 4u);
+    sync();
+
+    // ---- emulated kernel writes (deterministic patterns; `junk` = a rejected draft row's different token) ----
+    auto write_words = [&](const DeviceView& v, const std::vector<uint32_t>& w) { upload_bytes(v, w.data(), w.size() * 4); };
+    auto rec_view = [&](const SlotStateView& v, int32_t rec) {
+        return v.base.slice(static_cast<uint64_t>(rec) * v.stride_bytes, kW * 4);
+    };
+    auto ring_view = [&](uint32_t slot, uint32_t pos) {
+        const SlotStateView pv = pool->qsa(0, 0).ik_pending;
+        return pv.base.slice(static_cast<uint64_t>(slot) * pv.stride_bytes + uint64_t(pos & (kQ4QsaPendingSlots - 1u)) * 256u,
+                             256u);
+    };
+    auto write_state = [&](uint32_t slot, int32_t rec, uint32_t pos, bool junk) {
+        for (uint32_t l = 0; l < 3; ++l) {
+            write_words(rec_view(pool->gdn_state(0, l), rec), sp_words(kW, sp_mix(slot, pos, l, junk)));
+            write_words(rec_view(pool->gdn_conv(0, l), rec), sp_words(kW, sp_mix(slot, pos, 16 + l, junk)));
+        }
+        write_words(rec_view(pool->ple_conv(0, 0), rec), sp_words(kW, sp_mix(slot, pos, 32, junk)));
+    };
+    auto write_ring = [&](uint32_t slot, uint32_t pos, bool junk) {
+        write_words(ring_view(slot, pos), sp_words(kEntryWords, sp_mix(slot, pos, 64, junk)));
+    };
+
+    size_t bad = 0;
+    auto expect_words = [&](const DeviceView& v, size_t nwords, uint32_t seed, const char* what, uint32_t slot, uint32_t pos) {
+        const std::vector<uint32_t> got = dl<uint32_t>(v, nwords);
+        if (got != sp_words(nwords, seed)) {
+            if (bad < 6) std::fprintf(stderr, "  MISMATCH [pool %s] slot=%u pos=%u\n", what, slot, pos);
+            ++bad;
+        }
+    };
+    // The current committed record must equal "sequential execution" (= the pattern of the last committed position)
+    // and every live (incomplete-group) ring entry [4*(len/4), len) must hold the committed token's entry.
+    auto check_slot_state = [&](uint32_t slot, uint32_t len) {
+        const int32_t  rec  = pool->current_record(slot);
+        const uint32_t last = len - 1u;
+        for (uint32_t l = 0; l < 3; ++l) {
+            expect_words(rec_view(pool->gdn_state(0, l), rec), kW, sp_mix(slot, last, l, false), "gdn_state", slot, last);
+            expect_words(rec_view(pool->gdn_conv(0, l), rec), kW, sp_mix(slot, last, 16 + l, false), "gdn_conv", slot, last);
+        }
+        expect_words(rec_view(pool->ple_conv(0, 0), rec), kW, sp_mix(slot, last, 32, false), "ple_conv", slot, last);
+        for (uint32_t p = kQ4QsaCompress * (len / kQ4QsaCompress); p < len; ++p) {
+            expect_words(ring_view(slot, p), kEntryWords, sp_mix(slot, p, 64, false), "qsa_ring", slot, p);
+        }
+    };
+
+    // ---- prefill emulation: slot s holds L0 = 5 + s committed tokens (L % 4 != 0 so the group is incomplete) ----
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        CHECK_OK(pool->allocate_slot(s));
+        const uint32_t L0 = 5u + s;
+        for (uint32_t p = 0; p < L0; ++p) write_ring(s, p, false);
+        write_state(s, pool->current_record(s), L0 - 1u, false);
+        pool->commit_tokens(s, L0, PleContext{});
+        CHECK(pool->state_valid(s));
+        CHECK(pool->seq_len(s) == L0);
+    }
+    sync();
+
+    // ---- 14 verify steps on two slots with simultaneously open windows (rows m, rows_kept): full accept, partial
+    //      accept (kept < m), and full rollback (kept = 1: only the always-valid row 0 survives) ----
+    struct Step {
+        uint32_t m, kept;
+    };
+    const Step sched[] = {{8, 1}, {8, 2}, {5, 5}, {8, 8}, {3, 1}, {7, 2}, {8, 3},
+                          {2, 1}, {8, 1}, {6, 4}, {8, 1}, {4, 2}, {8, 5}, {8, 1}};
+    constexpr size_t kSteps = sizeof(sched) / sizeof(sched[0]);
+    static_assert(kSteps >= 13, "L must advance across >= 13 steps");
+    struct Open {
+        uint32_t               slot = 0, base = 0, m = 0, kept = 0;
+        std::array<int32_t, 8> recs{};
+    };
+    for (size_t step = 0; step < kSteps; ++step) {
+        std::vector<Open> opens;
+        for (uint32_t s = 0; s < 2; ++s) {
+            const Step st = sched[(step + 3u * s) % kSteps];
+            Open       o;
+            o.slot = s;
+            o.base = pool->seq_len(s);
+            o.m    = st.m;
+            o.kept = st.kept;
+            CHECK_OK(pool->begin_verify(s, o.m, std::span<int32_t>(o.recs.data(), o.m)));
+            CHECK(pool->verify_open(s) && pool->verify_rows(s) == o.m);
+            CHECK(o.recs[0] == pool->current_record(s)); // row 0 writes the committed record in place
+            for (uint32_t r = 0; r < o.m; ++r) {
+                write_state(s, o.recs[r], o.base + r, r >= o.kept);
+                write_ring(s, o.base + r, r >= o.kept);
+            }
+            opens.push_back(o);
+        }
+        sync();
+        std::vector<int32_t> all; // every row record of every open window is distinct (shared pool never aliases)
+        uint32_t             lanes_taken = 0;
+        for (const Open& o : opens) {
+            all.insert(all.end(), o.recs.begin(), o.recs.begin() + o.m);
+            if (o.m >= 2u) ++lanes_taken;
+        }
+        std::sort(all.begin(), all.end());
+        CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
+        CHECK(pool->metrics().verify_lanes_free == 4u - lanes_taken);
+        for (auto it = opens.rbegin(); it != opens.rend(); ++it) { // commit in reverse open order
+            CHECK_OK(pool->commit_verify(it->slot, it->kept));
+            CHECK(!pool->verify_open(it->slot));
+            CHECK(pool->seq_len(it->slot) == it->base + it->kept);
+        }
+        sync();
+        CHECK(pool->metrics().verify_lanes_free == 4u);
+        for (const Open& o : opens) check_slot_state(o.slot, o.base + o.kept);
+    }
+    ++g_checks;
+    if (bad != 0) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL [qwen4 state pool verify/commit/ring]: %zu mismatches\n", bad);
+    } else {
+        std::printf("  ok   %-52s %zu steps x 2 slots, final L %u/%u\n", "qwen4 state pool verify/commit/ring", kSteps,
+                    pool->seq_len(0), pool->seq_len(1));
+    }
+
+    // ---- shared pool exhaustion: only 4 lanes exist for 5 slots (multi-row window -> Busy; rows == 1 needs none) ----
+    std::array<int32_t, 8> recs{};
+    for (uint32_t s = 0; s < 4; ++s) CHECK_OK(pool->begin_verify(s, 2, std::span<int32_t>(recs.data(), 2)));
+    CHECK(pool->metrics().verify_lanes_free == 0u);
+    {
+        const Status busy = pool->begin_verify(4, 2, std::span<int32_t>(recs.data(), 2));
+        ++g_checks;
+        if (busy.code != ErrorCode::Busy) {
+            ++g_failures;
+            std::fprintf(stderr, "CHECK FAILED: 5th multi-row verify window must be Busy (got '%s')\n", busy.message.c_str());
+        }
+        CHECK(!pool->verify_open(4));
+        CHECK_OK(pool->begin_verify(4, 1, std::span<int32_t>(recs.data(), 1))); // rows == 1 takes no lane
+        CHECK_OK(pool->commit_verify(4, 1));
+    }
+    for (uint32_t s = 0; s < 4; ++s) CHECK_OK(pool->commit_verify(s, 1));
+    CHECK(pool->metrics().verify_lanes_free == 4u);
+    sync();
+}
+
+// ============================================================================
+// 8. DFlash2 block attention, GQA-8 (Qwen4: 16 q heads / 2 kv heads, head_dim 128, SWA 2048)
+//    Mask (from k_dflash_block_attn_s1): key kp in [max(pos0-2047, valid_pos_lo), pos0+T) is visible to block query
+//    r (q_pos = pos0 + r) iff kp >= valid_pos_lo && (kp >= pos0 || kp + window > q_pos): the whole block
+//    [pos0, pos0+T) is attended NON-causally; the context is a per-query sliding window.
+//    NOTE: without device step-params the launcher ignores `num_splits` (it picks 8/12/16 splits from the context
+//    length), so the argument only needs scratch for 16 splits; both values must give identical bits.
+// ============================================================================
+void test_dflash_block_attn_gqa8() {
+    std::printf("[8] DFlash2 block attention GQA-8 (16q/2kv, hd128, window 2048, ring 2112, T=8) vs FP64 reference\n");
+    constexpr uint32_t T = 8, NQ = 16, NKV = 2, HD = 128, WIN = 2048, RING = 2112, kMaxSplits = 16;
+    constexpr size_t   q_dim = size_t(NQ) * HD, kv_dim = size_t(NKV) * HD;
+    struct Case {
+        const char* name;
+        uint32_t    pos0, valid_lo;
+    };
+    const Case cases[] = {{"pos0=20", 20, 0}, {"pos0=20 valid_pos_lo=6", 20, 6}, {"pos0=4200 (SWA, ring wraps)", 4200, 0}};
+
+    Rng        rng(8801);
+    const auto hq_bf = rand_bf16(rng, size_t(T) * q_dim, 1.0);
+    const auto hk_bf = rand_bf16(rng, size_t(RING) * kv_dim, 1.0);
+    const auto hv_bf = rand_bf16(rng, size_t(RING) * kv_dim, 1.0);
+    const auto dq = dec(hq_bf), dk = dec(hk_bf), dv = dec(hv_bf);
+    auto       gq = dup(hq_bf), gk = dup(hk_bf), gv = dup(hv_bf);
+
+    for (const bool causal : {false, true}) {
+        for (const Case& c : cases) {
+            // ---- FP64 reference ----
+            std::vector<double> ref(size_t(T) * q_dim, 0.0);
+            const uint32_t      win_lo = c.pos0 > (WIN - 1u) ? c.pos0 - (WIN - 1u) : 0u;
+            const uint32_t      ctx_lo = std::max<uint32_t>(win_lo, c.valid_lo);
+            const double        scale  = 1.0 / std::sqrt(static_cast<double>(HD));
+            std::vector<double>   sc;
+            std::vector<uint32_t> slots;
+            for (uint32_t hq = 0; hq < NQ; ++hq) {
+                const uint32_t hkv = hq / (NQ / NKV);
+                for (uint32_t r = 0; r < T; ++r) {
+                    const uint32_t q_pos = c.pos0 + r;
+                    const double*  q     = &dq[size_t(r) * q_dim + size_t(hq) * HD];
+                    sc.clear();
+                    slots.clear();
+                    double mx = -1e300;
+                    for (uint32_t kp = ctx_lo; kp < c.pos0 + T; ++kp) {
+                        const bool vis =
+                            kp >= c.valid_lo && (causal ? (kp <= q_pos && (kp + WIN) > q_pos)
+                                                        : (kp >= c.pos0 || (kp + WIN) > q_pos));
+                        if (!vis) continue;
+                        const uint32_t slot = kp % RING;
+                        const double*  k    = &dk[size_t(slot) * kv_dim + size_t(hkv) * HD];
+                        double         dot  = 0;
+                        for (uint32_t d = 0; d < HD; ++d) dot += q[d] * k[d];
+                        sc.push_back(dot * scale);
+                        slots.push_back(slot);
+                        mx = std::max(mx, sc.back());
+                    }
+                    double den = 0;
+                    for (double& x : sc) {
+                        x = std::exp(x - mx);
+                        den += x;
+                    }
+                    double* o = &ref[size_t(r) * q_dim + size_t(hq) * HD];
+                    for (size_t i = 0; i < sc.size(); ++i) {
+                        const double* v = &dv[size_t(slots[i]) * kv_dim + size_t(hkv) * HD];
+                        const double  w = sc[i] / den;
+                        for (uint32_t d = 0; d < HD; ++d) o[d] += w * v[d];
+                    }
+                }
+            }
+
+            // ---- device: num_splits argument 1 and 4 (the launcher picks the real split count) ----
+            std::vector<uint16_t> first;
+            for (const uint32_t ns : {1u, 4u}) {
+                auto ml  = dalloc(size_t(NQ) * kMaxSplits * T * 8u);
+                auto acc = dalloc(size_t(NQ) * kMaxSplits * T * HD * 4u);
+                auto out = dalloc(size_t(T) * q_dim * 2u);
+                k_dflash::hip_launch_dflash_block_attn(gpu.st->native_handle(), gq.view().dev_ptr, gk.view().dev_ptr,
+                                                       gv.view().dev_ptr, ml.view().dev_ptr, acc.view().dev_ptr,
+                                                       out.view().dev_ptr, T, c.pos0, c.valid_lo, NQ, NKV, HD, RING, WIN,
+                                                       ns, nullptr, causal);
+                sync();
+                const auto got = dl<uint16_t>(out.view(), size_t(T) * q_dim);
+                Acc        a(std::string("dflash block attn gqa8 causal=") + (causal ? "1 " : "0 ") + c.name +
+                             " num_splits=" + std::to_string(ns));
+                for (size_t i = 0; i < got.size(); ++i) {
+                    const double g = static_cast<double>(b2f(got[i]));
+                    a.ok(!bf_isnan(got[i]) && std::fabs(g - ref[i]) <= 2e-2, i, g, ref[i]);
+                }
+                a.finish();
+                if (first.empty()) {
+                    first = got;
+                } else {
+                    check_bits("dflash block attn gqa8 num_splits 1 vs 4", first.data(), got.data(), got.size() * 2);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3165,6 +3757,10 @@ int main() {
     test_hc_enter_embed();
     test_topk_and_bucket();
     test_moe_prebucketed();
+    test_fitq_silu_moe_and_dense();
+    test_fitq_dense_plain8_and_embed();
+    test_state_pool_spec_k7_and_qsa_ring_rollback();
+    test_dflash_block_attn_gqa8();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

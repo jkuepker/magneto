@@ -13,12 +13,10 @@
 
 #include "magneto/fitq.hpp"
 #include "magneto/types.hpp"
-#include "inkling2/constants.hpp"
 
 #include <cstdint>
 
 namespace magneto::kernels {
-using namespace magneto::inkling2;
 
 struct FitqDenseParams {
     uint32_t M          = 1;   // token rows
@@ -43,19 +41,26 @@ struct alignas(16) FitqExpertDesc {
 };
 static_assert(sizeof(FitqExpertDesc) == 16u, "FitqExpertDesc must be 16 B");
 
+// MoE `w13` epilogue activation (applied after `R_out^{-1}`, routing weight `wt` baked into `mid`):
+//   SituCapped: bf16(gate_cap*tanh(g/gate_cap) * sigmoid(g) * up_cap*tanh(u/up_cap) * wt)  (g,u BF16-rounded)
+//   SiluSwiglu: bf16((g / (1 + exp(-g))) * u * wt)  (FP32 SiLU, no softcap; `gate_cap`/`up_cap` ignored)
+enum class FitqMoeActivation : uint8_t { SituCapped = 0, SiluSwiglu = 1 };
+
+// All shape / softcap fields are neutral (0): callers MUST set them explicitly.
 struct FitqMoeParams {
     uint32_t num_rows    = 1;
-    uint32_t num_experts = kNumExperts;
-    uint32_t topk        = kTopKExperts;
-    uint32_t hidden_size = kHiddenSize;
-    uint32_t inter_size  = kIntermediateSize;
+    uint32_t num_experts = 0;
+    uint32_t topk        = 0;
+    uint32_t hidden_size = 0;
+    uint32_t inter_size  = 0;
     uint32_t rot_in      = 128; // power of 2 in [1..4096]
     uint32_t rot_out     = 128; // power of 2 in [1..128]
     float    unit        = 1.0f;
-    float    gate_cap    = kMlpGateSoftcap;
-    float    up_cap      = kMlpUpSoftcap;
+    float    gate_cap    = 0.0f; // SituCapped only
+    float    up_cap      = 0.0f; // SituCapped only
     FitqStorageKind kind = FitqStorageKind::Packed;
     FitqCodeType    code = FitqCodeType::T3;
+    FitqMoeActivation activation = FitqMoeActivation::SituCapped;
 };
 
 // 1. G0 GPU Conformance: decode `num_rings` rings of `nvals = 32*m` values on GPU (all 7 code types).

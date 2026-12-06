@@ -72,6 +72,10 @@ struct Qwen4Config {
     // Quantization: 0 = none, else the (square) FP8 block edge (128).
     uint32_t fp8_block = 0;
 
+    // True when parsed from a FITQ v1.0 checkpoint (`load_fitq` / `parse_fitq_header`): weights are
+    // `.fitq` records (exact / plain8 / packed / int8row), never FP8 (`fp8_block` is forced to 0).
+    bool is_fitq = false;
+
     // ---- derived ----
     uint32_t ple_num_heads() const noexcept { return (ngram_size > 1 ? ngram_size - 1 : 0) * heads_per_ngram; }
     uint32_t ple_row_dim() const noexcept { return ple_num_heads() ? ple_embed_dim / ple_num_heads() : 0; }
@@ -89,8 +93,25 @@ struct Qwen4Config {
     static Status parse(std::string_view json, Qwen4Config* out);
     static Status load_file(const std::string& path, Qwen4Config* out);
 
+    // FITQ v1.0: `header_json` is the canonical JSON header text of a `.fitq`; the HF config is
+    // `meta.model.config` (top-level object with `text_config`). Sets `is_fitq`, forces `fp8_block = 0`.
+    static Status parse_fitq_header(std::string_view header_json, Qwen4Config* out);
+    // `path` = `.fitq` file or a directory holding exactly one `*.fitq`. Reads `meta.model.config` from the
+    // header (16 B prefix + H bytes via pread, no payload hashing); falls back to sibling `config.json`.
+    static Status load_fitq(const std::string& path, Qwen4Config* out);
+
     // TP divisibility (phase-2 plan §1 + FP8 128-block rule + vocab-parallel lm_head).
     Status validate_tp(uint32_t tp) const;
 };
+
+// Resolved FITQ checkpoint location. `dir` is the tokenizer directory (sibling `tiktoken.model`,
+// `tokenizer_config.json`, `config.json`).
+struct Qwen4FitqPaths {
+    std::string fitq_file; // the single `*.fitq`
+    std::string dir;       // its parent directory (or the directory passed in)
+};
+
+// `.fitq` file path -> {file, parent dir}; directory with exactly one `*.fitq` -> {that file, directory}.
+Status resolve_qwen4_fitq_paths(const std::string& path, Qwen4FitqPaths* out);
 
 } // namespace magneto::qwen4

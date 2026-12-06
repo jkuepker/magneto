@@ -607,7 +607,8 @@ void k_fitq_moe_w13_a8_wmma(const int8_t* __restrict__ a_sorted_i8,
                             uint32_t rot_out,
                             float unit,
                             float gate_cap,
-                            float up_cap) {
+                            float up_cap,
+                            uint32_t act) {
     constexpr uint32_t BN      = 128u;
     constexpr uint32_t BK      = 64u;
     constexpr uint32_t M_TILES = (BM == 128u) ? 4u : 2u;
@@ -859,7 +860,7 @@ void k_fitq_moe_w13_a8_wmma(const int8_t* __restrict__ a_sorted_i8,
                             vg *= fitq_sign_at(os_e, g_col);
                             vu *= fitq_sign_at(os_e, I + g_col);
                         }
-                        dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                        dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
                     }
                 }
             }
@@ -1135,7 +1136,8 @@ void k_fitq_moe_w13_het_a8_wmma(const int8_t* __restrict__ a_sorted_i8,
                                 uint32_t I,
                                 uint32_t rot_out,
                                 float gate_cap,
-                                float up_cap) {
+                                float up_cap,
+                                uint32_t act) {
     constexpr uint32_t BN      = 128u;
     constexpr uint32_t BK      = 64u;
     constexpr uint32_t M_TILES = 4u; // 1 M-wave x 8 N-waves (BM=64 -> 4x weight reuse per FITQ unpack, 0 duplicate unpacks!)
@@ -1316,7 +1318,7 @@ void k_fitq_moe_w13_het_a8_wmma(const int8_t* __restrict__ a_sorted_i8,
                             vg *= fitq_sign_at(os_e, g_col);
                             vu *= fitq_sign_at(os_e, I + g_col);
                         }
-                        dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                        dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
                     }
                 }
             }
@@ -1723,7 +1725,8 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
                                          uint32_t I,
                                          uint32_t rot_out,
                                          float gate_cap,
-                                         float up_cap) {
+                                         float up_cap,
+                                         uint32_t act) {
     constexpr uint32_t BM = 16u;
     constexpr uint32_t BN = 128u;
 
@@ -1831,7 +1834,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
                         vg *= fitq_sign_at(os_e, g_col);
                         vu *= fitq_sign_at(os_e, I + g_col);
                     }
-                    dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                    dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
                 }
             }
         }
@@ -2061,7 +2064,8 @@ void k_fitq_moe_w13_het_a8_wmma_bm32_all(const int8_t* __restrict__ a_sorted_i8,
                                          uint32_t I,
                                          uint32_t rot_out,
                                          float gate_cap,
-                                         float up_cap) {
+                                         float up_cap,
+                                         uint32_t act) {
     constexpr uint32_t BM = 32u;
     constexpr uint32_t BN = 128u;
 
@@ -2170,7 +2174,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm32_all(const int8_t* __restrict__ a_sorted_i8,
                             vg *= fitq_sign_at(os_e, g_col);
                             vu *= fitq_sign_at(os_e, I + g_col);
                         }
-                        dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+                        dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
                     }
                 }
             }
@@ -3074,7 +3078,8 @@ void launch_fitq_moe_w13_a8_wmma(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.unit, p.gate_cap, p.up_cap);
+                           p.rot_out, p.unit, p.gate_cap, p.up_cap,
+                           static_cast<uint32_t>(p.activation));
     };
     if (p.kind == FitqStorageKind::Plain8) {
         run.template operator()<0, true>();
@@ -3195,7 +3200,7 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.gate_cap, p.up_cap);
+                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
     } else if (max_rows_per_expert <= 32u && fitq_prefill_single_launch_enabled()) {
         // Short prompts (e.g. M=64..256): single-launch BM=32 cuts TTFT by 15-21% vs 6 bucketed launches!
         const uint32_t gy32 = (max_rows_per_expert + 31u) / 32u;
@@ -3212,7 +3217,7 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.gate_cap, p.up_cap);
+                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
     } else {
         const uint32_t gy = (max_rows_per_expert + 63u) / 64u;
         auto run = [&]<int CT>() {
@@ -3232,7 +3237,7 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
                                static_cast<const uint32_t*>(w13_osigns_u32),
                                static_cast<uint16_t*>(mid_bf16_tmp),
                                p.hidden_size, p.inter_size,
-                               p.rot_out, p.gate_cap, p.up_cap);
+                               p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
         };
         run.template operator()<0>();
         run.template operator()<1>();

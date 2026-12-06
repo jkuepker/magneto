@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -47,6 +48,12 @@ constexpr uint32_t kMaxPleHeads          = 64;           // fixed index scratch 
 constexpr uint32_t kTopPProbe            = 1024;         // partial-sort probe before a full nucleus sort
 constexpr uint32_t kGraphDisabled        = 0xFFFFFFFFu;  // graph_seen_ sentinel after a failed capture
 const std::string  kLm                   = "model.language_model.";
+// FITQ SIMT Plain8 split-K partials: int32 [kSplits, M <= 8, N <= 9216] with kSplits * N <= 4096 / 6912 / 9216 => <= 8 * 9216 * 4.
+constexpr uint64_t kFitqSplitkBytes      = 4ULL * 8u * 9216u * 4u;
+constexpr uint64_t kFitqMoeSplitkBytes   = 5ULL * 8u * 2048u * 4u * 2u; // SIMT split-K w2 (T<=5, topk 8, H 2048, <=4 splits) x2 slack
+constexpr uint32_t kFitqMoeWmmaMinM      = 6;            // routed MoE: T < 6 SIMT (+fused combine), else grouped INT8 WMMA
+constexpr uint32_t kFitqWmmaMinM         = 8;           // below: SIMT A8 (decode); at/above: INT8 WMMA (prefill)
+constexpr uint32_t kFitqSimtChunk        = 8;            // rows_exact: every row takes the same SIMT kernel (M <= 8)
 
 Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "qwen4_graph: " + m); }
 Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsupported, "qwen4_graph: " + m); }
@@ -127,8 +134,10 @@ Status check_kernel_geometry(const Qwen4Config& c, uint32_t tp) {
     need(c.num_experts >= 32u && c.num_experts <= kQ4MoeMaxExperts && c.num_experts % 32u == 0u,
          "num_experts % 32 == 0 in [32, 256] (router top-k kernel)");
     need(c.num_experts_per_tok >= 1u && c.num_experts_per_tok <= c.num_experts, "1 <= num_experts_per_tok <= E");
-    need(c.fp8_block == kQ4Fp8Block, "routed experts FP8 with 128x128 weight_scale_inv blocks (fp8_block == 128)");
-    need(c.moe_intermediate_size % (tp * kQ4Fp8Block) == 0u, "moe_intermediate_size % (tp * 128) == 0");
+    if (!c.is_fitq) {  // FITQ: build_qwen4_fitq_plan dry-runs every rank's slicing (16 / rot_out / 32 alignment)
+        need(c.fp8_block == kQ4Fp8Block, "routed experts FP8 with 128x128 weight_scale_inv blocks (fp8_block == 128)");
+        need(c.moe_intermediate_size % (tp * kQ4Fp8Block) == 0u, "moe_intermediate_size % (tp * 128) == 0");
+    }
     need(c.shared_expert_intermediate_size % (tp * 8u) == 0u && c.shared_expert_intermediate_size > 0u,
          "shared_expert_intermediate_size % (tp * 8) == 0");
     need(c.vocab_size % tp == 0u, "vocab_size % tp == 0");
@@ -207,6 +216,15 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
         if (end != pb && *end == 0 && v >= 0 && v <= long(k_p2p::kP2PMaxBlocks)) o.p2p_blocks = uint32_t(v);
     }
     o.pinned_cap_bytes = uint64_t(e.pinned_staging_mb) << 20;
+    // DFlash2 tap point (the tap layers / count are set by the drafter owner, not by EngineConfig).
+    if (const char* tm = std::getenv("MAGNETO_Q4_DFLASH_TAP_MODE"); tm != nullptr && tm[0] != 0) {
+        const std::string m(tm);
+        if (m == "attn_next") o.dflash_tap_mode = Qwen4DFlashTapMode::AttnNext;
+        else if (m == "attn_cur") o.dflash_tap_mode = Qwen4DFlashTapMode::AttnCur;
+        else if (m == "mean") o.dflash_tap_mode = Qwen4DFlashTapMode::Mean;
+        else if (m == "stream0") o.dflash_tap_mode = Qwen4DFlashTapMode::Stream0;
+        else if (m == "final_hc") o.dflash_tap_mode = Qwen4DFlashTapMode::FinalHc;
+    }
     return o;
 }
 
@@ -233,18 +251,27 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     if (out == nullptr) return bad("create: null out");
     out->reset();
     if (opts.tp != 1u && opts.tp != 2u) return unsupported("tp must be 1 or 2");
-    if (opts.max_tokens < kQ4MaxVerifyRows || opts.max_tokens > 65535u) return bad("max_tokens must be in [4, 65535]");
+    if (opts.max_tokens < kQ4MaxVerifyRows || opts.max_tokens > 65535u) return bad("max_tokens must be in [8, 65535]");
     if (opts.max_seqs_per_step == 0u || opts.max_seqs_per_step > 65535u) return bad("max_seqs_per_step out of range");
     if (opts.max_slots == 0u) return bad("max_slots must be > 0");
-    if (opts.logits_rows < std::max<uint32_t>(opts.max_seqs_per_step, kQ4MaxVerifyRows))
-        return bad("logits_rows must be >= max(max_seqs_per_step, 4)");
-    if (opts.spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 3");
+    if (opts.spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 7");
+    if (opts.logits_rows < std::max<uint32_t>({opts.max_seqs_per_step, 8u, 1u + opts.spec_rows}))
+        return bad("logits_rows must be >= max(max_seqs_per_step, 8, 1 + spec_rows)");
+    if (opts.dflash_num_taps > kQ4DFlashMaxTaps) return bad("dflash_num_taps must be <= 8");
     if (opts.p2p_blocks > k_p2p::kP2PMaxBlocks) return bad("p2p_blocks must be <= 64");
 
     std::unique_ptr<Qwen4Graph> g(new Qwen4Graph());
     g->opts_ = opts;
 
-    if (Status s = Qwen4Config::load_file(opts.model_dir + "/config.json", &g->cfg_); !s.ok()) return s;
+    // FITQ v1.0 checkpoint (a `.fitq` file or a directory holding exactly one): config comes from the header.
+    Qwen4FitqPaths fitq_paths;
+    const bool     is_fitq = resolve_qwen4_fitq_paths(opts.model_dir, &fitq_paths).ok();
+    if (is_fitq) {
+        if (Status s = Qwen4Config::load_fitq(opts.model_dir, &g->cfg_); !s.ok()) return s;
+        g->fitq_file_ = fitq_paths.fitq_file;
+    } else {
+        if (Status s = Qwen4Config::load_file(opts.model_dir + "/config.json", &g->cfg_); !s.ok()) return s;
+    }
     const Qwen4Config& c = g->cfg_;
     if (Status s = c.validate_tp(opts.tp); !s.ok()) return s;
     if (Status s = check_kernel_geometry(c, opts.tp); !s.ok()) return s;
@@ -284,7 +311,8 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     g->blob_tok_  = g->blob_slot_ + align_ints(MT);  // token ids (gathered on device: no per-token copies)
     g->blob_ints_ = g->blob_tok_ + align_ints(MT);
     // Exact NVFP4 lm_head HeadScreen: only for shards the pipeline was validated on (V_local >= 4096, H % 64 == 0).
-    g->hs_on_ = !opts.no_head_screen && g->vocab_local_ >= 4096u && (g->H_ % 64u) == 0u;
+    // (never on FITQ: the lm_head is `plain8`, there is no BF16 shard to build an NVFP4 screen from)
+    g->hs_on_ = !c.is_fitq && !opts.no_head_screen && g->vocab_local_ >= 4096u && (g->H_ % 64u) == 0u;
 
     if (Status s = g->init_devices(devices); !s.ok()) return s;
     if (Status s = g->init_weights(); !s.ok()) return s;
@@ -347,9 +375,11 @@ Status Qwen4Graph::init_devices(std::span<HipDevice* const> devices) {
 Status Qwen4Graph::init_weights() {
     const uint32_t tp = opts_.tp;
     SafetensorsIndex index;
+    if (cfg_.is_fitq) return init_weights_fitq();
     if (Status s = SafetensorsIndex::load_directory_index(opts_.model_dir, &index); !s.ok()) return s;
     Qwen4LoadPlan plan;
     if (Status s = build_qwen4_load_plan(cfg_, index, tp, &plan); !s.ok()) return s;
+    has_mtp_ = cfg_.mtp_num_hidden_layers > 0u;
 
     {
         std::vector<PinnedBuffer>    staging(tp);
@@ -381,7 +411,7 @@ Status Qwen4Graph::init_weights() {
         if (bpt != cfg_.ple_embed_dim) return bad("PLE bytes_per_token != ple_embed_dim");
         if (ple_bpt_ != 0u && bpt != ple_bpt_) return bad("PLE tables disagree on bytes_per_token");
         ple_bpt_ = uint32_t(bpt);
-        ple_tables_.push_back(std::move(t));
+        ple_tables_.push_back(std::shared_ptr<const PleHostTables>(std::move(t)));
     }
 
     converted_.resize(tp);
@@ -392,8 +422,144 @@ Status Qwen4Graph::init_weights() {
     return Status::Ok();
 }
 
+// FITQ v1.0: stream every rank's `.fitq` slice to VRAM, share the host PLE tables, resolve the views.
+Status Qwen4Graph::init_weights_fitq() {
+    const uint32_t tp = opts_.tp;
+    Qwen4FitqLoadPlan plan;
+    {
+        FitqOpenOptions oo{};
+        oo.verify_payload_sha256 = false;  // same policy as PleHostTables::get_or_load_fitq (no multi-GiB hash at startup)
+        oo.verify_source_files   = false;
+        try {
+            const FitqFile file = FitqFile::open(fitq_file_, oo);
+            if (Status s = build_qwen4_fitq_plan(cfg_, file, tp, &plan); !s.ok()) return s;
+
+            std::vector<PinnedBuffer>    staging(tp);
+            std::vector<Qwen4RankTarget> targets(tp);
+            for (uint32_t r = 0; r < tp; ++r) {
+                if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+                if (Status s = devices_[r]->pinned_pool().alloc(opts_.loader_staging_bytes, &staging[r]); !s.ok()) {
+                    return wrap(s, "loader staging (rank " + std::to_string(r) + ")");
+                }
+                targets[r].device  = devices_[r];
+                targets[r].stream  = &stream(r);
+                targets[r].staging = staging[r].view();
+            }
+            Qwen4LoadStats stats;
+            if (Status s = load_qwen4_fitq_weights(cfg_, file, plan, targets, &fitq_, &stats); !s.ok()) return s;
+            for (uint32_t r = 0; r < tp; ++r) {
+                if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+                if (Status s = stream(r).synchronize(); !s.ok()) return s;  // staging is released below
+                weight_bytes_[r] = r < stats.rank_vram_bytes.size() ? stats.rank_vram_bytes[r] : 0u;
+            }
+        } catch (const std::exception& e) {
+            return Status::Err(ErrorCode::FormatError, std::string("qwen4_graph: FITQ open: ") + e.what());
+        }
+    }
+    if (fitq_.size() != tp) return bad("FITQ loader returned the wrong number of ranks");
+
+    // MTP head: only when the `.fitq` actually carries it (an MTP-less quantization is valid).
+    has_mtp_ = cfg_.mtp_num_hidden_layers > 0u &&
+               fitq_[0].exact("mtp.pre_fc_norm_embedding.weight") != nullptr;
+    if (!has_mtp_) cfg_.mtp_num_hidden_layers = 0u;  // state pool / spec must not size for a missing head
+
+    // Host-resident PLE n-gram tables: ONE shared allocation per (file, layer) across DP replicas.
+    for (uint32_t layer : cfg_.ple_layer_ids) {
+        std::shared_ptr<const PleHostTables> t;
+        if (Status s = PleHostTables::get_or_load_fitq(fitq_file_, cfg_, layer, &t); !s.ok()) return s;
+        if (t->num_heads() > kMaxPleHeads) return unsupported("more than 64 PLE heads");
+        const uint64_t bpt = t->bytes_per_token();
+        if (t->storage() != PleStorage::Int8Row || bpt != uint64_t(cfg_.ple_embed_dim) * 2u) {
+            return bad("FITQ PLE bytes_per_token != 2 * ple_embed_dim");
+        }
+        if (ple_bpt_ != 0u && bpt != ple_bpt_) return bad("PLE tables disagree on bytes_per_token");
+        ple_bpt_ = uint32_t(bpt);
+        ple_tables_.push_back(std::move(t));
+    }
+
+    // Largest K any dense launch quantizes (scratch is sized once for every rank).
+    fitq_max_k_ = H_;
+    for (const Qwen4FitqDeviceWeights& fw : fitq_) {
+        for (const auto& kv : fw.linears) fitq_max_k_ = std::max(fitq_max_k_, kv.second.cols);
+    }
+
+    converted_.resize(tp);
+    views_.resize(tp);
+    for (uint32_t r = 0; r < tp; ++r) {
+        if (Status s = resolve_views(r); !s.ok()) return s;
+    }
+    return Status::Ok();
+}
+
+// FITQ `exact` tensor as a BF16 view (BF16 used in place; F32 converted once, like `bf16_view`).
+Status Qwen4Graph::fitq_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out) {
+    const Qwen4FitqDeviceWeights& fw = fitq_[r];
+    const FitqExactTensor*        t  = fw.exact(name);
+    if (t == nullptr) {
+        if (fw.linear(name) != nullptr) {
+            return unsupported("tensor " + name + " is quantized (plain8/packed) in the .fitq but this path needs exact BF16");
+        }
+        return Status::Err(ErrorCode::FormatError, "qwen4_graph: missing FITQ tensor " + name);
+    }
+    if (!t->valid()) return Status::Err(ErrorCode::FormatError, "qwen4_graph: empty FITQ tensor " + name);
+    if (t->dtype == FitqExactDType::BF16) {
+        if (t->data.size / 2u < min_elems) return Status::Err(ErrorCode::FormatError, "qwen4_graph: weight too small: " + name);
+        *out = t->data;
+        return Status::Ok();
+    }
+    if (t->dtype != FitqExactDType::F32) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_graph: FITQ tensor " + name + " must be exact BF16 or F32");
+    }
+    const uint64_t n = t->data.size / 4u;
+    if (n < min_elems) return Status::Err(ErrorCode::FormatError, "qwen4_graph: weight too small: " + name);
+    HipDevice& dev = *devices_[r];
+    if (Status s = dev.set_current(); !s.ok()) return s;
+    std::vector<float>    f(n);
+    std::vector<uint16_t> b(n);
+    if (Status s = dev.compute_stream().download_sync(t->data, f.data(), n * 4u); !s.ok()) return s;
+    for (uint64_t i = 0; i < n; ++i) b[i] = f32_to_bf16(f[i]);
+    DeviceBuffer buf;
+    if (Status s = dev.alloc_device(n * 2u, &buf); !s.ok()) return s;
+    if (Status s = dev.compute_stream().upload_sync(b.data(), buf.view(), n * 2u); !s.ok()) return s;
+    converted_[r].push_back(std::move(buf));
+    *out = converted_[r].back().view();
+    return Status::Ok();
+}
+
+// Any FITQ matrix `[rows, cols]` (LOCAL shape): `plain8` / `packed` -> quantized view, `exact` BF16 -> `Exact` kind.
+Status Qwen4Graph::fitq_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4FitqLinear* out) {
+    *out = Qwen4FitqLinear{};
+    const Qwen4FitqDeviceWeights& fw = fitq_[r];
+    const FitqLinearWeight*       l  = fw.linear(name);
+    if (l == nullptr) {
+        out->kind = FitqStorageKind::Exact;
+        out->rows = uint32_t(rows);
+        out->cols = uint32_t(cols);
+        return fitq_bf16_view(r, name, rows * cols, &out->exact_bf16);
+    }
+    if (!l->valid()) return Status::Err(ErrorCode::FormatError, "qwen4_graph: empty FITQ linear " + name);
+    if (l->rows != rows || l->cols != cols) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_graph: FITQ linear " + name + " local shape [" +
+                           std::to_string(l->rows) + "," + std::to_string(l->cols) + "] expected [" +
+                           std::to_string(rows) + "," + std::to_string(cols) + "]");
+    }
+    out->kind      = l->kind;
+    out->code      = l->code;
+    out->unit      = l->unit;
+    out->rows      = l->rows;
+    out->cols      = l->cols;
+    out->rot_in    = l->rot_in;
+    out->rot_out   = l->rot_out;
+    out->payload   = l->payload;
+    out->s_row     = l->s_row;
+    out->sign_in   = l->sign_in;
+    out->out_signs = l->out_signs;
+    return Status::Ok();
+}
+
 // BF16 view of a weight (F32 checkpoint tensors are converted once to BF16 and kept in `converted_`).
 Status Qwen4Graph::bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out) {
+    if (cfg_.is_fitq) return fitq_bf16_view(r, name, min_elems, out);
     const Qwen4Tensor* t = weights_[r].find(name);
     if (t == nullptr || !t->buf.valid()) return Status::Err(ErrorCode::FormatError, "qwen4_graph: missing weight " + name);
     if (t->dtype == SafetensorsDType::BF16) {
@@ -437,8 +603,21 @@ Status Qwen4Graph::resolve_views(uint32_t r) {
         return Status::Ok();
     };
 
-    if (Status s = bf16_view(r, kLm + "embed_tokens.weight", uint64_t(vocab_) * H, &V.embed_tokens); !s.ok()) return s;
-    if (Status s = bf16_view(r, "lm_head.weight", uint64_t(vocab_local_) * H, &V.lm_head); !s.ok()) return s;
+    if (cfg_.is_fitq) {
+        const FitqInt8RowTable& et = fitq_[r].embed_tokens;
+        if (!et.valid() || et.rows != vocab_ || et.cols != H_) {
+            return Status::Err(ErrorCode::FormatError, "qwen4_graph: FITQ embed_tokens int8row missing or not [V, H]");
+        }
+        V.f_embed = et;
+        if (fitq_[r].lm_head() == nullptr) {
+            return Status::Err(ErrorCode::FormatError, "qwen4_graph: FITQ lm_head.weight must be plain8 (got exact or missing)");
+        }
+        if (Status s = fitq_lin(r, "lm_head.weight", vocab_local_, H, &V.f_lm_head); !s.ok()) return s;
+        if (V.f_lm_head.kind != FitqStorageKind::Plain8) return unsupported("FITQ lm_head must be plain8");
+    } else {
+        if (Status s = bf16_view(r, kLm + "embed_tokens.weight", uint64_t(vocab_) * H, &V.embed_tokens); !s.ok()) return s;
+        if (Status s = bf16_view(r, "lm_head.weight", uint64_t(vocab_local_) * H, &V.lm_head); !s.ok()) return s;
+    }
     if (Status s = hc(kLm + "hyper_connection_mixer.", false, &V.final_hc); !s.ok()) return s;
 
     V.layers.resize(cfg_.num_hidden_layers);
@@ -448,7 +627,7 @@ Status Qwen4Graph::resolve_views(uint32_t r) {
             return s;
         }
     }
-    if (cfg_.mtp_num_hidden_layers > 0u) {
+    if (cfg_.mtp_num_hidden_layers > 0u && has_mtp_) {
         if (Status s = hc("mtp.hyper_connection_mixer.", false, &V.mtp_final_hc); !s.ok()) return s;
         if (Status s = bf16_view(r, "mtp.pre_fc_norm_embedding.weight", H, &V.mtp_pre_fc_norm_embedding); !s.ok()) return s;
         if (Status s = bf16_view(r, "mtp.fc_embedding.weight", H * H, &V.mtp_fc_embedding); !s.ok()) return s;
@@ -526,30 +705,47 @@ Status Qwen4Graph::resolve_layer(uint32_t r, const std::string& p, uint32_t laye
         Q4_TRY(bf16_view(r, p + "ple.norm_conv.weight", C, &L.ple_norm_conv));
     }
 
+    const bool fq = cfg_.is_fitq;
     if (!full) {
         const uint64_t cc = gdn_dims_.conv_channels(), vd = gdn_dims_.v_dim(), nv = gdn_dims_.num_v_heads;
         const std::string a = p + "linear_attn.";
-        Q4_TRY(bf16_view(r, a + "in_proj_qkv.weight", cc * H, &L.gdn_in_qkv));
-        Q4_TRY(bf16_view(r, a + "in_proj_z.weight", vd * H, &L.gdn_in_z));
-        Q4_TRY(bf16_view(r, a + "in_proj_a.weight", nv * H, &L.gdn_in_a));
-        Q4_TRY(bf16_view(r, a + "in_proj_b.weight", nv * H, &L.gdn_in_b));
+        if (fq) {  // quantized-or-exact (local shapes: Rows split => rows/tp, out_proj Cols split => K/tp)
+            Q4_TRY(fitq_lin(r, a + "in_proj_qkv.weight", cc, H, &L.f_gdn_qkv));
+            Q4_TRY(fitq_lin(r, a + "in_proj_z.weight", vd, H, &L.f_gdn_z));
+            Q4_TRY(fitq_lin(r, a + "in_proj_a.weight", nv, H, &L.f_gdn_a));
+            Q4_TRY(fitq_lin(r, a + "in_proj_b.weight", nv, H, &L.f_gdn_b));
+            Q4_TRY(fitq_lin(r, a + "out_proj.weight", H, vd, &L.f_gdn_out));
+        } else {
+            Q4_TRY(bf16_view(r, a + "in_proj_qkv.weight", cc * H, &L.gdn_in_qkv));
+            Q4_TRY(bf16_view(r, a + "in_proj_z.weight", vd * H, &L.gdn_in_z));
+            Q4_TRY(bf16_view(r, a + "in_proj_a.weight", nv * H, &L.gdn_in_a));
+            Q4_TRY(bf16_view(r, a + "in_proj_b.weight", nv * H, &L.gdn_in_b));
+            Q4_TRY(bf16_view(r, a + "out_proj.weight", H * vd, &L.gdn_out_proj));
+        }
         Q4_TRY(bf16_view(r, a + "conv1d.weight", cc * kQ4GdnConvK, &L.gdn_conv_w));
         Q4_TRY(bf16_view(r, a + "A_log", nv, &L.gdn_A_log));
         Q4_TRY(bf16_view(r, a + "dt_bias", nv, &L.gdn_dt_bias));
         Q4_TRY(bf16_view(r, a + "norm.weight", kQ4GdnHeadDim, &L.gdn_norm_w));
-        Q4_TRY(bf16_view(r, a + "out_proj.weight", H * vd, &L.gdn_out_proj));
     } else {
         const uint64_t hd = gqa_dims_.head_dim, nq = gqa_dims_.num_q_heads, nkv = gqa_dims_.num_kv_heads;
         const std::string a = p + "self_attn.";
-        Q4_TRY(bf16_view(r, a + "q_proj.weight", 2u * nq * hd * H, &L.q_proj));
-        Q4_TRY(bf16_view(r, a + "k_proj.weight", nkv * hd * H, &L.k_proj));
-        Q4_TRY(bf16_view(r, a + "v_proj.weight", nkv * hd * H, &L.v_proj));
-        Q4_TRY(bf16_view(r, a + "o_proj.weight", H * nq * hd, &L.o_proj));
+        const uint64_t iqk_rows = uint64_t(kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
+        if (fq) {
+            Q4_TRY(fitq_lin(r, a + "q_proj.weight", 2u * nq * hd, H, &L.f_q));
+            Q4_TRY(fitq_lin(r, a + "k_proj.weight", nkv * hd, H, &L.f_k));
+            Q4_TRY(fitq_lin(r, a + "v_proj.weight", nkv * hd, H, &L.f_v));
+            Q4_TRY(fitq_lin(r, a + "o_proj.weight", H, nq * hd, &L.f_o));
+            if (has_qsa_) Q4_TRY(fitq_lin(r, a + "indexer.index_qk_proj.weight", iqk_rows, H, &L.f_idx_qk));
+        } else {
+            Q4_TRY(bf16_view(r, a + "q_proj.weight", 2u * nq * hd * H, &L.q_proj));
+            Q4_TRY(bf16_view(r, a + "k_proj.weight", nkv * hd * H, &L.k_proj));
+            Q4_TRY(bf16_view(r, a + "v_proj.weight", nkv * hd * H, &L.v_proj));
+            Q4_TRY(bf16_view(r, a + "o_proj.weight", H * nq * hd, &L.o_proj));
+            if (has_qsa_) Q4_TRY(bf16_view(r, a + "indexer.index_qk_proj.weight", iqk_rows * H, &L.idx_qk_proj));
+        }
         Q4_TRY(bf16_view(r, a + "q_norm.weight", hd, &L.q_norm));
         Q4_TRY(bf16_view(r, a + "k_norm.weight", hd, &L.k_norm));
         if (has_qsa_) {
-            Q4_TRY(bf16_view(r, a + "indexer.index_qk_proj.weight", uint64_t(kQ4QsaHeads + 1u) * kQ4QsaHeadDim * H,
-                             &L.idx_qk_proj));
             Q4_TRY(bf16_view(r, a + "indexer.q_layernorm.weight", kQ4QsaHeadDim, &L.idx_q_ln));
             Q4_TRY(bf16_view(r, a + "indexer.k_layernorm.weight", kQ4QsaHeadDim, &L.idx_k_ln));
         }
@@ -559,12 +755,18 @@ Status Qwen4Graph::resolve_layer(uint32_t r, const std::string& p, uint32_t laye
     const uint64_t E = cfg_.num_experts, I = moe_inter_local_, Is = shared_inter_local_, B = kQ4Fp8Block;
     const std::string m = p + "mlp.";
     Q4_TRY(bf16_view(r, m + "gate.weight", E * H, &L.router_w));
-    Q4_TRY(raw(m + "experts.gate_proj.weight", true, E * I * H, &L.experts.gate_w));
-    Q4_TRY(raw(m + "experts.gate_proj.weight_scale_inv", false, E * (I / B) * (H / B) * 4u, &L.experts.gate_s));
-    Q4_TRY(raw(m + "experts.up_proj.weight", true, E * I * H, &L.experts.up_w));
-    Q4_TRY(raw(m + "experts.up_proj.weight_scale_inv", false, E * (I / B) * (H / B) * 4u, &L.experts.up_s));
-    Q4_TRY(raw(m + "experts.down_proj.weight", true, E * H * I, &L.experts.down_w));
-    Q4_TRY(raw(m + "experts.down_proj.weight_scale_inv", false, E * (H / B) * (I / B) * 4u, &L.experts.down_s));
+    if (fq) {
+        auto it = fitq_[r].moe.find(p);
+        if (it == fitq_[r].moe.end()) return Status::Err(ErrorCode::FormatError, "qwen4_graph: missing FITQ MoE layer " + p);
+        L.fitq_moe = &it->second;
+    } else {
+        Q4_TRY(raw(m + "experts.gate_proj.weight", true, E * I * H, &L.experts.gate_w));
+        Q4_TRY(raw(m + "experts.gate_proj.weight_scale_inv", false, E * (I / B) * (H / B) * 4u, &L.experts.gate_s));
+        Q4_TRY(raw(m + "experts.up_proj.weight", true, E * I * H, &L.experts.up_w));
+        Q4_TRY(raw(m + "experts.up_proj.weight_scale_inv", false, E * (I / B) * (H / B) * 4u, &L.experts.up_s));
+        Q4_TRY(raw(m + "experts.down_proj.weight", true, E * H * I, &L.experts.down_w));
+        Q4_TRY(raw(m + "experts.down_proj.weight_scale_inv", false, E * (H / B) * (I / B) * 4u, &L.experts.down_s));
+    }
     L.experts.num_experts = cfg_.num_experts;
     L.experts.hidden      = H_;
     L.experts.inter       = moe_inter_local_;
@@ -632,6 +834,13 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
     w.tok_ids   = base.valid() ? w.blob.slice(uint64_t(blob_tok_) * 4u, MT * 4u) : DeviceView{};
     w.am_ids    = take(LR * 4u);   // per-rank argmax (rank-local id) / value rows: HeadScreen or launch_q4_argmax_f32
     w.am_vals   = take(LR * 4u);
+    if (cfg_.is_fitq) {            // FITQ dense scratch: head_rank quantizes up to LR rows, phases up to MT rows
+        const uint64_t rows = std::max(MT, LR);
+        w.fitq_a_i8   = take(rows * fitq_max_k_);
+        w.fitq_amax   = take(rows * 4u);
+        w.fitq_suma   = take(rows * 4u);
+        w.fitq_splitk = take(kFitqSplitkBytes);
+    }
     if (hs_on_) {                  // exact NVFP4 lm_head HeadScreen (Vl x H -> ~0.27 B/elem) + pipeline scratch
         const uint64_t Vl = vocab_local_;
         w.hs_nv     = take(Vl * (H / 2u));
@@ -702,6 +911,23 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.m_routed    = take(MT * H * 4u);
         w.m_routed_ws = take(moe_routed_workspace_bytes(uint32_t(MT), moe_topk_, moe_inter_local_, H_));
         w.m_shared_ws = take(moe_shared_workspace_bytes(uint32_t(MT), shared_inter_local_, H_));
+        if (cfg_.is_fitq) {
+            const uint64_t P = MT * K, I = moe_inter_local_;
+            w.fitq_moe_mid_bf16      = take(P * I * 2u);
+            w.fitq_moe_mid_i8        = take(P * I);
+            w.fitq_moe_mid_amax      = take(P * 4u);
+            w.fitq_moe_mid_suma      = take(P * 4u);
+            w.fitq_moe_a_sorted      = take(P * H);
+            w.fitq_moe_amax_sorted   = take(P * 4u);
+            w.fitq_moe_suma_sorted   = take(P * 4u);
+            w.fitq_moe_wts_sorted    = take(P * 4u);
+            w.fitq_moe_pair_pos      = take(P * 4u);
+            w.fitq_moe_src_pair      = take(P * 4u);
+            w.fitq_moe_exp_cnt       = take(E * 4u);
+            w.fitq_moe_exp_off       = take((E + 1u) * 4u);
+            w.fitq_moe_ypair         = take(P * H * 2u);
+            w.fitq_moe_splitk        = take(kFitqMoeSplitkBytes);
+        }
     }
     end_union();
 
@@ -743,6 +969,21 @@ Status Qwen4Graph::init_workspaces() {
         if (Status s = stream(r).synchronize(); !s.ok()) return s;
     }
     workspace_bytes_ = bytes;
+
+    // DFlash2 target taps (rank 0 only): [max_T, num_taps * H] BF16 + [max_T, H] BF16 scratch (FinalHc / tail).
+    if (opts_.dflash_num_taps > 0u) {
+        for (uint32_t k = 0; k < opts_.dflash_num_taps; ++k) {
+            if (opts_.dflash_tap_layers[k] >= cfg_.num_hidden_layers) return bad("dflash_tap_layers: layer out of range");
+        }
+        const uint64_t taps_b = q4_align256(uint64_t(opts_.max_tokens) * opts_.dflash_num_taps * H_ * 2u);
+        const uint64_t tmp_b  = q4_align256(uint64_t(opts_.max_tokens) * H_ * 2u);
+        if (Status s = devices_[0]->set_current(); !s.ok()) return s;
+        if (Status s = DeviceArena::create(*devices_[0], taps_b + tmp_b, &dflash_arena_); !s.ok()) return wrap(s, "dflash arena");
+        if (Status s = dflash_arena_->alloc(taps_b, kDeviceArenaAlign, &dflash_taps_); !s.ok()) return wrap(s, "dflash taps");
+        if (Status s = dflash_arena_->alloc(tmp_b, kDeviceArenaAlign, &dflash_tmp_); !s.ok()) return wrap(s, "dflash tmp");
+        if (Status s = stream(0).memset_async(dflash_arena_->base_view(), 0u, taps_b + tmp_b); !s.ok()) return s;
+        if (Status s = stream(0).synchronize(); !s.ok()) return s;
+    }
     return Status::Ok();
 }
 
@@ -852,7 +1093,8 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
         w.batch.tok_slot      = sec(blob_slot_, T);
         if (has_ids && d.gather_embed) {
             // One gather kernel (ids read from the blob just uploaded) instead of T per-token d2d row copies.
-            Q4_TRY(launch_embed_gather(stream(r), views_[r].embed_tokens, w.tok_ids.slice(0, uint64_t(T) * 4u), w.x_embed, T, H_));
+            if (cfg_.is_fitq) Q4_TRY(fitq_embed_lookup(r, T));
+            else Q4_TRY(launch_embed_gather(stream(r), views_[r].embed_tokens, w.tok_ids.slice(0, uint64_t(T) * 4u), w.x_embed, T, H_));
         }
         return Status::Ok();
     });
@@ -862,11 +1104,27 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
     return Status::Ok();
 }
 
+Status Qwen4Graph::fitq_embed_lookup(uint32_t r, uint32_t T) {
+    const RankWs&           w  = ws_[r];
+    const FitqInt8RowTable& et = views_[r].f_embed;
+    // Ids were validated < V in stage_batch (dummy / prewarm rows carry token 0): every row is a real int8row row.
+    kernels::launch_fitq_embed_lookup(stream(r).native_handle(), w.tok_ids.dev_ptr, et.u8.dev_ptr, et.scale.dev_ptr,
+                                      w.x_embed.dev_ptr, T, vocab_, H_, FitqStorageKind::Int8Row, FitqCodeType::Unknown,
+                                      1.0f, /*out_is_f32=*/false);
+    return Status::Ok();
+}
+
 Status Qwen4Graph::enter_residual(uint32_t num_tokens) {
     if (poisoned_) return poisoned_err();
     const uint32_t T = num_tokens;
     if (T == 0u || T > opts_.max_tokens) return bad("enter_residual: num_tokens must be in [1, max_tokens]");
     Status s = for_each_rank([&](uint32_t r) {
+        if (embed_fused_ && cfg_.is_fitq) {
+            // int8row has no fused gather+enter kernel: GPU lookup (ids from the staged blob) then enter.
+            Q4_TRY(fitq_embed_lookup(r, T));
+            return launch_hc_enter(stream(r), rows_of(ws_[r].x_embed, T, uint64_t(H_) * 2u),
+                                   rows_of(ws_[r].h, T, uint64_t(C_) * 2u), T, H_, hc_);
+        }
         if (embed_fused_) {
             return launch_hc_enter_embed(stream(r), views_[r].embed_tokens, ws_[r].tok_ids.slice(0, uint64_t(T) * 4u),
                                          rows_of(ws_[r].x_embed, T, uint64_t(H_) * 2u),
@@ -961,6 +1219,61 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
                    : bl.gemm_bf16_to_bf16(stream(r), x, w, y, m, n, k, false, true);
 }
 
+// FITQ dense projection: fused R_in + dynamic A8 quantize -> SIMT A8 (decode, M < 8, or rows_exact M <= 16) / INT8 WMMA
+// (prefill). Output BF16 [m, rows] or F32 (`out_is_f32`: lm_head logits, TP partial sums of Cols-split matrices).
+// `rows_exact` (decode / verify / MTP parity) keeps every row on the same M <= 8 SIMT kernel by chunking, so a row's
+// result does not depend on how many rows share the step. Beyond 16 rows (never on those paths) it falls to WMMA.
+Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
+                               bool out_is_f32, bool rows_exact) {
+    if (r >= devices_.size()) return bad("linear_fitq: rank out of range");
+    if (m == 0u || !w.valid() || w.rows == 0u || w.cols == 0u) return bad("linear_fitq: empty shape / invalid weight");
+    if (w.kind == FitqStorageKind::Exact) {
+        return linear_bf16(r, x, w.exact_bf16, y, m, w.rows, w.cols, out_is_f32, rows_exact);
+    }
+    if (w.kind != FitqStorageKind::Plain8 && w.kind != FitqStorageKind::Packed) {
+        return unsupported("linear_fitq: only plain8 / packed / exact matrices are dense-launchable");
+    }
+    RankWs&        ws  = ws_[r];
+    const uint64_t cap = std::max<uint64_t>(opts_.max_tokens, opts_.logits_rows);
+    const uint64_t ob  = out_is_f32 ? 4u : 2u;
+    if (m > cap || w.cols > fitq_max_k_) return bad("linear_fitq: rows / K exceed the FITQ scratch");
+    if (x.size < uint64_t(m) * w.cols * 2u || y.size < uint64_t(m) * w.rows * ob) return bad("linear_fitq: views too small");
+
+    void* st = stream(r).native_handle();
+    kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, w.rot_in > 1u ? w.sign_in.dev_ptr : nullptr, ws.fitq_a_i8.dev_ptr,
+                                         ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr, m, w.cols, w.rot_in);
+
+    kernels::FitqDenseParams fp{};
+    fp.N          = w.rows;
+    fp.K          = w.cols;
+    fp.rot_in     = w.rot_in;
+    fp.rot_out    = w.rot_out;
+    fp.unit       = w.unit;
+    fp.kind       = w.kind;
+    fp.code       = w.code;
+    fp.out_is_f32 = out_is_f32;
+
+    const void* out_signs = w.rot_out > 1u ? w.out_signs.dev_ptr : nullptr;
+    const bool  simt      = m < kFitqWmmaMinM || (rows_exact && m <= 16u);
+    if (!simt) {
+        fp.M = m;
+        kernels::launch_fitq_dense_a8_wmma(st, ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr,
+                                           w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, y.dev_ptr, fp);
+        return Status::Ok();
+    }
+    const uint32_t chunk = rows_exact ? kFitqSimtChunk : m;
+    for (uint32_t c0 = 0; c0 < m; c0 += chunk) {
+        const uint32_t cm = std::min(chunk, m - c0);
+        fp.M              = cm;
+        kernels::launch_fitq_dense_a8_simt(
+            st, static_cast<const int8_t*>(ws.fitq_a_i8.dev_ptr) + uint64_t(c0) * w.cols,
+            static_cast<const float*>(ws.fitq_amax.dev_ptr) + c0, static_cast<const int32_t*>(ws.fitq_suma.dev_ptr) + c0,
+            w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, static_cast<uint8_t*>(y.dev_ptr) + uint64_t(c0) * w.rows * ob, fp,
+            ws.fitq_splitk.dev_ptr);
+    }
+    return Status::Ok();
+}
+
 Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView& h, const DeviceView& x_out,
                                const DeviceView* inj, uint32_t T, float eps, bool rows_exact) {
     if (r >= devices_.size()) return bad("hc_collapse: rank out of range");
@@ -992,9 +1305,17 @@ Status Qwen4Graph::phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4La
     const DeviceView   h   = rows_of(w.h, T, C2);
 
     // e = bf16(fp8(rows) * weight_scale); k = e @ key_proj^T; v = e @ value_proj^T (hipBLASLt, BF16 out).
-    Q4_TRY(launch_ple_fp8_to_bf16(s, rows_of(w.ple_fp8[ord], T, D), e, uint64_t(T) * D, ple_tables_[ord]->weight_scale()));
-    Q4_TRY(linear_bf16(r, e, L.ple_key_proj, k, T, C_, D, false, ex.recurrent));
-    Q4_TRY(linear_bf16(r, e, L.ple_value_proj, v, T, H_, D, false, ex.recurrent));
+    // FITQ: the host already dequantized the int8row rows to BF16 (D elements = ple_bpt_ / 2 per token), no GPU convert.
+    if (cfg_.is_fitq) {
+        const uint32_t Dm = D / 2u;
+        const DeviceView eb = rows_of(w.ple_fp8[ord], T, uint64_t(Dm) * 2u);
+        Q4_TRY(linear_bf16(r, eb, L.ple_key_proj, k, T, C_, Dm, false, ex.recurrent));
+        Q4_TRY(linear_bf16(r, eb, L.ple_value_proj, v, T, H_, Dm, false, ex.recurrent));
+    } else {
+        Q4_TRY(launch_ple_fp8_to_bf16(s, rows_of(w.ple_fp8[ord], T, D), e, uint64_t(T) * D, ple_tables_[ord]->weight_scale()));
+        Q4_TRY(linear_bf16(r, e, L.ple_key_proj, k, T, C_, D, false, ex.recurrent));
+        Q4_TRY(linear_bf16(r, e, L.ple_value_proj, v, T, H_, D, false, ex.recurrent));
+    }
     Q4_TRY(launch_ple_gate_gv(s, k, h, v, L.ple_norm_key, L.ple_norm_query, gv, T, H_, hc_, eps));
     return launch_ple_dilated_conv_add(s, w.batch, h, gv, L.ple_norm_conv, L.ple_conv_w, pool_->ple_conv(r, ord),
                                        w.p_ws.slice(0, ple_conv_workspace_bytes(T, H_, hc_)), H_, hc_, eps);
@@ -1013,6 +1334,18 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
 
     Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
 
+    // DFlash2 taps on the attn-collapsed activations (rank 0, main trunk only): AttnCur = layer l itself,
+    // AttnNext = the collapse of layer l + 1 (== the collapsed residual after tap layer l).
+    if (r == 0u && opts_.dflash_num_taps > 0u && !L.mtp &&
+        (opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnCur || opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnNext)) {
+        const uint32_t want = opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnCur ? L.layer : L.layer - 1u;
+        if (opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnCur || L.layer > 0u) {
+            for (uint32_t k = 0; k < opts_.dflash_num_taps; ++k) {
+                if (opts_.dflash_tap_layers[k] == want) Q4_TRY(dflash_capture_x(x, T, k));
+            }
+        }
+    }
+
     if (!L.full) {
         // ---------------- Gated DeltaNet (head-parallel; out_proj column shard -> F32 partial) ----------------
         const GdnDims& d  = gdn_dims_;
@@ -1028,7 +1361,12 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         const DeviceView g   = rows_of(w.g_g, T, uint64_t(nv) * 4u);
         const DeviceView o   = rows_of(w.g_o, T, uint64_t(vd) * 2u);
         const DeviceView on  = rows_of(w.g_on, T, uint64_t(vd) * 2u);
-        if (ex.recurrent && (H_ & 7u) == 0u) {
+        if (cfg_.is_fitq) {
+            Q4_TRY(linear_fitq(r, x, L.f_gdn_qkv, qkv, T, false, ex.recurrent));
+            Q4_TRY(linear_fitq(r, x, L.f_gdn_z, z, T, false, ex.recurrent));
+            Q4_TRY(linear_fitq(r, x, L.f_gdn_a, a, T, false, ex.recurrent));  // exact BF16 (tiny) unless quantized
+            Q4_TRY(linear_fitq(r, x, L.f_gdn_b, b, T, false, ex.recurrent));
+        } else if (ex.recurrent && (H_ & 7u) == 0u) {
             // Decode / verify: 4 input projections in ONE launch (same SIMT order as linear_bf16 -> bit-identical).
             const MultiLinearTarget tg[4] = {{L.gdn_in_qkv, qkv, cc}, {L.gdn_in_z, z, vd},
                                                          {L.gdn_in_a, a, nv}, {L.gdn_in_b, b, nv}};
@@ -1047,7 +1385,8 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o,
                                                w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
         Q4_TRY(launch_gated_rmsnorm_bf16(s, o, z, L.gdn_norm_w, on, T * nv, kQ4GdnHeadDim, eps));
-        Q4_TRY(linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, ex.recurrent));
+        if (cfg_.is_fitq) Q4_TRY(linear_fitq(r, on, L.f_gdn_out, yp, T, /*out_is_f32=*/true, ex.recurrent));
+        else Q4_TRY(linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, ex.recurrent));
     } else {
         // ---------------- GQA (+ replicated QSA indexer) ----------------
         const GqaDims&    d   = gqa_dims_;
@@ -1059,10 +1398,15 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         const DeviceView  q   = rows_of(w.a_q, T, uint64_t(nq) * hd * 2u);
         const DeviceView  gt  = rows_of(w.a_gate, T, uint64_t(nq) * hd * 2u);
         const DeviceView  out = rows_of(w.a_out, T, uint64_t(nq) * hd * 2u);
-        const bool       qsa      = has_qsa_ && L.idx_qk_proj.valid();
+        const bool       qsa      = has_qsa_ && (cfg_.is_fitq ? L.f_idx_qk.valid() : L.idx_qk_proj.valid());
         const uint32_t   iqk_dim  = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
         const DeviceView iqk      = qsa ? rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u) : DeviceView{};
-        if (ex.recurrent && (H_ & 7u) == 0u) {
+        if (cfg_.is_fitq) {
+            Q4_TRY(linear_fitq(r, x, L.f_q, qg, T, false, ex.recurrent));
+            Q4_TRY(linear_fitq(r, x, L.f_k, kr, T, false, ex.recurrent));
+            Q4_TRY(linear_fitq(r, x, L.f_v, vr, T, false, ex.recurrent));
+            if (qsa) Q4_TRY(linear_fitq(r, x, L.f_idx_qk, iqk, T, false, ex.recurrent));
+        } else if (ex.recurrent && (H_ & 7u) == 0u) {
             // Decode / verify: q/k/v (+ indexer qk) projections in ONE launch (bit-identical to linear_bf16).
             const MultiLinearTarget tg[4] = {{L.q_proj, qg, 2u * nq * hd}, {L.k_proj, kr, nkv * hd},
                                              {L.v_proj, vr, nkv * hd}, {L.idx_qk_proj, iqk, iqk_dim}};
@@ -1094,7 +1438,8 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
                                               rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out,
                                               w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
         }
-        Q4_TRY(linear_bf16(r, out, L.o_proj, yp, T, H_, nq * hd, true, ex.recurrent));
+        if (cfg_.is_fitq) Q4_TRY(linear_fitq(r, out, L.f_o, yp, T, /*out_is_f32=*/true, ex.recurrent));
+        else Q4_TRY(linear_bf16(r, out, L.o_proj, yp, T, H_, nq * hd, true, ex.recurrent));
     }
 
     // y = sum over ranks of the F32 partials (kept F32: no extra rounding before hc_write); h += inj * y.
@@ -1106,7 +1451,137 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
     return launch_hc_write(s, h, y, Q4DType::F32, inj, T, H_, hc_);
 }
 
+// FITQ MoE phase: hc_collapse -> BF16 router (F32 logits, top-k softmax) -> routed FITQ experts (F32 `rt`) ->
+// BF16 shared expert (identical to the FP8 path) -> [TP=2 AllReduce] -> hc_write. No host syncs / allocations.
+Status Qwen4Graph::fitq_moe_dispatch(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
+    if (L.fitq_moe == nullptr || !L.fitq_moe->gate_up.valid() || !L.fitq_moe->down.valid()) {
+        return bad("fitq_moe_dispatch: layer has no FITQ routed-expert slabs");
+    }
+    RankWs&          w   = ws_[r];
+    HipStream&       s   = stream(r);
+    const uint32_t   T = ex.num_tokens, E = cfg_.num_experts, K = moe_topk_;
+    const uint64_t   H2 = uint64_t(H_) * 2u, C2 = uint64_t(C_) * 2u;
+    const float      eps = float(cfg_.rms_norm_eps);
+    const DeviceView h   = rows_of(w.h, T, C2);
+    const DeviceView x   = rows_of(w.x, T, H2);
+    const DeviceView inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
+    const DeviceView lg  = rows_of(w.m_logits, T, uint64_t(E) * 4u);
+    const DeviceView ids = rows_of(w.m_ids, T, uint64_t(K) * 4u);
+    const DeviceView wt  = rows_of(w.m_w, T, uint64_t(K) * 4u);
+    const DeviceView rt  = rows_of(w.m_routed, T, uint64_t(H_) * 4u);  // F32 routed partial
+    const DeviceView y   = rows_of(w.y, T, H2);                        // BF16 MoE output
+    const uint32_t   Is  = shared_inter_local_;
+    const DeviceView sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, Is, H_));
+
+    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
+    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, ex.recurrent));
+    Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
+
+    // ---- routed FITQ experts -> rt (F32 [T, H]) ----
+    const FitqMoeGroup& gu = L.fitq_moe->gate_up;
+    const FitqMoeGroup& dn = L.fitq_moe->down;
+    if (!gu.shared_sign_in && gu.rot_in > 1u) return unsupported("fitq_moe_dispatch: gate_up needs a shared sign_in");
+    if (gu.rows_per_expert / 2u != moe_inter_local_ || dn.cols_per_expert != moe_inter_local_ ||
+        gu.num_experts != E || dn.num_experts != E) {
+        return bad("fitq_moe_dispatch: FITQ MoE group shape mismatch vs config");
+    }
+    void*          st   = s.native_handle();
+    const uint32_t P    = T * K;
+    const uint32_t Iloc = moe_inter_local_;
+    kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, gu.rot_in > 1u ? gu.sign_in.dev_ptr : nullptr,
+                                         w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, T, H_,
+                                         gu.rot_in);
+
+    kernels::FitqMoeParams mp13{};
+    mp13.num_rows    = T;
+    mp13.num_experts = E;
+    mp13.topk        = K;
+    mp13.hidden_size = H_;
+    mp13.inter_size  = Iloc;
+    mp13.rot_in      = gu.rot_in;
+    mp13.rot_out     = gu.rot_out;
+    mp13.gate_cap    = 0.0f;
+    mp13.up_cap      = 0.0f;
+    mp13.activation  = kernels::FitqMoeActivation::SiluSwiglu;
+    kernels::FitqMoeParams mp2 = mp13;
+    mp2.rot_in  = dn.rot_in;
+    mp2.rot_out = dn.rot_out;
+
+    const void* w13_osigns = gu.rot_out > 1u ? gu.out_signs.dev_ptr : nullptr;
+    const void* w2_osigns  = dn.rot_out > 1u ? dn.out_signs.dev_ptr : nullptr;
+    const void* w2_sign_in = dn.rot_in > 1u ? dn.sign_in.dev_ptr : nullptr;
+    const auto* d13 = static_cast<const kernels::FitqExpertDesc*>(gu.desc.dev_ptr);
+    const auto* d2  = static_cast<const kernels::FitqExpertDesc*>(dn.desc.dev_ptr);
+
+    if (T < kFitqMoeWmmaMinM) {
+        // Decode / small verify: SIMT w13 (+ fused rotate/quant of mid), then SIMT w2 split-K with the top-k
+        // combine fused straight into F32 `rt`.
+        if (K != 8u || dn.rot_out != 128u || w2_osigns == nullptr) {
+            return unsupported("fitq_moe_dispatch: SIMT combine needs topk 8 and down rot_out 128");
+        }
+        kernels::launch_fitq_moe_w13_het_a8_simt(
+            st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, ids.dev_ptr, wt.dev_ptr,
+            gu.streams.dev_ptr, d13, gu.code_mask, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in,
+            w.fitq_moe_mid_bf16.dev_ptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr,
+            w.fitq_moe_mid_suma.dev_ptr, mp13, nullptr);
+        kernels::launch_fitq_moe_w2_het_a8_simt_combine(
+            st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, ids.dev_ptr,
+            dn.streams.dev_ptr, d2, dn.code_mask, dn.s_row.dev_ptr, w2_osigns, w.fitq_moe_splitk.dev_ptr,
+            rt.dev_ptr, mp2, /*out_is_f32=*/true);
+    } else {
+        // Prefill / large verify: deterministic grouped INT8 WMMA (sorted by expert), scatter-combine to F32 `rt`.
+        kernels::launch_fitq_moe_group_prep(st, ids.dev_ptr, w.fitq_moe_exp_cnt.dev_ptr, w.fitq_moe_exp_off.dev_ptr,
+                                            w.fitq_moe_pair_pos.dev_ptr, w.fitq_moe_src_pair.dev_ptr, T, E, K);
+        kernels::launch_fitq_moe_gather_a8(
+            st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, wt.dev_ptr,
+            w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr,
+            w.fitq_moe_suma_sorted.dev_ptr, w.fitq_moe_wts_sorted.dev_ptr, P, K, H_);
+        const void* b13[kFitqNumCodeTypes]{};
+        const void* b2[kFitqNumCodeTypes]{};
+        for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
+            b13[ct] = gu.bucket_eids[ct].dev_ptr;
+            b2[ct]  = dn.bucket_eids[ct].dev_ptr;
+        }
+        kernels::launch_fitq_moe_w13_het_a8_wmma(
+            st, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
+            w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.bucket_counts,
+            b13, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_mid_bf16.dev_ptr,
+            w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13);
+        kernels::launch_fitq_moe_w2_het_a8_wmma(
+            st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+            w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.bucket_counts, b2, dn.s_row.dev_ptr, w2_osigns,
+            w.fitq_moe_ypair.dev_ptr, T, mp2);
+        kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                      rt.dev_ptr, T, K, H_, /*out_is_f32=*/true);
+    }
+
+    // ---- shared expert (BF16, identical to the FP8 path) ----
+    const bool       tp2    = opts_.tp == 2u;
+    const DeviceView sh_out = tp2 ? rt : y;
+    const Q4DType    sh_dt  = tp2 ? Q4DType::F32 : Q4DType::BF16;
+    if (ex.recurrent) {
+        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, true));
+    } else {
+        const uint64_t   TI4  = uint64_t(T) * Is * 4u;
+        const DeviceView gate = sws.slice(moe_shared_ws_off_gate_f32(T, Is), TI4);
+        const DeviceView up   = sws.slice(moe_shared_ws_off_up_f32(T, Is), TI4);
+        const DeviceView dnv  = sws.slice(moe_shared_ws_off_down_f32(T, Is), uint64_t(T) * H_ * 4u);
+        const DeviceView mid  = sws.slice(0, uint64_t(T) * Is * 2u);
+        const DeviceView sg   = sws.slice(q4_align256(uint64_t(T) * Is * 2u), uint64_t(T) * 4u);
+        Q4_TRY(linear_bf16(r, x, L.shared.gate_w, gate, T, Is, H_, true, false));
+        Q4_TRY(linear_bf16(r, x, L.shared.up_w, up, T, Is, H_, true, false));
+        Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
+        Q4_TRY(linear_bf16(r, mid, L.shared.down_w, dnv, T, H_, Is, true, false));
+        Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
+    }
+    if (tp2) {
+        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(rt, y, uint64_t(T) * H_, k_p2p::P2PDType::BF16)));
+    }
+    return launch_hc_write(s, h, y, Q4DType::BF16, inj, T, H_, hc_);
+}
+
 Status Qwen4Graph::phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
+    if (cfg_.is_fitq) return fitq_moe_dispatch(r, L, ex);
     RankWs&           w   = ws_[r];
     HipStream&        s   = stream(r);
     const uint32_t    T   = ex.num_tokens, E = cfg_.num_experts, K = moe_topk_;
@@ -1206,6 +1681,10 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
         return Status::Ok();
     }
     const uint64_t vb = uint64_t(vocab_local_) * 4u;
+    if (cfg_.is_fitq) {  // plain8 lm_head, F32 logits; head_exact => per-row-independent SIMT chunks
+        return linear_fitq(r, xf, views_[r].f_lm_head, w.logits.slice(uint64_t(row_offset) * vb, n * vb), n,
+                           /*out_is_f32=*/true, head_exact);
+    }
     // The lm_head stays on the SIMT reduction order (allow_wmma = false): the HeadScreen's exact rescore uses it,
     // so greedy ids are identical whichever head path a step takes.
     return linear_bf16(r, xf, views_[r].lm_head, w.logits.slice(uint64_t(row_offset) * vb, n * vb), n, vocab_local_, H_,
@@ -1233,7 +1712,7 @@ Status Qwen4Graph::validate_request(const Qwen4ForwardRequest& req) {
         }
         if (pool_->verify_open(q.slot)) return err("a verify window is open on the slot (commit_verify first)");
         if (q.verify) {
-            if (q.tokens.size() > max_verify) return err("verify window exceeds min(4, 1 + spec_rows) rows");
+            if (q.tokens.size() > max_verify) return err("verify window exceeds min(8, 1 + spec_rows) rows");
             if (!pool_->state_valid(q.slot)) return err("verify needs committed state (prefill first)");
         }
         for (int32_t id : q.tokens) {
@@ -1330,7 +1809,15 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
                     if (rr >= r0 && rr < r0 + rn) {
                         tab.compute_ngram_indices(ctx, tok, idx.data());
                         uint8_t* p = dst + uint64_t(rr - r0) * bpt;
-                        for (uint32_t hh = 0; hh < nh; ++hh) std::memcpy(p + uint64_t(hh) * rd, tab.row(uint64_t(idx[hh])), rd);
+                        if (tab.storage() == PleStorage::Int8Row) {  // host dequant -> BF16 rows (bpt = nh * rd * 2)
+                            for (uint32_t hh = 0; hh < nh; ++hh) {
+                                const uint64_t gr = uint64_t(idx[hh]);
+                                ple_dequant_int8row_bf16(tab.row(gr), tab.scale_f16(gr), rd,
+                                                         reinterpret_cast<uint16_t*>(p + uint64_t(hh) * rd * 2u));
+                            }
+                        } else {
+                            for (uint32_t hh = 0; hh < nh; ++hh) std::memcpy(p + uint64_t(hh) * rd, tab.row(uint64_t(idx[hh])), rd);
+                        }
                     }
                     ctx = ctx.advanced(tok, eos);
                 }
@@ -1348,11 +1835,91 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
     return Status::Ok();
 }
 
+// ---------------- DFlash2 tap capture (rank 0; plain stream launches => HipGraph-safe) ----------------
+Status Qwen4Graph::dflash_capture_x(const DeviceView& x, uint32_t T, uint32_t k) {
+    return launch_q4_capture_tap_bf16(stream(0), x, dflash_taps_, T, H_, hc_, opts_.dflash_num_taps, k, Q4TapSrc::Copy);
+}
+
+Status Qwen4Graph::dflash_tap_after_layer(uint32_t l, const BodyParams& bp) {
+    const uint32_t n = opts_.dflash_num_taps;
+    if (n == 0u) return Status::Ok();
+    const Qwen4DFlashTapMode mode = opts_.dflash_tap_mode;
+    const uint32_t           T    = bp.ex.num_tokens;
+    // AttnNext of the LAST layer has no following attn collapse: use the exit mixer (final_hc).
+    const bool tail = mode == Qwen4DFlashTapMode::AttnNext && l + 1u == cfg_.num_hidden_layers;
+    if (mode == Qwen4DFlashTapMode::AttnCur || (mode == Qwen4DFlashTapMode::AttnNext && !tail)) return Status::Ok();
+    if (Status s = devices_[0]->set_current(); !s.ok()) return s;
+    const DeviceView h = rows_of(ws_[0].h, T, uint64_t(C_) * 2u);
+    for (uint32_t k = 0; k < n; ++k) {
+        if (opts_.dflash_tap_layers[k] != l) continue;
+        if (mode == Qwen4DFlashTapMode::Mean || mode == Qwen4DFlashTapMode::Stream0) {
+            Q4_TRY(launch_q4_capture_tap_bf16(stream(0), h, dflash_taps_, T, H_, hc_, n, k,
+                                              mode == Qwen4DFlashTapMode::Mean ? Q4TapSrc::Mean : Q4TapSrc::Stream0));
+        } else {  // FinalHc / AttnNext tail: exit mixer over the residual after layer l
+            const DeviceView tmp = rows_of(dflash_tmp_, T, uint64_t(H_) * 2u);
+            Q4_TRY(hc_collapse(0, views_[0].final_hc, h, tmp, nullptr, T, float(cfg_.rms_norm_eps),
+                               bp.ex.recurrent || T == 1u));
+            Q4_TRY(dflash_capture_x(tmp, T, k));
+        }
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Graph::embed_tokens_rank0(const DeviceView& token_ids_i32, const DeviceView& out_bf16, uint32_t n) {
+    if (poisoned_) return poisoned_err();
+    if (n == 0u) return Status::Ok();
+    if (token_ids_i32.size < uint64_t(n) * 4u || out_bf16.size < uint64_t(n) * H_ * 2u) {
+        return bad("embed_tokens_rank0: views too small");
+    }
+    if (Status s = devices_[0]->set_current(); !s.ok()) return s;
+    if (cfg_.is_fitq) {
+        const FitqInt8RowTable& et = views_[0].f_embed;
+        kernels::launch_fitq_embed_lookup(stream(0).native_handle(), token_ids_i32.dev_ptr, et.u8.dev_ptr, et.scale.dev_ptr,
+                                          out_bf16.dev_ptr, n, vocab_, H_, FitqStorageKind::Int8Row, FitqCodeType::Unknown,
+                                          1.0f, /*out_is_f32=*/false);
+        return Status::Ok();
+    }
+    return launch_embed_gather(stream(0), views_[0].embed_tokens, token_ids_i32, out_bf16, n, H_);
+}
+
+Status Qwen4Graph::project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
+                                       std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards) {
+    if (poisoned_) return poisoned_err();
+    if (n == 0u || n > opts_.logits_rows) return bad("project_lm_head_f32: n must be in [1, logits_rows]");
+    const uint64_t hb = uint64_t(n) * H_ * 2u;
+    if (hidden_bf16_rank0.size < hb) return bad("project_lm_head_f32: hidden too small");
+    const bool exact = n <= 16u;  // same per-row-independent SIMT reduction as the target head for decode-sized batches
+    if (opts_.tp == 2u) {
+        // Rank 0's producer work must be complete before rank 1's stream pulls the rows over P2P (done BEFORE rank 0's
+        // own GEMV is enqueued, so the two vocab-shard GEMVs still overlap).
+        if (Status s = devices_[0]->set_current(); !s.ok()) return s;
+        if (Status s = stream(0).synchronize(); !s.ok()) return s;
+        if (Status s = devices_[1]->set_current(); !s.ok()) return s;
+        Q4_TRY(stream(1).copy_peer_async(hidden_bf16_rank0.slice(0, hb), devices_[0]->caps().device_id,
+                                         ws_[1].x_final.slice(0, hb), devices_[1]->caps().device_id, hb));
+    }
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+        const DeviceView hid = r == 0u ? hidden_bf16_rank0.slice(0, hb) : ws_[r].x_final.slice(0, hb);
+        const uint64_t vb  = uint64_t(vocab_local_) * 4u;
+        const DeviceView lg = ws_[r].logits.slice(0, uint64_t(n) * vb);
+        if (cfg_.is_fitq) {
+            Q4_TRY(linear_fitq(r, hid, views_[r].f_lm_head, lg, n, /*out_is_f32=*/true, exact));
+        } else {
+            Q4_TRY(linear_bf16(r, hid, views_[r].lm_head, lg, n, vocab_local_, H_, /*f32_out=*/true, exact,
+                               /*allow_wmma=*/false));
+        }
+        if (out_logits_shards != nullptr) (*out_logits_shards)[r] = ws_[r].logits;
+    }
+    return Status::Ok();
+}
+
 Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logit_rows, uint32_t logit_offset) {
     const uint32_t T = bp.ex.num_tokens;
     Q4_TRY(enter_residual(T));
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         Q4_TRY(run_decoder_layer(false, l, bp.ex));
+        if (opts_.dflash_num_taps > 0u) Q4_TRY(dflash_tap_after_layer(l, bp));
         if (bp.allow_hook && bp.hook != nullptr && *bp.hook) {
             // Both ranks are enqueued through layer l (AllReduces balanced): the hook may sync stream0.
             if (Status s = devices_[0]->set_current(); !s.ok()) return mark_poisoned(s);
@@ -1618,8 +2185,9 @@ Status Qwen4Graph::prewarm_graphs() {
         for (uint32_t hs = 0; hs <= (hs_on_ ? 1u : 0u); ++hs) {  // full-logits head, then the greedy HeadScreen head
             for (uint32_t b = 1; b <= max_b; ++b) Q4_TRY(shape(b, 1u, false, want_hc, hs != 0u));
             if (spec) {
-                for (uint32_t R = 2; R <= std::min<uint32_t>(kQ4MaxVerifyRows, 1u + opts_.spec_rows); ++R) {
-                    for (uint32_t b = 1; b <= std::min(max_b, kPrewarmVerifyBatch); ++b) {
+                for (uint32_t R = 2; R <= std::min<uint32_t>(kQ4GraphMaxRows, 1u + opts_.spec_rows); ++R) {
+                    // B * R <= kQ4GraphMaxRows (R <= 8 => B <= 16 / R)
+                    for (uint32_t b = 1; b <= std::min({max_b, kPrewarmVerifyBatch, kQ4GraphMaxRows / R}); ++b) {
                         Q4_TRY(shape(b, R, true, want_hc, hs != 0u));
                     }
                 }

@@ -8,6 +8,7 @@
 //      - `T = 1024` & `T = 4096` grouped INT8 WMMA prefill -> ms/visit, effective INT8 TOPS, projected 48-visit MoE tok/s
 
 #include "fitq_launchers.hpp"
+#include "inkling2/constants.hpp"
 #include "magneto/fitq.hpp"
 #include "magneto/hip_ctx.hpp"
 
@@ -248,6 +249,8 @@ int run_fitq_gpu_benchmark(int32_t device_id) {
         FitqMoeParams mp;
         mp.num_rows = 1u; mp.num_experts = E; mp.topk = topk;
         mp.hidden_size = H; mp.inter_size = I;
+        mp.gate_cap = inkling2::kMlpGateSoftcap; mp.up_cap = inkling2::kMlpUpSoftcap;
+        mp.activation = FitqMoeActivation::SituCapped;
         mp.rot_in = 128u; mp.rot_out = 128u; mp.unit = bc.unit;
         mp.kind = bc.kind; mp.code = bc.code;
 

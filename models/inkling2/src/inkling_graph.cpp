@@ -1342,6 +1342,7 @@ void InklingGraph::dispatch_moe(uint32_t layer_idx, const MoeExpertDispatch& moe
     mp13.rot_out     = fl.w13.rot_out;
     mp13.gate_cap    = kMlpGateSoftcap;
     mp13.up_cap      = kMlpUpSoftcap;
+    mp13.activation  = kernels::FitqMoeActivation::SituCapped;
 
     kernels::FitqMoeParams mp2 = mp13;
     mp2.rot_in  = fl.w2.rot_in;

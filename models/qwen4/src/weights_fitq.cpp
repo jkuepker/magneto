@@ -1,0 +1,956 @@
+// models/qwen4/src/weights_fitq.cpp — TP=1/2 streaming FITQ v1.0 (`.fitq`) loader for Qwen4.
+//
+// See `qwen4/weights_fitq.hpp` for the slicing math. Stages:
+//   1. `fitq_slice` / `fitq_geom_from_record`: pure byte-range planning (unit-tested on CPU).
+//   2. `build_qwen4_fitq_plan`: classifies every record of the container (header only, no payload I/O) and
+//      dry-runs the slicing of every rank so alignment violations surface at plan time.
+//   3. `load_qwen4_fitq_weights`: per rank (one thread each): pass 1 reserves every VRAM byte in ~2 GiB
+//      256 B-aligned slabs (and reads the tiny per-expert tables on the host), pass 2 streams payloads
+//      `pread -> pinned staging (double-buffered halves) -> upload_async`. No mmap, staging is the rank's
+//      `PinnedView` (the caller keeps the sum <= 512 MiB PinnedPool cap, re-checked here).
+
+#include "qwen4/weights_fitq.hpp"
+
+#include "fitq_launchers.hpp" // kernels::FitqExpertDesc
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <exception>
+#include <fcntl.h>
+#include <memory>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
+
+namespace magneto::qwen4 {
+
+namespace {
+
+constexpr uint64_t kTargetSlabBytes = 2ULL << 30;
+const std::string  kLm              = "model.language_model.";
+constexpr std::string_view kVisualPrefix = "model.visual.";
+
+Status err(ErrorCode c, std::string m) { return Status::Err(c, std::move(m)); }
+uint64_t cdiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+bool starts_with(const std::string& s, std::string_view p) { return s.compare(0, p.size(), p) == 0; }
+bool is_pow2(uint32_t v) { return v != 0 && (v & (v - 1)) == 0; }
+
+} // namespace
+
+// ==========================================================================================================
+// Pure slicing math
+// ==========================================================================================================
+Status fitq_geom_from_record(const FitqTensorRecord& rec, FitqSliceGeom* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "fitq geom: null out");
+    if (rec.is_unknown) return err(ErrorCode::FormatError, rec.name + ": unknown FITQ record (" + rec.unknown_reason + ")");
+    FitqSliceGeom g;
+    g.kind = rec.kind;
+    switch (rec.kind) {
+        case FitqStorageKind::Packed:
+        case FitqStorageKind::Plain8:
+        case FitqStorageKind::Int8Row: {
+            if (rec.shape.size() != 2 || rec.shape[0] == 0 || rec.shape[1] == 0)
+                return err(ErrorCode::FormatError, rec.name + ": expected a 2-D [N, K] shape");
+            g.rows = rec.shape[0];
+            g.cols = rec.shape[1];
+            if (rec.kind != FitqStorageKind::Int8Row) {
+                g.rot_in  = rec.rot_in;
+                g.rot_out = rec.rot_out;
+            }
+            if (rec.kind == FitqStorageKind::Packed) {
+                const FitqCodeSpec* sp = fitq_code_spec(rec.code);
+                if (sp == nullptr) return err(ErrorCode::FormatError, rec.name + ": unsupported packed code type");
+                g.words_per_tile = sp->W;
+            }
+            break;
+        }
+        case FitqStorageKind::Exact: {
+            const size_t eb = fitq_exact_dtype_size(rec.exact_dtype);
+            if (eb == 0) return err(ErrorCode::FormatError, rec.name + ": unsupported exact dtype");
+            g.elem_bytes = uint32_t(eb);
+            g.rows       = rec.shape.empty() ? 1 : rec.shape[0];
+            g.cols       = 1;
+            for (size_t i = 1; i < rec.shape.size(); ++i) g.cols *= rec.shape[i];
+            if (g.rows == 0 || g.cols == 0) return err(ErrorCode::FormatError, rec.name + ": empty exact tensor");
+            break;
+        }
+        default:
+            return err(ErrorCode::Unsupported, rec.name + ": storage kind is not a sliceable tensor (signs / packedrow)");
+    }
+    *out = g;
+    return Status::Ok();
+}
+
+Status fitq_slice(const FitqSliceGeom& geom, FitqSplit split, std::span<const FitqRowWindow> windows, uint32_t tp,
+                  uint32_t rank, FitqSlice* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "fitq_slice: null out");
+    if (tp != 1 && tp != 2) return err(ErrorCode::Unsupported, "fitq_slice: tp must be 1 or 2");
+    if (rank >= tp) return err(ErrorCode::InvalidArgument, "fitq_slice: rank >= tp");
+    const FitqStorageKind kind = geom.kind;
+    if (kind != FitqStorageKind::Packed && kind != FitqStorageKind::Plain8 && kind != FitqStorageKind::Int8Row &&
+        kind != FitqStorageKind::Exact)
+        return err(ErrorCode::InvalidArgument, "fitq_slice: unsupported storage kind");
+    const bool packed = kind == FitqStorageKind::Packed;
+    const bool exact  = kind == FitqStorageKind::Exact;
+    const bool rotk   = packed || kind == FitqStorageKind::Plain8;
+    const uint32_t rot_in  = rotk ? geom.rot_in : 1;
+    const uint32_t rot_out = rotk ? geom.rot_out : 1;
+    const uint64_t rows = geom.rows, cols = geom.cols;
+    if (rows == 0 || cols == 0) return err(ErrorCode::InvalidArgument, "fitq_slice: empty geometry");
+    if (!is_pow2(rot_in) || !is_pow2(rot_out)) return err(ErrorCode::InvalidArgument, "fitq_slice: rot must be a power of two");
+    if (exact && geom.elem_bytes == 0) return err(ErrorCode::InvalidArgument, "fitq_slice: exact elem_bytes == 0");
+    const uint64_t W = geom.words_per_tile;
+    if (packed) {
+        if (W == 0) return err(ErrorCode::InvalidArgument, "fitq_slice: packed words_per_tile == 0");
+        if (rows % 16 || cols % 16) return err(ErrorCode::InvalidArgument, "fitq_slice: packed shape not 16-aligned");
+    }
+    if (rot_in > 1 && cols % rot_in) return err(ErrorCode::InvalidArgument, "fitq_slice: rot_in does not divide K");
+    const uint64_t eb = exact ? geom.elem_bytes : 1;
+
+    if (tp == 1 && split == FitqSplit::Cols) split = FitqSplit::Replicate; // identical bytes, avoids tail rules
+
+    FitqSlice s;
+    auto push = [](std::vector<FitqStridedCopy>& v, uint64_t off, uint64_t run, uint64_t runs = 1, uint64_t stride = 0) {
+        if (run != 0 && runs != 0) v.push_back(FitqStridedCopy{off, run, runs, stride ? stride : run});
+    };
+    const uint64_t tile_row_bytes = packed ? (cols / 16) * W * 4 : 0; // bytes of one row of tiles
+
+    switch (split) {
+        case FitqSplit::Replicate: {
+            s.rows = rows;
+            s.cols = cols;
+            const uint64_t pb = exact ? rows * cols * eb : packed ? (rows / 16) * tile_row_bytes : rows * cols;
+            push(s.payload, 0, pb);
+            if (!exact) push(s.s_row, 0, rows * 2);
+            if (rot_out > 1) push(s.out_signs, 0, 4 * cdiv(rows, 32));
+            if (rot_in > 1) push(s.sign_in, 0, 4 * cdiv(cols, 32));
+            break;
+        }
+        case FitqSplit::Rows: {
+            FitqRowWindow whole{0, rows};
+            std::span<const FitqRowWindow> ws = windows.empty() ? std::span<const FitqRowWindow>(&whole, 1) : windows;
+            for (const FitqRowWindow& w : ws) {
+                if (w.rows == 0) return err(ErrorCode::InvalidArgument, "fitq_slice: empty row window");
+                if (w.first > rows || w.rows > rows - w.first) return err(ErrorCode::InvalidArgument, "fitq_slice: row window out of range");
+                if (w.rows % tp) return err(ErrorCode::InvalidArgument, "fitq_slice: row window not divisible by tp");
+                const uint64_t n = w.rows / tp, r0 = w.first + uint64_t(rank) * n;
+                if (packed && (w.first % 16 || n % 16))
+                    return err(ErrorCode::InvalidArgument, "fitq_slice: packed row window not 16-aligned (first=" +
+                                                                std::to_string(w.first) + ", local rows=" + std::to_string(n) + ")");
+                if (rot_out > 1) {
+                    const bool tail = (r0 + n == rows);
+                    if (n % rot_out || r0 % 32 || s.rows % 32 || (n % 32 && !tail))
+                        return err(ErrorCode::InvalidArgument,
+                                   "fitq_slice: row window breaks rot_out/out_signs alignment (rot_out=" + std::to_string(rot_out) +
+                                       ", first=" + std::to_string(w.first) + ", local rows=" + std::to_string(n) + ")");
+                }
+                if (exact)
+                    push(s.payload, r0 * cols * eb, n * cols * eb);
+                else if (packed)
+                    push(s.payload, (r0 / 16) * tile_row_bytes, (n / 16) * tile_row_bytes);
+                else
+                    push(s.payload, r0 * cols, n * cols);
+                if (!exact) push(s.s_row, r0 * 2, n * 2);
+                if (rot_out > 1) push(s.out_signs, (r0 / 32) * 4, 4 * cdiv(n, 32));
+                s.rows += n;
+            }
+            s.cols = cols;
+            if (rot_in > 1) push(s.sign_in, 0, 4 * cdiv(cols, 32));
+            break;
+        }
+        case FitqSplit::Cols: {
+            if (kind == FitqStorageKind::Int8Row) return err(ErrorCode::Unsupported, "fitq_slice: int8row cannot be column-split");
+            if (cols % tp) return err(ErrorCode::InvalidArgument, "fitq_slice: K not divisible by tp");
+            const uint64_t Kl = cols / tp, col0 = uint64_t(rank) * Kl;
+            if (packed && Kl % 16) return err(ErrorCode::InvalidArgument, "fitq_slice: packed K_local not 16-aligned");
+            if (rot_in > 1 && (Kl % rot_in || col0 % rot_in || Kl % 32 || col0 % 32))
+                return err(ErrorCode::InvalidArgument, "fitq_slice: K shard breaks rot_in/sign_in alignment (rot_in=" +
+                                                           std::to_string(rot_in) + ", K_local=" + std::to_string(Kl) + ")");
+            s.rows = rows;
+            s.cols = Kl;
+            if (exact)
+                push(s.payload, col0 * eb, Kl * eb, rows, cols * eb);
+            else if (packed)
+                push(s.payload, (col0 / 16) * W * 4, (Kl / 16) * W * 4, rows / 16, tile_row_bytes);
+            else
+                push(s.payload, col0, Kl, rows, cols);
+            if (!exact) push(s.s_row, 0, rows * 2);
+            if (rot_out > 1) push(s.out_signs, 0, 4 * cdiv(rows, 32));
+            if (rot_in > 1) push(s.sign_in, (col0 / 32) * 4, (Kl / 32) * 4);
+            break;
+        }
+    }
+    *out = std::move(s);
+    return Status::Ok();
+}
+
+// ==========================================================================================================
+// Plan
+// ==========================================================================================================
+namespace {
+
+struct Builder {
+    const Qwen4Config&              cfg;
+    const FitqFile&                 file;
+    uint32_t                        tp;
+    Qwen4FitqLoadPlan&              plan;
+    std::unordered_set<std::string> claimed;
+    std::vector<std::string>        missing;
+    std::vector<std::string>        bad;
+    using Shape = std::vector<uint64_t>;
+
+    static std::string shape_str(const Shape& s) {
+        std::string r = "[";
+        for (uint64_t d : s) r += std::to_string(d) + ",";
+        return r + "]";
+    }
+
+    void claim_signs(const FitqTensorRecord& r) {
+        if ((r.kind == FitqStorageKind::Packed || r.kind == FitqStorageKind::Plain8) && r.has_sign_in) {
+            const FitqTensorRecord* s = file.find_tensor(r.sign_in);
+            if (s == nullptr || s->kind != FitqStorageKind::Signs)
+                bad.push_back(r.name + ": sign_in '" + r.sign_in + "' is not a signs record");
+            else if (claimed.insert(r.sign_in).second)
+                ++plan.signs_claimed;
+        }
+    }
+
+    // Dry-runs the slicing of every rank; appends a self-diagnosing error on any violation.
+    void dry_slice(const FitqTensorRecord& r, FitqSplit split, const std::vector<FitqRowWindow>& w) {
+        FitqSliceGeom g;
+        if (auto s = fitq_geom_from_record(r, &g); !s.ok()) { bad.push_back(s.message); return; }
+        for (uint32_t rk = 0; rk < tp; ++rk) {
+            FitqSlice sl;
+            if (auto s = fitq_slice(g, split, w, tp, rk, &sl); !s.ok()) {
+                bad.push_back(r.name + ": " + s.message);
+                return;
+            }
+        }
+    }
+
+    // Generic tensor: `exact` -> Role::Exact, `plain8`/`packed` -> Role::Linear. `dt` (Unknown = any) is only
+    // enforced for exact records.
+    const FitqTensorRecord* want(const std::string& name, FitqSplit split, FitqExactDType dt, const Shape& shape,
+                                 std::vector<FitqRowWindow> windows = {}) {
+        const FitqTensorRecord* r = file.find_tensor(name);
+        if (r == nullptr) { missing.push_back(name); return nullptr; }
+        if (!claimed.insert(name).second) { bad.push_back("claimed twice: " + name); return nullptr; }
+        Qwen4FitqPlanEntry e;
+        e.name = name;
+        if (r->is_unknown) { bad.push_back(name + ": unknown FITQ record (" + r->unknown_reason + ")"); return r; }
+        if (r->kind == FitqStorageKind::Exact) {
+            e.role = Qwen4FitqRole::Exact;
+            if (dt != FitqExactDType::Unknown && r->exact_dtype != dt) bad.push_back(name + ": exact dtype " + r->exact_dtype_raw + " unexpected");
+        } else if (r->kind == FitqStorageKind::Plain8 || r->kind == FitqStorageKind::Packed) {
+            e.role = Qwen4FitqRole::Linear;
+        } else {
+            bad.push_back(name + ": storage kind '" + r->kind_raw + "' not allowed here (want exact/plain8/packed)");
+            return r;
+        }
+        if (!shape.empty() && r->shape != shape)
+            bad.push_back(name + ": shape " + shape_str(r->shape) + " expected " + shape_str(shape));
+        if (split == FitqSplit::Cols && r->shape.size() != 2) bad.push_back(name + ": column split needs a 2-D tensor");
+        e.split   = split;
+        e.windows = windows;
+        dry_slice(*r, split, windows);
+        claim_signs(*r);
+        plan.entries.push_back(std::move(e));
+        return r;
+    }
+
+    void host_prefix(const std::string& prefix) {
+        bool any = false;
+        for (const auto& [n, r] : file.tensors()) {
+            (void)r;
+            if (!starts_with(n, prefix) || claimed.count(n)) continue;
+            any = true;
+            claimed.insert(n);
+            plan.host_ple_tensors.push_back(n);
+        }
+        if (!any) missing.push_back(prefix + "*");
+    }
+
+    void hyper(const std::string& p, bool inject) {
+        const uint64_t C = uint64_t(cfg.hc_count) * cfg.hidden_size, R = cfg.hc_lowrank;
+        const auto BF = FitqExactDType::BF16;
+        want(p + "hc_norm.weight", FitqSplit::Replicate, BF, {C});
+        want(p + "input_mix_weight_down.weight", FitqSplit::Replicate, BF, {R, C});
+        want(p + "input_mix_weight_up.weight", FitqSplit::Replicate, BF, {C, R});
+        if (inject) want(p + "block_inject_weight.weight", FitqSplit::Replicate, BF, {cfg.hc_count, C});
+    }
+
+    void experts(const std::string& base) {
+        const uint64_t H = cfg.hidden_size, I = cfg.moe_intermediate_size;
+        const std::vector<FitqRowWindow> gw = {{0, I}, {I, I}};
+        const std::vector<FitqRowWindow> none;
+        uint32_t rin[2] = {0, 0}, rout[2] = {0, 0};
+        bool     have[2] = {false, false};
+        for (uint32_t e = 0; e < cfg.num_experts; ++e) {
+            for (int g = 0; g < 2; ++g) {
+                const std::string name = base + "mlp.experts." + std::to_string(e) + (g == 0 ? ".gate_up" : ".down");
+                const FitqTensorRecord* r = file.find_tensor(name);
+                if (r == nullptr) { missing.push_back(name); continue; }
+                if (!claimed.insert(name).second) { bad.push_back("claimed twice: " + name); continue; }
+                if (r->is_unknown || r->kind != FitqStorageKind::Packed) { bad.push_back(name + ": routed expert must be a known packed record"); continue; }
+                const Shape want_shape = g == 0 ? Shape{2 * I, H} : Shape{H, I};
+                if (r->shape != want_shape) { bad.push_back(name + ": shape " + shape_str(r->shape) + " expected " + shape_str(want_shape)); continue; }
+                if (!have[g]) { rin[g] = r->rot_in; rout[g] = r->rot_out; have[g] = true; }
+                else if (r->rot_in != rin[g] || r->rot_out != rout[g]) bad.push_back(name + ": rot_in/rot_out differs from expert 0 of the group");
+                dry_slice(*r, g == 0 ? FitqSplit::Rows : FitqSplit::Cols, g == 0 ? gw : none);
+                claim_signs(*r);
+            }
+        }
+        plan.moe_layers.push_back(Qwen4FitqMoePlan{base});
+    }
+
+    void layer(const std::string& base, bool full, bool ple) {
+        const uint64_t H = cfg.hidden_size;
+        const auto BF = FitqExactDType::BF16;
+        const auto AN = FitqExactDType::Unknown;
+        hyper(base + "attn_hyper_connection.", true);
+        hyper(base + "mlp_hyper_connection.", true);
+        if (ple) {
+            const uint64_t C = uint64_t(cfg.hc_count) * H;
+            host_prefix(base + "ple.ple_embedding.");
+            want(base + "ple.key_proj.weight", FitqSplit::Replicate, BF, {C, H});
+            want(base + "ple.value_proj.weight", FitqSplit::Replicate, BF, {H, H});
+            want(base + "ple.conv1d.weight", FitqSplit::Replicate, BF, {C, 1, cfg.ple_conv_kernel_size});
+            want(base + "ple.norm_key.weight", FitqSplit::Replicate, BF, {C});
+            want(base + "ple.norm_query.weight", FitqSplit::Replicate, BF, {C});
+            want(base + "ple.norm_conv.weight", FitqSplit::Replicate, BF, {C});
+        }
+        if (!full) {
+            const uint64_t kd = cfg.linear_key_dim(), vd = cfg.linear_value_dim(), nv = cfg.linear_num_value_heads;
+            const std::vector<FitqRowWindow> qkv = {{0, kd}, {kd, kd}, {2 * kd, vd}};
+            want(base + "linear_attn.in_proj_qkv.weight", FitqSplit::Rows, BF, {2 * kd + vd, H}, qkv);
+            want(base + "linear_attn.conv1d.weight", FitqSplit::Rows, AN, {2 * kd + vd, 1, cfg.linear_conv_kernel_dim}, qkv);
+            want(base + "linear_attn.in_proj_z.weight", FitqSplit::Rows, BF, {vd, H});
+            want(base + "linear_attn.in_proj_a.weight", FitqSplit::Rows, BF, {nv, H});
+            want(base + "linear_attn.in_proj_b.weight", FitqSplit::Rows, BF, {nv, H});
+            want(base + "linear_attn.A_log", FitqSplit::Rows, AN, {nv});
+            want(base + "linear_attn.dt_bias", FitqSplit::Rows, AN, {nv});
+            want(base + "linear_attn.norm.weight", FitqSplit::Replicate, AN, {cfg.linear_value_head_dim});
+            want(base + "linear_attn.out_proj.weight", FitqSplit::Cols, BF, {H, vd});
+        } else {
+            const uint64_t qd = uint64_t(cfg.num_attention_heads) * cfg.head_dim, kvd = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
+            want(base + "self_attn.q_proj.weight", FitqSplit::Rows, BF, {2 * qd, H});
+            want(base + "self_attn.k_proj.weight", FitqSplit::Rows, BF, {kvd, H});
+            want(base + "self_attn.v_proj.weight", FitqSplit::Rows, BF, {kvd, H});
+            want(base + "self_attn.o_proj.weight", FitqSplit::Cols, BF, {H, qd});
+            want(base + "self_attn.q_norm.weight", FitqSplit::Replicate, AN, {cfg.head_dim});
+            want(base + "self_attn.k_norm.weight", FitqSplit::Replicate, AN, {cfg.head_dim});
+            if (cfg.indexer_n_heads > 0) {
+                const uint64_t ihd = cfg.indexer_head_dim;
+                want(base + "self_attn.indexer.index_qk_proj.weight", FitqSplit::Replicate, BF,
+                     {(uint64_t(cfg.indexer_n_heads) + cfg.indexer_kv_heads) * ihd, H});
+                want(base + "self_attn.indexer.q_layernorm.weight", FitqSplit::Replicate, BF, {ihd});
+                want(base + "self_attn.indexer.k_layernorm.weight", FitqSplit::Replicate, BF, {ihd});
+            }
+        }
+        const uint64_t E = cfg.num_experts, Is = cfg.shared_expert_intermediate_size;
+        want(base + "mlp.gate.weight", FitqSplit::Replicate, BF, {E, H});
+        want(base + "mlp.shared_expert_gate.weight", FitqSplit::Replicate, BF, {1, H});
+        want(base + "mlp.shared_expert.gate_proj.weight", FitqSplit::Rows, BF, {Is, H});
+        want(base + "mlp.shared_expert.up_proj.weight", FitqSplit::Rows, BF, {Is, H});
+        want(base + "mlp.shared_expert.down_proj.weight", FitqSplit::Cols, BF, {H, Is});
+        experts(base);
+    }
+};
+
+std::string join_some(const std::vector<std::string>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size() && i < 8; ++i) s += (i ? ", " : "") + v[i];
+    if (v.size() > 8) s += ", ... (" + std::to_string(v.size()) + " total)";
+    return s;
+}
+
+} // namespace
+
+Status build_qwen4_fitq_plan(const Qwen4Config& cfg, const FitqFile& file, uint32_t tp, Qwen4FitqLoadPlan* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: null plan");
+    if (auto s = cfg.validate_tp(tp); !s.ok()) return s;
+    if (cfg.layer_types.size() != cfg.num_hidden_layers)
+        return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: layer_types/num_hidden_layers mismatch");
+
+    Qwen4FitqLoadPlan plan;
+    plan.tp                 = tp;
+    plan.checkpoint_tensors = file.tensors().size();
+    Builder b{cfg, file, tp, plan, {}, {}, {}};
+
+    const uint64_t H = cfg.hidden_size, V = cfg.vocab_size;
+    // embed_tokens: int8row [V, H], replicated (host-free GPU lookup).
+    {
+        const std::string n = kLm + "embed_tokens.weight";
+        const FitqTensorRecord* r = file.find_tensor(n);
+        if (r == nullptr) b.missing.push_back(n);
+        else if (r->is_unknown || r->kind != FitqStorageKind::Int8Row) b.bad.push_back(n + ": expected int8row");
+        else if (r->shape != Builder::Shape{V, H}) b.bad.push_back(n + ": shape " + Builder::shape_str(r->shape) + " expected " + Builder::shape_str({V, H}));
+        else {
+            b.claimed.insert(n);
+            plan.entries.push_back(Qwen4FitqPlanEntry{n, Qwen4FitqRole::Int8Row, FitqSplit::Replicate, {}});
+        }
+    }
+    // lm_head: plain8 [V, H], logits are NOT output-rotated (rot_out == 1), vocab-parallel (N-split).
+    {
+        const FitqTensorRecord* r = b.want("lm_head.weight", FitqSplit::Rows, FitqExactDType::Unknown, {V, H});
+        if (r != nullptr && !r->is_unknown && (r->kind != FitqStorageKind::Plain8 || r->rot_out != 1))
+            b.bad.push_back("lm_head.weight: expected plain8 with rot_out == 1 (got " + r->kind_raw + ", rot_out=" + std::to_string(r->rot_out) + ")");
+    }
+    b.hyper(kLm + "hyper_connection_mixer.", false);
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l)
+        b.layer(kLm + "layers." + std::to_string(l) + ".", cfg.layer_types[l] == Qwen4LayerType::FullAttention, cfg.is_ple_layer(l));
+
+    if (cfg.mtp_num_hidden_layers > 0) {
+        bool any_mtp = false;
+        for (const auto& [n, r] : file.tensors()) {
+            (void)r;
+            if (starts_with(n, "mtp.")) { any_mtp = true; break; }
+        }
+        if (any_mtp) { // an MTP-less quantization is accepted; a partial one is not
+            const auto BF = FitqExactDType::BF16;
+            const uint64_t C = uint64_t(cfg.hc_count) * H;
+            b.want("mtp.pre_fc_norm_embedding.weight", FitqSplit::Replicate, BF, {H});
+            b.want("mtp.fc_embedding.weight", FitqSplit::Replicate, BF, {H, H});
+            b.want("mtp.pre_fc_norm_hidden.weight", FitqSplit::Replicate, BF, {C});
+            b.want("mtp.fc_hidden.weight", FitqSplit::Replicate, BF, {H, H});
+            b.hyper("mtp.hyper_connection_mixer.", false);
+            for (uint32_t j = 0; j < cfg.mtp_num_hidden_layers; ++j) b.layer("mtp.layers." + std::to_string(j) + ".", true, false);
+        }
+    }
+
+    // Leftovers: vision (counted, skipped, their signs released), unreferenced signs (counted), anything else is an error.
+    std::vector<std::string> unclaimed;
+    for (const auto& [n, r] : file.tensors()) { // vision tensors may reference shared signs records
+        if (!b.claimed.count(n) && starts_with(n, kVisualPrefix) && !r.is_unknown) b.claim_signs(r);
+    }
+    for (const auto& [n, r] : file.tensors()) {
+        if (b.claimed.count(n)) continue;
+        if (starts_with(n, kVisualPrefix)) {
+            if (r.kind != FitqStorageKind::Signs) ++plan.visual_skipped;
+            continue;
+        }
+        if (r.kind == FitqStorageKind::Signs && !r.is_unknown) ++plan.signs_unreferenced;
+        else unclaimed.push_back(n);
+    }
+    if (!b.missing.empty() || !b.bad.empty() || !unclaimed.empty()) {
+        std::string m = "qwen4 fitq loader: checkpoint does not match config";
+        if (!b.missing.empty()) m += "; missing [" + join_some(b.missing) + "]";
+        if (!b.bad.empty()) m += "; mismatched [" + join_some(b.bad) + "]";
+        if (!unclaimed.empty()) m += "; unexpected [" + join_some(unclaimed) + "]";
+        return err(ErrorCode::FormatError, m);
+    }
+    *out = std::move(plan);
+    return Status::Ok();
+}
+
+// ==========================================================================================================
+// Loader
+// ==========================================================================================================
+namespace {
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() { if (fd >= 0) ::close(fd); }
+    ScopedFd(const ScopedFd&)            = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+Status pread_exact(int fd, void* dst, uint64_t len, uint64_t off) {
+    auto* p = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, p + done, size_t(len - done), off_t(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return err(ErrorCode::IoError, "FITQ pread failed at offset " + std::to_string(off + done));
+        done += uint64_t(n);
+    }
+    return Status::Ok();
+}
+
+// Reads all runs of `copies` (relative to the absolute file offset `abs`) into contiguous host memory.
+Status host_read(int fd, uint64_t abs, const std::vector<FitqStridedCopy>& copies, uint8_t* dst) {
+    for (const auto& c : copies) {
+        for (uint64_t r = 0; r < c.runs; ++r) {
+            if (auto s = pread_exact(fd, dst, c.run_bytes, abs + c.src_off + r * c.src_stride); !s.ok()) return s;
+            dst += c.run_bytes;
+        }
+    }
+    return Status::Ok();
+}
+
+// `pread -> pinned staging (two halves) -> upload_async`. Streams are in-order, so a pending half is only
+// reusable after `synchronize()`; reads into the other half overlap the DMA of the previous chunk.
+class Uploader {
+public:
+    Uploader(int fd, HipStream& stream, const PinnedView& staging)
+        : fd_(fd), stream_(stream), buf_(static_cast<uint8_t*>(staging.host_ptr)),
+          half_((staging.size / 2) & ~uint64_t(63)), staging_(staging) {}
+
+    ~Uploader() { (void)flush(); } // never free VRAM / staging under in-flight DMA (error paths)
+    Uploader(const Uploader&)            = delete;
+    Uploader& operator=(const Uploader&) = delete;
+
+    bool ok() const noexcept { return buf_ != nullptr && half_ >= 64; }
+
+    Status upload_host(const void* src, uint64_t n, const DeviceView& dst) {
+        if (n == 0) return Status::Ok();
+        if (!dst.valid() || dst.size < n) return err(ErrorCode::InvalidArgument, "FITQ upload_host: dst too small");
+        const auto* p = static_cast<const uint8_t*>(src);
+        for (uint64_t done = 0; done < n;) {
+            const uint64_t c = std::min(half_, n - done);
+            int h = 0;
+            if (auto s = acquire(&h); !s.ok()) return s;
+            std::memcpy(half_ptr(h), p + done, size_t(c));
+            if (auto s = submit(h, c, dst.slice(done, c)); !s.ok()) return s;
+            done += c;
+        }
+        return Status::Ok();
+    }
+
+    // `abs` = absolute file offset of the part; `copies` are relative to it. The destination is the
+    // concatenation of all runs.
+    Status upload_copies(uint64_t abs, const std::vector<FitqStridedCopy>& copies, const DeviceView& dst) {
+        uint64_t doff = 0;
+        for (const auto& c : copies) {
+            const uint64_t total = c.total_bytes();
+            if (!dst.valid() || dst.size < doff + total) return err(ErrorCode::InvalidArgument, "FITQ upload_copies: dst too small");
+            if (c.runs == 1 || c.src_stride == c.run_bytes) {
+                if (auto s = stream_contig(abs + c.src_off, total, dst.slice(doff, total)); !s.ok()) return s;
+            } else if (c.run_bytes > half_) {
+                for (uint64_t r = 0; r < c.runs; ++r)
+                    if (auto s = stream_contig(abs + c.src_off + r * c.src_stride, c.run_bytes, dst.slice(doff + r * c.run_bytes, c.run_bytes)); !s.ok()) return s;
+            } else {
+                const uint64_t g_max = (half_ - c.run_bytes) / c.src_stride + 1;
+                for (uint64_t r0 = 0; r0 < c.runs;) {
+                    const uint64_t g    = std::min(g_max, c.runs - r0);
+                    const uint64_t span = (g - 1) * c.src_stride + c.run_bytes;
+                    int h = 0;
+                    if (auto s = acquire(&h); !s.ok()) return s;
+                    uint8_t* b = half_ptr(h);
+                    if (auto s = pread_exact(fd_, b, span, abs + c.src_off + r0 * c.src_stride); !s.ok()) return s;
+                    for (uint64_t i = 1; i < g; ++i) std::memmove(b + i * c.run_bytes, b + i * c.src_stride, size_t(c.run_bytes));
+                    if (auto s = submit(h, g * c.run_bytes, dst.slice(doff + r0 * c.run_bytes, g * c.run_bytes)); !s.ok()) return s;
+                    r0 += g;
+                }
+            }
+            doff += total;
+        }
+        return Status::Ok();
+    }
+
+    Status flush() {
+        if (pending_[0] || pending_[1]) {
+            if (auto s = stream_.synchronize(); !s.ok()) return s;
+            pending_[0] = pending_[1] = false;
+        }
+        return Status::Ok();
+    }
+
+private:
+    uint8_t* half_ptr(int h) const noexcept { return buf_ + uint64_t(h) * half_; }
+    Status   acquire(int* h) {
+        *h    = next_;
+        next_ ^= 1;
+        if (pending_[*h]) return flush();
+        return Status::Ok();
+    }
+    Status submit(int h, uint64_t bytes, const DeviceView& dst) {
+        if (auto s = stream_.upload_async(staging_.slice(uint64_t(h) * half_, bytes), dst, bytes); !s.ok()) return s;
+        pending_[h] = true;
+        return Status::Ok();
+    }
+    Status stream_contig(uint64_t abs, uint64_t n, const DeviceView& dst) {
+        for (uint64_t done = 0; done < n;) {
+            const uint64_t c = std::min(half_, n - done);
+            int h = 0;
+            if (auto s = acquire(&h); !s.ok()) return s;
+            if (auto s = pread_exact(fd_, half_ptr(h), c, abs + done); !s.ok()) return s;
+            if (auto s = submit(h, c, dst.slice(done, c)); !s.ok()) return s;
+            done += c;
+        }
+        return Status::Ok();
+    }
+
+    int        fd_;
+    HipStream& stream_;
+    uint8_t*   buf_;
+    uint64_t   half_;
+    PinnedView staging_;
+    int        next_       = 0;
+    bool       pending_[2] = {false, false};
+};
+
+// 256 B-aligned ~2 GiB slab planner (reserve in pass 1, allocate once, resolve in pass 2).
+class SlabPlanner {
+public:
+    struct Handle {
+        size_t   slab   = 0;
+        uint64_t offset = 0;
+        uint64_t size   = 0;
+    };
+    Handle reserve(uint64_t n) {
+        if (n == 0) return Handle{};
+        const uint64_t a = align_up(n, kDeviceArenaAlign);
+        if (cursor_ > 0 && cursor_ + a > kTargetSlabBytes) {
+            sizes_.push_back(cursor_);
+            cursor_ = 0;
+        }
+        Handle h{sizes_.size(), cursor_, n};
+        cursor_ += a;
+        return h;
+    }
+    Status allocate(HipDevice& dev, std::vector<DeviceBuffer>* slabs, uint64_t* total) {
+        if (cursor_ > 0) { sizes_.push_back(cursor_); cursor_ = 0; }
+        slabs->clear();
+        slabs->resize(sizes_.size());
+        *total = 0;
+        for (size_t i = 0; i < sizes_.size(); ++i) {
+            if (auto s = dev.alloc_device(sizes_[i], &(*slabs)[i]); !s.ok()) return s;
+            *total += sizes_[i];
+        }
+        return Status::Ok();
+    }
+    static DeviceView resolve(const std::vector<DeviceBuffer>& slabs, const Handle& h) {
+        if (h.size == 0 || h.slab >= slabs.size()) return DeviceView{};
+        return slabs[h.slab].view(h.offset, h.size);
+    }
+
+private:
+    std::vector<uint64_t> sizes_;
+    uint64_t              cursor_ = 0;
+};
+using Handle = SlabPlanner::Handle;
+
+Status part_of(const FitqTensorRecord& r, const char* name, FitqPartSpan* out) {
+    auto it = r.parts.find(name);
+    if (it == r.parts.end()) return err(ErrorCode::FormatError, r.name + ": missing part '" + name + "'");
+    *out = it->second;
+    return Status::Ok();
+}
+
+Status check_bounds(const FitqTensorRecord& r, const char* part, const FitqPartSpan& sp, const std::vector<FitqStridedCopy>& cs) {
+    for (const auto& c : cs) {
+        const uint64_t last = c.src_off + (c.runs - 1) * c.src_stride + c.run_bytes;
+        if (last > sp.nbytes) return err(ErrorCode::FormatError, r.name + ": slice exceeds part '" + part + "'");
+    }
+    return Status::Ok();
+}
+
+const char* payload_part(FitqStorageKind k) {
+    return k == FitqStorageKind::Packed ? "streams" : k == FitqStorageKind::Exact ? "data" : "u8";
+}
+
+struct LinRes {
+    const Qwen4FitqPlanEntry* e   = nullptr;
+    const FitqTensorRecord*   rec = nullptr;
+    FitqSlice                 sl;
+    Handle                    payload, s_row, sign_in, out_signs;
+};
+
+struct MoeRes {
+    std::string layer_base;
+    bool        is_down = false;
+    uint32_t    E = 0, rows = 0, cols = 0, rot_in = 1, rot_out = 1, code_mask = 0;
+    bool        shared = false;
+    std::vector<const FitqTensorRecord*> recs;
+    std::vector<FitqSlice>               slices;
+    std::vector<kernels::FitqExpertDesc> descs;
+    std::vector<int32_t>                 buckets[kFitqNumCodeTypes];
+    std::vector<uint16_t>                srow;
+    std::vector<uint32_t>                osigns, signin;
+    uint32_t                             si_rows = 0, si_words = 0;
+    Handle slab, desc, s_row, out_signs, sign_in, bucket[kFitqNumCodeTypes];
+};
+
+Status prep_moe(const FitqFile& file, int fd, const Qwen4Config& cfg, uint32_t tp, uint32_t rank, const std::string& base,
+                bool is_down, SlabPlanner& alloc, MoeRes* r) {
+    const uint32_t E = cfg.num_experts, H = cfg.hidden_size, I = cfg.moe_intermediate_size;
+    r->layer_base = base;
+    r->is_down    = is_down;
+    r->E          = E;
+    r->rows       = is_down ? H : 2 * (I / tp);
+    r->cols       = is_down ? I / tp : H;
+    const std::vector<FitqRowWindow> gw = {{0, I}, {I, I}};
+    r->recs.resize(E);
+    r->slices.resize(E);
+    r->descs.resize(E);
+    uint64_t slab_words = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        const std::string name = base + "mlp.experts." + std::to_string(e) + (is_down ? ".down" : ".gate_up");
+        const FitqTensorRecord* rec = file.find_tensor(name);
+        if (rec == nullptr || rec->kind != FitqStorageKind::Packed) return err(ErrorCode::FormatError, name + ": missing / not packed");
+        FitqSliceGeom g;
+        if (auto s = fitq_geom_from_record(*rec, &g); !s.ok()) return s;
+        FitqSlice& sl = r->slices[e];
+        if (auto s = fitq_slice(g, is_down ? FitqSplit::Cols : FitqSplit::Rows, is_down ? std::span<const FitqRowWindow>() : std::span<const FitqRowWindow>(gw), tp, rank, &sl); !s.ok())
+            return err(s.code, name + ": " + s.message);
+        if (sl.rows != r->rows || sl.cols != r->cols) return err(ErrorCode::FormatError, name + ": local shape mismatch");
+        if (e == 0) { r->rot_in = rec->rot_in; r->rot_out = rec->rot_out; }
+        else if (rec->rot_in != r->rot_in || rec->rot_out != r->rot_out) return err(ErrorCode::FormatError, name + ": rot differs across experts");
+        const uint32_t ct = uint32_t(rec->code);
+        if (ct >= kFitqNumCodeTypes) return err(ErrorCode::FormatError, name + ": unsupported code type");
+        FitqPartSpan sp;
+        if (auto s = part_of(*rec, "streams", &sp); !s.ok()) return s;
+        if (auto s = check_bounds(*rec, "streams", sp, sl.payload); !s.ok()) return s;
+        slab_words = align_up(slab_words, 16);
+        r->descs[e].payload_offset_u32 = slab_words;
+        r->descs[e].unit               = rec->unit;
+        r->descs[e].code_type          = ct;
+        r->code_mask |= 1u << ct;
+        r->buckets[ct].push_back(int32_t(e));
+        r->recs[e] = rec;
+        slab_words += sl.payload_bytes() / 4;
+    }
+    r->slab = alloc.reserve(slab_words * 4);
+
+    // Small per-expert tables (host).
+    const uint32_t os_words = uint32_t(cdiv(r->rows, 32));
+    r->si_words             = uint32_t(cdiv(r->cols, 32));
+    r->srow.assign(size_t(E) * r->rows, 0);
+    if (r->rot_out > 1) r->osigns.assign(size_t(E) * os_words, 0);
+    std::vector<uint32_t> all_si;
+    if (r->rot_in > 1) all_si.assign(size_t(E) * r->si_words, 0);
+    const uint64_t pbase = file.payload_offset();
+    for (uint32_t e = 0; e < E; ++e) {
+        const FitqTensorRecord& rec = *r->recs[e];
+        const FitqSlice&        sl  = r->slices[e];
+        FitqPartSpan sp;
+        if (sl.s_row_bytes() != 2ull * r->rows) return err(ErrorCode::FormatError, rec.name + ": s_row slice size mismatch");
+        if (auto s = part_of(rec, "s_row", &sp); !s.ok()) return s;
+        if (auto s = check_bounds(rec, "s_row", sp, sl.s_row); !s.ok()) return s;
+        if (auto s = host_read(fd, pbase + sp.offset, sl.s_row, reinterpret_cast<uint8_t*>(r->srow.data() + size_t(e) * r->rows)); !s.ok()) return s;
+        if (r->rot_out > 1) {
+            if (sl.out_signs_bytes() != 4ull * os_words) return err(ErrorCode::FormatError, rec.name + ": out_signs slice size mismatch");
+            if (auto s = part_of(rec, "out_signs", &sp); !s.ok()) return s;
+            if (auto s = check_bounds(rec, "out_signs", sp, sl.out_signs); !s.ok()) return s;
+            if (auto s = host_read(fd, pbase + sp.offset, sl.out_signs, reinterpret_cast<uint8_t*>(r->osigns.data() + size_t(e) * os_words)); !s.ok()) return s;
+        }
+        if (r->rot_in > 1) {
+            const FitqTensorRecord* sr = file.find_tensor(rec.sign_in);
+            if (sr == nullptr) return err(ErrorCode::FormatError, rec.name + ": sign_in record vanished");
+            if (sl.sign_in_bytes() != 4ull * r->si_words) return err(ErrorCode::FormatError, rec.name + ": sign_in slice size mismatch");
+            if (auto s = part_of(*sr, "bits", &sp); !s.ok()) return s;
+            if (auto s = check_bounds(*sr, "bits", sp, sl.sign_in); !s.ok()) return s;
+            if (auto s = host_read(fd, pbase + sp.offset, sl.sign_in, reinterpret_cast<uint8_t*>(all_si.data() + size_t(e) * r->si_words)); !s.ok()) return s;
+        }
+    }
+    r->si_rows = 0;
+    if (r->rot_in > 1) {
+        r->shared = false;
+        if (!is_down) { // gate_up input rotation is applied once per token: all experts must carry identical signs
+            r->shared = true;
+            for (uint32_t e = 1; e < E && r->shared; ++e)
+                r->shared = std::memcmp(all_si.data(), all_si.data() + size_t(e) * r->si_words, size_t(r->si_words) * 4) == 0;
+        }
+        r->si_rows = r->shared ? 1 : E;
+        r->signin.assign(all_si.begin(), all_si.begin() + std::ptrdiff_t(size_t(r->si_rows) * r->si_words));
+    }
+
+    r->desc  = alloc.reserve(uint64_t(E) * sizeof(kernels::FitqExpertDesc));
+    r->s_row = alloc.reserve(uint64_t(E) * r->rows * 2);
+    if (r->rot_out > 1) r->out_signs = alloc.reserve(uint64_t(E) * os_words * 4);
+    if (r->rot_in > 1) r->sign_in = alloc.reserve(uint64_t(r->si_rows) * r->si_words * 4);
+    for (uint32_t ct = 0; ct < kFitqNumCodeTypes; ++ct)
+        if (!r->buckets[ct].empty()) r->bucket[ct] = alloc.reserve(r->buckets[ct].size() * sizeof(int32_t));
+    return Status::Ok();
+}
+
+Status load_rank(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLoadPlan& plan, uint32_t rank,
+                 const Qwen4RankTarget& tgt, int fd, Qwen4FitqDeviceWeights* out, uint64_t* n_loaded, uint64_t* vram_bytes) {
+    if (auto s = tgt.device->set_current(); !s.ok()) return s;
+    const uint32_t tp = plan.tp;
+    out->rank = rank;
+    out->tp   = tp;
+    const uint64_t pbase = file.payload_offset();
+
+    // ---------------- pass 1: reserve ----------------
+    SlabPlanner alloc;
+    std::vector<LinRes> lins;
+    lins.reserve(plan.entries.size());
+    for (const Qwen4FitqPlanEntry& e : plan.entries) {
+        LinRes lr;
+        lr.e   = &e;
+        lr.rec = file.find_tensor(e.name);
+        if (lr.rec == nullptr) return err(ErrorCode::FormatError, "qwen4 fitq loader: tensor vanished: " + e.name);
+        FitqSliceGeom g;
+        if (auto s = fitq_geom_from_record(*lr.rec, &g); !s.ok()) return s;
+        if (auto s = fitq_slice(g, e.split, e.windows, tp, rank, &lr.sl); !s.ok()) return err(s.code, e.name + ": " + s.message);
+        lr.payload = alloc.reserve(lr.sl.payload_bytes());
+        lr.s_row   = alloc.reserve(lr.sl.s_row_bytes());
+        lr.sign_in = alloc.reserve(lr.sl.sign_in_bytes());
+        lr.out_signs = alloc.reserve(lr.sl.out_signs_bytes());
+        lins.push_back(std::move(lr));
+    }
+    std::vector<MoeRes> moes;
+    moes.reserve(plan.moe_layers.size() * 2);
+    for (const auto& ml : plan.moe_layers)
+        for (int d = 0; d < 2; ++d) {
+            moes.emplace_back();
+            if (auto s = prep_moe(file, fd, cfg, tp, rank, ml.layer_base, d == 1, alloc, &moes.back()); !s.ok()) return s;
+        }
+    std::vector<DeviceBuffer> slabs;
+    if (auto s = alloc.allocate(*tgt.device, &slabs, vram_bytes); !s.ok()) return s;
+
+    // ---------------- pass 2: stream ----------------
+    Uploader up(fd, *tgt.stream, tgt.staging);
+    if (!up.ok()) return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: staging too small (need >= 128 B)");
+    auto upload_part = [&](const FitqTensorRecord& rec, const char* part, const std::vector<FitqStridedCopy>& cs, const DeviceView& dst) -> Status {
+        if (cs.empty()) return Status::Ok();
+        FitqPartSpan sp;
+        if (auto s = part_of(rec, part, &sp); !s.ok()) return s;
+        if (auto s = check_bounds(rec, part, sp, cs); !s.ok()) return s;
+        return up.upload_copies(pbase + sp.offset, cs, dst);
+    };
+
+    for (const LinRes& lr : lins) {
+        const FitqTensorRecord& rec = *lr.rec;
+        const DeviceView payload = SlabPlanner::resolve(slabs, lr.payload);
+        if (auto s = upload_part(rec, payload_part(rec.kind), lr.sl.payload, payload); !s.ok()) return s;
+        const DeviceView srow = SlabPlanner::resolve(slabs, lr.s_row);
+        if (!lr.sl.s_row.empty()) {
+            const char* sn = rec.kind == FitqStorageKind::Int8Row ? "scale" : "s_row";
+            if (auto s = upload_part(rec, sn, lr.sl.s_row, srow); !s.ok()) return s;
+        }
+        const DeviceView osg = SlabPlanner::resolve(slabs, lr.out_signs);
+        if (auto s = upload_part(rec, "out_signs", lr.sl.out_signs, osg); !s.ok()) return s;
+        const DeviceView sin = SlabPlanner::resolve(slabs, lr.sign_in);
+        if (!lr.sl.sign_in.empty()) {
+            const FitqTensorRecord* sr = file.find_tensor(rec.sign_in);
+            if (sr == nullptr) return err(ErrorCode::FormatError, rec.name + ": sign_in vanished");
+            if (auto s = upload_part(*sr, "bits", lr.sl.sign_in, sin); !s.ok()) return s;
+        }
+        switch (lr.e->role) {
+            case Qwen4FitqRole::Int8Row: {
+                FitqInt8RowTable& t = out->embed_tokens;
+                t.u8 = payload; t.scale = srow;
+                t.rows = uint32_t(lr.sl.rows); t.cols = uint32_t(lr.sl.cols);
+                break;
+            }
+            case Qwen4FitqRole::Linear: {
+                FitqLinearWeight w;
+                w.kind    = rec.kind;
+                w.code    = rec.kind == FitqStorageKind::Packed ? rec.code : FitqCodeType::Unknown;
+                w.unit    = rec.kind == FitqStorageKind::Packed ? rec.unit : 1.0f;
+                w.rows    = uint32_t(lr.sl.rows);
+                w.cols    = uint32_t(lr.sl.cols);
+                w.rot_in  = rec.rot_in;
+                w.rot_out = rec.rot_out;
+                w.payload = payload; w.s_row = srow; w.sign_in = sin; w.out_signs = osg;
+                out->linears[lr.e->name] = w;
+                break;
+            }
+            case Qwen4FitqRole::Exact: {
+                FitqExactTensor t;
+                t.data  = payload;
+                t.dtype = rec.exact_dtype;
+                t.shape = rec.shape;
+                if (!t.shape.empty()) {
+                    if (lr.e->split == FitqSplit::Rows) t.shape[0] = lr.sl.rows;
+                    else if (lr.e->split == FitqSplit::Cols && t.shape.size() == 2) t.shape[1] = lr.sl.cols;
+                }
+                out->exacts[lr.e->name] = std::move(t);
+                break;
+            }
+        }
+        ++*n_loaded;
+    }
+
+    for (MoeRes& m : moes) {
+        FitqMoeGroup g;
+        g.streams = SlabPlanner::resolve(slabs, m.slab);
+        for (uint32_t e = 0; e < m.E; ++e) {
+            const uint64_t off = m.descs[e].payload_offset_u32 * 4;
+            if (auto s = upload_part(*m.recs[e], "streams", m.slices[e].payload, g.streams.slice(off, m.slices[e].payload_bytes())); !s.ok()) return s;
+        }
+        g.desc = SlabPlanner::resolve(slabs, m.desc);
+        if (auto s = up.upload_host(m.descs.data(), m.descs.size() * sizeof(kernels::FitqExpertDesc), g.desc); !s.ok()) return s;
+        g.s_row = SlabPlanner::resolve(slabs, m.s_row);
+        if (auto s = up.upload_host(m.srow.data(), m.srow.size() * 2, g.s_row); !s.ok()) return s;
+        if (m.rot_out > 1) {
+            g.out_signs = SlabPlanner::resolve(slabs, m.out_signs);
+            if (auto s = up.upload_host(m.osigns.data(), m.osigns.size() * 4, g.out_signs); !s.ok()) return s;
+        }
+        if (m.rot_in > 1) {
+            g.sign_in = SlabPlanner::resolve(slabs, m.sign_in);
+            if (auto s = up.upload_host(m.signin.data(), m.signin.size() * 4, g.sign_in); !s.ok()) return s;
+        }
+        for (uint32_t ct = 0; ct < kFitqNumCodeTypes; ++ct) {
+            g.bucket_counts[ct] = uint32_t(m.buckets[ct].size());
+            if (g.bucket_counts[ct] == 0) continue;
+            g.bucket_eids[ct] = SlabPlanner::resolve(slabs, m.bucket[ct]);
+            if (auto s = up.upload_host(m.buckets[ct].data(), m.buckets[ct].size() * 4, g.bucket_eids[ct]); !s.ok()) return s;
+        }
+        g.num_experts     = m.E;
+        g.rows_per_expert = m.rows;
+        g.cols_per_expert = m.cols;
+        g.rot_in          = m.rot_in;
+        g.rot_out         = m.rot_out;
+        g.code_mask       = m.code_mask;
+        g.shared_sign_in  = m.shared;
+        Qwen4FitqMoeLayer& ml = out->moe[m.layer_base];
+        (m.is_down ? ml.down : ml.gate_up) = std::move(g);
+        ++*n_loaded;
+    }
+    if (auto s = up.flush(); !s.ok()) return s;
+    out->slabs = std::move(slabs);
+    return Status::Ok();
+}
+
+} // namespace
+
+Status load_qwen4_fitq_weights(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLoadPlan& plan,
+                               std::span<Qwen4RankTarget> ranks, std::vector<Qwen4FitqDeviceWeights>* out,
+                               Qwen4LoadStats* stats) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: null out");
+    if (ranks.size() != plan.tp) return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: ranks.size() != plan.tp");
+    uint64_t staging_total = 0;
+    for (const auto& r : ranks) {
+        if (r.device == nullptr || r.stream == nullptr || !r.staging.valid())
+            return err(ErrorCode::InvalidArgument, "qwen4 fitq loader: rank target needs device, stream and staging");
+        staging_total += r.staging.size;
+    }
+    if (staging_total > kDefaultPinnedCapBytes)
+        return err(ErrorCode::OutOfMemory, "qwen4 fitq loader: total pinned staging exceeds the 512 MiB PinnedPool cap");
+
+    ScopedFd sfd(::open(file.file_path().c_str(), O_RDONLY | O_CLOEXEC));
+    if (sfd.fd < 0) return err(ErrorCode::IoError, "qwen4 fitq loader: cannot open " + file.file_path());
+#if defined(POSIX_FADV_SEQUENTIAL)
+    (void)::posix_fadvise(sfd.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+
+    out->clear();
+    out->resize(plan.tp);
+    std::vector<Status>   results(plan.tp);
+    std::vector<uint64_t> loaded(plan.tp, 0), vram(plan.tp, 0);
+    std::vector<std::thread> threads;
+    for (uint32_t r = 0; r < plan.tp; ++r) {
+        threads.emplace_back([&, r] {
+            try {
+                results[r] = load_rank(cfg, file, plan, r, ranks[r], sfd.fd, &(*out)[r], &loaded[r], &vram[r]);
+            } catch (const std::exception& e) {
+                results[r] = err(ErrorCode::IoError, std::string("exception: ") + e.what());
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    if (stats != nullptr) {
+        stats->checkpoint_tensors  = plan.checkpoint_tensors;
+        stats->visual_skipped      = plan.visual_skipped;
+        stats->host_ple_tensors    = plan.host_ple_tensors.size();
+        stats->rank_tensors_loaded = loaded;
+        stats->rank_vram_bytes     = vram;
+    }
+    for (uint32_t r = 0; r < plan.tp; ++r) {
+        if (!results[r].ok()) {
+            out->clear();
+            return err(results[r].code, "rank " + std::to_string(r) + ": " + results[r].message);
+        }
+    }
+    return Status::Ok();
+}
+
+} // namespace magneto::qwen4

@@ -242,4 +242,42 @@ Status launch_q4_argmax_f32(HipStream& stream, const DeviceView& logits_f32, con
     return hip_err(hipGetLastError(), "launch_q4_argmax_f32");
 }
 
+namespace {
+
+// One thread per (token, element). mode: 0 copy [T, H], 1 stream 0 of [T, hc, H], 2 RNE bf16 of the F32 stream mean.
+// Streams are summed in ascending order (deterministic); no private arrays.
+__global__ void k_q4_capture_tap(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, uint32_t T, uint32_t H,
+                                 uint32_t hc, uint32_t num_taps, uint32_t tap_idx, uint32_t mode) {
+    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= uint64_t(T) * H) return;
+    const uint64_t t = i / H, c = i % H;
+    uint16_t       v = 0;
+    if (mode == 0u) {
+        v = src[t * H + c];
+    } else if (mode == 1u) {
+        v = src[t * hc * H + c];
+    } else {
+        float acc = 0.0f;
+        for (uint32_t s = 0; s < hc; ++s) acc += bf2f(src[(t * hc + s) * H + c]);
+        v = f2bf_rne(acc / float(hc));
+    }
+    dst[(t * num_taps + tap_idx) * H + c] = v;
+}
+
+} // namespace
+
+Status launch_q4_capture_tap_bf16(HipStream& stream, const DeviceView& src, const DeviceView& dst, uint32_t num_tokens,
+                                  uint32_t hidden, uint32_t hc, uint32_t num_taps, uint32_t tap_idx, Q4TapSrc mode) {
+    if (num_tokens == 0u) return Status::Ok();
+    if (hidden == 0u || hc == 0u || num_taps == 0u || tap_idx >= num_taps) return bad("capture_tap: bad geometry");
+    const uint64_t src_elems = uint64_t(num_tokens) * hidden * (mode == Q4TapSrc::Copy ? 1u : hc);
+    if (!fits(src, src_elems * 2u)) return bad("capture_tap: src too small");
+    if (!fits(dst, uint64_t(num_tokens) * num_taps * hidden * 2u)) return bad("capture_tap: dst too small");
+    const uint64_t n = uint64_t(num_tokens) * hidden;
+    hipLaunchKernelGGL(k_q4_capture_tap, dim3(uint32_t((n + 255u) / 256u)), dim3(256), 0,
+                       static_cast<hipStream_t>(stream.native_handle()), static_cast<const uint16_t*>(src.dev_ptr),
+                       static_cast<uint16_t*>(dst.dev_ptr), num_tokens, hidden, hc, num_taps, tap_idx, uint32_t(mode));
+    return hip_err(hipGetLastError(), "launch_q4_capture_tap_bf16");
+}
+
 } // namespace magneto::qwen4

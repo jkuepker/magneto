@@ -2,7 +2,13 @@
 
 #include <simdjson.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -52,16 +58,10 @@ bool get_u32(const object& o, const char* key, uint32_t* out) {
 
 } // namespace
 
-Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
-    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 config: null out");
-    simdjson::dom::parser parser;
-    element root;
-    std::string padded(json);
-    if (auto err = parser.parse(padded).get(root))
-        return bad(std::string("JSON parse: ") + simdjson::error_message(err));
-    object top;
-    if (root.get(top) != simdjson::SUCCESS) return bad("root is not an object");
+namespace {
 
+// Parses a top-level HF config object (with `text_config`, or a bare text config).
+Status parse_top(object top, Qwen4Config* out) {
     Qwen4Config c;
     object tc = top;
     {
@@ -215,6 +215,128 @@ Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
 
     *out = std::move(c);
     return Status::Ok();
+}
+
+bool read_exact_at(int fd, void* dst, size_t len, uint64_t off) {
+    auto*  p    = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, p + done, len - done, static_cast<off_t>(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += size_t(n);
+    }
+    return true;
+}
+
+} // namespace
+
+Status Qwen4Config::parse(std::string_view json, Qwen4Config* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 config: null out");
+    simdjson::dom::parser parser;
+    element root;
+    std::string padded(json);
+    if (auto err = parser.parse(padded).get(root))
+        return bad(std::string("JSON parse: ") + simdjson::error_message(err));
+    object top;
+    if (root.get(top) != simdjson::SUCCESS) return bad("root is not an object");
+    return parse_top(top, out);
+}
+
+Status Qwen4Config::parse_fitq_header(std::string_view header_json, Qwen4Config* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 config: null out");
+    simdjson::dom::parser parser;
+    element root;
+    std::string padded(header_json);
+    if (auto err = parser.parse(padded).get(root))
+        return bad(std::string("FITQ header JSON parse: ") + simdjson::error_message(err));
+    element cur = root;
+    for (const char* key : {"meta", "model", "config"}) {
+        element next;
+        if (cur[key].get(next) != simdjson::SUCCESS)
+            return bad(std::string("FITQ header has no meta.model.config (missing '") + key + "')");
+        cur = next;
+    }
+    object cobj;
+    if (cur.get(cobj) != simdjson::SUCCESS) return bad("FITQ meta.model.config is not an object");
+    Qwen4Config c;
+    if (auto s = parse_top(cobj, &c); !s.ok()) return s;
+    c.is_fitq   = true;
+    c.fp8_block = 0; // FITQ weights are never FP8, whatever the source `quantization_config` said
+    *out = std::move(c);
+    return Status::Ok();
+}
+
+Status Qwen4Config::load_fitq(const std::string& path, Qwen4Config* out) {
+    Qwen4FitqPaths paths;
+    if (auto s = resolve_qwen4_fitq_paths(path, &paths); !s.ok()) return s;
+
+    // 1. Embedded `meta.model.config` (own prefix + header pread; does NOT hash the multi-GiB payload).
+    std::string why;
+    {
+        const int fd = ::open(paths.fitq_file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint8_t prefix[16];
+            bool    ok = read_exact_at(fd, prefix, 16, 0) && std::memcmp(prefix, "FITQ", 4) == 0;
+            uint64_t H = 0;
+            if (ok) {
+                std::memcpy(&H, prefix + 8, 8); // little-endian host (x86-64)
+                ok = H > 0 && H <= (128ULL << 20);
+            }
+            std::string header;
+            if (ok) {
+                header.assign(size_t(H), '\0');
+                ok = read_exact_at(fd, header.data(), header.size(), 16);
+            }
+            ::close(fd);
+            if (ok) {
+                const Status s = parse_fitq_header(header, out);
+                if (s.ok()) return s;
+                why = s.message;
+            } else {
+                why = "qwen4 config: cannot read FITQ header of " + paths.fitq_file;
+            }
+        } else {
+            why = "qwen4 config: cannot open " + paths.fitq_file;
+        }
+    }
+
+    // 2. Fallback: sibling HF config.json next to the .fitq.
+    const std::string sibling = paths.dir + "/config.json";
+    Qwen4Config       c;
+    if (auto s = load_file(sibling, &c); !s.ok())
+        return Status::Err(s.code, s.message + " (embedded FITQ config unusable: " + why + ")");
+    c.is_fitq   = true;
+    c.fp8_block = 0;
+    *out = std::move(c);
+    return Status::Ok();
+}
+
+Status resolve_qwen4_fitq_paths(const std::string& path, Qwen4FitqPaths* out) {
+    namespace fs = std::filesystem;
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 fitq: null out");
+    std::error_code ec;
+    const fs::path  p(path);
+    if (fs::is_directory(p, ec)) {
+        std::vector<fs::path> found;
+        for (const auto& e : fs::directory_iterator(p, ec)) {
+            if (e.is_regular_file() && e.path().extension() == ".fitq") found.push_back(e.path());
+        }
+        if (found.size() != 1)
+            return Status::Err(ErrorCode::FormatError, "qwen4 fitq: directory '" + path + "' must contain exactly one *.fitq (found " +
+                                                           std::to_string(found.size()) + ")");
+        out->fitq_file = found[0].string();
+        out->dir       = p.string();
+        while (out->dir.size() > 1 && out->dir.back() == '/') out->dir.pop_back();
+        return Status::Ok();
+    }
+    if (fs::is_regular_file(p, ec)) {
+        out->fitq_file = p.string();
+        const fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
+        out->dir               = parent.string();
+        return Status::Ok();
+    }
+    return Status::Err(ErrorCode::IoError, "qwen4 fitq: '" + path + "' is neither a .fitq file nor a directory");
 }
 
 Status Qwen4Config::load_file(const std::string& path, Qwen4Config* out) {

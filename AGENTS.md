@@ -110,6 +110,7 @@ At **every GPU milestone** (each bring-up, every optimization pass, every `local
 1. Update the **Live Stats & Quality Scoreboard** in `STATE.md` (one row per arch x tier x topology, with commit SHA).
 2. Report the updated table in chat with, side by side: **Decode** (`128/1K/4K/16K`, `c=4/c=16`), **Prefill** (`1K/4K/16K`, plus 32K where applicable), **TTFT** (`1K/4K/16K`), and **Quality Indicator** (KL21 + misses or HF-logit parity, `T=0` parity, GSM8K), against the `inkling2 v0.5.0` baseline rows and the Qwen4 target rows.
 3. Never report a number that was not measured in that run; mark estimates and targets as such.
+4. At the end of **every phase** (and major milestone), update the prefill/decode tables in `README.md` and regenerate `docs/assets/benchmarks.svg` and `docs/assets/benchmarks.png` (`python3 tools/render_benchmarks_chart.py` + `resvg-py` PNG export) using the clean slate theme (`magneto` measured results only; no external engine comparisons required).
 
 ## 8. Working Rules
 

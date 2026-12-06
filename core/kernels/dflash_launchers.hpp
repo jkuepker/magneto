@@ -8,19 +8,16 @@
 #include "magneto/hip_ctx.hpp"
 #include "magneto/kernels.hpp"
 #include "magneto/types.hpp"
-#include "inkling2/constants.hpp"
 
 #include <cstdint>
 #include <type_traits>
 
 namespace magneto::k_dflash {
-// Targeted using-declarations (NOT a using-directive): `dflash_ops.hip` also does
-// `using namespace magneto::k_attn;`, whose Inkling-default constants would otherwise be ambiguous.
-using magneto::inkling2::kDFlashSelectorRank;
-using magneto::inkling2::kFinalLogitSoftcap;
-using magneto::inkling2::kNvfp4OuterDenom;
-using magneto::inkling2::kTokEos;
-using magneto::inkling2::kVocabSizePadded;
+// Arch-neutral launch-arg defaults. Callers (per-model drafters) MUST set `rank`, `eos_token_id`,
+// `vocab_cb` and `softcap` explicitly from their own config. `softcap <= 0` disables the final-logit
+// softcap; `vocab_cb == 0` disables the candidate-ID range check.
+inline constexpr uint32_t kDFlashDefaultSelectorRank = 256u;
+inline constexpr int32_t  kDFlashNoEosToken          = -1;
 
 inline constexpr uint32_t kDFlashTopK       = 16u;
 inline constexpr uint32_t kDFlashTopChunks  = 64u;
@@ -89,7 +86,7 @@ struct DFlashHeadWeightArgs {
     uint32_t    quant_kind  = 0u;
     uint32_t    rows        = 0u;
     uint32_t    cols        = 0u;
-    float       outer_denom = kNvfp4OuterDenom;
+    float       outer_denom = kDefaultNvfp4OuterDenom;
     uint32_t    amax_count  = 0u;
 };
 
@@ -119,14 +116,14 @@ struct DFlashSelectorLaunchArgs {
     void*       out_cand_probs = nullptr; // Optional [B * K_draft, 16] F32
     uint32_t    K_draft        = 7u;
     uint32_t    top_k          = kDFlashTopK;
-    uint32_t    rank           = kDFlashSelectorRank;
+    uint32_t    rank           = kDFlashDefaultSelectorRank;
     uint32_t    batch_count    = 1u;
     uint32_t    out_stride     = 7u;
-    int32_t     eos_token_id   = kTokEos;
+    int32_t     eos_token_id   = kDFlashNoEosToken;
     uint32_t    ignore_eos_mask = 0u;
     uint32_t    min_draft_k    = 1u;
-    uint32_t    vocab_cb       = kVocabSizePadded;
-    float       softcap        = kFinalLogitSoftcap;
+    uint32_t    vocab_cb       = 0u;
+    float       softcap        = 0.0f; // <= 0: no softcap
     float       step_tau       = 0.65f;
     float       cum_cut        = 0.32f;
     uint32_t    anchor_pos[16] = {};
@@ -152,16 +149,16 @@ struct DFlashTreeBuildLaunchArgs {
     uint32_t    K_draft          = 7u;
     uint32_t    max_tree_rows    = 8u;
     uint32_t    top_k            = kDFlashTopK;
-    uint32_t    rank             = kDFlashSelectorRank;
+    uint32_t    rank             = kDFlashDefaultSelectorRank;
     uint32_t    anchor_pos       = 0u;
     uint32_t    seed_lo          = 0u;
     uint32_t    seed_hi          = 0u;
-    int32_t     eos_token_id     = kTokEos;
+    int32_t     eos_token_id     = kDFlashNoEosToken;
     uint32_t    ignore_eos       = 0u;
     uint32_t    tree_enabled     = 1u;
-    uint32_t    vocab_cb         = kVocabSizePadded;
+    uint32_t    vocab_cb         = 0u;
     uint32_t    min_draft_k      = 1u;
-    float       softcap          = kFinalLogitSoftcap;
+    float       softcap          = 0.0f; // <= 0: no softcap
     float       temperature      = 0.0f;
     float       step_tau         = 0.65f;
     float       cum_cut          = 0.32f;
@@ -361,7 +358,8 @@ void hip_launch_dflash_block_attn(void* hip_stream,
                                   uint32_t ring_cap,
                                   uint32_t window,
                                   uint32_t num_splits,
-                                  const void* d_step_params = nullptr);
+                                  const void* d_step_params = nullptr,
+                                  bool is_causal = false);
 
 // Multi-slot batched QK-RMSNorm + NeoX RoPE + per-slot ring KV write (ingest_batch & draft_batch).
 void hip_launch_dflash_qk_rope_write_ring_batch(void* hip_stream,
@@ -390,7 +388,8 @@ void hip_launch_dflash_block_attn_batch(void* hip_stream,
                                         uint32_t num_kv_heads,
                                         uint32_t head_dim,
                                         uint32_t window,
-                                        uint32_t num_splits);
+                                        uint32_t num_splits,
+                                        bool is_causal = false);
 
 // 32K shortlist (or full 200K) LM head projection supporting BF16, P12, FP8_PerRow & NVFP4 target heads.
 void hip_launch_dflash_lm_head(void* hip_stream,

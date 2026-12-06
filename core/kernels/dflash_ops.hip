@@ -16,11 +16,10 @@
 
 #include "attn_common.cuh"
 #include "dflash_launchers.hpp"
-#include "inkling2/constants.hpp"
 
 namespace magneto::k_dflash {
-using magneto::inkling2::kHiddenSize; // declaration (not directive): shadows k_attn::kHiddenSize unambiguously
-
+// `kHiddenSize` (2304, the 288-thread fast-path width) resolves to `k_attn::kHiddenSize`; any other
+// hidden size (e.g. Qwen4) takes the generic 256-thread path.
 using namespace magneto::k_attn;
 
 namespace {
@@ -2648,8 +2647,14 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
                                                                  uint32_t                           window,
                                                                  uint32_t                           num_splits,
                                                                  float                              attn_scale_log2,
-                                                                 const DFlashStepParamsDev*         d_step_params) {
-    const uint32_t hk     = blockIdx.x;
+                                                                 const DFlashStepParamsDev*         d_step_params,
+                                                                 bool                               is_causal) {
+    if (num_kv_heads == 0u) return;
+    const uint32_t gqa = num_q_heads / num_kv_heads; // 4 (inkling2) or 8 (qwen4)
+    if (gqa == 0u) return;
+    const uint32_t gqa_chunks = (gqa + 3u) >> 2u;           // 1 for gqa <= 4, 2 for gqa == 8
+    const uint32_t hk     = blockIdx.x / gqa_chunks;
+    const uint32_t g_base = (blockIdx.x - hk * gqa_chunks) * 4u;
     const uint32_t sp     = blockIdx.y;
     const uint32_t r_blk  = blockIdx.z * 8u;
     const uint32_t tid    = threadIdx.x;
@@ -2662,8 +2667,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
 
     const uint32_t kv_dim    = num_kv_heads * head_dim;
     const uint32_t q_dim     = num_q_heads * head_dim;
-    const uint32_t gqa       = num_q_heads / num_kv_heads; // 4
-    const uint32_t g_idx     = wave & 3u;                  // 0..3 -> GQA head within hk
+    const uint32_t g_loc     = wave & 3u;                  // 0..3 -> local slot (s_mem.red index)
+    const uint32_t g_idx     = g_base + g_loc;             // GQA head within hk
     const uint32_t r_half    = wave >> 2u;                 // 0..1
     const bool     k_split_2 = (T <= 4u) && (gqa <= 4u);   // All 8 waves active for T<=4!
     const uint32_t r_base    = k_split_2 ? 0u : (r_blk + r_half * 4u);
@@ -2734,7 +2739,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
         const uint32_t kk_lo   = k_split_2 ? (r_half * 8u) : 0u;
         const uint32_t kk_hi   = k_split_2 ? min(kk_lo + 8u, n_valid) : n_valid;
         if (w_live && kk_lo < kk_hi) {
-            const bool all_vis = (base_k >= fast_edge) && (base_k >= valid_pos_lo);
+            const bool all_vis = (base_k >= fast_edge) && (base_k >= valid_pos_lo) &&
+                                 (!is_causal || ((base_k + 16u) <= pos0));
             if (all_vis) {
                 for (uint32_t kk = kk_lo; kk < kk_hi; ++kk) {
                     const uint2  ku = s_mem.kv.kb[kk][lane];
@@ -2761,7 +2767,9 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
                         const uint32_t r = r_base + qi;
                         if (r < T) {
                             const uint32_t q_pos = pos0 + r;
-                            const bool vis = (kp >= valid_pos_lo) && ((kp >= pos0) || ((kp + window) > q_pos));
+                            const bool vis = (kp >= valid_pos_lo) &&
+                                             (is_causal ? ((kp <= q_pos) && ((kp + window) > q_pos))
+                                                        : ((kp >= pos0) || ((kp + window) > q_pos)));
                             if (vis) {
                                 const float qk = wave_sum_f32(dot4_f32(q_reg[qi], k4));
                                 df_online_softmax_update(qk, v4, m_acc[qi], l_acc[qi], o_acc[qi]);
@@ -2784,8 +2792,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
             #pragma unroll
             for (uint32_t qi = 0u; qi < 4u; ++qi) {
                 if (qi < T) {
-                    s_mem.red.o[g_idx][qi][lane] = o_acc[qi];
-                    if (lane == 0u) s_mem.red.ml[g_idx][qi] = make_float2(m_acc[qi], l_acc[qi]);
+                    s_mem.red.o[g_loc][qi][lane] = o_acc[qi];
+                    if (lane == 0u) s_mem.red.ml[g_loc][qi] = make_float2(m_acc[qi], l_acc[qi]);
                 }
             }
         }
@@ -2794,7 +2802,7 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_s1(const uint16_t*
             #pragma unroll
             for (uint32_t qi = 0u; qi < 4u; ++qi) {
                 if (qi < T) {
-                    df_merge_wave_half(s_mem.red.ml[g_idx][qi], s_mem.red.o[g_idx][qi][lane],
+                    df_merge_wave_half(s_mem.red.ml[g_loc][qi], s_mem.red.o[g_loc][qi][lane],
                                        m_acc[qi], l_acc[qi], o_acc[qi]);
                 }
             }
@@ -2877,8 +2885,14 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
     uint32_t                     head_dim,
     uint32_t                     window,
     uint32_t                     num_splits,
-    float                        attn_scale_log2) {
-    const uint32_t hk      = blockIdx.x;
+    float                        attn_scale_log2,
+    bool                         is_causal) {
+    if (num_kv_heads == 0u) return;
+    const uint32_t gqa = num_q_heads / num_kv_heads;
+    if (gqa == 0u) return;
+    const uint32_t gqa_chunks = (gqa + 3u) >> 2u;
+    const uint32_t hk      = blockIdx.x / gqa_chunks;
+    const uint32_t g_base  = (blockIdx.x - hk * gqa_chunks) * 4u;
     const uint32_t sp      = blockIdx.y;
     const uint32_t r_tiles = (seq_len + 7u) >> 3u;
     const uint32_t b       = blockIdx.z / r_tiles;
@@ -2899,8 +2913,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
 
     const uint32_t kv_dim    = num_kv_heads * head_dim;
     const uint32_t q_dim     = num_q_heads * head_dim;
-    const uint32_t gqa       = num_q_heads / num_kv_heads;
-    const uint32_t g_idx     = wave & 3u;
+    const uint32_t g_loc     = wave & 3u;
+    const uint32_t g_idx     = g_base + g_loc;
     const uint32_t r_half    = wave >> 2u;
     const bool     k_split_2 = (seq_len <= 4u) && (gqa <= 4u);
     const uint32_t r_base    = k_split_2 ? 0u : (r_blk + r_half * 4u);
@@ -2970,7 +2984,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
         const uint32_t kk_lo   = k_split_2 ? (r_half * 8u) : 0u;
         const uint32_t kk_hi   = k_split_2 ? min(kk_lo + 8u, n_valid) : n_valid;
         if (w_live && kk_lo < kk_hi) {
-            const bool all_vis = (base_k >= fast_edge) && (base_k >= valid_pos_lo);
+            const bool all_vis = (base_k >= fast_edge) && (base_k >= valid_pos_lo) &&
+                                 (!is_causal || ((base_k + 16u) <= pos0));
             if (all_vis) {
                 for (uint32_t kk = kk_lo; kk < kk_hi; ++kk) {
                     const uint2  ku = s_mem.kv.kb[kk][lane];
@@ -2997,7 +3012,9 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
                         const uint32_t r = r_base + qi;
                         if (r < seq_len) {
                             const uint32_t q_pos = pos0 + r;
-                            const bool vis = (kp >= valid_pos_lo) && ((kp >= pos0) || ((kp + window) > q_pos));
+                            const bool vis = (kp >= valid_pos_lo) &&
+                                             (is_causal ? ((kp <= q_pos) && ((kp + window) > q_pos))
+                                                        : ((kp >= pos0) || ((kp + window) > q_pos)));
                             if (vis) {
                                 const float qk = wave_sum_f32(dot4_f32(q_reg[qi], k4));
                                 df_online_softmax_update(qk, v4, m_acc[qi], l_acc[qi], o_acc[qi]);
@@ -3020,8 +3037,8 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
             #pragma unroll
             for (uint32_t qi = 0u; qi < 4u; ++qi) {
                 if (qi < seq_len) {
-                    s_mem.red.o[g_idx][qi][lane] = o_acc[qi];
-                    if (lane == 0u) s_mem.red.ml[g_idx][qi] = make_float2(m_acc[qi], l_acc[qi]);
+                    s_mem.red.o[g_loc][qi][lane] = o_acc[qi];
+                    if (lane == 0u) s_mem.red.ml[g_loc][qi] = make_float2(m_acc[qi], l_acc[qi]);
                 }
             }
         }
@@ -3030,7 +3047,7 @@ __global__ __launch_bounds__(256, 4) void k_dflash_block_attn_batch_s1(
             #pragma unroll
             for (uint32_t qi = 0u; qi < 4u; ++qi) {
                 if (qi < seq_len) {
-                    df_merge_wave_half(s_mem.red.ml[g_idx][qi], s_mem.red.o[g_idx][qi][lane],
+                    df_merge_wave_half(s_mem.red.ml[g_loc][qi], s_mem.red.o[g_loc][qi][lane],
                                        m_acc[qi], l_acc[qi], o_acc[qi]);
                 }
             }
@@ -4951,22 +4968,24 @@ void hip_launch_dflash_block_attn(void* hip_stream,
                                   uint32_t ring_cap,
                                   uint32_t window,
                                   uint32_t num_splits,
-                                  const void* d_step_params) {
+                                  const void* d_step_params,
+                                  bool is_causal) {
     if (T == 0u || num_splits == 0u) return;
     hipStream_t st = static_cast<hipStream_t>(hip_stream);
 
     const uint32_t r_tiles = ceil_div_u32(T, 8u);
+    const uint32_t gqa        = (num_kv_heads > 0u) ? (num_q_heads / num_kv_heads) : 0u;
+    const uint32_t gqa_chunks = (gqa + 3u) >> 2u; // 1 for gqa <= 4 (unchanged grid)
     uint32_t eff_splits = num_splits;
     if (d_step_params == nullptr) {
         const uint32_t win_lo = (pos0 > (window - 1u)) ? (pos0 - (window - 1u)) : 0u;
         const uint32_t ctx_lo = (win_lo > valid_pos_lo) ? win_lo : valid_pos_lo;
         const uint32_t tot_k  = ((pos0 + T) > ctx_lo) ? ((pos0 + T) - ctx_lo) : 0u;
-        eff_splits = dflash_choose_attn_splits(tot_k, T, num_kv_heads);
+        eff_splits = dflash_choose_attn_splits(tot_k, T, num_kv_heads * gqa_chunks);
     }
 
     const float attn_scale_log2 = (1.0f / sqrtf(static_cast<float>(head_dim))) * kLog2E;
-    const uint32_t gqa = (num_kv_heads > 0u) ? (num_q_heads / num_kv_heads) : 0u;
-    if (head_dim == 128u && gqa > 0u && (gqa * T) == 32u && eff_splits > 1u) {
+    if (!is_causal && head_dim == 128u && gqa > 0u && gqa <= 4u && (gqa * T) == 32u && eff_splits > 1u) {
         hipLaunchKernelGGL(
             k_dflash_block_attn_wmma_s1,
             dim3(num_kv_heads, eff_splits, 1u), dim3(64u, 1u, 1u), 0, st,
@@ -4982,7 +5001,7 @@ void hip_launch_dflash_block_attn(void* hip_stream,
     } else {
         hipLaunchKernelGGL(
             k_dflash_block_attn_s1,
-            dim3(num_kv_heads, eff_splits, r_tiles), dim3(256u, 1u, 1u), 0, st,
+            dim3(num_kv_heads * gqa_chunks, eff_splits, r_tiles), dim3(256u, 1u, 1u), 0, st,
             static_cast<const uint16_t*>(q_rot_bf16),
             static_cast<const uint16_t*>(kv_k_ring),
             static_cast<const uint16_t*>(kv_v_ring),
@@ -4991,7 +5010,8 @@ void hip_launch_dflash_block_attn(void* hip_stream,
             static_cast<uint16_t*>(out_attn_bf16),
             T, pos0, valid_pos_lo, num_q_heads, num_kv_heads, head_dim, ring_cap, window,
             eff_splits, attn_scale_log2,
-            static_cast<const DFlashStepParamsDev*>(d_step_params));
+            static_cast<const DFlashStepParamsDev*>(d_step_params),
+            is_causal);
     }
 
     if (eff_splits == 1u) {
@@ -5044,22 +5064,25 @@ void hip_launch_dflash_block_attn_batch(void* hip_stream,
                                         uint32_t num_kv_heads,
                                         uint32_t head_dim,
                                         uint32_t window,
-                                        uint32_t num_splits) {
+                                        uint32_t num_splits,
+                                        bool is_causal) {
     if (slots.batch_size == 0u || seq_len == 0u || num_splits == 0u) return;
     hipStream_t st = static_cast<hipStream_t>(hip_stream);
     const uint32_t r_tiles    = ceil_div_u32(seq_len, 8u);
+    const uint32_t gqa_b      = (num_kv_heads > 0u) ? (num_q_heads / num_kv_heads) : 0u;
+    const uint32_t gqa_chunks = (gqa_b + 3u) >> 2u; // 1 for gqa <= 4 (unchanged grid)
     const uint32_t total_rows = slots.batch_size * seq_len;
     const float    attn_scale_log2 = (1.0f / sqrtf(static_cast<float>(head_dim))) * kLog2E;
 
     hipLaunchKernelGGL(
         k_dflash_block_attn_batch_s1,
-        dim3(num_kv_heads, num_splits, slots.batch_size * r_tiles), dim3(256u, 1u, 1u), 0, st,
+        dim3(num_kv_heads * gqa_chunks, num_splits, slots.batch_size * r_tiles), dim3(256u, 1u, 1u), 0, st,
         static_cast<const uint16_t*>(q_rot_bf16),
         slots,
         static_cast<float2*>(scratch_ml),
         static_cast<float*>(scratch_acc),
         static_cast<uint16_t*>(out_attn_bf16),
-        seq_len, num_q_heads, num_kv_heads, head_dim, window, num_splits, attn_scale_log2);
+        seq_len, num_q_heads, num_kv_heads, head_dim, window, num_splits, attn_scale_log2, is_causal);
 
     if (num_splits == 1u) return;
 

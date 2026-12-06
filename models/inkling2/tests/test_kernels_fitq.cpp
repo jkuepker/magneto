@@ -14,6 +14,7 @@
 //      when `FITQ_VECTORS_DIR` or `argv[1]` is provided.
 
 #include "fitq_launchers.hpp"
+#include "inkling2/constants.hpp"
 #include "fitq_test_vectors.hpp"
 #include "magneto/fitq.hpp"
 #include "magneto/hip_ctx.hpp"
@@ -444,6 +445,8 @@ void test_gpu_moe_simt_and_wmma(HipDevice& dev) {
     FitqMoeParams mp;
     mp.num_rows = R; mp.num_experts = E; mp.topk = topk;
     mp.hidden_size = H; mp.inter_size = I;
+    mp.gate_cap = inkling2::kMlpGateSoftcap; mp.up_cap = inkling2::kMlpUpSoftcap;
+    mp.activation = FitqMoeActivation::SituCapped;
     mp.rot_in = 128u; mp.rot_out = 128u; mp.unit = unit;
     mp.kind = FitqStorageKind::Packed; mp.code = ct;
 
@@ -795,6 +798,7 @@ void test_gpu_serving_het_and_splitk(HipDevice& dev) {
             mp.num_rows = M; mp.num_experts = E; mp.topk = topk;
             mp.hidden_size = H; mp.inter_size = I;
             mp.rot_in = 256u; mp.rot_out = 128u; mp.gate_cap = 30.0f; mp.up_cap = 30.0f;
+            mp.activation = FitqMoeActivation::SituCapped;
 
             // SIMT full M
             launch_fitq_moe_w13_het_a8_simt(

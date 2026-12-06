@@ -395,6 +395,17 @@ __device__ __forceinline__ void wave32_hadamard_lds_128_strict(float* __restrict
     buf[base + 3u] = a3 * inv_s;
 }
 
+// MoE w13 epilogue dispatch. `act` = static_cast<uint32_t>(FitqMoeActivation). SituCapped path is the
+// unchanged `ink_situ_bf16`; SiluSwiglu matches Qwen4 FP32 SiLU (`v / (1 + expf(-v))`) with `wt` baked in
+// (FITQ combine kernels are unweighted).
+__device__ __forceinline__ uint16_t fitq_moe_act_bf16(float g, float u, float wt, float gate_cap, float up_cap,
+                                                      uint32_t act) {
+    if (act == static_cast<uint32_t>(FitqMoeActivation::SiluSwiglu)) {
+        return f2bf_rne((g / (1.0f + expf(-g))) * u * wt);
+    }
+    return ink_situ_bf16(g, u, wt, gate_cap, up_cap);
+}
+
 __device__ __forceinline__ float fitq_situ_f32(float g, float u, float wt, float gate_cap, float up_cap) {
     return bf2f(ink_situ_bf16(g, u, wt, gate_cap, up_cap));
 }

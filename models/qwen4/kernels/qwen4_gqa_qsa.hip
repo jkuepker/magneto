@@ -11,7 +11,7 @@
 //   (qwen4_gqa_wmma.hip: Class F BF16 WMMA FlashAttention for dense prefill.)
 //   k_qsa_norm_rope    : indexer q_layernorm / k_layernorm (group 128); iq RoPE-64 at tok_pos.
 //   k_qsa_compress     : groups completed by this batch -> bf16(RoPE-64(bf16(mean of 4 ik), 4g)).
-//   k_qsa_pending      : stash ik of each sequence's trailing incomplete group (ring pos % 4).
+//   k_qsa_pending      : stash ik of each sequence's trailing incomplete group (ring pos & 7, 8 entries).
 //   k_qsa_score        : score[g] = sum_h relu(iq_h . key_g) / sqrt(128) for complete groups (L > 2051 only).
 //   k_qsa_select       : deterministic top-k by (score desc, group asc) via bitwise threshold search +
 //                        index-bound tie search + ordered block-scan compaction (all LDS-only).
@@ -48,6 +48,10 @@ constexpr uint32_t kQsaHd    = kQ4QsaHeadDim;  // 128
 constexpr uint32_t kQsaNh    = kQ4QsaHeads;    // 4
 constexpr uint32_t kQsaRow   = (kQsaNh + 1u) * kQsaHd;  // 640
 constexpr uint32_t kCmp      = kQ4QsaCompress; // 4
+// Pending ring: 8 entries indexed pos & 7 (== qwen4_state.hpp kQ4QsaPendingSlots; keep in sync). A verify window
+// of <= 8 rows then never aliases two of its own rows, so rolling back needs only the committed entries.
+constexpr uint32_t kRing     = 2u * kQ4QsaCompress; // 8
+static_assert((kRing & (kRing - 1u)) == 0u && kRing % kCmp == 0u, "ring must be a power-of-two multiple of kCmp");
 constexpr uint32_t kSelCap   = kQ4QsaMaxSelected;  // 2051
 constexpr uint32_t kSelWaves = 8u;
 constexpr uint32_t kSelThreads = kSelWaves * 32u;
@@ -499,7 +503,7 @@ __global__ __launch_bounds__(256) void k_qsa_compress(const int32_t* __restrict_
     for (uint32_t qq = 0u; qq < kCmp; ++qq) {
         const int32_t   pq  = int32_t(g * kCmp + qq);
         const int32_t   row = batch_row_of(tok_slot, tok_pos, T, t, slot, pos, pq);
-        const uint16_t* src = (row >= 0) ? (ik_out + uint64_t(row) * kQsaHd) : (pend + uint64_t(qq) * kQsaHd);
+        const uint16_t* src = (row >= 0) ? (ik_out + uint64_t(row) * kQsaHd) : (pend + uint64_t((g * kCmp + qq) & (kRing - 1u)) * kQsaHd);
 #pragma unroll
         for (uint32_t m = 0u; m < 4u; ++m) x[m] += bf2f(src[lane + 32u * m]);
     }
@@ -522,10 +526,10 @@ __global__ __launch_bounds__(256) void k_qsa_pending(const int32_t* __restrict__
     const int32_t pos  = tok_pos[t];
     const int32_t slot = tok_slot[t];
     if (slot < 0 || pos < 0 || (uint32_t(pos) % kCmp) == kCmp - 1u) return;
-    // Skip only if a strictly later row with the same (pos % 4) in this segment overwrites it cleanly in-batch.
-    if (batch_row_of(tok_slot, tok_pos, T, t, slot, pos, pos + int32_t(kCmp)) >= 0) return;
+    // Skip only if a strictly later row with the same (pos & 7) in this segment overwrites it cleanly in-batch.
+    if (batch_row_of(tok_slot, tok_pos, T, t, slot, pos, pos + int32_t(kRing)) >= 0) return;
     auto* dst = reinterpret_cast<uint16_t*>(pending + uint64_t(slot) * pending_stride) +
-                uint64_t(uint32_t(pos) % kCmp) * kQsaHd;
+                uint64_t(uint32_t(pos) & (kRing - 1u)) * kQsaHd;
     const uint16_t* src = ik_out + uint64_t(t) * kQsaHd;
 #pragma unroll
     for (uint32_t m = 0u; m < 4u; ++m) dst[lane + 32u * m] = src[lane + 32u * m];
@@ -898,7 +902,7 @@ Status launch_qsa_index_and_select(HipStream& stream, const Q4Batch& batch, cons
     if (!fits(ik_out, T * kQsaHd * 2u)) return bad("ik_out too small");
     if (!fits(scores, T * bufs.max_groups * 4u)) return bad("scores too small");
     if (!fits(sel_idx, T * kSelCap * 4u) || !fits(sel_count, T * 4u)) return bad("sel_idx / sel_count too small");
-    const uint64_t pend_bytes = uint64_t(kCmp) * kQsaHd * 2u;
+    const uint64_t pend_bytes = uint64_t(kRing) * kQsaHd * 2u;
     const uint64_t grp_bytes  = uint64_t(bufs.max_groups) * kQsaHd * 2u;
     if (bufs.ik_pending.base.dev_ptr == nullptr || bufs.ik_pending.stride_bytes < pend_bytes ||
         bufs.ik_pending.base.size < pend_bytes) {

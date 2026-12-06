@@ -63,7 +63,7 @@ Status Qwen4StateConfig::validate() const {
     if (num_slots == 0u || num_slots > 65535u) return bad("num_slots must be in [1, 65535]");
     if (max_model_len == 0u) return bad("max_model_len must be > 0");
     if (page_tokens == 0u) return bad("page_tokens must be > 0");
-    if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 3 (QSA pending-ring rollback invariant)");
+    if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 7 (verify window <= 8 rows / QSA pending ring)");
     if (num_linear_layers > 0u) {
         if (gdn_head_dim != kQ4GdnHeadDim) return bad("GDN head_dim must be 128");
         if (gdn_nk_local == 0u || gdn_nv_local == 0u || gdn_nv_local % gdn_nk_local != 0u) {
@@ -168,10 +168,17 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
 
     // ---- host bookkeeping (all capacity reserved here) ----
     p->slots_.resize(cfg.num_slots);
+    uint32_t slot_i = 0;
     for (SlotHost& sh : p->slots_) {
         sh.pages.reserve(max_pages);
+        sh.cur = slot_i++;   // committed record id (clear_slot never resets it: ids are permuted by commits)
         p->clear_slot(sh);
     }
+    const uint32_t lanes = cfg.spec_pool_slots();
+    p->lane_rec_.resize(size_t(lanes) * cfg.spec_rows);
+    for (uint32_t i = 0; i < p->lane_rec_.size(); ++i) p->lane_rec_[i] = int32_t(cfg.scratch_base() + i);
+    p->free_lanes_.reserve(lanes);
+    for (uint32_t l = lanes; l-- > 0;) p->free_lanes_.push_back(l);
     p->free_pages_.reserve(num_pages);
     for (uint64_t i = num_pages; i-- > 0;) p->free_pages_.push_back(int32_t(i));
     p->pt_host_.assign(S * max_pages, 0);
@@ -194,10 +201,18 @@ void Qwen4StatePool::release_pages(SlotHost& s) noexcept {
     s.pages.clear();
 }
 
+void Qwen4StatePool::release_lane(SlotHost& s) noexcept {
+    if (s.verify_lane >= 0) {
+        free_lanes_.push_back(uint32_t(s.verify_lane));   // capacity reserved at create
+        s.verify_lane = -1;
+    }
+}
+
 void Qwen4StatePool::clear_slot(SlotHost& s) noexcept {
+    release_lane(s);
     s.state_valid      = false;
     s.seq_len          = 0;
-    s.cur              = 0;
+    // s.cur is deliberately kept: any record id is valid while !state_valid (kernels read -1 = zero state).
     s.ple              = PleContext::initial(cfg_.ple_eos);
     s.verify_open      = false;
     s.verify_rows      = 0;
@@ -296,11 +311,11 @@ Status Qwen4StatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
 // ============================================================================
 int32_t Qwen4StatePool::state_in_record(uint32_t slot) const noexcept {
     const SlotHost& s = slots_[slot];
-    return s.state_valid ? record_index(slot, s.cur) : -1;
+    return s.state_valid ? int32_t(s.cur) : -1;
 }
 
 int32_t Qwen4StatePool::current_record(uint32_t slot) const noexcept {
-    return record_index(slot, slots_[slot].cur);
+    return int32_t(slots_[slot].cur);
 }
 
 void Qwen4StatePool::commit_tokens(uint32_t slot, uint32_t new_len, const PleContext& ple) noexcept {
@@ -310,9 +325,9 @@ void Qwen4StatePool::commit_tokens(uint32_t slot, uint32_t new_len, const PleCon
     s.state_valid = s.state_valid || new_len > 0u;
 }
 
-Status Qwen4StatePool::copy_record(uint32_t slot, uint32_t src_j, uint32_t dst_j) {
-    const uint64_t src = uint64_t(record_index(slot, src_j));
-    const uint64_t dst = uint64_t(record_index(slot, dst_j));
+Status Qwen4StatePool::copy_record(uint32_t src_rec, uint32_t dst_rec) {
+    const uint64_t src = src_rec;
+    const uint64_t dst = dst_rec;
     struct Kind {
         const DeviceBuffer RankBuffers::* buf;
         uint64_t                          rec_bytes;
@@ -374,9 +389,12 @@ Status Qwen4StatePool::backup_qsa_pending(uint32_t slot) {
 Status Qwen4StatePool::repair_qsa_pending(uint32_t slot, uint32_t old_len, uint32_t new_len) {
     if (Status st = check_slot(slot, "repair_qsa_pending"); !st.ok()) return st;
     const uint32_t c = cfg_.qsa_compress ? cfg_.qsa_compress : kQ4QsaCompress;
-    // Only the committed entries [c * (old_len / c), old_len) of a still-incomplete group can be stale.
+    // Only the committed entries of positions [c * (old_len / c), old_len) of a still-incomplete group can be
+    // stale (a rejected window row q = p + 8 aliases ring entry p & 7). Accepted rows' entries are intact because
+    // a <= 8-row window never aliases itself. c divides the ring size, so the range never wraps.
     if (new_len / c != old_len / c || old_len % c == 0u) return Status::Ok();
-    return copy_qsa_pending(slot, &RankBuffers::qsa_pending_backup, &RankBuffers::qsa_pending, 0u, old_len % c);
+    const uint32_t first = (c * (old_len / c)) & (kQ4QsaPendingSlots - 1u);
+    return copy_qsa_pending(slot, &RankBuffers::qsa_pending_backup, &RankBuffers::qsa_pending, first, old_len % c);
 }
 
 Status Qwen4StatePool::begin_verify(uint32_t slot, uint32_t rows, std::span<int32_t> out_row_records) {
@@ -389,13 +407,21 @@ Status Qwen4StatePool::begin_verify(uint32_t slot, uint32_t rows, std::span<int3
                    std::to_string(cfg_.spec_rows) + ")");
     }
     if (out_row_records.size() < rows) return bad("begin_verify: out_row_records too small");
-    s.verify_j[0] = s.cur;
-    uint32_t n    = 1;
-    for (uint32_t j = 0; j < cfg_.working_records() && n < rows; ++j) {
-        if (j != s.cur) s.verify_j[n++] = j;
+    if (s.verify_open) return bad("begin_verify: a verify window is already open on the slot");
+    int32_t lane = -1;
+    if (rows >= 2u) {
+        if (free_lanes_.empty()) {
+            return Status::Err(ErrorCode::Busy, "qwen4_state: no free verify lane (max_verify_slots = " +
+                                                    std::to_string(max_verify_slots()) + ")");
+        }
+        lane = int32_t(free_lanes_.back());
+        free_lanes_.pop_back();
     }
-    for (uint32_t r = 0; r < rows; ++r) {
-        out_row_records[r] = record_index(slot, s.verify_j[r]);
+    s.verify_lane      = lane;
+    out_row_records[0] = int32_t(s.cur);
+    s.verify_ple[0]    = s.ple;
+    for (uint32_t r = 1; r < rows; ++r) {
+        out_row_records[r] = lane_rec_[size_t(lane) * cfg_.spec_rows + (r - 1u)];
         s.verify_ple[r]    = s.ple;
     }
     s.verify_open = true;
@@ -415,7 +441,13 @@ Status Qwen4StatePool::commit_verify(uint32_t slot, uint32_t rows_kept) {
     if (rows_kept == 0u || rows_kept > s.verify_rows) return bad("commit_verify: rows_kept out of range");
     const uint32_t old_len = s.verify_base;
     const uint32_t new_len = old_len + rows_kept;
-    s.cur         = s.verify_j[rows_kept - 1u];
+    if (rows_kept >= 2u) {   // O(1) swap: the accepted scratch record becomes committed, the old one joins the lane
+        int32_t& rec = lane_rec_[size_t(s.verify_lane) * cfg_.spec_rows + (rows_kept - 2u)];
+        const int32_t old_cur = int32_t(s.cur);
+        s.cur = uint32_t(rec);
+        rec   = old_cur;
+    }
+    release_lane(s);
     s.ple         = s.verify_ple[rows_kept - 1u];
     s.seq_len     = new_len;
     s.verify_open = false;
@@ -432,7 +464,7 @@ Status Qwen4StatePool::snapshot_recurrent(uint32_t slot) {
     SlotHost& s = slots_[slot];
     if (s.verify_open) return bad("snapshot_recurrent: verify window open");
     if (s.state_valid) {
-        if (Status st = copy_record(slot, s.cur, cfg_.snapshot_record_j()); !st.ok()) return st;
+        if (Status st = copy_record(s.cur, cfg_.snapshot_record(slot)); !st.ok()) return st;
     }
     if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending, &RankBuffers::qsa_pending_snap, 0u,
                                      kQ4QsaPendingSlots);
@@ -452,7 +484,7 @@ Status Qwen4StatePool::restore_recurrent(uint32_t slot) {
     SlotHost& s = slots_[slot];
     if (!s.snap_valid) return bad("restore_recurrent: no snapshot");
     if (s.snap_state_valid) {
-        if (Status st = copy_record(slot, cfg_.snapshot_record_j(), s.cur); !st.ok()) return st;
+        if (Status st = copy_record(cfg_.snapshot_record(slot), s.cur); !st.ok()) return st;
     }
     if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending_snap, &RankBuffers::qsa_pending, 0u,
                                      kQ4QsaPendingSlots);
@@ -462,6 +494,7 @@ Status Qwen4StatePool::restore_recurrent(uint32_t slot) {
     s.state_valid = s.snap_state_valid;
     s.seq_len     = s.snap_len;
     s.ple         = s.snap_ple;
+    release_lane(s);
     s.verify_open = false;
     s.verify_rows = 0;
     return Status::Ok();
@@ -527,7 +560,10 @@ Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
     const uint64_t    L = cfg_.num_kv_layers();
     m.tp                = cfg_.tp;
     m.num_slots         = cfg_.num_slots;
-    m.records_per_slot  = cfg_.records_per_slot();
+    m.total_records     = cfg_.total_records();
+    m.spec_pool_slots   = cfg_.spec_pool_slots();
+    m.spec_rows         = cfg_.spec_rows;
+    m.verify_lanes_free = uint32_t(free_lanes_.size());
     m.gdn_state_bytes   = R * cfg_.gdn_state_record_bytes();
     m.gdn_conv_bytes    = R * cfg_.gdn_conv_record_bytes();
     m.ple_conv_bytes    = R * cfg_.ple_conv_record_bytes();
@@ -539,8 +575,7 @@ Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
                               : 0u;
     m.total_bytes_per_rank = bytes_per_rank_;
     m.recurrent_bytes_per_slot =
-        uint64_t(cfg_.records_per_slot()) *
-        (cfg_.gdn_state_record_bytes() + cfg_.gdn_conv_record_bytes() + cfg_.ple_conv_record_bytes());
+        (R * (cfg_.gdn_state_record_bytes() + cfg_.gdn_conv_record_bytes() + cfg_.ple_conv_record_bytes())) / S;
     m.kv_bytes_per_token  = cfg_.kv_token_layer_bytes() * L;
     m.qsa_bytes_per_token = cfg_.qsa_enabled ? (uint64_t(cfg_.qsa_head_dim) * 2u * L) / cfg_.qsa_compress : 0u;
     m.page_tokens         = cfg_.page_tokens;

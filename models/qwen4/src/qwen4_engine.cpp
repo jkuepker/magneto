@@ -26,10 +26,12 @@
 // Order of operations per step (the MTP head reuses `Qwen4Graph::logits_shard`): forward -> host-sample ALL rows ->
 // commit_verify -> ingest_rows -> (next step) propose -> forward.
 
+#include "qwen4/config.hpp"
 #include "qwen4/constants.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 
+#include "qwen4_dflash.hpp"
 #include "qwen4_graph.hpp"
 #include "qwen4_mtp.hpp"
 
@@ -48,7 +50,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <memory>
@@ -85,6 +89,25 @@ Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsuppo
 
 // Spec decoding is only profitable at small batch (each verify forward must stay a single captured step).
 constexpr uint32_t kSpecMaxBatch = 8;
+// MTP / cascade chain depth (verify window <= 4 rows). DFlash2 may go up to kQ4MaxSpecRows (block_size - 1).
+constexpr uint32_t kQ4MtpMaxK = 3;
+// DFlash2 verifies at most this many sequences per forward (B * (1 + m) <= kQ4GraphMaxRows still leaves m >= 3).
+constexpr uint32_t kDFlashGroupMax = 4;
+
+// Size of the drafter `.fitq` (file, or the largest `*.fitq` of a directory): VRAM reserve estimate only.
+uint64_t fitq_path_bytes(const std::string& path) noexcept {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec)) return uint64_t(fs::file_size(path, ec));
+    uint64_t best = 0;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() == ".fitq") {
+            std::error_code e2;
+            best = std::max<uint64_t>(best, uint64_t(fs::file_size(it->path(), e2)));
+        }
+    }
+    return best;
+}
 constexpr float    kMaskBias     = -1.0e30f;
 
 const char* spec_mode_str(SpecMode m) noexcept {
@@ -178,6 +201,7 @@ struct Seq {
     int32_t           anchor      = 0;   // last sampled token, not yet processed by the model
     uint64_t          rng         = 0;
     bool              use_mtp     = false;
+    bool              use_dflash  = false;   // DFlash2 draft KV is complete (every processed row ingested)
     bool              use_suffix  = false;
     bool              first_done  = false;
     RequestMetrics    m;
@@ -198,7 +222,11 @@ public:
         // ---- tokenizer + chat encoder (best effort unless the user pointed at a directory explicitly) ----
         {
             const bool        explicit_dir = !cfg_.tokenizer_dir.empty();
-            const std::string dir          = explicit_dir ? cfg_.tokenizer_dir : probe.root;
+            std::string       dir          = explicit_dir ? cfg_.tokenizer_dir : probe.root;
+            if (!explicit_dir) {  // FITQ: probe.root is the .fitq file; tokenizer files live in its directory
+                Qwen4FitqPaths fp;
+                if (resolve_qwen4_fitq_paths(probe.root, &fp).ok()) dir = fp.dir;
+            }
             Status            st           = Qwen4Tokenizer::load(dir, &tokenizer_);
             if (!st.ok()) {
                 tokenizer_.reset();
@@ -208,18 +236,58 @@ public:
 
         // ---- speculation plan ----
         const SpecMode mode = cfg_.spec.mode;
-        if (mode == SpecMode::DSpark || mode == SpecMode::DFlash2 || mode == SpecMode::DFlash2Tree) {
-            return unsupported(std::string("spec mode '") + spec_mode_str(mode) + "' is an inkling2 drafter; use off|suffix|mtp|cascade");
+        if (mode == SpecMode::DSpark) {
+            return unsupported("spec mode 'dspark' is an inkling2 drafter; use off|suffix|mtp|cascade|dflash");
+        }
+        if (mode == SpecMode::DFlash2Tree) {
+            return unsupported("spec mode 'dflash2_tree' (tree verification) is not implemented for qwen4; use --spec dflash (chain)");
         }
         const bool want_suffix = mode == SpecMode::SuffixOnly || mode == SpecMode::Cascade;
         bool       want_mtp    = mode == SpecMode::Mtp || mode == SpecMode::Cascade;
-        spec_k_                = mode == SpecMode::Off ? 0u : std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MaxSpecRows);
+        const bool want_dflash = mode == SpecMode::DFlash2;
+        if (const char* sg = std::getenv("MAGNETO_Q4_SPEC_GATE"); sg != nullptr && sg[0] == '0' && sg[1] == '\0') {
+            spec_gate_enabled_ = false;
+        }
 
-        // ---- graph options (from_engine only sizes spec rows for Mtp; suffix / cascade need them too) ----
+        // DFlash2: the drafter `.fitq` header is parsed BEFORE the graph exists (tap layers / count). Works for FITQ
+        // targets (no MTP head) and BF16 / FP8 targets alike.
+        Qwen4DFlashConfig df_cfg{};
+        std::string       df_path;
+        if (want_dflash) {
+            df_path = cfg_.dflash_model_dir;
+            if (df_path.empty()) {
+                if (const char* env = std::getenv("MAGNETO_DFLASH_DIR"); env != nullptr && env[0] != '\0') df_path = env;
+            }
+            if (df_path.empty()) {
+                return bad("spec mode 'dflash' needs --dflash-model <file.fitq | dir with one *.fitq> (or MAGNETO_DFLASH_DIR)");
+            }
+            Q4E_TRY(parse_fitq_dflash_config(df_path, &df_cfg));
+            if (df_cfg.num_taps == 0u || df_cfg.block_size < 2u) return bad("dflash drafter has no taps / block_size < 2");
+        }
+        if (mode == SpecMode::Off) {
+            spec_k_ = 0u;
+        } else if (want_dflash) {
+            const uint32_t cap = std::min<uint32_t>(kQ4MaxSpecRows, df_cfg.block_size - 1u);
+            const uint32_t req = cfg_.spec.max_draft_k == 0u ? 7u : cfg_.spec.max_draft_k;
+            spec_k_            = std::clamp<uint32_t>(std::min(req, cap), 1u, cap);
+        } else if (want_mtp) {
+            spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MtpMaxK);  // mtp / cascade: verify window <= 4 rows
+        } else {
+            spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MaxSpecRows);
+        }
+
+        // ---- graph options (from_engine only sizes spec rows for Mtp; suffix / cascade / dflash need them too) ----
         Qwen4GraphOptions qopts = Qwen4GraphOptions::from_engine(cfg_);
         qopts.model_dir         = probe.root;
         qopts.spec_rows         = spec_k_;
         qopts.logits_rows       = std::max<uint32_t>(64u, qopts.max_seqs_per_step * (1u + qopts.spec_rows));
+        if (want_dflash) {
+            qopts.dflash_num_taps   = df_cfg.num_taps;
+            qopts.dflash_tap_layers = df_cfg.target_layer_ids;
+            // The drafter (weights, codebooks, KV rings, scratch) loads onto rank 0 AFTER the graph sized the KV pool
+            // from free VRAM: leave room for it.
+            qopts.vram_reserve_bytes += fitq_path_bytes(df_path) + (768ULL << 20);
+        }
 
         // ---- devices (rank 0 = device_id, rank 1 = tp peer); the graph enables P2P itself ----
         const uint32_t tp  = qopts.tp;
@@ -235,7 +303,7 @@ public:
 
         // ---- drafters ----
         if (want_mtp) {
-            if (graph_->config().mtp_num_hidden_layers == 0u) {
+            if (!graph_->has_mtp()) {
                 if (mode == SpecMode::Mtp) return unsupported("spec mode 'mtp' requested but the checkpoint has no MTP head");
                 want_mtp = false;  // cascade degrades to suffix-only
             } else {
@@ -246,6 +314,14 @@ public:
             }
         }
         const uint32_t num_slots = graph_->state_pool().num_slots();
+        if (want_dflash) {
+            Qwen4DFlashOptions dopt;
+            dopt.fitq_path = df_path;
+            dopt.num_slots = num_slots;
+            dopt.max_k     = spec_k_;
+            Q4E_TRY(Qwen4DFlashDrafter::create(*graph_, dopt, &dflash_));
+            df_path_ = df_path;
+        }
         if (want_suffix) {
             suffix_.resize(num_slots);
             for (auto& s : suffix_) {
@@ -255,7 +331,7 @@ public:
                                                       std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()));
             }
         }
-        spec_possible_ = (mtp_ != nullptr) || !suffix_.empty();
+        spec_possible_ = (mtp_ != nullptr) || (dflash_ != nullptr) || !suffix_.empty();
         runtime_spec_.store(spec_possible_, std::memory_order_relaxed);
 
         // Capture the decode / verify HipGraph shapes now (dummy rows, StatePool untouched), so the first served step of
@@ -295,8 +371,9 @@ public:
         server_info_.system_fingerprint = "magneto-dev-qwen4-" + graph_->config().model_type + "-tp" + std::to_string(tp);
         server_info_.device_name        = caps.name;
         server_info_.gcn_arch           = caps.gcn_arch_name;
-        server_info_.weight_tier        = graph_->config().fp8_block != 0u ? "fp8" : "bf16";
-        server_info_.draft_tier         = mtp_ ? "bf16" : "";
+        server_info_.weight_tier        = graph_->config().is_fitq ? "fitq" : (graph_->config().fp8_block != 0u ? "fp8" : "bf16");
+        server_info_.draft_tier         = mtp_ ? "bf16" : (dflash_ ? "fitq" : "");
+        server_info_.dflash_model       = df_path_;
         server_info_.kv_dtype           = "bf16";
         server_info_.spec_mode          = spec_mode_str(mode);
         server_info_.max_model_len      = cfg_.max_model_len;
@@ -409,7 +486,11 @@ public:
 
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override {
         graph_->set_head_screen_enabled(head_screen_enabled);
-        runtime_spec_.store(spec_enabled && spec_possible_, std::memory_order_relaxed);
+        const bool want_spec = spec_enabled && spec_possible_;
+        const bool prev_spec = runtime_spec_.exchange(want_spec, std::memory_order_relaxed);
+        if (want_spec != prev_spec) {
+            gate_reset_pending_.store(true, std::memory_order_release);
+        }
         cut_override_.store(cut_override, std::memory_order_relaxed);
         return Status::Ok();
     }
@@ -509,6 +590,7 @@ private:
         TokenCallback  cb   = std::move(s.cb);
         graph_->state_pool().free_slot(slot);
         if (mtp_) mtp_->rollback_slot(slot, 0u);
+        if (dflash_) dflash_->reset_slot_index(slot);
         s = Seq{};
         active_.fetch_sub(1u, std::memory_order_relaxed);
         if (cb) cb(ev);
@@ -634,6 +716,10 @@ private:
     // ---------------------------------------------------------------- admission
     void admit() {
         auto& pool = graph_->state_pool();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            admit_demand_ = active_.load(std::memory_order_relaxed) + uint32_t(queue_.size());  // load seen by this round
+        }
         for (;;) {
             if (active_.load(std::memory_order_relaxed) >= seqs_.size()) break;
             PendingRequest p;
@@ -683,7 +769,12 @@ private:
         const bool spec   = runtime_spec_.load(std::memory_order_relaxed);
         s.use_mtp         = spec && mtp_ != nullptr;
         s.use_suffix      = spec && !suffix_.empty();
+        // DFlash2 only drafts for greedy requests at low load (spec batches are <= kSpecMaxBatch sequences): above that
+        // the draft KV would have to be ingested for nothing, and a missed ingest cannot be recovered.
+        s.use_dflash      = spec && dflash_ != nullptr && !(s.req.sampling.temperature > 0.0f) &&
+                            admit_demand_ <= kSpecMaxBatch;
         if (mtp_) mtp_->rollback_slot(slot, 0u);
+        if (dflash_) dflash_->reset_slot_index(slot);
         if (s.use_suffix) {
             suffix_[slot]->reset();
             suffix_[slot]->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
@@ -739,6 +830,12 @@ private:
         if (mtp_) mtp_->rollback_slot(s.slot, 0u);
     }
 
+    // Non-fatal DFlash2 failure (or a missed ingest = hole in the draft KV): stop drafting for this request.
+    void dflash_failed(Seq& s) {
+        s.use_dflash = false;
+        if (dflash_) dflash_->reset_slot_index(s.slot);
+    }
+
     // ---------------------------------------------------------------- prefill
     void run_prefill_chunk() {
         Seq* s = nullptr;
@@ -775,6 +872,11 @@ private:
             return;
         }
         s->prefill_pos = pos + n;
+        // DFlash2: the rank-0 tap buffer holds this forward's rows (one chunk <= max_tokens == exactly one sub-batch);
+        // ingest them before ANY other forward overwrites it.
+        if (s->use_dflash) {
+            if (res.sub_batches != 1u || !dflash_->ingest_rows(s->slot, pos, n, 0u).ok()) dflash_failed(*s);
+        }
 
         int32_t first = 0;
         if (last) {
@@ -800,7 +902,7 @@ private:
     void draft(Item& it) {
         Seq&                  s  = *it.s;
         const SamplingParams& sp = s.req.sampling;
-        if (!(s.use_mtp || s.use_suffix)) return;
+        if (!(s.use_mtp || s.use_suffix || s.use_dflash)) return;
         if (sp.temperature > 0.0f) return;                  // greedy only (exact T=0 parity)
         if (!sp.ignore_eos && s.completion + 1u < sp.min_tokens) return;  // stop-token masking active
         const uint32_t remaining = sp.max_tokens > s.completion ? sp.max_tokens - s.completion : 0u;
@@ -811,6 +913,29 @@ private:
         std::array<int32_t, kMaxDraftTokens> buf{};
         uint32_t                             n = 0;
         bool                                 suffix = false;
+        if (s.use_dflash) {
+            // Synchronous per-slot block proposal (greedy; requests with T > 0 never get use_dflash). Needs every
+            // position < L ingested (no hole), which dflash_failed() guarantees by dropping the request otherwise.
+            const uint32_t k = std::min(m_cap, mtp_m_sel_);
+            if (k == 0u) return;
+            if (dflash_->kv_len(s.slot) < it.L) {
+                dflash_failed(s);
+                return;
+            }
+            float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
+            if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
+            Qwen4DFlashDraft d;
+            uint64_t         rng = s.rng;  // unused at T == 0; a copy so the request's sampling stream is never touched
+            if (Status ps = dflash_->propose_tokens(s.slot, s.anchor, it.L, k, 0.0f, &rng, cut, &d, sp.ignore_eos);
+                !ps.ok()) {
+                dflash_failed(s);
+                return;
+            }
+            n = std::min<uint32_t>(d.num_draft, k);
+            for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
+            set_draft(it, buf.data(), n, k, false);
+            return;
+        }
         if (s.use_suffix) {
             n      = suffix_[s.slot]->propose(buf.data(), m_cap);
             suffix = n > 0u;
@@ -891,10 +1016,33 @@ private:
         uint32_t seqs = 0, commits = 0;
     };
 
-    uint32_t gate_best_m(const GateBucket& g) const noexcept {
+    // Largest draft depth reachable at group size B: B * (1 + m) <= rows cap (and <= spec_k_). MTP groups are sized so
+    // that spec_k_ is always reachable; DFlash2 groups (<= kDFlashGroupMax) trade depth for fewer forwards.
+    uint32_t gate_m_max(uint32_t B) const noexcept {
+        const uint32_t cap_rows = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
+        const uint32_t per      = B > 0u ? cap_rows / B : cap_rows;
+        return std::min<uint32_t>(spec_k_, per > 1u ? per - 1u : 0u);
+    }
+
+    uint32_t gate_best_m(const GateBucket& g, uint32_t m_max) const noexcept {
+        if (dflash_ != nullptr) {
+            const uint32_t m_lo    = std::min<uint32_t>(3u, m_max);
+            uint32_t       best    = m_lo;
+            double         rate    = -1.0;
+            const uint32_t cand[2] = {m_lo, m_max};
+            for (uint32_t m : cand) {
+                const GateCell& c = g.cell[m];
+                if (c.n == 0u || c.ms <= 0.0) continue;
+                if (const double r = c.acc / c.ms; r > rate) {
+                    rate = r;
+                    best = m;
+                }
+            }
+            return best;
+        }
         uint32_t best = 1;
         double   rate = -1.0;
-        for (uint32_t m = 1; m <= spec_k_; ++m) {
+        for (uint32_t m = 1; m <= m_max; ++m) {
             const GateCell& c = g.cell[m];
             if (c.n == 0u || c.ms <= 0.0) continue;
             if (const double r = c.acc / c.ms; r > rate) {
@@ -906,22 +1054,34 @@ private:
     }
 
     uint32_t gate_choose(uint32_t B) {
-        GateBucket& g = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)];
+        GateBucket&    g     = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)];
+        const uint32_t m_max = gate_m_max(B);
+        if (m_max == 0u) return 0u;
         if (g.refresh_left > 0u) {
             --g.refresh_left;
             return 0u;
         }
         if (g.probe_left > 0u) {
             --g.probe_left;
-            return gate_best_m(g);
+            return gate_best_m(g, m_max);
         }
-        if (g.cell[0].n < kGateMinSamples) return 0u;
-        for (uint32_t m = 1; m <= spec_k_; ++m) {
-            if (g.cell[m].n < kGateMinSamples) return m;  // explore
+        if (dflash_ != nullptr) {
+            // DFlash2 runs the full block_size drafter pass regardless of m; compare m_lo vs m_max vs 0.
+            const uint32_t m_lo = std::min<uint32_t>(3u, m_max);
+            if (g.cell[m_lo].n < 6u) return m_lo;
+            if (m_max > m_lo && g.cell[m_max].n < 4u) return m_max;
+            if (g.cell[0].n < 2u) return 0u;
+        } else {
+            if (g.cell[0].n < kGateMinSamples) return 0u;
+            for (uint32_t m = 1; m <= m_max; ++m) {
+                if (g.cell[m].n < kGateMinSamples) return m;  // explore
+            }
         }
-        const uint32_t  best = gate_best_m(g);
-        const GateCell& c    = g.cell[best];
-        if (c.acc * g.cell[0].ms > kGateMargin * c.ms) {
+        const uint32_t  best        = gate_best_m(g, m_max);
+        const GateCell& c           = g.cell[best];
+        const double    margin      = dflash_ != nullptr ? 1.02 : kGateMargin;
+        const uint32_t  probe_every = dflash_ != nullptr ? 32u : kGateProbeEvery;
+        if (c.acc * g.cell[0].ms > margin * c.ms) {
             g.off_steps = 0;
             if (++g.on_steps >= kGateRefreshEvery) {
                 g.on_steps      = 0;
@@ -930,7 +1090,7 @@ private:
             return best;
         }
         g.on_steps = 0;
-        if (++g.off_steps >= kGateProbeEvery) {
+        if (++g.off_steps >= probe_every) {
             g.off_steps  = 0;
             g.probe_left = kGateProbeLen;
         }
@@ -959,7 +1119,19 @@ private:
         const bool     spec_batch = dec.size() <= kSpecMaxBatch && spec_k_ > 0u;
         const uint32_t cap_rows   = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
         const uint32_t rows_max   = 1u + (spec_batch ? spec_k_ : 0u);
-        const uint32_t per_group  = std::max<uint32_t>(1u, std::min<uint32_t>(graph_->options().max_seqs_per_step, cap_rows / rows_max));
+        uint32_t       per_group  = std::max<uint32_t>(1u, std::min<uint32_t>(graph_->options().max_seqs_per_step, cap_rows / rows_max));
+        if (dflash_ != nullptr) {
+            // Above kSpecMaxBatch nothing drafts any more and the draft KV is no longer ingested: drop DFlash2 for the
+            // affected requests (a later re-enable would find a hole). At <= kSpecMaxBatch, verify groups are capped at
+            // kDFlashGroupMax sequences so every one can still draft m >= 3 rows (B * (1 + m) <= 16).
+            if (!spec_batch) {
+                for (Seq* s : dec) {
+                    if (s->use_dflash) dflash_failed(*s);
+                }
+            } else {
+                per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kDFlashGroupMax}));
+            }
+        }
         for (size_t i = 0; i < dec.size(); i += per_group) {
             if (graph_->poisoned()) return;
             const size_t cnt = std::min<size_t>(per_group, dec.size() - i);
@@ -967,13 +1139,24 @@ private:
         }
     }
 
-    // Times the whole group step and feeds the (B, m) profit gate (MTP builds only; B <= kSpecMaxBatch groups).
+    // Times the whole group step and feeds the (B, m) profit gate (MTP / DFlash2 builds only; B <= kSpecMaxBatch groups).
     void run_decode_group(std::span<Seq* const> grp, bool spec_batch) {
-        const bool     gated = mtp_ != nullptr && spec_batch && spec_k_ > 0u;
-        const uint32_t B     = uint32_t(grp.size());
-        mtp_m_sel_           = gated ? gate_choose(B) : spec_k_;
-        const uint32_t m_sel = mtp_m_sel_;
-        const auto     t0    = Clock::now();
+        if (gate_reset_pending_.exchange(false, std::memory_order_acquire)) {
+            for (GateBucket& gb : gate_) gb = GateBucket{};
+        }
+        bool any_spec = false;
+        for (const Seq* sp : grp) {
+            if (sp->use_mtp || sp->use_dflash) {
+                any_spec = true;
+                break;
+            }
+        }
+        const bool     spec_on = runtime_spec_.load(std::memory_order_relaxed) && any_spec && spec_batch && spec_k_ > 0u;
+        const bool     gated   = spec_gate_enabled_ && (mtp_ != nullptr || dflash_ != nullptr) && spec_on;
+        const uint32_t B       = uint32_t(grp.size());
+        mtp_m_sel_             = gated ? gate_choose(B) : (dflash_ != nullptr ? gate_m_max(B) : spec_k_);
+        const uint32_t m_sel   = mtp_m_sel_;
+        const auto     t0      = Clock::now();
         GroupOutcome   oc;
         run_decode_group_impl(grp, spec_batch, &oc);
         if (gated && oc.valid && oc.seqs == B && B > 0u) gate_record(B, m_sel, ms_since(t0), double(oc.commits) / double(B));
@@ -1011,6 +1194,25 @@ private:
             }
         }
         if (items_.empty()) return;
+        {
+            // Verify budget of ONE forward: at most max_verify_slots() windows with >= 2 rows (each takes a shared GDN
+            // lane; begin_verify -> Busy would poison the graph) and sum(1 + m) <= min(max_tokens, kQ4GraphMaxRows).
+            // Surplus items fall back to the plain 1-row decode (m = 0, literally the spec-off path).
+            const uint32_t cap_rows = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
+            uint32_t       budget   = cap_rows > items_.size() ? cap_rows - uint32_t(items_.size()) : 0u;
+            uint32_t       lanes    = graph_->max_verify_slots();
+            for (Item& it : items_) {
+                if (it.m == 0u) continue;
+                it.m = std::min(it.m, budget);
+                if (lanes == 0u || it.m == 0u) {
+                    it.m           = 0u;
+                    it.from_suffix = false;
+                    continue;
+                }
+                --lanes;
+                budget -= it.m;
+            }
+        }
         // `items_` is complete: stable addresses for the token spans.
         inputs_.clear();
         uint32_t row_off = 0;
@@ -1050,6 +1252,11 @@ private:
         }
         if (want_hc && res.sub_batches != 1u) {
             for (Item& it : items_) mtp_failed(*it.s);  // hidden-state taps only hold the last sub-batch
+        }
+        if (dflash_ != nullptr && res.sub_batches != 1u) {
+            for (Item& it : items_) {
+                if (it.s->use_dflash) dflash_failed(*it.s);  // DFlash taps (like hc states) only hold the last sub-batch
+            }
         }
 
         // ---- sample every logits row ----
@@ -1098,12 +1305,20 @@ private:
                     suffix_[s.slot]->record_outcome(it.m, a);
                 }
                 if (mtp_ && s.use_mtp) mtp_->note_verify(s.slot, it.m, a);
+                if (dflash_ && s.use_dflash) dflash_->note_verify(s.slot, it.m, a);
             } else {
                 out[n_out++] = sampled_[it.row0];
             }
             commits += n_out;
             const bool use_mtp = s.use_mtp;
-            if (deliver(s, out.data(), n_out)) continue;  // finished: slot released
+            const bool use_df  = s.use_dflash;
+            if (deliver(s, out.data(), n_out)) continue;  // finished: slot released (finish_seq reset the draft KV)
+            if (use_df && s.use_dflash) {
+                // Processed rows [anchor, d_0 .. d_{a-1}] at positions L ..; their target taps sit at rows tok_off ..
+                // of THIS forward's (single) sub-batch. The bonus token is the next anchor (not processed yet).
+                // Must run before the next forward overwrites the tap buffer.
+                if (!dflash_->ingest_rows(s.slot, it.L, a + 1u, it.tok_off).ok()) dflash_failed(s);
+            }
             if (use_mtp && s.use_mtp) {
                 // processed rows: [anchor, d_0 .. d_{a-1}] at positions L ..; hidden states at tap rows tok_off..
                 Qwen4MtpIngestItem ii;
@@ -1193,10 +1408,13 @@ private:
     std::unique_ptr<Qwen4Tokenizer>               tokenizer_;
     std::unique_ptr<Qwen4Graph>                   graph_;
     std::unique_ptr<Qwen4MtpDrafter>              mtp_;
+    std::unique_ptr<Qwen4DFlashDrafter>           dflash_;   // declared after graph_: destroyed first
+    std::string                                   df_path_;
     std::vector<std::unique_ptr<SuffixAutomaton>> suffix_;   // per slot (empty when no suffix drafting)
 
-    uint32_t spec_k_        = 0;
-    bool     spec_possible_ = false;
+    uint32_t spec_k_            = 0;
+    bool     spec_possible_     = false;
+    bool     spec_gate_enabled_ = true;
     ServerInfo server_info_;
 
     // worker-owned state
@@ -1217,7 +1435,8 @@ private:
 
     // (B, m) profit gate state (types declared above gate_best_m).
     GateBucket gate_[kQ4GraphMaxRows + 1];
-    uint32_t   mtp_m_sel_ = 0;  // draft cap chosen for the current group (0 = MTP drafting gated off)
+    uint32_t   mtp_m_sel_ = 0;  // draft cap chosen for the current group (0 = MTP / DFlash2 drafting gated off)
+    uint32_t   admit_demand_ = 0;  // active + queued requests seen by the current admit() round
 
     // shared state
     mutable std::mutex                  mu_;
@@ -1233,6 +1452,7 @@ private:
 
     std::atomic<bool>     ready_{false};
     std::atomic<bool>     runtime_spec_{false};
+    std::atomic<bool>     gate_reset_pending_{false};
     std::atomic<float>    cut_override_{-1.0f};
     std::atomic<uint64_t> next_id_{1};
     std::atomic<uint32_t> active_{0};
@@ -1252,8 +1472,9 @@ Status create_qwen4_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out
     ModelProbe probe;
     Q4E_TRY(probe_model(cfg.model_path, &probe));
     if (probe.arch != ModelArch::Qwen4) return unsupported("checkpoint '" + cfg.model_path + "' is not a qwen4 model");
-    if (probe.kind != CheckpointKind::HfSafetensors) {
-        return unsupported("qwen4 loads HF safetensors directories only (got " + std::string(checkpoint_kind_name(probe.kind)) + ")");
+    if (probe.kind != CheckpointKind::HfSafetensors && probe.kind != CheckpointKind::Fitq) {
+        return unsupported("qwen4 loads HF safetensors or FITQ checkpoints (got " +
+                           std::string(checkpoint_kind_name(probe.kind)) + ")");
     }
     if (cfg.ep_size > 1u) return unsupported("qwen4 uses tensor parallelism (tp_size=2); ep_size must be 1");
     if (cfg.tp_size != 1u && cfg.tp_size != 2u) return bad("tp_size must be 1 or 2");

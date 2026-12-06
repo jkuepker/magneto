@@ -7,6 +7,7 @@
 #include "qwen4/constants.hpp"
 #include "qwen4/ple_host.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
+#include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
 
@@ -14,12 +15,15 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -872,7 +876,396 @@ static void test_moe_grid_avoid_stall() {
     CHECK(magneto::qwen4::moe_max_tiles(2048u * 8u, 256) == 256 + 2048u * 8u / kQ4MoeTileM);
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// FITQ (Slice F2a)
+
+// Writes a minimal `.fitq` stub: 16 B prefix ("FITQ", 4 B version/flags, u64 LE header length) + header JSON.
+static bool write_fitq_stub(const std::string& path, const std::string& header) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint8_t prefix[16] = {'F', 'I', 'T', 'Q', 1, 0, 0, 0};
+    const uint64_t H   = header.size();
+    std::memcpy(prefix + 8, &H, 8);
+    f.write(reinterpret_cast<const char*>(prefix), 16);
+    f.write(header.data(), std::streamsize(header.size()));
+    return bool(f);
+}
+
+static void test_fitq_config() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(tmp_dir()) / "fitq_cfg";
+    fs::create_directories(dir);
+    const std::string file = (dir / "model.fitq").string();
+    // `cfg_json(..., fp8=true)` carries a quantization_config; FITQ must force fp8_block = 0.
+    CHECK(write_fitq_stub(file, "{\"meta\":{\"model\":{\"config\":" + cfg_json(3, 1, 8) + "}},\"tensors\":[]}"));
+
+    Qwen4Config plain;
+    CHECK_OK(Qwen4Config::parse(cfg_json(3, 1, 8), &plain));
+    CHECK(plain.fp8_block == 128 && !plain.is_fitq);
+
+    for (const std::string& p : {file, dir.string(), dir.string() + "/"}) { // file, directory, directory with slash
+        Qwen4Config c;
+        CHECK_OK(Qwen4Config::load_fitq(p, &c));
+        CHECK(c.is_fitq && c.fp8_block == 0);
+        CHECK(c.hidden_size == 128 && c.vocab_size == 64 && c.num_hidden_layers == 4);
+        CHECK(c.ple_num_heads() == 2 && c.ple_row_dim() == 4 && c.ple_eos() == 248044);
+    }
+    {
+        Qwen4FitqPaths pf, pd;
+        CHECK_OK(resolve_qwen4_fitq_paths(file, &pf));
+        CHECK_OK(resolve_qwen4_fitq_paths(dir.string(), &pd));
+        CHECK(pf.fitq_file == file && pf.dir == dir.string());
+        CHECK(pd.fitq_file == file && pd.dir == dir.string());
+        CHECK(!resolve_qwen4_fitq_paths((dir / "nope.fitq").string(), &pf).ok());
+    }
+    {   // header without meta.model.config -> parse_fitq_header error, load_fitq falls back to sibling config.json
+        Qwen4Config c;
+        CHECK(!Qwen4Config::parse_fitq_header("{\"meta\":{}}", &c).ok());
+        CHECK(!Qwen4Config::parse_fitq_header("not json", &c).ok());
+        CHECK_OK(Qwen4Config::parse_fitq_header("{\"meta\":{\"model\":{\"config\":" + cfg_json(3, 1, 8) + "}}}", &c));
+        CHECK(c.is_fitq && c.fp8_block == 0);
+
+        const fs::path d2 = fs::path(tmp_dir()) / "fitq_cfg_fallback";
+        fs::create_directories(d2);
+        const std::string f2 = (d2 / "m.fitq").string();
+        CHECK(write_fitq_stub(f2, "{\"meta\":{}}"));
+        Qwen4Config nofall;
+        CHECK(!Qwen4Config::load_fitq(f2, &nofall).ok()); // no sibling config.json yet
+        {
+            std::ofstream cj((d2 / "config.json").string());
+            cj << cfg_json(3, 1, 8);
+        }
+        Qwen4Config fb;
+        CHECK_OK(Qwen4Config::load_fitq(f2, &fb));
+        CHECK(fb.is_fitq && fb.fp8_block == 0 && fb.hidden_size == 128);
+    }
+    {   // a directory with two *.fitq files is ambiguous
+        const fs::path d3 = fs::path(tmp_dir()) / "fitq_cfg_two";
+        fs::create_directories(d3);
+        CHECK(write_fitq_stub((d3 / "a.fitq").string(), "{}"));
+        CHECK(write_fitq_stub((d3 / "b.fitq").string(), "{}"));
+        Qwen4FitqPaths p;
+        CHECK(!resolve_qwen4_fitq_paths(d3.string(), &p).ok());
+    }
+}
+
+// Independent references (no shared code with ple_host.cpp).
+static float ref_f16_to_f32(uint16_t h) {
+    const int      sign = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    const double   mag  = e == 0 ? std::ldexp(double(m), -24) : std::ldexp(1.0 + double(m) / 1024.0, e - 15);
+    return float(sign ? -mag : mag);
+}
+static uint16_t ref_bf16_rne(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+static uint16_t ref_int8row(uint8_t q, uint16_t scale) { return ref_bf16_rne(ref_f16_to_f32(scale) * float(int(q) - 128)); }
+
+static void test_ple_int8row() {
+    // Free function over every byte value and several scales (incl. non-exact 0x3555 ~ 1/3, negative, zero).
+    const uint16_t scales[] = {0x3C00, 0x3800, 0x4000, 0x3555, 0x0000, 0xB400, 0x0001, 0x5640};
+    std::vector<uint8_t> u8(256);
+    for (size_t i = 0; i < 256; ++i) u8[i] = uint8_t(i);
+    std::vector<uint16_t> got(256);
+    for (uint16_t sc : scales) {
+        ple_dequant_int8row_bf16(u8.data(), sc, 256, got.data());
+        for (size_t i = 0; i < 256; ++i) CHECK(got[i] == ref_int8row(u8[i], sc));
+    }
+    // Bias semantics: 128 -> 0, 0 -> -128*scale, 255 -> +127*scale (NOT two's-complement int8).
+    uint16_t o[3];
+    const uint8_t b3[3] = {128, 0, 255};
+    ple_dequant_int8row_bf16(b3, 0x3C00, 3, o);
+    CHECK(o[0] == 0x0000 && o[1] == 0xC300 && o[2] == 0x42FE); // 0, -128.0, 127.0
+    CHECK(ple_f32_to_bf16_rne(1.0f) == 0x3F80 && ple_f32_to_bf16_rne(1.0f + 1.0f / 256.0f) == 0x3F80); // tie -> even
+    CHECK(ple_f32_to_bf16_rne(1.0f + 3.0f / 256.0f) == 0x3F82);
+
+    // Table: 2 heads x row_dim 4, 6 rows (head0 rows 0..2, head1 rows 3..5).
+    Qwen4Config cfg;
+    CHECK_OK(Qwen4Config::parse(cfg_json(3, 1, 8), &cfg));
+    const uint32_t rd = cfg.ple_row_dim();
+    CHECK(rd == 4 && cfg.ple_num_heads() == 2);
+    const uint32_t rows = 6;
+    std::vector<uint8_t>  tu8(size_t(rows) * rd);
+    std::vector<uint16_t> tsc = {0x3C00, 0x3800, 0x4000, 0x3555, 0x0000, 0xB400};
+    for (size_t i = 0; i < tu8.size(); ++i) tu8[i] = uint8_t(i * 37 + 11);
+    tu8[0] = 0; tu8[1] = 127; tu8[2] = 128; tu8[3] = 255;
+    const int64_t M[3] = {1, 3, 5};
+    std::unique_ptr<PleHostTables> t;
+    CHECK_OK(PleHostTables::from_int8row_host(cfg, M, {0, 3}, {3, 3}, rd, tu8, tsc, &t));
+    if (!t) return;
+    CHECK(t->storage() == PleStorage::Int8Row && t->num_heads() == 2 && t->row_dim() == rd && t->total_rows() == rows);
+    CHECK(t->bytes_per_token() == uint64_t(2) * rd * 2); // BF16 after host dequant
+    for (uint64_t g = 0; g < rows; ++g) {
+        CHECK(t->scale_f16(g) == tsc[g]);
+        CHECK(std::memcmp(t->row(g), tu8.data() + g * rd, rd) == 0);
+    }
+
+    const int32_t eos = cfg.ple_eos();
+    const std::vector<int32_t> toks = {5, 17, eos, 63};
+    std::vector<PleContext> ctxs;
+    PleContext c = PleContext::initial(eos);
+    for (int32_t tk : toks) { ctxs.push_back(c); c = c.advanced(tk, eos); }
+    std::vector<uint16_t> out(toks.size() * 2 * rd, 0xFFFF);
+    CHECK_OK(t->gather_bf16(toks, ctxs, out.data(), out.size() * 2));
+    for (size_t i = 0; i < toks.size(); ++i) {
+        int64_t idx[2];
+        t->compute_ngram_indices(ctxs[i], toks[i], idx);
+        for (size_t h = 0; h < 2; ++h) {
+            CHECK(idx[h] >= 0 && uint64_t(idx[h]) < rows);
+            for (uint32_t k = 0; k < rd; ++k)
+                CHECK(out[(i * 2 + h) * rd + k] == ref_int8row(tu8[uint64_t(idx[h]) * rd + k], tsc[uint64_t(idx[h])]));
+        }
+    }
+    // Dispatcher + error paths.
+    {
+        std::vector<uint16_t> pinned_buf(toks.size() * 2 * rd);
+        PinnedView pv{pinned_buf.data(), pinned_buf.size() * 2};
+        PleContext cc = PleContext::initial(eos);
+        CHECK_OK(t->gather_rows_to_pinned(toks, &cc, pv));
+        CHECK(pinned_buf == out);
+        CHECK(cc == c);
+        std::vector<uint8_t> tiny(4);
+        PinnedView tv{tiny.data(), tiny.size()};
+        PleContext c2 = PleContext::initial(eos);
+        CHECK(!t->gather_rows_to_pinned(toks, &c2, tv).ok());
+        CHECK(!t->gather_fp8(toks, ctxs, tiny.data(), tiny.size()).ok()); // wrong storage
+        CHECK(!PleHostTables::from_int8row_host(cfg, M, {0, 5}, {3, 3}, rd, tu8, tsc, &t).ok()); // head 1 exceeds rows
+        CHECK(!PleHostTables::from_int8row_host(cfg, M, {0, 3}, {3, 3}, rd, std::span<const uint8_t>(tu8.data(), 5), tsc, &t).ok());
+    }
+}
+
+static void test_ple_cache_reuse() {
+    namespace fs = std::filesystem;
+    Qwen4Config cfg;
+    CHECK_OK(Qwen4Config::parse(cfg_json(3, 1, 8), &cfg));
+    const fs::path dir = fs::path(tmp_dir()) / "fitq_cache";
+    fs::create_directories(dir / "sub");
+    const std::string file = (dir / "model.fitq").string();
+    CHECK(write_fitq_stub(file, "{}"));
+
+    // Different spellings of one path share a canonical key; layer is part of the key.
+    const std::string k1 = PleHostTables::cache_key_for_fitq(file, 1);
+    CHECK(k1 == PleHostTables::cache_key_for_fitq((dir / "." / "model.fitq").string(), 1));
+    CHECK(k1 == PleHostTables::cache_key_for_fitq(dir.string() + "//model.fitq", 1));
+    CHECK(k1 == PleHostTables::cache_key_for_fitq((dir / "sub" / ".." / "model.fitq").string(), 1));
+    CHECK(k1 != PleHostTables::cache_key_for_fitq(file, 2));
+
+    const int64_t M[3] = {1, 3, 5};
+    int           loads = 0;
+    const PleHostTables::Loader loader = [&](std::unique_ptr<PleHostTables>* o) -> Status {
+        ++loads;
+        const std::vector<uint8_t>  u8(6 * 4, 128);
+        const std::vector<uint16_t> sc(6, 0x3C00);
+        return PleHostTables::from_int8row_host(cfg, M, {0, 3}, {3, 3}, 4, u8, sc, o);
+    };
+    std::shared_ptr<const PleHostTables> a, b, other;
+    CHECK_OK(PleHostTables::get_or_load(k1, loader, &a));
+    CHECK_OK(PleHostTables::get_or_load(PleHostTables::cache_key_for_fitq((dir / "." / "model.fitq").string(), 1), loader, &b)); // DP=2 replica
+    CHECK(a != nullptr && a.get() == b.get() && loads == 1);
+    CHECK(a.use_count() >= 2);
+    CHECK_OK(PleHostTables::get_or_load(PleHostTables::cache_key_for_fitq(file, 2), loader, &other));
+    CHECK(other.get() != a.get() && loads == 2);
+
+    // Expiry: once every replica drops its reference, the next call reloads.
+    a.reset();
+    CHECK(b != nullptr); // still alive through `b`
+    std::shared_ptr<const PleHostTables> c;
+    CHECK_OK(PleHostTables::get_or_load(k1, loader, &c));
+    CHECK(c.get() == b.get() && loads == 2);
+    b.reset();
+    c.reset();
+    CHECK_OK(PleHostTables::get_or_load(k1, loader, &a));
+    CHECK(a != nullptr && loads == 3);
+
+    // Loader failures are not cached; null args rejected.
+    std::shared_ptr<const PleHostTables> f;
+    const PleHostTables::Loader bad = [](std::unique_ptr<PleHostTables>*) { return Status::Err(ErrorCode::IoError, "boom"); };
+    CHECK(!PleHostTables::get_or_load(k1 + "#fail", bad, &f).ok() && f == nullptr);
+    CHECK(!PleHostTables::get_or_load(k1, loader, nullptr).ok());
+
+    // The public entry resolves dir -> .fitq and keys on the canonical file path: release `a` first so the
+    // expired weak_ptr forces FitqFile::open() on the corrupt stub and errors cleanly.
+    a.reset();
+    other.reset();
+    std::shared_ptr<const PleHostTables> g;
+    CHECK(!PleHostTables::get_or_load_fitq(dir.string(), cfg, 1, &g).ok() && g == nullptr);
+    CHECK(!PleHostTables::get_or_load_fitq((dir / "missing.fitq").string(), cfg, 1, &g).ok());
+}
+
+static FitqStridedCopy cp(uint64_t off, uint64_t run, uint64_t runs = 1, uint64_t stride = 0) {
+    return FitqStridedCopy{off, run, runs, stride ? stride : run};
+}
+using Copies = std::vector<FitqStridedCopy>;
+
+static void test_fitq_tp_slicing() {
+    // ---- Plain8, N-split (rows 64, cols 32) ----
+    FitqSliceGeom p8;
+    p8.kind = FitqStorageKind::Plain8;
+    p8.rows = 64;
+    p8.cols = 32;
+    for (uint32_t rk = 0; rk < 2; ++rk) {
+        FitqSlice s;
+        CHECK_OK(fitq_slice(p8, FitqSplit::Rows, {}, 2, rk, &s));
+        CHECK(s.rows == 32 && s.cols == 32);
+        CHECK(s.payload == Copies{cp(uint64_t(rk) * 32 * 32, 32 * 32)});
+        CHECK(s.s_row == Copies{cp(uint64_t(rk) * 64, 64)});
+        CHECK(s.out_signs.empty() && s.sign_in.empty());
+    }
+    {   // Replicate and tp=1 Cols (degenerates to Replicate)
+        FitqSlice r, c1;
+        CHECK_OK(fitq_slice(p8, FitqSplit::Replicate, {}, 2, 1, &r));
+        CHECK(r.rows == 64 && r.payload == Copies{cp(0, 64 * 32)} && r.s_row == Copies{cp(0, 128)});
+        CHECK_OK(fitq_slice(p8, FitqSplit::Cols, {}, 1, 0, &c1));
+        CHECK(c1.cols == 32 && c1.payload == Copies{cp(0, 64 * 32)});
+    }
+
+    // ---- Packed (T4: W from the code spec), K-split ----
+    const FitqCodeSpec* sp = fitq_code_spec(FitqCodeType::T4);
+    CHECK(sp != nullptr);
+    if (sp == nullptr) return;
+    const uint64_t W = sp->W;
+    FitqSliceGeom pk;
+    pk.kind           = FitqStorageKind::Packed;
+    pk.words_per_tile = uint32_t(W);
+    pk.rows           = 32;
+    pk.cols           = 128;
+    pk.rot_in         = 32;
+    {
+        const uint64_t tile_row = (pk.cols / 16) * W * 4; // bytes of one 16-row band
+        for (uint32_t rk = 0; rk < 2; ++rk) {
+            FitqSlice s;
+            CHECK_OK(fitq_slice(pk, FitqSplit::Cols, {}, 2, rk, &s));
+            CHECK(s.rows == 32 && s.cols == 64);
+            // 2 row bands, each reading K_local/16 = 4 tiles starting at tile column rk*4
+            CHECK(s.payload == Copies{cp(uint64_t(rk) * 4 * W * 4, 4 * W * 4, 2, tile_row)});
+            CHECK(s.s_row == Copies{cp(0, 64)});                      // s_row stays WHOLE (partial sums)
+            CHECK(s.sign_in == Copies{cp(uint64_t(rk) * 8, 8)});      // bits [col0, col0+64) -> 2 u32 words
+            CHECK(s.out_signs.empty());                               // rot_out == 1
+            CHECK(s.payload_bytes() == 2 * 4 * W * 4 && s.sign_in_bytes() == 8 && s.s_row_bytes() == 64);
+        }
+        // rot_in = 128 does not divide K_local = 64 -> hard error, not a silent misslice.
+        FitqSliceGeom bad = pk;
+        bad.rot_in        = 128;
+        FitqSlice s;
+        CHECK(!fitq_slice(bad, FitqSplit::Cols, {}, 2, 0, &s).ok());
+        // K not 16-aligned per rank (cols 48 -> 24 per rank) for packed
+        bad      = pk;
+        bad.cols = 48;
+        bad.rot_in = 1;
+        CHECK(!fitq_slice(bad, FitqSplit::Cols, {}, 2, 0, &s).ok());
+        // int8row cannot be column split
+        FitqSliceGeom i8;
+        i8.kind = FitqStorageKind::Int8Row;
+        i8.rows = 16;
+        i8.cols = 32;
+        CHECK(!fitq_slice(i8, FitqSplit::Cols, {}, 2, 0, &s).ok());
+        CHECK_OK(fitq_slice(i8, FitqSplit::Rows, {}, 2, 1, &s)); // ... but may be row split (rows 8..16)
+        CHECK(s.rows == 8 && s.payload == Copies{cp(8 * 32, 8 * 32)} && s.s_row == Copies{cp(16, 16)});
+    }
+
+    // ---- Packed gate_up: two row windows [gate ; up], rot_out 32 ----
+    {
+        FitqSliceGeom gu;
+        gu.kind           = FitqStorageKind::Packed;
+        gu.words_per_tile = uint32_t(W);
+        gu.rows           = 128; // 2 * I, I = 64
+        gu.cols           = 32;
+        gu.rot_out        = 32;
+        const std::vector<FitqRowWindow> win = {{0, 64}, {64, 64}};
+        const uint64_t band = (gu.cols / 16) * W * 4; // bytes of one 16-row band
+        for (uint32_t rk = 0; rk < 2; ++rk) {
+            FitqSlice s;
+            CHECK_OK(fitq_slice(gu, FitqSplit::Rows, win, 2, rk, &s));
+            CHECK(s.rows == 64 && s.cols == 32);
+            const uint64_t g0 = uint64_t(rk) * 32, u0 = 64 + uint64_t(rk) * 32; // gate / up row starts
+            CHECK(s.payload == (Copies{cp((g0 / 16) * band, 2 * band), cp((u0 / 16) * band, 2 * band)}));
+            CHECK(s.s_row == (Copies{cp(g0 * 2, 64), cp(u0 * 2, 64)}));
+            CHECK(s.out_signs == (Copies{cp((g0 / 32) * 4, 4), cp((u0 / 32) * 4, 4)}));
+            CHECK(s.sign_in.empty());
+            CHECK(s.payload_bytes() == 4 * band);
+        }
+        // A window not divisible by tp, out of range, or breaking 16/rot_out alignment is rejected.
+        FitqSlice s;
+        CHECK(!fitq_slice(gu, FitqSplit::Rows, std::vector<FitqRowWindow>{{0, 63}}, 2, 0, &s).ok());
+        CHECK(!fitq_slice(gu, FitqSplit::Rows, std::vector<FitqRowWindow>{{64, 128}}, 2, 0, &s).ok());
+        CHECK(!fitq_slice(gu, FitqSplit::Rows, std::vector<FitqRowWindow>{{0, 48}, {48, 80}}, 2, 0, &s).ok()); // 24 % 16
+        CHECK(!fitq_slice(gu, FitqSplit::Rows, std::vector<FitqRowWindow>{{0, 0}}, 2, 0, &s).ok());
+        FitqSliceGeom r128 = gu;
+        r128.rot_out       = 64; // local window 32 rows % 64 != 0
+        CHECK(!fitq_slice(r128, FitqSplit::Rows, win, 2, 0, &s).ok());
+    }
+
+    // ---- Exact K-split (BF16 [4, 8]) ----
+    {
+        FitqSliceGeom ex;
+        ex.kind       = FitqStorageKind::Exact;
+        ex.rows       = 4;
+        ex.cols       = 8;
+        ex.elem_bytes = 2;
+        FitqSlice s;
+        CHECK_OK(fitq_slice(ex, FitqSplit::Cols, {}, 2, 1, &s));
+        CHECK(s.rows == 4 && s.cols == 4 && s.payload == Copies{cp(8, 8, 4, 16)} && s.s_row.empty());
+        CHECK_OK(fitq_slice(ex, FitqSplit::Rows, {}, 2, 1, &s));
+        CHECK(s.rows == 2 && s.payload == Copies{cp(2 * 8 * 2, 2 * 8 * 2)});
+    }
+
+    // ---- argument validation ----
+    {
+        FitqSlice s;
+        CHECK(!fitq_slice(p8, FitqSplit::Rows, {}, 3, 0, &s).ok());     // tp must be 1 or 2
+        CHECK(!fitq_slice(p8, FitqSplit::Rows, {}, 2, 2, &s).ok());     // rank >= tp
+        CHECK(!fitq_slice(p8, FitqSplit::Rows, {}, 2, 0, nullptr).ok()); // null out
+        FitqSliceGeom z = p8;
+        z.rows          = 0;
+        CHECK(!fitq_slice(z, FitqSplit::Rows, {}, 2, 0, &s).ok());
+        FitqSliceGeom sg = p8;
+        sg.kind          = FitqStorageKind::Signs;
+        CHECK(!fitq_slice(sg, FitqSplit::Replicate, {}, 1, 0, &s).ok());
+    }
+
+    // ---- geometry from records ----
+    {
+        FitqTensorRecord r;
+        r.name    = "t";
+        r.kind    = FitqStorageKind::Packed;
+        r.code    = FitqCodeType::T4;
+        r.shape   = {32, 128};
+        r.rot_in  = 32;
+        r.rot_out = 16;
+        FitqSliceGeom g;
+        CHECK_OK(fitq_geom_from_record(r, &g));
+        CHECK(g.kind == FitqStorageKind::Packed && g.rows == 32 && g.cols == 128 && g.words_per_tile == W);
+        CHECK(g.rot_in == 32 && g.rot_out == 16);
+        r.kind = FitqStorageKind::Int8Row; // int8row ignores rotations
+        CHECK_OK(fitq_geom_from_record(r, &g));
+        CHECK(g.rot_in == 1 && g.rot_out == 1 && g.words_per_tile == 0);
+        r.kind        = FitqStorageKind::Exact;
+        r.exact_dtype = FitqExactDType::BF16;
+        r.shape       = {4, 3, 2};
+        CHECK_OK(fitq_geom_from_record(r, &g));
+        CHECK(g.rows == 4 && g.cols == 6 && g.elem_bytes == 2);
+        r.shape = {5};
+        CHECK_OK(fitq_geom_from_record(r, &g));
+        CHECK(g.rows == 5 && g.cols == 1);
+        r.kind  = FitqStorageKind::Plain8;
+        r.shape = {7};
+        CHECK(!fitq_geom_from_record(r, &g).ok()); // matrix kinds need 2-D
+        r.kind = FitqStorageKind::Signs;
+        CHECK(!fitq_geom_from_record(r, &g).ok());
+        r.kind       = FitqStorageKind::Exact;
+        r.is_unknown = true;
+        CHECK(!fitq_geom_from_record(r, &g).ok());
+        CHECK(!fitq_geom_from_record(r, nullptr).ok());
+    }
+}
+
 int main() {
+    test_fitq_config();
+    test_ple_int8row();
+    test_ple_cache_reuse();
+    test_fitq_tp_slicing();
     test_moe_grid_avoid_stall();
     test_config();
     test_ple();

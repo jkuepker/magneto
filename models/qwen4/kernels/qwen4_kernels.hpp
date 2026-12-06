@@ -120,6 +120,15 @@ Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const D
 Status launch_q4_argmax_f32(HipStream& stream, const DeviceView& logits_f32, const DeviceView& out_ids,
                             const DeviceView& out_vals, uint32_t num_rows, uint32_t vocab_local);
 
+// DFlash2 target-tap capture into the token-major interleaved tap buffer dst BF16 [T, num_taps, H]:
+//   mode 0 (Copy)    dst[t, tap_idx, :] = src[t, :]                       (src BF16 [T, H])
+//   mode 1 (Stream0) dst[t, tap_idx, :] = src[t, 0, :]                    (src BF16 [T, hc, H])
+//   mode 2 (Mean)    dst[t, tap_idx, :] = bf16_rne(mean_s src[t, s, :])   (src BF16 [T, hc, H], F32 sum in stream order)
+// Pure elementwise, no private arrays, graph-capturable.
+enum class Q4TapSrc : uint32_t { Copy = 0, Stream0 = 1, Mean = 2 };
+Status launch_q4_capture_tap_bf16(HipStream& stream, const DeviceView& src, const DeviceView& dst, uint32_t num_tokens,
+                                  uint32_t hidden, uint32_t hc, uint32_t num_taps, uint32_t tap_idx, Q4TapSrc mode);
+
 // One output of a fused multi-projection launch: y[T, n] = x @ w[n, K]^T (BF16 w, BF16 or F32 y).
 struct MultiLinearTarget {
     DeviceView w;
@@ -415,7 +424,9 @@ struct QsaDims {
 };
 
 // Per-slot QSA buffers (record index = tok_slot[t]):
-//   ik_pending : BF16 [4, 128] normalized ik of the slot's incomplete group, ring index pos % 4.
+//   ik_pending : BF16 [8, 128] normalized ik ring (kQ4QsaPendingSlots entries, 2048 B), ring index pos & 7
+//                (an 8-row verify window wraps the ring: row L + 7 reuses the entry of row L - 1, hence the repair
+//                of the committed entries after a partial commit).
 //   ik_groups  : BF16 [max_groups, 128] compressed keys: bf16(RoPE_64(bf16(mean of the group's 4
 //                normalized ik), position 4g)).
 struct QsaBuffers {

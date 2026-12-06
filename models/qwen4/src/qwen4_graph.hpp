@@ -34,8 +34,10 @@
 
 #include "qwen4/config.hpp"
 #include "qwen4/ple_host.hpp"
+#include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 
+#include "fitq_launchers.hpp"
 #include "p2p_allreduce.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_state.hpp"
@@ -55,6 +57,14 @@ namespace magneto::qwen4 {
 inline constexpr uint32_t kQ4RecurrentMaxSegment = 8;  // per-sequence rows that take the exact recurrent path
 inline constexpr uint32_t kQ4GraphMaxRows        = 16; // largest captured step (decode R / batched B / verify)
 
+// DFlash2 target-tap capture point (`MAGNETO_Q4_DFLASH_TAP_MODE`: attn_next | attn_cur | mean | stream0 | final_hc).
+//   AttnNext  x = attn hc_collapse of layer l + 1 (== the collapsed residual after layer l; after the last layer: final_hc)
+//   AttnCur   x = attn hc_collapse of layer l itself
+//   Mean      mean of the 4 mHC streams after layer l      Stream0  mHC stream 0 after layer l
+//   FinalHc   final_hc exit mixer applied to the residual after layer l
+enum class Qwen4DFlashTapMode : uint8_t { AttnNext = 0, AttnCur = 1, Mean = 2, Stream0 = 3, FinalHc = 4 };
+inline constexpr uint32_t kQ4DFlashMaxTaps = 8;
+
 struct Qwen4GraphOptions {
     std::string model_dir;                       // HF dir: config.json + *.safetensors
     uint32_t    tp                    = 1;       // 1 or 2
@@ -68,7 +78,13 @@ struct Qwen4GraphOptions {
     uint32_t    num_kv_pages          = 0;       // 0 => kv_budget_bytes, else auto from free VRAM
     uint64_t    kv_budget_bytes       = 0;       // per rank
     uint64_t    vram_reserve_bytes    = 1ULL << 30;
-    uint32_t    spec_rows             = 0;       // K extra recurrent versions (MTP K <= 3); 0 = spec off
+    uint32_t    spec_rows             = 0;       // K extra recurrent versions (K <= kQ4MaxSpecRows = 7); 0 = spec off
+    // DFlash2 target taps (rank 0 only): after the main trunk (never the MTP layer) `dflash_taps()` holds
+    // [max_tokens, dflash_num_taps * H] BF16, token-major interleaved: tap k of token t at ((t * num_taps + k) * H)
+    // (see dflash_taps_rank0()).
+    std::array<uint32_t, kQ4DFlashMaxTaps> dflash_tap_layers{};  // e.g. {19, 23, 27, 31, 35}
+    uint32_t    dflash_num_taps       = 0;       // 0 = capture off, <= kQ4DFlashMaxTaps
+    Qwen4DFlashTapMode dflash_tap_mode = Qwen4DFlashTapMode::AttnNext;
     bool        enable_snapshots      = true;
     bool        use_hip_graphs        = true;
     bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
@@ -79,6 +95,21 @@ struct Qwen4GraphOptions {
     uint64_t    loader_staging_bytes  = 128ULL << 20;          // per rank, released after load
 
     static Qwen4GraphOptions from_engine(const EngineConfig& e);
+};
+
+// FITQ matrix view (LOCAL shape, by value; the payload views point into `Qwen4FitqDeviceWeights::slabs`).
+// `kind == FitqStorageKind::Exact` => the tensor is a plain BF16 `[rows, cols]` matrix in `exact_bf16`.
+struct Qwen4FitqLinear {
+    FitqStorageKind kind    = FitqStorageKind::Exact;
+    FitqCodeType    code    = FitqCodeType::Unknown;
+    float           unit    = 1.0f;
+    uint32_t        rows    = 0;  // local N
+    uint32_t        cols    = 0;  // local K
+    uint32_t        rot_in  = 1;
+    uint32_t        rot_out = 1;
+    DeviceView      payload, s_row, sign_in, out_signs;
+    DeviceView      exact_bf16;
+    bool            valid() const noexcept { return kind == FitqStorageKind::Exact ? exact_bf16.valid() : payload.valid(); }
 };
 
 // Resolved per-rank weight views (no string lookups on the hot path).
@@ -101,13 +132,21 @@ struct Qwen4LayerViews {
     DeviceView idx_qk_proj, idx_q_ln, idx_k_ln;  // empty when the checkpoint has no QSA indexer
 
     DeviceView      router_w;                    // BF16 [E, H]
-    MoeFp8Experts   experts;
-    MoeSharedExpert shared;
+    MoeFp8Experts   experts;                     // FP8 checkpoints only
+    MoeSharedExpert shared;                      // BF16 views (both formats)
+
+    // FITQ only (`cfg.is_fitq`): quantized-or-exact projections (the BF16 DeviceViews above stay empty for these)
+    // and the routed-expert slabs (points into `Qwen4Graph::fitq_[r].moe`; null on FP8 checkpoints).
+    Qwen4FitqLinear f_gdn_qkv, f_gdn_z, f_gdn_a, f_gdn_b, f_gdn_out;
+    Qwen4FitqLinear f_q, f_k, f_v, f_o, f_idx_qk;
+    const Qwen4FitqMoeLayer* fitq_moe = nullptr;
 };
 
 struct Qwen4RankViews {
-    DeviceView embed_tokens;                     // BF16 [V, H] (replicated)
-    DeviceView lm_head;                          // BF16 [V / tp, H] (vocab-parallel)
+    DeviceView embed_tokens;                     // BF16 [V, H] (replicated); empty on FITQ
+    DeviceView lm_head;                          // BF16 [V / tp, H] (vocab-parallel); empty on FITQ
+    FitqInt8RowTable f_embed;                    // FITQ `int8row` [V, H] (replicated)
+    Qwen4FitqLinear  f_lm_head;                  // FITQ `plain8` [V / tp, H]
     HcWeights  final_hc;                         // model.language_model.hyper_connection_mixer
     std::vector<Qwen4LayerViews> layers;         // num_hidden_layers
     // MTP (qwen4_mtp, Slice D2b)
@@ -266,6 +305,9 @@ public:
     const k_p2p::P2PAllReduceState* allreduce_state(uint32_t r) const noexcept {
         return r < ar_.size() ? &ar_[r] : nullptr;
     }
+    // True when an MTP head is usable: safetensors with `mtp_num_hidden_layers > 0`; FITQ only when the `.fitq`
+    // actually contains the `mtp.*` tensors (the Morrowmake 5.00bpw quantization does not).
+    bool     has_mtp() const noexcept { return has_mtp_; }
     uint32_t vocab_shard_size() const noexcept { return vocab_local_; }
     uint32_t vocab_shard_begin(uint32_t r) const noexcept { return r * vocab_local_; }
     uint32_t max_tokens() const noexcept { return opts_.max_tokens; }
@@ -278,6 +320,27 @@ public:
     DeviceView embed_rows(uint32_t r) const noexcept { return ws_[r].x_embed; }  // [max_T, H] BF16
     DeviceView hc_states(uint32_t r) const noexcept { return ws_[r].hc_states; } // [max_T, hc * H] BF16
     DeviceView logits_shard(uint32_t r) const noexcept { return ws_[r].logits; } // [logits_rows, V / tp] F32
+
+    // ---------------- DFlash2 drafter helpers (rank 0 compute stream; async, caller syncs / orders streams) ----------------
+    // Rank-0 target taps [max_tokens, dflash_num_taps * H] BF16 (invalid view when capture is off). Written by the main
+    // trunk on rank 0 only (eager and HipGraph replays alike); valid after sync_all() of the producing step.
+    // NOTE: every sub-batch's run_body overwrites rows from 0, so after a forward_tokens() that splits into several
+    // sub-batches (max_tokens / max_seqs_per_step) the buffer holds only the LAST sub-batch, rows in its token order.
+    // Feed long contexts chunk by chunk (one forward_tokens per <= max_tokens window).
+    DeviceView dflash_taps_rank0() const noexcept { return dflash_taps_; }
+    // Max concurrently open verify windows (GDN verify-lane pool).
+    uint32_t   max_verify_slots() const noexcept { return pool_ ? pool_->max_verify_slots() : 0u; }
+    // out_bf16[0:n] = embed_tokens[token_ids[0:n]] on rank 0 (FITQ `int8row` lookup / BF16 gather). token_ids I32 [n]
+    // device view (ids must be < vocab), out BF16 [n, H].
+    Status embed_tokens_rank0(const DeviceView& token_ids_i32, const DeviceView& out_bf16, uint32_t n);
+    // logits_shard(r)[0:n] = hidden @ lm_head_r^T (F32, vocab-parallel) for every rank. `hidden_bf16_rank0` is BF16 [n, H]
+    // on rank 0 (already final-normed by the caller); with tp == 2 it is copied to rank 1 (P2P) first. n <= logits_rows.
+    // Overwrites the target logits shards: do not interleave with forward_tokens() / greedy(). `out_logits_shards`
+    // (optional) receives logits_shard(r) per rank. With tp == 2 rank 0's compute stream is synchronized once before the
+    // P2P copy (rank 1's stream then orders everything after it); the lm_head GEMVs themselves stay async (call
+    // sync_all() before reading the shards). Not graph-capturable (eager only).
+    Status project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
+                               std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards);
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
@@ -368,7 +431,19 @@ private:
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
     DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
-        std::vector<DeviceView> ple_fp8;          // per PLE table [max_T, bytes_per_token] U8
+        // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
+        //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
+        DeviceView fitq_a_i8, fitq_amax, fitq_suma, fitq_splitk;
+        // FITQ routed-MoE scratch (MoE union; carved only when cfg.is_fitq; P = max_tokens * topk pairs):
+        //   mid_bf16 BF16 [P, I] | mid_i8 I8 [P, I] | mid_amax F32 [P] | mid_suma I32 [P]
+        //   a_sorted I8 [P, H] | amax_sorted F32 [P] | suma_sorted I32 [P] | wts_sorted F32 [P]
+        //   pair_pos I32 [P] | src_pair I32 [P] | exp_cnt I32 [E] | exp_off I32 [E+1]
+        //   ypair BF16 [P, H] | moe_splitk I32 (fixed, SIMT split-K w2 + combine, T <= 5)
+        DeviceView fitq_moe_mid_bf16, fitq_moe_mid_i8, fitq_moe_mid_amax, fitq_moe_mid_suma;
+        DeviceView fitq_moe_a_sorted, fitq_moe_amax_sorted, fitq_moe_suma_sorted, fitq_moe_wts_sorted;
+        DeviceView fitq_moe_pair_pos, fitq_moe_src_pair, fitq_moe_exp_cnt, fitq_moe_exp_off;
+        DeviceView fitq_moe_ypair, fitq_moe_splitk;
+        std::vector<DeviceView> ple_fp8;          // per PLE table [max_T, bytes_per_token] U8 (FITQ: BF16 rows)
         // union scratch: PLE
         DeviceView p_e, p_k, p_v, p_gv, p_ws;
         // union scratch: GDN
@@ -402,6 +477,7 @@ private:
 
     Status init_devices(std::span<HipDevice* const> devices);
     Status init_weights();
+    Status init_weights_fitq();
     Status resolve_views(uint32_t r);
     Status resolve_layer(uint32_t r, const std::string& prefix, uint32_t layer, bool full, bool mtp,
                          Qwen4LayerViews* out);
@@ -421,6 +497,21 @@ private:
     Status phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     Status phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     Status phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    // DFlash2 tap capture (rank 0, main trunk only): `x` = BF16 [T, H] collapsed activations -> tap `k`.
+    Status dflash_capture_x(const DeviceView& x, uint32_t T, uint32_t k);
+    // After layer `l` of the main trunk (run_body): Mean / Stream0 / FinalHc taps, and the AttnNext tail
+    // (tap layer == last layer -> final_hc).
+    Status dflash_tap_after_layer(uint32_t l, const BodyParams& bp);
+    // FITQ MoE (Slice F2b Call 1b): the whole MoE phase incl. hc_collapse, router, routed + shared experts,
+    // TP AllReduce and hc_write. Currently a STUB returning Ok (skips the phase).
+    Status fitq_moe_dispatch(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    // y[m, rows] = x[m, cols] @ w^T for a FITQ plain8 / packed / exact matrix on rank r's stream.
+    Status linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
+                       bool out_is_f32, bool rows_exact);
+    // FITQ int8row lookup of `T` staged token ids (ws_[r].tok_ids) into ws_[r].x_embed [T, H] BF16.
+    Status fitq_embed_lookup(uint32_t r, uint32_t T);
+    Status fitq_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
+    Status fitq_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4FitqLinear* out);
     Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
                      bool greedy_hs);
     Status build_head_screen(uint32_t r);
@@ -431,12 +522,17 @@ private:
     std::vector<HipDevice*>                 devices_;
     Qwen4GraphOptions                       opts_;
     Qwen4Config                             cfg_;
-    std::vector<Qwen4DeviceWeights>         weights_;
+    std::vector<Qwen4DeviceWeights>         weights_;     // safetensors checkpoints
+    std::vector<Qwen4FitqDeviceWeights>     fitq_;        // FITQ checkpoints (owns the slabs every FITQ view points into)
     std::vector<std::vector<DeviceBuffer>>  converted_;   // per rank: F32 -> BF16 converted small tensors
     std::vector<Qwen4RankViews>             views_;
-    std::vector<std::unique_ptr<PleHostTables>> ple_tables_;
+    // One per PLE layer; FITQ tables come from the process-wide cache so DP=2 replicas share ONE host allocation.
+    std::vector<std::shared_ptr<const PleHostTables>> ple_tables_;
     std::vector<k_p2p::P2PAllReduceState>   ar_;
     std::vector<RankWs>                     ws_;
+    // DFlash2 taps (rank 0): [max_tokens, num_taps * H] BF16 + [max_tokens, H] BF16 scratch (FinalHc / last-layer tail)
+    std::unique_ptr<DeviceArena>            dflash_arena_;
+    DeviceView                              dflash_taps_, dflash_tmp_;
     std::unique_ptr<Qwen4StatePool>         pool_;
     std::unordered_map<HipGraphKey, PairedGraph, HipGraphKeyHash> graphs_;
     std::unordered_map<HipGraphKey, uint32_t, HipGraphKeyHash>    graph_seen_;
@@ -449,6 +545,9 @@ private:
     GqaDims  gqa_dims_;
     QsaDims  qsa_dims_;
     bool     has_qsa_ = false;
+    bool     has_mtp_ = false;
+    std::string fitq_file_;                // resolved `.fitq` path (FITQ only)
+    uint32_t fitq_max_k_ = 0;              // FITQ: max K (cols) over every quantized matrix (>= H)
     uint32_t moe_topk_ = 0, moe_inter_local_ = 0, shared_inter_local_ = 0;
     uint32_t blob_cu_ = 0, blob_in_ = 0, blob_out_ = 0, blob_pos_ = 0, blob_slot_ = 0, blob_tok_ = 0, blob_ints_ = 0;
     bool     hs_on_        = false;  // per-rank NVFP4 lm_head HeadScreen buffers built (greedy fast path)
