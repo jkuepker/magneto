@@ -114,6 +114,13 @@ public:
 
     // Reasoning / content / tool deltas for this arch's control-token grammar.
     virtual std::unique_ptr<StreamDeltaParser> make_stream_parser() const = 0;
+
+    // Options-aware variant for architectures whose initial stream channel depends on
+    // `ChatRenderOptions` (e.g. Qwen4 disables initial reasoning when thinking is off).
+    virtual std::unique_ptr<StreamDeltaParser> make_stream_parser_for(
+        const ChatRenderOptions& /*opts*/) const {
+        return make_stream_parser();
+    }
 };
 
 class ITokenizer {

@@ -2236,6 +2236,185 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
     CHECK_EQ(magneto::server::get_prometheus_dp_size(), 1u);
 }
 
+// Property test verifying OpenAiApiHandler wires `ChatRenderOptions` (including `enable_thinking`,
+// `chat_template_kwargs`, `reasoning_effort`, and `add_generation_prompt`) into `IChatEncoder::make_stream_parser_for(opts)`
+// for both non-streaming and SSE streaming responses.
+class OptionsAwareStreamParser final : public magneto::StreamDeltaParser {
+public:
+    OptionsAwareStreamParser(const magneto::ITokenizer& tok, bool start_in_reasoning)
+        : tok_(tok), start_in_reasoning_(start_in_reasoning) {}
+
+    void reset() override {}
+
+    void feed(int32_t token_id, std::vector<magneto::ParsedStreamDelta>* out) override {
+        std::string piece = tok_.token_piece(token_id);
+        if (piece.empty()) return;
+        magneto::ParsedStreamDelta d;
+        d.channel            = start_in_reasoning_ ? magneto::DeltaChannel::Reasoning : magneto::DeltaChannel::Content;
+        d.is_reasoning_token = start_in_reasoning_;
+        d.text               = std::move(piece);
+        out->push_back(std::move(d));
+    }
+
+    void flush(std::vector<magneto::ParsedStreamDelta>* /*out*/) override {}
+
+private:
+    const magneto::ITokenizer& tok_;
+    bool                       start_in_reasoning_ = true;
+};
+
+class OptionsAwareChatEncoder final : public magneto::IChatEncoder {
+public:
+    explicit OptionsAwareChatEncoder(const magneto::ITokenizer& tok) : tok_(tok) {}
+
+    magneto::Status render(const std::vector<magneto::ChatMessage>& msgs,
+                           const magneto::ChatRenderOptions& opts,
+                           std::vector<int32_t>* ids) const override {
+        return tok_.chat().render(msgs, opts, ids);
+    }
+
+    std::unique_ptr<magneto::StreamDeltaParser> make_stream_parser() const override {
+        return std::make_unique<OptionsAwareStreamParser>(tok_, true);
+    }
+
+    std::unique_ptr<magneto::StreamDeltaParser> make_stream_parser_for(
+        const magneto::ChatRenderOptions& opts) const override {
+        const bool disabled =
+            (opts.enable_thinking.has_value() && !*opts.enable_thinking) ||
+            (opts.reasoning_effort_str.has_value() &&
+             (*opts.reasoning_effort_str == "none" || *opts.reasoning_effort_str == "off")) ||
+            (opts.reasoning_effort_num.has_value() && *opts.reasoning_effort_num == 0.0);
+        return std::make_unique<OptionsAwareStreamParser>(
+            tok_, !(opts.add_generation_prompt && disabled));
+    }
+
+private:
+    const magneto::ITokenizer& tok_;
+};
+
+class OptionsAwareTokenizer final : public magneto::ITokenizer {
+public:
+    explicit OptionsAwareTokenizer(const magneto::ITokenizer& inner)
+        : inner_(inner), chat_(inner) {}
+
+    uint32_t vocab_size() const noexcept override { return inner_.vocab_size(); }
+    std::span<const int32_t> eos_token_ids() const noexcept override { return inner_.eos_token_ids(); }
+    int32_t pad_token_id() const noexcept override { return inner_.pad_token_id(); }
+    magneto::Status encode(std::string_view text, bool allow_special,
+                           std::vector<int32_t>* out_ids) const override {
+        return inner_.encode(text, allow_special, out_ids);
+    }
+    std::string decode(std::span<const int32_t> ids, bool skip_special) const override {
+        return inner_.decode(ids, skip_special);
+    }
+    std::string token_piece(int32_t token_id) const override { return inner_.token_piece(token_id); }
+    const magneto::IChatEncoder& chat() const noexcept override { return chat_; }
+
+private:
+    const magneto::ITokenizer& inner_;
+    OptionsAwareChatEncoder    chat_;
+};
+
+void test_stream_parser_thinking_options_property(const magneto::Tokenizer& base_tok,
+                                                  const std::string& tok_dir) {
+    OptionsAwareTokenizer tok(base_tok);
+    MockEngine engine(base_tok, tok_dir);
+    magneto::server::OpenAiApiHandler api(engine, tok);
+    magneto::server::HttpServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    magneto::server::HttpServer srv(
+        cfg,
+        [&api](const magneto::server::HttpRequest& req,
+               magneto::server::SseWriter* writer,
+               magneto::server::HttpResponse* resp,
+               bool* handled) { api.handle(req, writer, resp, handled); });
+    CHECK(srv.start().ok());
+    const uint16_t port = srv.bound_port();
+
+    std::vector<int32_t> out_toks;
+    CHECK(tok.encode("42", false, &out_toks).ok());
+    CHECK(!out_toks.empty());
+
+    struct Case {
+        const char* extra_fields;
+        bool        expect_reasoning;
+    };
+    const Case kCases[] = {
+        {"", true},
+        {R"(,"enable_thinking":false)", false},
+        {R"(,"enable_thinking":true)", true},
+        {R"(,"chat_template_kwargs":{"enable_thinking":false})", false},
+        {R"(,"chat_template_kwargs":{"enable_thinking":true})", true},
+        {R"(,"enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true})", true},
+        {R"(,"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false})", false},
+        {R"(,"reasoning_effort":"none")", false},
+        {R"(,"reasoning_effort":0)", false},
+        {R"(,"reasoning_effort":"low")", true},
+        {R"(,"reasoning_effort":"high")", true},
+        {R"(,"enable_thinking":false,"add_generation_prompt":false)", true},
+    };
+
+    for (bool stream : {false, true}) {
+        for (const Case& tc : kCases) {
+            engine.set_next_output_tokens(out_toks, magneto::FinishReason::Stop);
+            std::string body = std::string(R"({"model":"inkling-2-mini","messages":[{"role":"user","content":"6*7"}])")
+                             + tc.extra_fields
+                             + (stream ? R"(,"stream":true,"stream_options":{"include_usage":true}})" : R"(,"stream":false})");
+            auto r = http_request(port, "POST", "/v1/chat/completions", body);
+            if (r.status != 200) {
+                fmt::print(stderr, "HTTP {} for body={}\n  resp={}\n", r.status, body, r.body);
+            }
+            CHECK_EQ(r.status, 200);
+            if (r.status != 200) continue;
+
+            std::string got_content;
+            std::string got_reasoning;
+            uint64_t got_reasoning_tokens = 999999;
+            simdjson::dom::parser jp;
+            if (!stream) {
+                simdjson::dom::element el;
+                CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+                auto msg = el["choices"].at(0)["message"];
+                std::string_view sv;
+                if (msg["content"].get_string().get(sv) == simdjson::SUCCESS) got_content = std::string(sv);
+                if (msg["reasoning_content"].get_string().get(sv) == simdjson::SUCCESS) got_reasoning = std::string(sv);
+                got_reasoning_tokens = el["usage"]["completion_tokens_details"]["reasoning_tokens"].get_uint64().value();
+            } else {
+                CHECK(!r.sse_events.empty());
+                for (const auto& ev : r.sse_events) {
+                    if (ev == "[DONE]") continue;
+                    simdjson::dom::element el;
+                    CHECK(jp.parse(ev).get(el) == simdjson::SUCCESS);
+                    simdjson::dom::element ch0;
+                    if (el["choices"].get(ch0) == simdjson::SUCCESS && ch0.get_array().value().size() > 0) {
+                        auto delta = ch0.at(0)["delta"];
+                        std::string_view sv;
+                        if (delta["content"].get_string().get(sv) == simdjson::SUCCESS) got_content += sv;
+                        if (delta["reasoning_content"].get_string().get(sv) == simdjson::SUCCESS) got_reasoning += sv;
+                    }
+                    simdjson::dom::element rt;
+                    if (el["usage"]["completion_tokens_details"]["reasoning_tokens"].get(rt) == simdjson::SUCCESS) {
+                        got_reasoning_tokens = rt.get_uint64().value();
+                    }
+                }
+            }
+
+            if (tc.expect_reasoning) {
+                CHECK(got_content.empty());
+                CHECK_EQ(got_reasoning, std::string("42"));
+                CHECK_EQ(got_reasoning_tokens, static_cast<uint64_t>(out_toks.size()));
+            } else {
+                CHECK_EQ(got_content, std::string("42"));
+                CHECK(got_reasoning.empty());
+                CHECK_EQ(got_reasoning_tokens, 0ULL);
+            }
+        }
+    }
+    srv.stop();
+    fmt::print("  [think-opts] 24 streaming/non-streaming ChatRenderOptions stream-parser cases verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -2246,6 +2425,7 @@ int main() {
     }
     test_http_server_contract(*th.tok, th.dir_used);
     test_dp_router_engine(*th.tok, th.dir_used);
+    test_stream_parser_thinking_options_property(*th.tok, th.dir_used);
 
     if (g_failures == 0) {
         fmt::print("ALL SERVER CONTRACT TESTS PASSED!\n");

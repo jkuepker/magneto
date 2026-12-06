@@ -1226,17 +1226,17 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         std::unique_ptr<StreamDeltaParser> stream_parser;
         StopSequenceFilter                 stop_filter;
 
-        SharedState(const ITokenizer& tok, std::vector<std::string> stops)
+        SharedState(const ITokenizer& tok, const ChatRenderOptions& opts, std::vector<std::string> stops)
             : t_start(Clock::now()),
               t_first_tok(t_start),
               t_end(t_start),
-              stream_parser(tok.chat().make_stream_parser()),
+              stream_parser(tok.chat().make_stream_parser_for(opts)),
               stop_filter(std::move(stops)) {
             pending_tokens.reserve(64);
         }
     };
 
-    auto state = std::make_shared<SharedState>(tokenizer_, std::move(stop_strings));
+    auto state = std::make_shared<SharedState>(tokenizer_, render_opts, std::move(stop_strings));
     if (!state->stream_parser) {
         set_error(resp, 500, "server_error", "chat encoder returned no stream parser");
         return;

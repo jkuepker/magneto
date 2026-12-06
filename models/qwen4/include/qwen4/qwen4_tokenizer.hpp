@@ -63,7 +63,7 @@ public:
     // Default parser assumes the prompt ended in `<think>` (reasoning first).
     std::unique_ptr<StreamDeltaParser> make_stream_parser() const override;
     // Parser whose initial channel matches how `render(messages, opts)` ended the prompt.
-    std::unique_ptr<StreamDeltaParser> make_stream_parser_for(const ChatRenderOptions& opts) const;
+    std::unique_ptr<StreamDeltaParser> make_stream_parser_for(const ChatRenderOptions& opts) const override;
 
     // True when `opts` disables thinking: `enable_thinking == false`, effort string "none"/"off", or effort 0.
     // The generation prompt then ends with `<think></think>` instead of an open `<think>`.
