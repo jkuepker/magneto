@@ -303,6 +303,7 @@ public:
         return ordinal < ple_tables_.size() ? ple_tables_[ordinal].get() : nullptr;
     }
     const k_p2p::P2PAllReduceState* allreduce_state(uint32_t r) const noexcept {
+        if (r < ar_large_.size()) return &ar_large_[r];
         return r < ar_.size() ? &ar_[r] : nullptr;
     }
     // True when an MTP head is usable: safetensors with `mtp_num_hidden_layers > 0`; FITQ only when the `.fitq`
@@ -532,6 +533,7 @@ private:
     std::vector<std::shared_ptr<const PleHostTables>> ple_tables_;
     std::vector<k_p2p::P2PAllReduceState>   ar_;
     std::vector<k_p2p::P2PAllReduceState>   ar_tiny_;
+    std::vector<k_p2p::P2PAllReduceState>   ar_large_;
     std::vector<RankWs>                     ws_;
     // DFlash2 taps (rank 0): [max_tokens, num_taps * H] BF16 + [max_tokens, H] BF16 scratch (FinalHc / last-layer tail)
     std::unique_ptr<DeviceArena>            dflash_arena_;

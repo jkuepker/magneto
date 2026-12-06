@@ -50,12 +50,13 @@ struct GqaSparseWmmaArgs {
     const int32_t*  page_table = nullptr;
     const int32_t*  tok_pos    = nullptr;
     const int32_t*  tok_slot   = nullptr;
+    const int32_t*  cu_seqlens = nullptr;  // optional I32 [num_seqs + 1] for 16-query grouped union-merge path
     const int32_t*  sel        = nullptr;  // I32 [T, sel_stride] ascending positions
     const int32_t*  sel_count  = nullptr;  // I32 [T]
     uint16_t*       out        = nullptr;  // BF16 [T, nq, 256]
     uint64_t        page_stride = 0;
     uint32_t        max_pages = 0, page_tokens = 0;
-    uint32_t        num_tokens = 0, sel_stride = 0, nq = 0, nkv = 0;
+    uint32_t        num_tokens = 0, num_seqs = 0, sel_stride = 0, nq = 0, nkv = 0;
 };
 
 // out[t, h] = softmax(q k^T / 16 over sel[t, 0 .. sel_count[t])) v * sigmoid(gate). One block per (token, KV head),

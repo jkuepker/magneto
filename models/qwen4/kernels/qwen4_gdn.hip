@@ -41,10 +41,11 @@ using kernels::bf_lo;
 using kernels::f2bf_rne;
 using kernels::wave32_sum;
 
-constexpr uint32_t kD     = kQ4GdnHeadDim;  // 128
-constexpr uint32_t kC     = kQ4GdnChunk;    // 64
-constexpr uint32_t kVTile = 32u;            // v columns per wave
-constexpr float    kInvSqrtD = 0.0883883476483184405f;  // 1 / sqrt(128), correctly rounded
+constexpr uint32_t kD         = kQ4GdnHeadDim;  // 128
+constexpr uint32_t kC         = kQ4GdnChunk;    // 64
+constexpr uint32_t kConvChunk = 32u;            // parallel conv1d prefill chunk (>= 3)
+constexpr uint32_t kVTile     = 32u;            // v columns per wave
+constexpr float    kInvSqrtD  = 0.0883883476483184405f;  // 1 / sqrt(128), correctly rounded
 
 __device__ __forceinline__ void q4_lds_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
@@ -116,6 +117,116 @@ __global__ __launch_bounds__(256) void k_gdn_conv(const uint16_t* __restrict__ q
         h0 = h1;
         h1 = h2;
         h2 = xr;
+        const int32_t ro = tok_out[t];
+        if (ro >= 0) {
+            uint16_t* op = state + uint64_t(ro) * rec_elems;
+            op[c]          = h0;
+            op[C + c]      = h1;
+            op[2u * C + c] = h2;
+        }
+    }
+}
+
+__device__ __forceinline__ bool locate_conv_chunk(const int32_t* __restrict__ cu, uint32_t num_seqs, uint32_t g,
+                                                  int32_t& s_out, int32_t& t0_out, int32_t& c0_out, int32_t& c1_out) {
+    uint32_t acc = 0u;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t  t0  = cu[s];
+        const int32_t  t1  = cu[s + 1u];
+        const uint32_t len = t1 > t0 ? static_cast<uint32_t>(t1 - t0) : 0u;
+        const uint32_t cs  = (len + kConvChunk - 1u) / kConvChunk;
+        if (g < acc + cs) {
+            const int32_t c0 = t0 + static_cast<int32_t>((g - acc) * kConvChunk);
+            const int32_t c1 = (c0 + static_cast<int32_t>(kConvChunk) < t1) ? (c0 + static_cast<int32_t>(kConvChunk)) : t1;
+            s_out  = static_cast<int32_t>(s);
+            t0_out = t0;
+            c0_out = c0;
+            c1_out = c1;
+            return true;
+        }
+        acc += cs;
+    }
+    return false;
+}
+
+// Pass 1 (prefill): read-only on conv_state + qkv_raw, chunk-parallel across time (bit-identical to k_gdn_conv).
+__global__ __launch_bounds__(256) void k_gdn_conv_parallel(const uint16_t* __restrict__ qkv_raw,
+                                                           const uint16_t* __restrict__ conv_w,
+                                                           const uint16_t* __restrict__ state, uint64_t rec_elems,
+                                                           const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
+                                                           const int32_t* __restrict__ seq_in,
+                                                           uint16_t* __restrict__ conv_out, uint32_t C) {
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= C) return;
+    int32_t s = 0, t0 = 0, c0 = 0, c1 = 0;
+    if (!locate_conv_chunk(cu_seqlens, num_seqs, blockIdx.y, s, t0, c0, c1)) return;
+
+    uint16_t h0 = 0u, h1 = 0u, h2 = 0u;
+    if (c0 == t0) {
+        const int32_t rin = seq_in[s];
+        if (rin >= 0) {
+            const uint16_t* sp = state + uint64_t(rin) * rec_elems;
+            h0 = sp[c];
+            h1 = sp[C + c];
+            h2 = sp[2u * C + c];
+        }
+    } else {
+        // c0 - t0 >= kConvChunk (32) >= 3
+        h0 = qkv_raw[uint64_t(c0 - 3) * C + c];
+        h1 = qkv_raw[uint64_t(c0 - 2) * C + c];
+        h2 = qkv_raw[uint64_t(c0 - 1) * C + c];
+    }
+    const float w0 = bf2f(conv_w[uint64_t(c) * 4u + 0u]);
+    const float w1 = bf2f(conv_w[uint64_t(c) * 4u + 1u]);
+    const float w2 = bf2f(conv_w[uint64_t(c) * 4u + 2u]);
+    const float w3 = bf2f(conv_w[uint64_t(c) * 4u + 3u]);
+
+    for (int32_t t = c0; t < c1; ++t) {
+        const uint16_t xr = qkv_raw[uint64_t(t) * C + c];
+        float a = w0 * bf2f(h0);
+        a = fmaf(w1, bf2f(h1), a);
+        a = fmaf(w2, bf2f(h2), a);
+        a = fmaf(w3, bf2f(xr), a);
+        conv_out[uint64_t(t) * C + c] = f2bf_rne(silu_f32(a));
+        h0 = h1;
+        h1 = h2;
+        h2 = xr;
+    }
+}
+
+// Pass 2 (prefill): persist trailing conv state only for chunks containing a tok_out[t] >= 0 (race-free).
+__global__ __launch_bounds__(256) void k_gdn_conv_state_update(const uint16_t* __restrict__ qkv_raw,
+                                                               uint16_t* state, uint64_t rec_elems,
+                                                               const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
+                                                               const int32_t* __restrict__ seq_in,
+                                                               const int32_t* __restrict__ tok_out, uint32_t C) {
+    int32_t s = 0, t0 = 0, c0 = 0, c1 = 0;
+    if (!locate_conv_chunk(cu_seqlens, num_seqs, blockIdx.y, s, t0, c0, c1)) return;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const int32_t  t_chk   = c0 + static_cast<int32_t>(lane);
+    const bool     has_out = __any((t_chk < c1) && (tok_out[t_chk] >= 0)) != 0;
+    if (!has_out) return;  // wave-uniform across all 8 waves
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= C) return;
+
+    uint16_t h0 = 0u, h1 = 0u, h2 = 0u;
+    if (c0 == t0) {
+        const int32_t rin = seq_in[s];
+        if (rin >= 0) {
+            const uint16_t* sp = state + uint64_t(rin) * rec_elems;
+            h0 = sp[c];
+            h1 = sp[C + c];
+            h2 = sp[2u * C + c];
+        }
+    } else {
+        h0 = qkv_raw[uint64_t(c0 - 3) * C + c];
+        h1 = qkv_raw[uint64_t(c0 - 2) * C + c];
+        h2 = qkv_raw[uint64_t(c0 - 1) * C + c];
+    }
+    for (int32_t t = c0; t < c1; ++t) {
+        h0 = h1;
+        h1 = h2;
+        h2 = qkv_raw[uint64_t(t) * C + c];
         const int32_t ro = tok_out[t];
         if (ro >= 0) {
             uint16_t* op = state + uint64_t(ro) * rec_elems;
@@ -418,13 +529,33 @@ Status launch_gdn_conv_qk_beta_g(HipStream& stream, const Q4Batch& batch, const 
 
     const auto st       = static_cast<hipStream_t>(stream.native_handle());
     auto*      conv_out = static_cast<uint16_t*>(workspace.dev_ptr);
-    hipLaunchKernelGGL(k_gdn_conv, dim3((C + 255u) / 256u, batch.num_seqs), dim3(256), 0, st,
-                       static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
-                       static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
-                       static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
-                       static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
-                       static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), conv_out, C);
-    s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv)");
+    if (batch.num_tokens >= 64u) {
+        const uint32_t gx         = (C + 255u) / 256u;
+        const uint32_t max_chunks = (batch.num_tokens + kConvChunk - 1u) / kConvChunk + batch.num_seqs;
+        const uint32_t gy         = detail::moe_grid_avoid_stall(gx, max_chunks, 8u);
+        hipLaunchKernelGGL(k_gdn_conv_parallel, dim3(gx, gy), dim3(256), 0, st,
+                           static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
+                           static_cast<const uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr), batch.num_seqs,
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr), conv_out, C);
+        s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv_parallel)");
+        if (!s.ok()) return s;
+        hipLaunchKernelGGL(k_gdn_conv_state_update, dim3(gx, gy), dim3(256), 0, st,
+                           static_cast<const uint16_t*>(qkv_raw.dev_ptr),
+                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr), batch.num_seqs,
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), C);
+        s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv_state)");
+    } else {
+        hipLaunchKernelGGL(k_gdn_conv, dim3((C + 255u) / 256u, batch.num_seqs), dim3(256), 0, st,
+                           static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
+                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), conv_out, C);
+        s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv)");
+    }
     if (!s.ok()) return s;
     hipLaunchKernelGGL(k_gdn_qk_norm, dim3((nv + 7u) / 8u, batch.num_tokens), dim3(256), 0, st,
                        static_cast<const uint16_t*>(conv_out), static_cast<const uint16_t*>(a_raw.dev_ptr),

@@ -537,7 +537,7 @@ __global__ __launch_bounds__(256) void k_qsa_pending(const int32_t* __restrict__
 
 // Scores for complete groups. grid (min(ceil(gbound / 8), 256), >= T), block 256: wave -> group g of token t,
 // grid-stride over the groups (row t >= T are stall-avoidance padding rows and exit immediately).
-constexpr uint32_t kScoreMaxBlocksX = 256u;
+constexpr uint32_t kScoreMaxBlocksX = 240u;  // 240 * 8 = 1920 waves avoids the 2048-wave stall window
 __global__ __launch_bounds__(256) void k_qsa_score(const int32_t* __restrict__ tok_pos,
                                                    const int32_t* __restrict__ tok_slot,
                                                    const uint16_t* __restrict__ iq_out,
@@ -839,6 +839,10 @@ Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const
         a.page_table  = static_cast<const int32_t*>(kv.page_table.dev_ptr);
         a.tok_pos     = static_cast<const int32_t*>(batch.tok_pos.dev_ptr);
         a.tok_slot    = static_cast<const int32_t*>(batch.tok_slot.dev_ptr);
+        if (batch.num_seqs > 0u && fits(batch.cu_seqlens, uint64_t(batch.num_seqs + 1u) * 4u)) {
+            a.cu_seqlens = static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr);
+            a.num_seqs   = batch.num_seqs;
+        }
         a.sel         = static_cast<const int32_t*>(sel_idx.dev_ptr);
         a.sel_count   = static_cast<const int32_t*>(sel_count.dev_ptr);
         a.out         = static_cast<uint16_t*>(out.dev_ptr);

@@ -30,6 +30,7 @@
 #include "dense_gemv.hpp"
 #include "dflash_launchers.hpp"
 #include "fitq_launchers.hpp"
+#include "p2p_allreduce.hpp"
 #include "magneto/fitq.hpp"
 
 #include "magneto/hip_ctx.hpp"
@@ -563,7 +564,7 @@ void test_mhc() {
     HipBlasLtContext& blt = gpu.dev->blaslt();
     CHECK(!hc_class_f_supported(15, kQ4Hidden, HC, LR));  // below one WMMA-sized tile: prefill glue stays on Class X
     CHECK(hc_class_f_supported(16, kQ4Hidden, HC, LR));
-    for (const size_t Tf : {size_t(16), size_t(64), size_t(257)}) {
+    for (const size_t Tf : {size_t(16), size_t(32), size_t(64), size_t(257)}) {
         const auto hF = rand_bf16(r, Tf * N, 1.5);
         auto dhF = dup(hF);
         auto dxF = dalloc(Tf * H * 2), dinjF = dalloc(Tf * HC * 4), dxmF = dalloc(Tf * H * 2);
@@ -2898,16 +2899,36 @@ void test_moe_shared() {
     a3.finish();
     a4.finish();
 
-    // rows_exact: single-row launches reproduce the 4-row launch bit-for-bit.
-    for (size_t t = 0; t < T; ++t) {
-        auto ws1 = dalloc(moe_shared_workspace_bytes(1, static_cast<uint32_t>(I)));
-        auto o1 = dalloc(H * 4);
-        CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(t * H * 2, H * 2), sh, drt.view(t * H * 4, H * 4), o1.view(),
-                                           Q4DType::F32, ws1.view(), 1));
-        sync();
-        const auto h1 = dl<float>(o1.view(), H);
-        const std::string nm = "shared_combine rows_exact T=1 vs T=4, row " + std::to_string(t);
-        check_bits(nm.c_str(), h1.data(), &f32[t * H], H * 4);
+    // rows_exact: single-row launches reproduce the R-row launch bit-for-bit across {4, 16, 17} and I in {256, 512}.
+    for (const size_t Ichk : {size_t(256), size_t(512)}) {
+        const auto dgw_c = dup(rand_bf16(r, Ichk * H, 0.5)), duw_c = dup(rand_bf16(r, Ichk * H, 0.5));
+        const auto ddw_c = dup(rand_bf16(r, H * Ichk, 0.5));
+        MoeSharedExpert shc{};
+        shc.gate_w = dgw_c.view(); shc.up_w = duw_c.view(); shc.down_w = ddw_c.view();
+        shc.gate_inp = dgi.view(); shc.hidden = static_cast<uint32_t>(H); shc.inter = static_cast<uint32_t>(Ichk);
+        for (const size_t R : {size_t(4), size_t(16), size_t(17)}) {
+            const auto xR = rand_bf16(r, R * H, 1.0);
+            std::vector<float> rtR(R * H);
+            for (auto& v : rtR) v = static_cast<float>(r.gauss());
+            auto dxR = dup(xR), drtR = dup(rtR);
+            auto wsR = dalloc(moe_shared_workspace_bytes(static_cast<uint32_t>(R), static_cast<uint32_t>(Ichk)));
+            auto oR  = dalloc(R * H * 4);
+            CHECK_OK(launch_moe_shared_combine(*gpu.st, dxR.view(), shc, drtR.view(), oR.view(), Q4DType::F32,
+                                               wsR.view(), static_cast<uint32_t>(R)));
+            sync();
+            const auto full = dl<float>(oR.view(), R * H);
+            auto ws1 = dalloc(moe_shared_workspace_bytes(1u, static_cast<uint32_t>(Ichk)));
+            auto o1  = dalloc(H * 4);
+            for (const size_t t : {size_t(0), R / 2, R - 1}) {
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dxR.view(t * H * 2, H * 2), shc,
+                                                   drtR.view(t * H * 4, H * 4), o1.view(), Q4DType::F32, ws1.view(), 1));
+                sync();
+                const auto h1 = dl<float>(o1.view(), H);
+                const std::string nm = "shared_combine rows_exact I=" + std::to_string(Ichk) + " T=1 vs T=" +
+                                       std::to_string(R) + " row " + std::to_string(t);
+                check_bits(nm.c_str(), h1.data(), &full[t * H], H * 4);
+            }
+        }
     }
 }
 
@@ -3959,6 +3980,246 @@ void test_qwen4_prefix_cache_gpu() {
     fs::remove_all(ssd_dir, ec);
 }
 
+// ---- Phase 5B Property Tests ----
+void test_gqa_qsa_wmma_sparse_union_property() {
+    std::printf("[5b-1] GQA QSA union-merge WMMA property (multi-seq, overlap/disjoint/empty/-1/dups)\n");
+    Rng r(5101);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 12u;
+    const auto kinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    KvDev kv = make_kv(2, max_pages, &kinit, &vinit);  // 2 sequence slots
+
+    // Sequence 0: 17 tokens (slot 0, cross 16-row chunk boundary); Sequence 1: 31 tokens (slot 1, 2 chunks) -> T = 48.
+    const std::vector<int32_t> cu = {0, 17, 48};
+    const size_t T = 48;
+    std::vector<int32_t> pos(T), slot(T), cnt(T, 0);
+    std::vector<int32_t> sel(T * kSelStride, 0);
+    for (size_t t = 0; t < T; ++t) {
+        const bool s1 = (t >= 17);
+        const int32_t loc = static_cast<int32_t>(s1 ? (t - 17) : t);
+        const int32_t pcur = 2400 + loc;
+        pos[t]  = pcur;
+        slot[t] = s1 ? 1 : 0;
+        std::vector<int32_t> lst;
+        if (t == 15 || t == 32) {
+            // Leave empty (cnt == 0) to verify zeroed rows inside active 16-row chunks.
+        } else if (!s1 && t < 8) {
+            for (int32_t p = 0; p <= pcur && lst.size() < kSelStride; p += 2) lst.push_back(p);
+        } else if (!s1) {
+            for (int32_t p = 1; p <= pcur && lst.size() < kSelStride; p += 2) lst.push_back(p);  // disjoint from t < 8!
+        } else {
+            const int32_t step = (loc & 3) + 2;
+            for (int32_t p = 0; p < pcur && lst.size() + 1 < kSelStride; p += step) lst.push_back(p);
+            lst.push_back(pcur);
+        }
+        cnt[t] = static_cast<int32_t>(lst.size());
+        std::copy(lst.begin(), lst.end(), sel.begin() + static_cast<long>(t * kSelStride));
+    }
+
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    auto b = make_batch(cu, {-1, -1}, std::vector<int32_t>(T, -1), pos, slot);
+    auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref = dalloc(T * nq * HD * 2u), dout = dalloc(T * nq * HD * 2u);
+    auto dws = dalloc(gqa_attn_workspace_bytes(static_cast<uint32_t>(T), gd));
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            static_cast<uint32_t>(kSelStride), dref.view()));
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        static_cast<uint32_t>(kSelStride), dout.view(), dws.view(), false));
+    sync();
+    const auto r_out = dl<uint16_t>(dref.view(), T * nq * HD);
+    const auto w_out = dl<uint16_t>(dout.view(), T * nq * HD);
+    size_t nan_cnt = 0;
+    for (const uint16_t h : w_out) nan_cnt += bf_isnan(h) ? 1u : 0u;
+    CHECK(nan_cnt == 0);
+    check_close("gqa qsa union wmma T=48 multi-seq vs ref", w_out, r_out, 5e-3, -1);
+
+    // Property: -1 sentinels and duplicate keys in sel must yield bit-identical output to clean lists.
+    std::vector<int32_t> sel_dirty(T * kSelStride, 0);
+    std::vector<int32_t> cnt_dirty(T, 0);
+    for (size_t t = 0; t < T; ++t) {
+        if (cnt[t] == 0) {
+            cnt_dirty[t] = 2;
+            sel_dirty[t * kSelStride + 0] = -1;
+            sel_dirty[t * kSelStride + 1] = -5;
+            continue;
+        }
+        std::vector<int32_t> lst;
+        lst.push_back(-1);
+        for (int32_t i = 0; i < cnt[t]; ++i) {
+            const int32_t v = sel[t * kSelStride + i];
+            lst.push_back(v);
+            if ((i % 7) == 0 && lst.size() + size_t(cnt[t] - i) + 2 < kSelStride) {
+                lst.push_back(v);
+                lst.push_back(-1);
+            }
+        }
+        CHECK(lst.size() <= kSelStride);
+        cnt_dirty[t] = static_cast<int32_t>(lst.size());
+        std::copy(lst.begin(), lst.end(), sel_dirty.begin() + static_cast<long>(t * kSelStride));
+    }
+    auto dsel2 = dup(sel_dirty), dcnt2 = dup(cnt_dirty);
+    auto dout2 = dalloc(T * nq * HD * 2u);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel2.view(), dcnt2.view(),
+                                        static_cast<uint32_t>(kSelStride), dout2.view(), dws.view(), false));
+    sync();
+    const auto w_out2 = dl<uint16_t>(dout2.view(), T * nq * HD);
+    check_bits("gqa qsa union -1 sentinel == clean list", w_out2.data(), w_out.data(), w_out.size() * 2);
+}
+
+void test_gdn_conv_parallel_property() {
+    std::printf("[5b-2] GDN parallel conv1d prefill property (0-bit-diff vs sequential <64 oracle)\n");
+    Rng r(5102);
+    const GdnDims d{};
+    const size_t C = d.conv_channels(), nv = d.num_v_heads, HD = d.head_dim;
+    const auto cw = uni_bf16(r, C * 4, -0.5, 0.5), Alog = uni_bf16(r, nv, -1.0, 1.0), dtb = uni_bf16(r, nv, -1.0, 1.0);
+    auto dcw = dup(cw), dAlog = dup(Alog), ddtb = dup(dtb);
+    const uint64_t stride = static_cast<uint64_t>(kQ4GdnConvHistory) * C * 2;
+    constexpr int32_t kNumSlots = 5;  // slots 0..2: sequence states; 3: mid sout; 4: serial-oracle scratch
+
+    // Sizes crossing threshold (64, 65, 256, 513) + mixed multi-seq with len=2 (<3!), len=35, in-place sin==sout.
+    struct Case { std::vector<int32_t> lens; std::vector<bool> preseed; };
+    const std::vector<Case> cases = {
+        {{64}, {false}},
+        {{65}, {true}},
+        {{2, 35, 219}, {true, false, true}},  // total 256: len < 3 + in-place update + multi-chunk
+        {{190, 323}, {true, false}},          // total 513
+    };
+    for (const auto& cs : cases) {
+        std::vector<int32_t> cu = {0}, sin, sout;
+        int32_t T = 0;
+        for (size_t s = 0; s < cs.lens.size(); ++s) {
+            T += cs.lens[s];
+            cu.push_back(T);
+            sin.push_back(cs.preseed[s] ? static_cast<int32_t>(s) : -1);
+            for (int32_t i = 0; i < cs.lens[s]; ++i) sout.push_back(i + 1 == cs.lens[s] ? static_cast<int32_t>(s) : -1);
+        }
+        // Also mark an intermediate write into slot 3 for long sequences.
+        if (T >= 100) sout[40] = 3;
+
+        const auto init_state = rand_bf16(r, size_t(kNumSlots) * (stride / 2), 1.0);
+        const auto raw = rand_bf16(r, size_t(T) * C, 1.0), araw = rand_bf16(r, size_t(T) * nv, 1.5),
+                   braw = rand_bf16(r, size_t(T) * nv, 1.5);
+        auto draw = dup(raw), da = dup(araw), db = dup(braw);
+
+        // Parallel GPU launch (T >= 64 triggers k_gdn_conv_parallel + k_gdn_conv_state_update).
+        auto st_par = dup(init_state);
+        const SlotStateView sv_par{st_par.view(), stride};
+        auto b_par = make_batch(cu, sin, sout, iota_i(size_t(T)), std::vector<int32_t>(size_t(T), 0));
+        auto q_par = dalloc(size_t(T) * nv * HD * 4), k_par = dalloc(size_t(T) * nv * HD * 4),
+             v_par = dalloc(size_t(T) * nv * HD * 4), b_o = dalloc(size_t(T) * nv * 4), g_o = dalloc(size_t(T) * nv * 4);
+        auto ws_par = dalloc(gdn_conv_workspace_bytes(static_cast<uint32_t>(T), d));
+        CHECK_OK(launch_gdn_conv_qk_beta_g(*gpu.st, b_par.b, d, draw.view(), da.view(), db.view(), dcw.view(),
+                                           dAlog.view(), ddtb.view(), sv_par, q_par.view(), k_par.view(),
+                                           v_par.view(), b_o.view(), g_o.view(), ws_par.view()));
+
+        // Serial GPU oracle: run each sequence in chunks <= 32 tokens (each launch has num_tokens < 64 -> k_gdn_conv).
+        auto st_ref = dup(init_state);
+        const SlotStateView sv_ref{st_ref.view(), stride};
+        auto q_ref = dalloc(size_t(T) * nv * HD * 4), k_ref = dalloc(size_t(T) * nv * HD * 4),
+             v_ref = dalloc(size_t(T) * nv * HD * 4), b_r = dalloc(size_t(T) * nv * 4), g_r = dalloc(size_t(T) * nv * 4);
+        auto ws_ref = dalloc(gdn_conv_workspace_bytes(32u, d));
+        for (size_t s = 0; s < cs.lens.size(); ++s) {
+            const int32_t s0 = cu[s], s1 = cu[s + 1];
+            int32_t cur_sin = sin[s];
+            for (int32_t p = s0; p < s1; p += 32) {
+                const int32_t cn = std::min(32, s1 - p);
+                std::vector<int32_t> csout(static_cast<size_t>(cn));
+                for (int32_t i = 0; i < cn; ++i) csout[i] = sout[p + i];
+                const int32_t tmp_slot = 4;
+                int32_t next_sin = cur_sin;
+                if (csout.back() < 0 && p + cn < s1) {
+                    csout.back() = tmp_slot;
+                    next_sin = tmp_slot;
+                } else if (csout.back() >= 0) {
+                    next_sin = csout.back();
+                }
+                auto bc = make_batch({0, cn}, {cur_sin}, csout, iota_i(size_t(cn)), std::vector<int32_t>(size_t(cn), 0));
+                const uint64_t off_v = uint64_t(p) * nv * HD * 4u, sz_v = uint64_t(cn) * nv * HD * 4u;
+                const uint64_t off_s = uint64_t(p) * nv * 4u, sz_s = uint64_t(cn) * nv * 4u;
+                CHECK_OK(launch_gdn_conv_qk_beta_g(
+                    *gpu.st, bc.b, d, draw.view(uint64_t(p) * C * 2u, uint64_t(cn) * C * 2u),
+                    da.view(uint64_t(p) * nv * 2u, uint64_t(cn) * nv * 2u),
+                    db.view(uint64_t(p) * nv * 2u, uint64_t(cn) * nv * 2u), dcw.view(), dAlog.view(), ddtb.view(),
+                    sv_ref, q_ref.view(off_v, sz_v), k_ref.view(off_v, sz_v), v_ref.view(off_v, sz_v),
+                    b_r.view(off_s, sz_s), g_r.view(off_s, sz_s), ws_ref.view()));
+                cur_sin = next_sin;
+            }
+        }
+        sync();
+        const auto qp = dl<float>(q_par.view(), size_t(T) * nv * HD), qr = dl<float>(q_ref.view(), size_t(T) * nv * HD);
+        const auto kp = dl<float>(k_par.view(), size_t(T) * nv * HD), kr = dl<float>(k_ref.view(), size_t(T) * nv * HD);
+        const auto vp = dl<float>(v_par.view(), size_t(T) * nv * HD), vr = dl<float>(v_ref.view(), size_t(T) * nv * HD);
+        const std::string tag = "T=" + std::to_string(T);
+        for (size_t s = 0; s < cs.lens.size(); ++s) {
+            const auto sps = dl<uint16_t>(st_par.view(s * stride, stride), stride / 2);
+            const auto srs = dl<uint16_t>(st_ref.view(s * stride, stride), stride / 2);
+            check_bits(("gdn conv parallel state[" + std::to_string(s) + "] " + tag).c_str(), sps.data(), srs.data(),
+                       sps.size() * 2);
+        }
+        check_bits(("gdn conv parallel q " + tag).c_str(), qp.data(), qr.data(), qp.size() * 4);
+        check_bits(("gdn conv parallel k " + tag).c_str(), kp.data(), kr.data(), kp.size() * 4);
+        check_bits(("gdn conv parallel v " + tag).c_str(), vp.data(), vr.data(), vp.size() * 4);
+        if (T >= 100) {
+            const auto sp3 = dl<uint16_t>(st_par.view(3 * stride, stride), stride / 2);
+            const auto sr3 = dl<uint16_t>(st_ref.view(3 * stride, stride), stride / 2);
+            check_bits(("gdn conv parallel mid state[3] " + tag).c_str(), sp3.data(), sr3.data(), sp3.size() * 2);
+        }
+    }
+}
+
+void test_p2p_allreduce_hc_write_property() {
+    std::printf("[5b-3] launch_p2p_allreduce_hc_write loopback 0-bit-diff property (round_bf16=false/true)\n");
+    Rng r(5103);
+    const uint32_t H = 2048u, HC = 4u, max_T = 257u;
+    k_p2p::P2PAllReduceState st;
+    CHECK_OK(k_p2p::p2p_allreduce_create(*gpu.dev, 0, uint64_t(max_T) * H * 4u, 8u, &st));
+    st.spin_limit = 1000000u;
+    CHECK_OK(k_p2p::p2p_allreduce_connect_loopback(st));
+    CHECK_OK(k_p2p::p2p_allreduce_reset(*gpu.st, st, *gpu.st, st));
+
+    for (const uint32_t T : {1u, 4u, 16u, 64u, 257u}) {
+        const size_t n = size_t(T) * H;
+        std::vector<float> in_f32(n);
+        for (size_t i = 0; i < n; ++i) in_f32[i] = static_cast<float>(r.gauss() * 1.5);
+        in_f32[0] = -0.0f;
+        in_f32[3] = std::numeric_limits<float>::quiet_NaN();
+        in_f32[n - 1] = 1e-40f;  // subnormal
+        const auto h_init = rand_bf16(r, size_t(T) * HC * H, 1.0);
+        std::vector<float> inj(size_t(T) * HC);
+        for (auto& v : inj) v = static_cast<float>(0.1 + 1.8 * r.uni());
+
+        auto din = dup(in_f32), dinj = dup(inj);
+        for (const bool rbf16 : {false, true}) {
+            auto h_fused = dup(h_init);
+            auto h_ref   = dup(h_init);
+            auto y_tmp   = dalloc(n * (rbf16 ? 2u : 4u));
+
+            k_p2p::P2PAllReduceHcWriteArgs fa;
+            fa.input = din.view(); fa.h = h_fused.view(); fa.inj = dinj.view();
+            fa.num_tokens = T; fa.hidden = H; fa.hc = HC; fa.round_bf16 = rbf16;
+            CHECK_OK(k_p2p::launch_p2p_allreduce_hc_write(*gpu.st, st, fa));
+
+            k_p2p::P2PAllReduceArgs ra;
+            ra.input = din.view(); ra.output = y_tmp.view(); ra.num_elems = n;
+            ra.in_dtype = k_p2p::P2PDType::F32;
+            ra.out_dtype = rbf16 ? k_p2p::P2PDType::BF16 : k_p2p::P2PDType::F32;
+            CHECK_OK(k_p2p::launch_p2p_allreduce(*gpu.st, st, ra));
+            CHECK_OK(launch_hc_write(*gpu.st, h_ref.view(), y_tmp.view(), rbf16 ? Q4DType::BF16 : Q4DType::F32,
+                                     dinj.view(), T, H, HC));
+            sync();
+            uint32_t perr = 0;
+            CHECK_OK(k_p2p::p2p_allreduce_read_error(*gpu.st, st, &perr));
+            CHECK(perr == 0u);
+            const auto hf = dl<uint16_t>(h_fused.view(), size_t(T) * HC * H);
+            const auto hr = dl<uint16_t>(h_ref.view(), size_t(T) * HC * H);
+            const std::string nm = "p2p+hc_write T=" + std::to_string(T) + (rbf16 ? " bf16" : " f32");
+            check_bits(nm.c_str(), hf.data(), hr.data(), hf.size() * 2);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4018,6 +4279,9 @@ int main() {
     test_gqa_qsa_wmma_sparse();
     test_fitq_dense_splitk_bitwise();
     test_qwen4_prefix_cache_gpu();
+    test_gqa_qsa_wmma_sparse_union_property();
+    test_gdn_conv_parallel_property();
+    test_p2p_allreduce_hc_write_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

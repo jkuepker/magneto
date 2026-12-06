@@ -51,6 +51,7 @@ const std::string  kLm                   = "model.language_model.";
 // FITQ SIMT split-K partials: >= 2 MiB for Plain8 / Packed dense SIMT split-K (`[kSplits<=4, M<=8, N<=9216]`).
 constexpr uint64_t kFitqSplitkBytes      = std::max<uint64_t>(4ULL * 8u * 9216u * 4u, 2ULL << 20);
 constexpr uint64_t kP2PTinyMaxElems      = 8192u;        // <= 32 KiB (decode T <= 4, H = 2048) -> 1-block P2P state
+constexpr uint64_t kP2PMedMaxElems       = 65536u;       // <= 256 KiB (T <= 32, H = 2048) -> 8-block P2P state
 constexpr uint64_t kFitqMoeSplitkBytes   = 5ULL * 8u * 2048u * 4u * 2u; // SIMT split-K w2 (T<=5, topk 8, H 2048, <=4 splits) x2 slack
 constexpr uint32_t kFitqMoeWmmaMinM      = 6;            // routed MoE: T < 6 SIMT (+fused combine), else grouped INT8 WMMA
 constexpr uint32_t kFitqWmmaMinM         = 8;           // below: SIMT A8 (decode); at/above: INT8 WMMA (prefill)
@@ -179,6 +180,19 @@ k_p2p::P2PAllReduceArgs ar_args(const DeviceView& in, const DeviceView& out, uin
     a.num_elems = n;
     a.in_dtype  = k_p2p::P2PDType::F32;
     a.out_dtype = out_dt;
+    return a;
+}
+
+k_p2p::P2PAllReduceHcWriteArgs ar_hc_args(const DeviceView& in, const DeviceView& h, const DeviceView& inj,
+                                          uint32_t T, uint32_t H, uint32_t hc, bool round_bf16) {
+    k_p2p::P2PAllReduceHcWriteArgs a;
+    a.input      = in;
+    a.h          = h;
+    a.inj        = inj;
+    a.num_tokens = T;
+    a.hidden     = H;
+    a.hc         = hc;
+    a.round_bf16 = round_bf16;
     return a;
 }
 
@@ -793,10 +807,14 @@ Status Qwen4Graph::init_p2p() {
 
     ar_.resize(2);
     ar_tiny_.resize(2);
-    const uint64_t max_payload = uint64_t(opts_.max_tokens) * H_ * 4u;  // F32 partials [max_T, H]
+    ar_large_.resize(2);
+    const uint64_t max_payload   = uint64_t(opts_.max_tokens) * H_ * 4u;  // F32 partials [max_T, H]
+    const uint64_t med_payload   = std::min<uint64_t>(max_payload, kP2PMedMaxElems * 4u);
+    const uint32_t large_blocks  = std::min<uint32_t>(k_p2p::kP2PMaxBlocks,
+                                                      std::max<uint32_t>(opts_.p2p_blocks == 0u ? k_p2p::kP2PDefaultBlocks : opts_.p2p_blocks, 32u));
     for (uint32_t r = 0; r < 2u; ++r) {
         if (Status s = devices_[r]->set_current(); !s.ok()) return s;
-        if (Status s = k_p2p::p2p_allreduce_create(*devices_[r], int32_t(r), max_payload, opts_.p2p_blocks, &ar_[r]);
+        if (Status s = k_p2p::p2p_allreduce_create(*devices_[r], int32_t(r), med_payload, opts_.p2p_blocks, &ar_[r]);
             !s.ok()) {
             return wrap(s, "p2p_allreduce_create(rank " + std::to_string(r) + ")");
         }
@@ -806,17 +824,28 @@ Status Qwen4Graph::init_p2p() {
             return wrap(s, "p2p_allreduce_create_tiny(rank " + std::to_string(r) + ")");
         }
         ar_tiny_[r].spin_limit = opts_.p2p_spin_limit;
+        if (Status s = k_p2p::p2p_allreduce_create(*devices_[r], int32_t(r), max_payload, large_blocks, &ar_large_[r]);
+            !s.ok()) {
+            return wrap(s, "p2p_allreduce_create_large(rank " + std::to_string(r) + ")");
+        }
+        ar_large_[r].spin_limit = opts_.p2p_spin_limit;
     }
     if (Status s = k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]); !s.ok()) return wrap(s, "p2p_allreduce_connect");
     if (Status s = k_p2p::p2p_allreduce_connect(ar_tiny_[0], ar_tiny_[1]); !s.ok()) {
         return wrap(s, "p2p_allreduce_connect_tiny");
     }
+    if (Status s = k_p2p::p2p_allreduce_connect(ar_large_[0], ar_large_[1]); !s.ok()) {
+        return wrap(s, "p2p_allreduce_connect_large");
+    }
     if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_[0], stream(1), ar_[1]); !s.ok()) return s;
-    return k_p2p::p2p_allreduce_reset(stream(0), ar_tiny_[0], stream(1), ar_tiny_[1]);
+    if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_tiny_[0], stream(1), ar_tiny_[1]); !s.ok()) return s;
+    return k_p2p::p2p_allreduce_reset(stream(0), ar_large_[0], stream(1), ar_large_[1]);
 }
 
 const k_p2p::P2PAllReduceState& Qwen4Graph::p2p_state(uint32_t r, uint64_t num_elems) const noexcept {
-    return (num_elems <= kP2PTinyMaxElems && ar_tiny_.size() == 2u) ? ar_tiny_[r] : ar_[r];
+    if (num_elems <= kP2PTinyMaxElems && ar_tiny_.size() == 2u) return ar_tiny_[r];
+    if (num_elems <= kP2PMedMaxElems || ar_large_.size() != 2u) return ar_[r];
+    return ar_large_[r];
 }
 
 // Lays out every per-rank workspace view inside `base` (bump, 256 B aligned). `base` invalid => sizing pass.
@@ -1505,13 +1534,17 @@ Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
     const DeviceView yp  = rows_of(w.y_part, T, H4);
 
     // y = sum over ranks of the F32 partials (kept F32: no extra rounding before hc_write); h += inj * y.
-    DeviceView y = yp;
     if (opts_.tp == 2u) {
-        y = rows_of(w.y, T, H4);
         const uint64_t ne = uint64_t(T) * H_;
+        if ((H_ & 3u) == 0u) {
+            return k_p2p::launch_p2p_allreduce_hc_write(s, p2p_state(r, ne),
+                                                        ar_hc_args(yp, h, inj, T, H_, hc_, /*round_bf16=*/false));
+        }
+        DeviceView y = rows_of(w.y, T, H4);
         Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(yp, y, ne, k_p2p::P2PDType::F32)));
+        return launch_hc_write(s, h, y, Q4DType::F32, inj, T, H_, hc_);
     }
-    return launch_hc_write(s, h, y, Q4DType::F32, inj, T, H_, hc_);
+    return launch_hc_write(s, h, yp, Q4DType::F32, inj, T, H_, hc_);
 }
 
 // FITQ MoE compute phase: hc_collapse -> BF16 router (F32 logits, top-k softmax) -> routed FITQ experts (F32 `rt`) ->
@@ -1704,8 +1737,12 @@ Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
     const DeviceView rt  = rows_of(w.m_routed, T, uint64_t(H_) * 4u);
     const DeviceView y   = rows_of(w.y, T, H2);
     if (opts_.tp == 2u) {
-        // One AllReduce of the F32 partials, one RNE rounding to BF16.
+        // One AllReduce of the F32 partials, one RNE rounding to BF16 (+ fused h += inj * y).
         const uint64_t ne = uint64_t(T) * H_;
+        if ((H_ & 3u) == 0u) {
+            return k_p2p::launch_p2p_allreduce_hc_write(s, p2p_state(r, ne),
+                                                        ar_hc_args(rt, h, inj, T, H_, hc_, /*round_bf16=*/true));
+        }
         Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(rt, y, ne, k_p2p::P2PDType::BF16)));
     }
     return launch_hc_write(s, h, y, Q4DType::BF16, inj, T, H_, hc_);
@@ -2272,11 +2309,13 @@ Status Qwen4Graph::prewarm_graphs() {
         for (uint32_t r = 0; r < 2u; ++r) {
             uint32_t e  = 0;
             uint32_t et = 0;
+            uint32_t el = 0;
             Status   es = devices_[r]->set_current();
             if (es.ok()) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_[r], &e);
             if (es.ok() && ar_tiny_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_tiny_[r], &et);
+            if (es.ok() && ar_large_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_large_[r], &el);
             if (!es.ok()) return mark_poisoned(es);
-            if (e != 0u || et != 0u) {
+            if (e != 0u || et != 0u || el != 0u) {
                 return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                           std::to_string(r) + " (prewarm)"));
             }
@@ -2417,11 +2456,13 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
             for (uint32_t r = 0; r < 2u; ++r) {
                 uint32_t e  = 0;
                 uint32_t et = 0;
+                uint32_t el = 0;
                 Status   es = devices_[r]->set_current();
                 if (es.ok()) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_[r], &e);
                 if (es.ok() && ar_tiny_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_tiny_[r], &et);
+                if (es.ok() && ar_large_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_large_[r], &el);
                 if (!es.ok()) return mark_poisoned(es);
-                if (e != 0u || et != 0u) {
+                if (e != 0u || et != 0u || el != 0u) {
                     return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                               std::to_string(r)));
                 }

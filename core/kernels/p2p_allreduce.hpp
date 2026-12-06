@@ -102,6 +102,16 @@ struct P2PAllReduceArgs {
     P2PDType   out_dtype = P2PDType::BF16;
 };
 
+struct P2PAllReduceHcWriteArgs {
+    DeviceView input;                    // local F32 partial [num_tokens * hidden] (16 B aligned)
+    DeviceView h;                        // in-place BF16 [num_tokens, hc, hidden] (16 B aligned)
+    DeviceView inj;                      // F32 [num_tokens, hc] (16 B aligned)
+    uint32_t   num_tokens = 0;
+    uint32_t   hidden     = 0;           // must be a non-zero multiple of 4
+    uint32_t   hc         = 0;           // must be non-zero (fast path: hc == 4)
+    bool       round_bf16 = false;       // true: 1x RNE cast to BF16 before hc_write (MoE); false: exact F32 (mixer)
+};
+
 // Allocates and zeroes one rank's buffers on `dev` (synchronous; uses `dev.compute_stream()`).
 // `max_payload_bytes` = largest `num_elems * in_dtype bytes` ever reduced. `num_blocks == 0` selects
 // kP2PDefaultBlocks. The state is not usable until connected.
@@ -125,5 +135,9 @@ Status p2p_allreduce_read_error(HipStream& stream, const P2PAllReduceState& s, u
 // Enqueues one AllReduce on `stream` (must belong to `s.device_id`); capturable into a single-device
 // HipGraph. `num_elems == 0` is a no-op on BOTH ranks (no launch, no epoch advance).
 Status launch_p2p_allreduce(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceArgs& args);
+
+// Fused F32 P2P AllReduce + optional 1x BF16 RNE + mHC residual update (`h = bf16(h + inj * y)`), bit-identical
+// to `launch_p2p_allreduce(..., F32/BF16)` followed by `launch_hc_write`. Same fixed-grid parity protocol.
+Status launch_p2p_allreduce_hc_write(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& args);
 
 } // namespace magneto::k_p2p

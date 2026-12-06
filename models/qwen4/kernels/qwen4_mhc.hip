@@ -38,12 +38,15 @@ namespace {
 using kernels::bf2f;
 using kernels::bf_hi;
 using kernels::bf_lo;
+using kernels::bf_pack2;
 using kernels::f2bf_rne;
 using kernels::wave32_sum;
 
-constexpr uint32_t kWaves   = 8u;
-constexpr uint32_t kThreads = kWaves * 32u;
-constexpr uint32_t kXTokens = 16u;  // tokens per Class X block (weight reuse)
+constexpr uint32_t kWaves     = 8u;
+constexpr uint32_t kThreads   = kWaves * 32u;
+constexpr uint32_t kUpWaves   = 4u;
+constexpr uint32_t kUpThreads = kUpWaves * 32u;
+constexpr uint32_t kXTokens   = 16u;  // tokens per Class X block (weight reuse)
 
 __device__ __forceinline__ void q4_lds_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
@@ -238,12 +241,12 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x(const float* __restrict_
 constexpr uint32_t kXUpCols = 2u;
 
 template <uint32_t NS>
-__global__ __launch_bounds__(kThreads) void k_hc_up_mix_x(const float* __restrict__ hn, const float* __restrict__ dws,
-                                                          const uint16_t* __restrict__ w_up,
-                                                          uint16_t* __restrict__ x_out, uint32_t num_tokens,
-                                                          uint32_t hidden, uint32_t lowrank) {
+__global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x(const float* __restrict__ hn, const float* __restrict__ dws,
+                                                            const uint16_t* __restrict__ w_up,
+                                                            uint16_t* __restrict__ x_out, uint32_t num_tokens,
+                                                            uint32_t hidden, uint32_t lowrank) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t d0   = (blockIdx.x * kWaves + (threadIdx.x >> 5)) * kXUpCols;
+    const uint32_t d0   = (blockIdx.x * kUpWaves + (threadIdx.x >> 5)) * kXUpCols;
     if (d0 >= hidden) return;  // wave-uniform; no barriers in this kernel
     const bool     has_d1 = (d0 + 1u) < hidden;  // wave-uniform
     const uint32_t t0 = blockIdx.y * kXTokens;
@@ -269,17 +272,22 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix_x(const float* __restric
             x0 = *reinterpret_cast<const float4*>(dr + c);
             x1 = *reinterpret_cast<const float4*>(dr + c + 4u);
         }
-        const float* hnr  = hn + uint64_t(t0 + t) * NS * hidden;
-        float        acc0 = 0.0f;
-        float        acc1 = 0.0f;
+        float da[NS];
+        float db[NS];
 #pragma unroll
         for (uint32_t s = 0; s < NS; ++s) {
-            const float a = sigmoid_f32(wave32_sum(dot8(wa[s], x0, x1, 0.0f)));
-            const float b = sigmoid_f32(wave32_sum(dot8(wb[s], x0, x1, 0.0f)));
-            acc0 = fmaf(a, hnr[s * hidden + d0], acc0);
-            acc1 = fmaf(b, has_d1 ? hnr[s * hidden + d0 + 1u] : 0.0f, acc1);
+            da[s] = wave32_sum(dot8(wa[s], x0, x1, 0.0f));
+            db[s] = wave32_sum(dot8(wb[s], x0, x1, 0.0f));
         }
         if (lane == 0u) {
+            const float* hnr  = hn + uint64_t(t0 + t) * NS * hidden;
+            float        acc0 = 0.0f;
+            float        acc1 = 0.0f;
+#pragma unroll
+            for (uint32_t s = 0; s < NS; ++s) {
+                acc0 = fmaf(sigmoid_f32(da[s]), hnr[s * hidden + d0], acc0);
+                if (has_d1) acc1 = fmaf(sigmoid_f32(db[s]), hnr[s * hidden + d0 + 1u], acc1);
+            }
             uint16_t* xo = x_out + uint64_t(t0 + t) * hidden + d0;
             xo[0] = f2bf_rne(acc0 / float(NS));
             if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
@@ -350,9 +358,9 @@ template <uint32_t NS>
 void launch_up_mix_x(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out,
                      uint32_t T) {
     const uint32_t tg  = (T + kXTokens - 1u) / kXTokens;
-    const uint32_t per = kWaves * kXUpCols;  // hidden indices per block
-    const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kWaves);
-    hipLaunchKernelGGL((k_hc_up_mix_x<NS>), dim3(gx, tg), dim3(kThreads), 0, st, hn, dws,
+    const uint32_t per = kUpWaves * kXUpCols;  // hidden indices per block (8 -> 4 blocks/CU)
+    const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kUpWaves);
+    hipLaunchKernelGGL((k_hc_up_mix_x<NS>), dim3(gx, tg), dim3(kUpThreads), 0, st, hn, dws,
                        static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, T, w.hidden, w.lowrank);
 }
 
@@ -544,6 +552,132 @@ __global__ __launch_bounds__(256) void k_hc_up_epilogue(const float* __restrict_
     }
 }
 
+// Fused Class F norm + split + optional w_inj dot for hc == 4, H == 2048, 16B-aligned h & norm_w.
+// Block 256 (8 waves) owns one token: 4 streams x 2 waves (64 threads/stream, 4 uint4 chunks = 32 BF16/thread).
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_norm_split_inj(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const uint16_t* __restrict__ w_inj,
+    float* __restrict__ hn, uint16_t* __restrict__ hn_hi, uint16_t* __restrict__ hn_lo, float* __restrict__ inj,
+    uint32_t num_tokens, float eps) {
+    __shared__ float s_ss[4u][2u];
+    __shared__ float s_red[kWaves * 4u];
+    const uint32_t t = blockIdx.x;
+    if (t >= num_tokens) return;  // block-uniform before any barrier
+    constexpr uint32_t kH = 2048u;
+    constexpr uint32_t kS = 4u;
+    constexpr uint32_t kK = kS * kH;  // 8192
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t s    = tid >> 6;         // stream 0..3
+    const uint32_t lt   = tid & 63u;        // local thread in stream 0..63
+    const uint32_t lw   = (tid >> 5) & 1u;  // wave within stream 0..1
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid  = tid >> 5;
+
+    const uint64_t stream_off = (uint64_t(t) * kS + s) * kH;
+    const uint64_t norm_off   = uint64_t(s) * kH;
+
+    uint4 hv[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t c = (j * 64u + lt) * 8u;
+        const uint4    v = *reinterpret_cast<const uint4*>(h + stream_off + c);
+        hv[j]            = v;
+        float x0 = bf_lo(v.x), x1 = bf_hi(v.x), x2 = bf_lo(v.y), x3 = bf_hi(v.y);
+        float x4 = bf_lo(v.z), x5 = bf_hi(v.z), x6 = bf_lo(v.w), x7 = bf_hi(v.w);
+        ss = fmaf(x0, x0, ss); ss = fmaf(x1, x1, ss); ss = fmaf(x2, x2, ss); ss = fmaf(x3, x3, ss);
+        ss = fmaf(x4, x4, ss); ss = fmaf(x5, x5, ss); ss = fmaf(x6, x6, ss); ss = fmaf(x7, x7, ss);
+    }
+    ss = wave32_sum(ss);
+    if (lane == 0u) s_ss[s][lw] = ss;
+    q4_lds_barrier();
+    const float r = 1.0f / sqrtf((s_ss[s][0] + s_ss[s][1]) * (1.0f / float(kH)) + eps);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t c  = (j * 64u + lt) * 8u;
+        const uint4    v  = hv[j];
+        const uint4    nw = *reinterpret_cast<const uint4*>(norm_w + norm_off + c);
+        const float    o0 = (bf_lo(v.x) * r) * (1.0f + bf_lo(nw.x));
+        const float    o1 = (bf_hi(v.x) * r) * (1.0f + bf_hi(nw.x));
+        const float    o2 = (bf_lo(v.y) * r) * (1.0f + bf_lo(nw.y));
+        const float    o3 = (bf_hi(v.y) * r) * (1.0f + bf_hi(nw.y));
+        const float    o4 = (bf_lo(v.z) * r) * (1.0f + bf_lo(nw.z));
+        const float    o5 = (bf_hi(v.z) * r) * (1.0f + bf_hi(nw.z));
+        const float    o6 = (bf_lo(v.w) * r) * (1.0f + bf_lo(nw.w));
+        const float    o7 = (bf_hi(v.w) * r) * (1.0f + bf_hi(nw.w));
+
+        const uint64_t goff = stream_off + c;
+        *reinterpret_cast<float4*>(hn + goff + 0u) = make_float4(o0, o1, o2, o3);
+        *reinterpret_cast<float4*>(hn + goff + 4u) = make_float4(o4, o5, o6, o7);
+
+        const uint32_t h0 = bf_pack2(o0, o1), h1 = bf_pack2(o2, o3), h2 = bf_pack2(o4, o5), h3 = bf_pack2(o6, o7);
+        *reinterpret_cast<uint4*>(hn_hi + goff) = make_uint4(h0, h1, h2, h3);
+
+        const uint32_t l0 = bf_pack2(o0 - bf_lo(h0), o1 - bf_hi(h0));
+        const uint32_t l1 = bf_pack2(o2 - bf_lo(h1), o3 - bf_hi(h1));
+        const uint32_t l2 = bf_pack2(o4 - bf_lo(h2), o5 - bf_hi(h2));
+        const uint32_t l3 = bf_pack2(o6 - bf_lo(h3), o7 - bf_hi(h3));
+        *reinterpret_cast<uint4*>(hn_lo + goff) = make_uint4(l0, l1, l2, l3);
+
+        if constexpr (kWithInj) {
+            const float4   x0   = make_float4(o0, o1, o2, o3);
+            const float4   x1   = make_float4(o4, o5, o6, o7);
+            const uint64_t col8 = norm_off + c;
+            a0 = dot8(*reinterpret_cast<const uint4*>(w_inj + col8), x0, x1, a0);
+            a1 = dot8(*reinterpret_cast<const uint4*>(w_inj + uint64_t(kK) + col8), x0, x1, a1);
+            a2 = dot8(*reinterpret_cast<const uint4*>(w_inj + 2ull * kK + col8), x0, x1, a2);
+            a3 = dot8(*reinterpret_cast<const uint4*>(w_inj + 3ull * kK + col8), x0, x1, a3);
+        }
+    }
+    if constexpr (kWithInj) {
+        a0 = wave32_sum(a0);
+        a1 = wave32_sum(a1);
+        a2 = wave32_sum(a2);
+        a3 = wave32_sum(a3);
+        if (lane == 0u) {
+            s_red[wid * 4u + 0u] = a0;
+            s_red[wid * 4u + 1u] = a1;
+            s_red[wid * 4u + 2u] = a2;
+            s_red[wid * 4u + 3u] = a3;
+        }
+        q4_lds_barrier();
+        if (tid < 4u) {
+            float z = s_red[tid];
+#pragma unroll
+            for (uint32_t i = 1u; i < kWaves; ++i) z += s_red[i * 4u + tid];
+            inj[uint64_t(t) * 4u + tid] = 2.0f * sigmoid_f32(z * 0.25f);
+        }
+    }
+}
+
+// Vectorized Class F epilogue for hc == 4, H % 4 == 0, 16B-aligned u_raw & hn, 8B-aligned x_out.
+__global__ __launch_bounds__(256) void k_hc_up_epilogue_vec4(const float* __restrict__ u_raw,
+                                                             const float* __restrict__ hn,
+                                                             uint16_t* __restrict__ x_out, uint32_t num_tokens,
+                                                             uint32_t hidden) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = (blockIdx.x * 256u + threadIdx.x) * 4u;
+    if (t >= num_tokens || d >= hidden) return;
+    const uint64_t base = uint64_t(t) * 4u * hidden + d;
+    float          a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint64_t j  = base + uint64_t(s) * hidden;
+        const float4   uv = *reinterpret_cast<const float4*>(u_raw + j);
+        const float4   hv = *reinterpret_cast<const float4*>(hn + j);
+        a0 = fmaf(sigmoid_f32(uv.x), hv.x, a0);
+        a1 = fmaf(sigmoid_f32(uv.y), hv.y, a1);
+        a2 = fmaf(sigmoid_f32(uv.z), hv.z, a2);
+        a3 = fmaf(sigmoid_f32(uv.w), hv.w, a3);
+    }
+    const uint32_t p0 = bf_pack2(a0 * 0.25f, a1 * 0.25f);
+    const uint32_t p1 = bf_pack2(a2 * 0.25f, a3 * 0.25f);
+    *reinterpret_cast<uint2*>(x_out + uint64_t(t) * hidden + d) = make_uint2(p0, p1);
+}
+
 // Class F collapse (see the header comment): norm + split -> [inj] -> hi/lo down GEMMs -> silu + split -> hi/lo up
 // GEMMs -> sigmoid * hn mean epilogue. Enqueue-only (HipGraph-capturable), deterministic for a given T.
 Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
@@ -581,24 +715,44 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     const float      ihc  = 1.0f / float(S);
 
     const uint32_t groups = num_tokens * S;
-    if (H <= 256u) {
-        hipLaunchKernelGGL((k_hc_norm_split<32u>), dim3(detail::moe_grid_avoid_stall(1u, groups, 1u)), dim3(32), 0, st,
-                           static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
-                           static_cast<float*>(hn.dev_ptr), static_cast<uint16_t*>(hi.dev_ptr),
-                           static_cast<uint16_t*>(lo.dev_ptr), groups, H, S, eps);
-    } else {
-        hipLaunchKernelGGL((k_hc_norm_split<256u>), dim3(detail::moe_grid_avoid_stall(1u, groups, 8u)), dim3(256), 0, st,
-                           static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
-                           static_cast<float*>(hn.dev_ptr), static_cast<uint16_t*>(hi.dev_ptr),
-                           static_cast<uint16_t*>(lo.dev_ptr), groups, H, S, eps);
-    }
-    Status s = hip_err(hipGetLastError(), "hc_collapse_f(norm_split)");
-    if (!s.ok()) return s;
-    if (inj_out != nullptr) {
-        hipLaunchKernelGGL(k_hc_inj_f, dim3(detail::moe_grid_avoid_stall(1u, num_tokens, 8u)), dim3(kThreads), 0, st, static_cast<const float*>(hn.dev_ptr),
-                           static_cast<const uint16_t*>(w.w_inj.dev_ptr), static_cast<float*>(inj_out->dev_ptr), Ku, ihc, num_tokens);
-        s = hip_err(hipGetLastError(), "hc_collapse_f(inj)");
+    const bool fused_norm = (S == 4u && H == 2048u && aligned16(h) && aligned16(w.norm_w));
+    Status s = Status::Ok();
+    if (fused_norm) {
+        const uint32_t g_tok = detail::moe_grid_avoid_stall(1u, num_tokens, kWaves);
+        if (inj_out != nullptr) {
+            hipLaunchKernelGGL((k_hc_norm_split_inj<true>), dim3(g_tok), dim3(kThreads), 0, st,
+                               static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                               static_cast<const uint16_t*>(w.w_inj.dev_ptr), static_cast<float*>(hn.dev_ptr),
+                               static_cast<uint16_t*>(hi.dev_ptr), static_cast<uint16_t*>(lo.dev_ptr),
+                               static_cast<float*>(inj_out->dev_ptr), num_tokens, eps);
+        } else {
+            hipLaunchKernelGGL((k_hc_norm_split_inj<false>), dim3(g_tok), dim3(kThreads), 0, st,
+                               static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                               nullptr, static_cast<float*>(hn.dev_ptr), static_cast<uint16_t*>(hi.dev_ptr),
+                               static_cast<uint16_t*>(lo.dev_ptr), nullptr, num_tokens, eps);
+        }
+        s = hip_err(hipGetLastError(), "hc_collapse_f(norm_split_inj)");
         if (!s.ok()) return s;
+    } else {
+        if (H <= 256u) {
+            hipLaunchKernelGGL((k_hc_norm_split<32u>), dim3(detail::moe_grid_avoid_stall(1u, groups, 1u)), dim3(32), 0, st,
+                               static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                               static_cast<float*>(hn.dev_ptr), static_cast<uint16_t*>(hi.dev_ptr),
+                               static_cast<uint16_t*>(lo.dev_ptr), groups, H, S, eps);
+        } else {
+            hipLaunchKernelGGL((k_hc_norm_split<256u>), dim3(detail::moe_grid_avoid_stall(1u, groups, 8u)), dim3(256), 0, st,
+                               static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                               static_cast<float*>(hn.dev_ptr), static_cast<uint16_t*>(hi.dev_ptr),
+                               static_cast<uint16_t*>(lo.dev_ptr), groups, H, S, eps);
+        }
+        s = hip_err(hipGetLastError(), "hc_collapse_f(norm_split)");
+        if (!s.ok()) return s;
+        if (inj_out != nullptr) {
+            hipLaunchKernelGGL(k_hc_inj_f, dim3(detail::moe_grid_avoid_stall(1u, num_tokens, 8u)), dim3(kThreads), 0, st, static_cast<const float*>(hn.dev_ptr),
+                               static_cast<const uint16_t*>(w.w_inj.dev_ptr), static_cast<float*>(inj_out->dev_ptr), Ku, ihc, num_tokens);
+            s = hip_err(hipGetLastError(), "hc_collapse_f(inj)");
+            if (!s.ok()) return s;
+        }
     }
     // z = hn_hi . W_down^T (+)= hn_lo . W_down^T  (F32 [T, R])
     s = blt.gemm_bf16_to_f32(stream, hi, w.w_down, draw, num_tokens, R, Ku, false, true, 1.0f, 0.0f);
@@ -615,10 +769,19 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     if (!s.ok()) return s;
     s = blt.gemm_bf16_to_f32(stream, dlo, w.w_up, u, num_tokens, Ku, R, false, true, 1.0f, 1.0f);
     if (!s.ok()) return s;
-    const uint64_t TH = uint64_t(num_tokens) * H;
-    hipLaunchKernelGGL(k_hc_up_epilogue, dim3(elementwise_blocks(TH)), dim3(256), 0, st,
-                       static_cast<const float*>(u.dev_ptr), static_cast<const float*>(hn.dev_ptr),
-                       static_cast<uint16_t*>(x_out.dev_ptr), TH, H, S);
+    if (S == 4u && (H & 3u) == 0u && aligned16(u) && aligned16(hn) &&
+        (reinterpret_cast<uintptr_t>(x_out.dev_ptr) & 7u) == 0u && num_tokens <= 65535u) {
+        const uint32_t gx = (H / 4u + 255u) / 256u;
+        const uint32_t gy = detail::moe_grid_avoid_stall(gx, num_tokens, 8u);
+        hipLaunchKernelGGL(k_hc_up_epilogue_vec4, dim3(gx, gy), dim3(256), 0, st,
+                           static_cast<const float*>(u.dev_ptr), static_cast<const float*>(hn.dev_ptr),
+                           static_cast<uint16_t*>(x_out.dev_ptr), num_tokens, H);
+    } else {
+        const uint64_t TH = uint64_t(num_tokens) * H;
+        hipLaunchKernelGGL(k_hc_up_epilogue, dim3(elementwise_blocks(TH)), dim3(256), 0, st,
+                           static_cast<const float*>(u.dev_ptr), static_cast<const float*>(hn.dev_ptr),
+                           static_cast<uint16_t*>(x_out.dev_ptr), TH, H, S);
+    }
     return hip_err(hipGetLastError(), "hc_collapse_f(up_epilogue)");
 }
 

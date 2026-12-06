@@ -34,8 +34,19 @@ typedef float  v8f32 __attribute__((ext_vector_type(8)));
 typedef float  v2f32 __attribute__((ext_vector_type(2)));
 typedef __bf16 v8bf16 __attribute__((ext_vector_type(8)));
 
-constexpr uint32_t kBM   = kQ4MoeTileM;  // 32 sorted-pair rows per tile (2 WMMA M-subtiles)
-constexpr uint32_t kBN   = 128u;         // output columns per block (8 waves x 16)
+constexpr uint32_t kBM      = kQ4MoeTileM;  // 32 sorted-pair rows per tile (2 WMMA M-subtiles)
+constexpr uint32_t kBN      = 128u;         // output columns per wave-row group (8 waves x 16)
+constexpr uint32_t kXStride = kQ4Fp8Block + 8u;  // padded BF16 row stride in LDS (16B aligned, conflict-free)
+
+__device__ __forceinline__ void q4_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 
 __device__ __forceinline__ v8bf16 u4_to_v8bf16(uint4 u) { return __builtin_bit_cast(v8bf16, u); }
 
@@ -92,30 +103,32 @@ __global__ __launch_bounds__(256) void k_moe_gate_up_wmma(
     const uint32_t* __restrict__ scal, const uint8_t* __restrict__ gw, const float* __restrict__ gs,
     const uint8_t* __restrict__ uw, const float* __restrict__ us, uint16_t* __restrict__ mid, uint32_t hidden,
     uint32_t inter, uint32_t topk) {
+    __shared__ __attribute__((aligned(16))) uint16_t s_x[kBM * kXStride];
+    __shared__ uint32_t s_pair[kBM];
+    __shared__ uint32_t s_tok[kBM];
+
     const uint32_t tile = blockIdx.y;
-    if (tile >= scal[1]) return;
+    if (tile >= scal[1]) return;  // block-uniform, before any barrier
     const uint32_t n0 = blockIdx.x * kBN;
     if (n0 >= inter) return;
     const uint2    tl   = tiles[tile];
     const uint32_t e    = tl.x;
     const uint32_t m0   = tl.y;
     const uint32_t rows = min(cnt[e] - m0, kBM);
+    const uint32_t tid  = threadIdx.x;
+    if (tid < kBM) {
+        const uint32_t p = sorted[offs[e] + m0 + (tid < rows ? tid : 0u)];
+        s_pair[tid] = p;
+        s_tok[tid]  = p / topk;
+    }
+    q4_lds_barrier();
 
-    const uint32_t wave = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint32_t l16  = lane & 15u;
     const uint32_t h    = lane >> 4;
     const uint32_t kb_n = hidden / kQ4Fp8Block;
-    const uint32_t nw0  = n0 + wave * 16u;  // < inter (inter % 128 == 0)
-
-    const bool     ok0 = l16 < rows;
-    const bool     ok1 = (16u + l16) < rows;
-    const uint32_t p0  = sorted[offs[e] + m0 + (ok0 ? l16 : 0u)];
-    const uint32_t p1  = sorted[offs[e] + m0 + (ok1 ? 16u + l16 : 0u)];
-    const uint32_t t0  = p0 / topk;
-    const uint32_t t1  = p1 / topk;
-    const uint16_t* xp0 = x + uint64_t(t0) * hidden + h * 16u;
-    const uint16_t* xp1 = x + uint64_t(t1) * hidden + h * 16u;
+    const uint32_t nw0  = n0 + wave * 16u;
 
     const uint64_t wrow = (uint64_t(e) * inter + nw0 + l16) * hidden + h * 16u;
     const uint8_t* gp   = gw + wrow;
@@ -127,24 +140,34 @@ __global__ __launch_bounds__(256) void k_moe_gate_up_wmma(
     const v8f32 z = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     v8f32 ag0 = z, ag1 = z, au0 = z, au1 = z;
     for (uint32_t kb = 0u; kb < kb_n; ++kb) {
+        for (uint32_t idx = tid; idx < kBM * 16u; idx += 256u) {
+            const uint32_t r  = idx >> 4;
+            const uint32_t c8 = (idx & 15u) * 8u;
+            const uint4    xv = (r < rows)
+                                    ? *reinterpret_cast<const uint4*>(x + uint64_t(s_tok[r]) * hidden +
+                                                                        kb * kQ4Fp8Block + c8)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_x[r * kXStride + c8]) = xv;
+        }
+        q4_lds_barrier();
+
         v8f32 bg0 = z, bg1 = z, bu0 = z, bu1 = z;
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             const uint32_t ko = kb * kQ4Fp8Block + j * 32u;
+            const uint32_t lo = j * 32u + h * 16u;
             const uint4    wg = *reinterpret_cast<const uint4*>(gp + ko);
             const uint4    wu = *reinterpret_cast<const uint4*>(up + ko);
-            // K elements [0, 8) of this lane's 16-wide group
-            const v8bf16 x0a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp0 + ko));
-            const v8bf16 x1a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp1 + ko));
+            const v8bf16 x0a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_x[l16 * kXStride + lo]));
+            const v8bf16 x1a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_x[(16u + l16) * kXStride + lo]));
             const v8bf16 wga = fp8_decode8_to_v8bf16(make_uint2(wg.x, wg.y));
             const v8bf16 wua = fp8_decode8_to_v8bf16(make_uint2(wu.x, wu.y));
             bg0 = wmma_bf16(wga, x0a, bg0);
             bg1 = wmma_bf16(wga, x1a, bg1);
             bu0 = wmma_bf16(wua, x0a, bu0);
             bu1 = wmma_bf16(wua, x1a, bu1);
-            // K elements [8, 16)
-            const v8bf16 x0b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp0 + ko + 8u));
-            const v8bf16 x1b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp1 + ko + 8u));
+            const v8bf16 x0b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_x[l16 * kXStride + lo + 8u]));
+            const v8bf16 x1b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_x[(16u + l16) * kXStride + lo + 8u]));
             const v8bf16 wgb = fp8_decode8_to_v8bf16(make_uint2(wg.z, wg.w));
             const v8bf16 wub = fp8_decode8_to_v8bf16(make_uint2(wu.z, wu.w));
             bg0 = wmma_bf16(wgb, x0b, bg0);
@@ -158,77 +181,124 @@ __global__ __launch_bounds__(256) void k_moe_gate_up_wmma(
         ag1 += bg1 * wsg;
         au0 += bu0 * wsu;
         au1 += bu1 * wsu;
+        q4_lds_barrier();
     }
+    const bool     ok0  = l16 < rows;
+    const bool     ok1  = (16u + l16) < rows;
     const uint32_t ncol = nw0 + h * 8u;
-    if (ok0) store_mid8(mid + uint64_t(p0) * inter + ncol, ag0, au0);
-    if (ok1) store_mid8(mid + uint64_t(p1) * inter + ncol, ag1, au1);
+    if (ok0) store_mid8(mid + uint64_t(s_pair[l16]) * inter + ncol, ag0, au0);
+    if (ok1) store_mid8(mid + uint64_t(s_pair[16u + l16]) * inter + ncol, ag1, au1);
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Down: grid (H / 128, max_tiles); wave w -> n subtile [n0 + 16 w, +16); K = I (BF16 mid of the pair rows).
+// Down: grid (H / (128 * kNSubs), max_tiles); wave w -> kNSubs output column tiles (n0 + 16 w + 128 s).
+// Stages 32x128 mid tile into LDS once per 128-K block across all waves and both N-subtiles.
 // ---------------------------------------------------------------------------------------------------------
 __device__ __forceinline__ void store_part8(float* dst, v8f32 a) {
     *reinterpret_cast<float4*>(dst)     = make_float4(a[0], a[1], a[2], a[3]);
     *reinterpret_cast<float4*>(dst + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
+template <uint32_t kNSubs>
 __global__ __launch_bounds__(256) void k_moe_down_wmma(
     const uint16_t* __restrict__ mid, const uint32_t* __restrict__ cnt,
     const uint32_t* __restrict__ offs, const uint32_t* __restrict__ sorted, const uint2* __restrict__ tiles,
     const uint32_t* __restrict__ scal, const uint8_t* __restrict__ dw, const float* __restrict__ ds,
     float* __restrict__ part, uint32_t hidden, uint32_t inter) {
+    __shared__ __attribute__((aligned(16))) uint16_t s_mid[kBM * kXStride];
+    __shared__ uint32_t s_pair[kBM];
+
     const uint32_t tile = blockIdx.y;
-    if (tile >= scal[1]) return;
-    const uint32_t n0 = blockIdx.x * kBN;
+    if (tile >= scal[1]) return;  // block-uniform, before any barrier
+    const uint32_t n0 = blockIdx.x * (kBN * kNSubs);
     if (n0 >= hidden) return;
     const uint2    tl   = tiles[tile];
     const uint32_t e    = tl.x;
     const uint32_t m0   = tl.y;
     const uint32_t rows = min(cnt[e] - m0, kBM);
+    const uint32_t tid  = threadIdx.x;
+    if (tid < kBM) {
+        s_pair[tid] = sorted[offs[e] + m0 + (tid < rows ? tid : 0u)];
+    }
+    q4_lds_barrier();
 
-    const uint32_t wave = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint32_t l16  = lane & 15u;
     const uint32_t h    = lane >> 4;
     const uint32_t ib_n = inter / kQ4Fp8Block;
-    const uint32_t nw0  = n0 + wave * 16u;
 
-    const bool     ok0 = l16 < rows;
-    const bool     ok1 = (16u + l16) < rows;
-    const uint32_t p0  = sorted[offs[e] + m0 + (ok0 ? l16 : 0u)];
-    const uint32_t p1  = sorted[offs[e] + m0 + (ok1 ? 16u + l16 : 0u)];
-    const uint16_t* xp0 = mid + uint64_t(p0) * inter + h * 16u;
-    const uint16_t* xp1 = mid + uint64_t(p1) * inter + h * 16u;
-
-    const uint8_t* wp  = dw + (uint64_t(e) * hidden + nw0 + l16) * inter + h * 16u;
-    const float*   wsr = ds + (uint64_t(e) * (hidden / kQ4Fp8Block) + (nw0 / kQ4Fp8Block)) * ib_n;
+    const uint8_t* wp[kNSubs];
+    const float*   wsr[kNSubs];
+#pragma unroll
+    for (uint32_t s = 0u; s < kNSubs; ++s) {
+        const uint32_t nws = n0 + s * kBN + wave * 16u;
+        wp[s]  = dw + (uint64_t(e) * hidden + nws + l16) * inter + h * 16u;
+        wsr[s] = ds + (uint64_t(e) * (hidden / kQ4Fp8Block) + (nws / kQ4Fp8Block)) * ib_n;
+    }
 
     const v8f32 z = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    v8f32 a0 = z, a1 = z;
+    v8f32 a0[kNSubs];
+    v8f32 a1[kNSubs];
+#pragma unroll
+    for (uint32_t s = 0u; s < kNSubs; ++s) {
+        a0[s] = z;
+        a1[s] = z;
+    }
     for (uint32_t ib = 0u; ib < ib_n; ++ib) {
-        v8f32 b0 = z, b1 = z;
+        for (uint32_t idx = tid; idx < kBM * 16u; idx += 256u) {
+            const uint32_t r  = idx >> 4;
+            const uint32_t c8 = (idx & 15u) * 8u;
+            const uint4    mv = (r < rows)
+                                    ? *reinterpret_cast<const uint4*>(mid + uint64_t(s_pair[r]) * inter +
+                                                                        ib * kQ4Fp8Block + c8)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_mid[r * kXStride + c8]) = mv;
+        }
+        q4_lds_barrier();
+
+        v8f32 b0[kNSubs];
+        v8f32 b1[kNSubs];
+#pragma unroll
+        for (uint32_t s = 0u; s < kNSubs; ++s) {
+            b0[s] = z;
+            b1[s] = z;
+        }
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             const uint32_t ko = ib * kQ4Fp8Block + j * 32u;
-            const uint4    w4 = *reinterpret_cast<const uint4*>(wp + ko);
-            const v8bf16 x0a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp0 + ko));
-            const v8bf16 x1a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp1 + ko));
-            const v8bf16 wa  = fp8_decode8_to_v8bf16(make_uint2(w4.x, w4.y));
-            b0 = wmma_bf16(wa, x0a, b0);
-            b1 = wmma_bf16(wa, x1a, b1);
-            const v8bf16 x0b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp0 + ko + 8u));
-            const v8bf16 x1b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(xp1 + ko + 8u));
-            const v8bf16 wb  = fp8_decode8_to_v8bf16(make_uint2(w4.z, w4.w));
-            b0 = wmma_bf16(wb, x0b, b0);
-            b1 = wmma_bf16(wb, x1b, b1);
+            const uint32_t lo = j * 32u + h * 16u;
+            const v8bf16 x0a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_mid[l16 * kXStride + lo]));
+            const v8bf16 x1a = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_mid[(16u + l16) * kXStride + lo]));
+            const v8bf16 x0b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_mid[l16 * kXStride + lo + 8u]));
+            const v8bf16 x1b = u4_to_v8bf16(*reinterpret_cast<const uint4*>(&s_mid[(16u + l16) * kXStride + lo + 8u]));
+#pragma unroll
+            for (uint32_t s = 0u; s < kNSubs; ++s) {
+                const uint4  w4 = *reinterpret_cast<const uint4*>(wp[s] + ko);
+                const v8bf16 wa = fp8_decode8_to_v8bf16(make_uint2(w4.x, w4.y));
+                const v8bf16 wb = fp8_decode8_to_v8bf16(make_uint2(w4.z, w4.w));
+                b0[s] = wmma_bf16(wa, x0a, b0[s]);
+                b1[s] = wmma_bf16(wa, x1a, b1[s]);
+                b0[s] = wmma_bf16(wb, x0b, b0[s]);
+                b1[s] = wmma_bf16(wb, x1b, b1[s]);
+            }
         }
-        const float ws = wsr[ib];
-        a0 += b0 * ws;
-        a1 += b1 * ws;
+#pragma unroll
+        for (uint32_t s = 0u; s < kNSubs; ++s) {
+            const float ws = wsr[s][ib];
+            a0[s] += b0[s] * ws;
+            a1[s] += b1[s] * ws;
+        }
+        q4_lds_barrier();
     }
-    const uint32_t ncol = nw0 + h * 8u;
-    if (ok0) store_part8(part + uint64_t(p0) * hidden + ncol, a0);
-    if (ok1) store_part8(part + uint64_t(p1) * hidden + ncol, a1);
+    const bool ok0 = l16 < rows;
+    const bool ok1 = (16u + l16) < rows;
+#pragma unroll
+    for (uint32_t s = 0u; s < kNSubs; ++s) {
+        const uint32_t ncol = n0 + s * kBN + wave * 16u + h * 8u;
+        if (ok0) store_part8(part + uint64_t(s_pair[l16]) * hidden + ncol, a0[s]);
+        if (ok1) store_part8(part + uint64_t(s_pair[16u + l16]) * hidden + ncol, a1[s]);
+    }
 }
 
 Status hip_err(hipError_t err, const char* op) {
@@ -258,12 +328,19 @@ Status moe_class_f_run(const MoeClassFArgs& a) {
                            static_cast<const uint2*>(a.tiles), a.scal, a.gate_w, a.gate_s, a.up_w, a.up_s, a.mid, H, I,
                            a.topk);
     }
-    // 2. down WMMA
-    {
+    // 2. down WMMA (2 N-subtiles per block when H % 256 == 0 to halve mid reads)
+    if ((H % (2u * kBN)) == 0u) {
+        const uint32_t gx = H / (2u * kBN);
+        const uint32_t gy = moe_grid_avoid_stall(gx, max_tiles, kWpb);
+        hipLaunchKernelGGL((k_moe_down_wmma<2u>), dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid),
+                           a.cnt, a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s,
+                           a.part, H, I);
+    } else {
         const uint32_t gx = H / kBN;
         const uint32_t gy = moe_grid_avoid_stall(gx, max_tiles, kWpb);
-        hipLaunchKernelGGL(k_moe_down_wmma, dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid), a.cnt,
-                           a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s, a.part, H, I);
+        hipLaunchKernelGGL((k_moe_down_wmma<1u>), dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid),
+                           a.cnt, a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s,
+                           a.part, H, I);
     }
     return hip_err(hipGetLastError(), "moe_class_f_run");
 }
