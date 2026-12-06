@@ -8,11 +8,12 @@
 //
 // Clean multi-kernel form with a tiny FP32 workspace (hn, d).
 //   Class X (rows_exact == true, this TU is IEEE-strict, decode / verify / MTP):
-//     k_hc_down_x   : one 256-thread block per output row (W_down rows, then W_inj rows), K split over 8 waves with the
-//                     weight row held in registers; loops over <= 16 tokens (weight reuse at B = 4..16). Per token:
-//                     fixed per-thread chunk order, wave32 butterfly, wave-ascending LDS merge -> independent of T.
-//     k_hc_up_mix_x : one wave per hidden index d, the hc W_up rows register-resident, loops over <= 16 tokens; same
-//                     arithmetic as the reference k_hc_up_mix (bit-identical, independent of T).
+//     k_hc_down_x   : one 256-thread block per PAIR of output rows (W_down rows, then W_inj rows), K split over 8 waves
+//                     with both weight rows held in registers (each hn chunk loaded once for the pair); loops over
+//                     <= 16 tokens (weight reuse at B = 4..16). Per (row, token): fixed per-thread chunk order, wave32
+//                     butterfly, wave-ascending LDS merge -> independent of T. K == NIT * 2048 (8192) is specialized.
+//     k_hc_up_mix_x : one wave per PAIR of hidden indices, the 2 x hc W_up rows register-resident, loops over <= 16
+//                     tokens; per index the arithmetic of the reference k_hc_up_mix (bit-identical, independent of T).
 //     The reference one-wave-per-row kernels (k_hc_down / k_hc_up_mix) remain the fallback for unusual dims.
 //   Class F (prefill, launch_hc_read_f / launch_hc_mixer_f; T >= 16, hc == 4, hc*H and lowrank % 16 == 0): hipBLASLt
 //     hi/lo split GEMMs. hn (F32) is split in the norm pass into hn_hi = bf16(hn), hn_lo = bf16(hn - hi); z = hi.W^T +
@@ -149,81 +150,117 @@ __device__ __forceinline__ float dot8(uint4 wv, float4 x0, float4 x1, float a) {
     return a;
 }
 
-// Class X down (+ inj): grid (rows', ceil(T / 16)), block 256. Block -> one weight row r (r < lowrank: W_down, else
-// W_inj) and up to 16 tokens. Thread tid owns K chunks c = (j * 256 + tid) * 8 (j < NIT), held in registers; for every
-// token: per-thread ascending fmaf chain, wave32 butterfly, then a wave-ascending LDS merge (waves 0..7). The order
-// depends only on (r, K), never on the token count or the token's place in the group => T = 1 == row t of T = R.
-template <uint32_t NIT>
+// Class X down (+ inj): grid (ceil(rows / 2)', ceil(T / 16)), block 256. Block -> the two weight rows r0 = 2 b and
+// r1 = r0 + 1 (r < lowrank: W_down, else W_inj; r1 is absent when rows is odd, a block-uniform flag) and up to 16
+// tokens. Thread tid owns K chunks c = (j * 256 + tid) * 8 (j < NIT) of BOTH rows, held in registers, and loads each
+// hn chunk once for the two rows (halves the hn L2 traffic). Per (row, token): per-thread ascending fmaf chain, wave32
+// butterfly, wave-ascending LDS merge (waves 0..7) -- exactly the one-row-per-block arithmetic, so the result depends
+// only on (r, K), never on the token count, the token's place in the group or the row pairing => T = 1 == row t of
+// T = R. kFullK (K == NIT * 2048, e.g. hc * H = 8192): every chunk is in range, the `c < K` tests disappear.
+constexpr uint32_t kXDownRows = 2u;
+
+template <uint32_t NIT, bool kFullK>
 __global__ __launch_bounds__(kThreads) void k_hc_down_x(const float* __restrict__ hn,
                                                         const uint16_t* __restrict__ w_down,
                                                         const uint16_t* __restrict__ w_inj,
                                                         float* __restrict__ dws, float* __restrict__ inj,
                                                         uint32_t num_tokens, uint32_t K, uint32_t hc,
                                                         uint32_t lowrank, uint32_t rows) {
-    __shared__ float s_part[kXTokens * kWaves];
-    const uint32_t r = blockIdx.x;
-    if (r >= rows) return;  // block-uniform (stall-avoidance padding), before any barrier
+    __shared__ float s_part[kXTokens * kXDownRows * kWaves];  // 1 KB
+    const uint32_t r0 = blockIdx.x * kXDownRows;
+    if (r0 >= rows) return;  // block-uniform (stall-avoidance padding), before any barrier
+    const bool     has_r1 = (r0 + 1u) < rows;  // block-uniform
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
     const uint32_t t0   = blockIdx.y * kXTokens;
     const uint32_t nt   = (num_tokens - t0) < kXTokens ? (num_tokens - t0) : kXTokens;
-    const uint16_t* wrow = (r < lowrank) ? (w_down + uint64_t(r) * K) : (w_inj + uint64_t(r - lowrank) * K);
+    const uint32_t r1   = has_r1 ? (r0 + 1u) : r0;
+    const uint16_t* w0  = (r0 < lowrank) ? (w_down + uint64_t(r0) * K) : (w_inj + uint64_t(r0 - lowrank) * K);
+    const uint16_t* w1  = (r1 < lowrank) ? (w_down + uint64_t(r1) * K) : (w_inj + uint64_t(r1 - lowrank) * K);
 
-    uint4 wv[NIT];
+    uint4 wv0[NIT];
+    uint4 wv1[NIT];
 #pragma unroll
     for (uint32_t j = 0; j < NIT; ++j) {
         const uint32_t c = (j * 256u + tid) * 8u;
-        wv[j] = make_uint4(0u, 0u, 0u, 0u);
-        if (c < K) wv[j] = *reinterpret_cast<const uint4*>(wrow + c);
+        wv0[j] = make_uint4(0u, 0u, 0u, 0u);
+        wv1[j] = make_uint4(0u, 0u, 0u, 0u);
+        if (kFullK || c < K) {
+            wv0[j] = *reinterpret_cast<const uint4*>(w0 + c);
+            if (has_r1) wv1[j] = *reinterpret_cast<const uint4*>(w1 + c);
+        }
     }
     for (uint32_t t = 0; t < nt; ++t) {
-        const float* x = hn + uint64_t(t0 + t) * K;
-        float        a = 0.0f;
+        const float* x  = hn + uint64_t(t0 + t) * K;
+        float        a0 = 0.0f;
+        float        a1 = 0.0f;
 #pragma unroll
         for (uint32_t j = 0; j < NIT; ++j) {
             const uint32_t c = (j * 256u + tid) * 8u;
-            if (c < K) {
+            if (kFullK || c < K) {
                 const float4 x0 = *reinterpret_cast<const float4*>(x + c);
                 const float4 x1 = *reinterpret_cast<const float4*>(x + c + 4u);
-                a = dot8(wv[j], x0, x1, a);
+                a0 = dot8(wv0[j], x0, x1, a0);
+                a1 = dot8(wv1[j], x0, x1, a1);
             }
         }
-        a = wave32_sum(a);
-        if (lane == 0u) s_part[t * kWaves + wave] = a;
+        a0 = wave32_sum(a0);
+        a1 = wave32_sum(a1);
+        if (lane == 0u) {
+            s_part[(t * kXDownRows + 0u) * kWaves + wave] = a0;
+            s_part[(t * kXDownRows + 1u) * kWaves + wave] = a1;
+        }
     }
     q4_lds_barrier();
-    if (tid < nt) {
-        float sum = s_part[tid * kWaves];
+    if (tid < kXTokens * kXDownRows) {
+        const uint32_t q  = tid / kXTokens;  // 0 -> r0, 1 -> r1
+        const uint32_t tt = tid % kXTokens;
+        if (tt < nt && (q == 0u || has_r1)) {
+            const float* sp  = &s_part[(tt * kXDownRows + q) * kWaves];
+            float        sum = sp[0];
 #pragma unroll
-        for (uint32_t w = 1; w < kWaves; ++w) sum += s_part[tid * kWaves + w];
-        const float    z = sum / float(hc);
-        const uint32_t t = t0 + tid;
-        if (r < lowrank) dws[uint64_t(t) * lowrank + r] = silu_f32(z);
-        else             inj[uint64_t(t) * hc + (r - lowrank)] = 2.0f * sigmoid_f32(z);
+            for (uint32_t w = 1; w < kWaves; ++w) sum += sp[w];
+            const float    z = sum / float(hc);
+            const uint32_t t = t0 + tt;
+            const uint32_t r = r0 + q;
+            if (r < lowrank) dws[uint64_t(t) * lowrank + r] = silu_f32(z);
+            else             inj[uint64_t(t) * hc + (r - lowrank)] = 2.0f * sigmoid_f32(z);
+        }
     }
 }
 
-// Class X up + mix: grid (ceil(H / 8)', ceil(T / 16)), block 256; wave -> hidden index d, NS = hc register-resident
-// W_up rows (lane holds 8 of the <= 256 low-rank columns of each), loops over <= 16 tokens. Same arithmetic as
+// Class X up + mix: grid (ceil(H / 16)', ceil(T / 16)), block 256; wave -> the two hidden indices d0 = 2 w', d0 + 1
+// (d0 + 1 absent for odd H: wave-uniform flag), NS = hc register-resident W_up rows per index (lane holds 8 of the
+// <= 256 low-rank columns of each; rows s*H + d0 and s*H + d0 + 1 are adjacent, 1 KB contiguous per s), loops over
+// <= 16 tokens; the dws chunk of each token is loaded once for both indices. Per index exactly the arithmetic of
 // k_hc_up_mix (bit-identical to it), so each token row is independent of the group size.
+constexpr uint32_t kXUpCols = 2u;
+
 template <uint32_t NS>
 __global__ __launch_bounds__(kThreads) void k_hc_up_mix_x(const float* __restrict__ hn, const float* __restrict__ dws,
                                                           const uint16_t* __restrict__ w_up,
                                                           uint16_t* __restrict__ x_out, uint32_t num_tokens,
                                                           uint32_t hidden, uint32_t lowrank) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t d    = blockIdx.x * kWaves + (threadIdx.x >> 5);
-    if (d >= hidden) return;  // wave-uniform; no barriers in this kernel
+    const uint32_t d0   = (blockIdx.x * kWaves + (threadIdx.x >> 5)) * kXUpCols;
+    if (d0 >= hidden) return;  // wave-uniform; no barriers in this kernel
+    const bool     has_d1 = (d0 + 1u) < hidden;  // wave-uniform
     const uint32_t t0 = blockIdx.y * kXTokens;
     const uint32_t nt = (num_tokens - t0) < kXTokens ? (num_tokens - t0) : kXTokens;
     const uint32_t c  = lane * 8u;
     const bool     active = c < lowrank;
-    uint4 wv[NS];
+    uint4 wa[NS];
+    uint4 wb[NS];
 #pragma unroll
     for (uint32_t s = 0; s < NS; ++s) {
-        wv[s] = make_uint4(0u, 0u, 0u, 0u);
-        if (active) wv[s] = *reinterpret_cast<const uint4*>(w_up + uint64_t(s * hidden + d) * lowrank + c);
+        wa[s] = make_uint4(0u, 0u, 0u, 0u);
+        wb[s] = make_uint4(0u, 0u, 0u, 0u);
+        if (active) {
+            const uint16_t* row = w_up + uint64_t(s * hidden + d0) * lowrank + c;
+            wa[s] = *reinterpret_cast<const uint4*>(row);
+            if (has_d1) wb[s] = *reinterpret_cast<const uint4*>(row + lowrank);
+        }
     }
     for (uint32_t t = 0; t < nt; ++t) {
         const float* dr = dws + uint64_t(t0 + t) * lowrank;
@@ -232,14 +269,21 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix_x(const float* __restric
             x0 = *reinterpret_cast<const float4*>(dr + c);
             x1 = *reinterpret_cast<const float4*>(dr + c + 4u);
         }
-        const float* hnr = hn + uint64_t(t0 + t) * NS * hidden;
-        float        acc = 0.0f;
+        const float* hnr  = hn + uint64_t(t0 + t) * NS * hidden;
+        float        acc0 = 0.0f;
+        float        acc1 = 0.0f;
 #pragma unroll
         for (uint32_t s = 0; s < NS; ++s) {
-            const float a = sigmoid_f32(wave32_sum(dot8(wv[s], x0, x1, 0.0f)));
-            acc = fmaf(a, hnr[s * hidden + d], acc);
+            const float a = sigmoid_f32(wave32_sum(dot8(wa[s], x0, x1, 0.0f)));
+            const float b = sigmoid_f32(wave32_sum(dot8(wb[s], x0, x1, 0.0f)));
+            acc0 = fmaf(a, hnr[s * hidden + d0], acc0);
+            acc1 = fmaf(b, has_d1 ? hnr[s * hidden + d0 + 1u] : 0.0f, acc1);
         }
-        if (lane == 0u) x_out[uint64_t(t0 + t) * hidden + d] = f2bf_rne(acc / float(NS));
+        if (lane == 0u) {
+            uint16_t* xo = x_out + uint64_t(t0 + t) * hidden + d0;
+            xo[0] = f2bf_rne(acc0 / float(NS));
+            if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
+        }
     }
 }
 
@@ -283,20 +327,31 @@ uint32_t elementwise_blocks(uint64_t n) {
     return detail::moe_grid_avoid_stall(1u, static_cast<uint32_t>(b < 8192u ? b : 8192u), 8u);
 }
 
+// Wave counts at the production shape (hc * H = 8192, rows = 256 + 4, H = 2048, T <= 16): down 130 blocks x 8 =
+// 1040 waves, up_mix 128 x 8 = 1024 waves -- one resident round, far from every 2048*k +- 64 window (the former
+// one-row / one-index-per-wave grids needed 260 / 256 blocks, padded to 265 = 2120 waves). moe_grid_avoid_stall stays
+// as the general guard (padding blocks exit block-uniformly before any barrier).
 template <uint32_t NIT>
 void launch_down_x(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
                    uint32_t T, uint32_t K, uint32_t rows) {
     const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
-    const uint32_t gx = detail::moe_grid_avoid_stall(tg, rows, kWaves);
-    hipLaunchKernelGGL((k_hc_down_x<NIT>), dim3(gx, tg), dim3(kThreads), 0, st, hn,
-                       static_cast<const uint16_t*>(w.w_down.dev_ptr), wi, dws, inj, T, K, w.hc, w.lowrank, rows);
+    const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
+    const auto*    wd = static_cast<const uint16_t*>(w.w_down.dev_ptr);
+    if (K == NIT * 2048u) {
+        hipLaunchKernelGGL((k_hc_down_x<NIT, true>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wd, wi, dws, inj, T, K,
+                           w.hc, w.lowrank, rows);
+    } else {
+        hipLaunchKernelGGL((k_hc_down_x<NIT, false>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wd, wi, dws, inj, T, K,
+                           w.hc, w.lowrank, rows);
+    }
 }
 
 template <uint32_t NS>
 void launch_up_mix_x(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out,
                      uint32_t T) {
-    const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
-    const uint32_t gx = detail::moe_grid_avoid_stall(tg, (w.hidden + kWaves - 1u) / kWaves, kWaves);
+    const uint32_t tg  = (T + kXTokens - 1u) / kXTokens;
+    const uint32_t per = kWaves * kXUpCols;  // hidden indices per block
+    const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kWaves);
     hipLaunchKernelGGL((k_hc_up_mix_x<NS>), dim3(gx, tg), dim3(kThreads), 0, st, hn, dws,
                        static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, T, w.hidden, w.lowrank);
 }

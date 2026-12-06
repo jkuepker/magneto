@@ -17,7 +17,11 @@
 //   propose     : block [anchor, mask x (B - 1)] at positions anchor_pos.. -> 5 layers (the block's own KV is written
 //                 into the ring at [anchor_pos, anchor_pos + B) and attended non-causally together with the
 //                 window [anchor_pos - 2047, anchor_pos)) -> final norm -> target lm_head (all TP ranks) -> per-rank
-//                 top-16 -> host merge -> candidate_selector. Eager only (no HipGraph); synchronous.
+//                 top-16 -> host merge -> candidate_selector. Synchronous. The rank-0 block body (embed .. final norm,
+//                 `run_block`) replays as ONE single-device HipGraph on rank 0's stream keyed by (slot, attn splits,
+//                 pack_k); the per-step scalars (anchor_pos, block ids) live in a fixed-address device
+//                 `DFlashStepParamsDev` + ids block refreshed by ONE async H2D before the launch (eager uses the very
+//                 same device params, so graph == eager bit for bit). lm_head / top-16 / selector stay eager.
 //
 // KV ring: `kKvRingCap = 2112 = 2048 + 64` slots per (slot, layer, k|v), position p lives at ring slot p % 2112.
 // A plain 2048 ring would be corrupted by the block's own speculative writes (position anchor_pos + j would overwrite
@@ -91,6 +95,10 @@ struct Qwen4DFlashStats {
     uint64_t accepted_tokens = 0;   // via on_verify / note_verify
     uint64_t ingests        = 0;
     uint64_t ingested_rows  = 0;
+    uint64_t block_graph_launches         = 0;  // run_block replays (incl. the launch right after a capture)
+    uint64_t block_graph_captures         = 0;
+    uint64_t block_graph_capture_failures = 0;  // that key then stays eager
+    uint64_t block_eager_runs             = 0;
 };
 
 class Qwen4DFlashDrafter final : public ISpecDrafter {
@@ -148,6 +156,9 @@ private:
     // One FITQ matrix on rank 0 (t6 packed; `rot_in` from the record, `rot_out` normally 1).
     struct FLin {
         DeviceBuffer    payload, s_row, sign_in, out_signs;
+        // Effective `sign_in` pointer: linears referencing the SAME `sign_in` record share the first-loaded copy, so
+        // equal pointers <=> identical input rotation (enables the rotate_quant_a8 dedup in `lin`).
+        const void*     sign_ptr = nullptr;
         uint32_t        rows = 0, cols = 0, rot_in = 1, rot_out = 1;
         float           unit = 1.0f;
         FitqStorageKind kind = FitqStorageKind::Packed;
@@ -165,17 +176,34 @@ private:
     struct RankScratch {                                // per TP rank: top-16 of that rank's logits shard
         DeviceBuffer s1_ids, s1_vals, cand_ids, cand_vals;
     };
+    // run_block HipGraph cache (rank 0 only). Everything else the body bakes in is fixed per drafter.
+    struct BlockGraphKey {
+        uint32_t slot = 0, splits = 0, pack_k = 0;
+        bool operator==(const BlockGraphKey&) const noexcept = default;
+    };
+    struct BlockGraphEntry {
+        BlockGraphKey                 key{};
+        uint32_t                      seen     = 0;      // eager executions so far (warmup before capture)
+        bool                          disabled = false;  // capture failed: this key stays eager
+        std::unique_ptr<HipGraphExec> exec;
+    };
+    static constexpr size_t kMaxBlockGraphs = 64;
 
     explicit Qwen4DFlashDrafter(Qwen4Graph& g) : g_(g) {}
 
     Status load_weights(const std::string& fitq_path);
     Status alloc_buffers();
     // y[M, rows] = x[M, cols] @ w^T (+ `col_off` columns into a row of `out_stride` elements). Rank-0 stream.
+    // `prev_same_x`: the linear issued IMMEDIATELY before this one on the SAME `x` rows (nothing in between rewrote `x`
+    // or the a8 / amax / suma scratch). When it has the same (cols, rot_in, effective sign_in) the rotate_quant_a8
+    // launch is skipped and its quantized activations are reused (bit-identical); otherwise the full path runs.
     Status lin(const FLin& w, const void* x, void* out, uint32_t M, bool out_f32, uint32_t out_stride,
-               uint32_t col_off);
-    // Uploads the block ids, runs the 5 drafter layers on rank 0; the final-norm output rows 1..pack_k_ land packed in
-    // `h_final_[0..pack_k_)`.
+               uint32_t col_off, const FLin* prev_same_x = nullptr);
+    // Uploads the block ids + step params (one H2D), runs the 5 drafter layers on rank 0 (HipGraph replay when
+    // enabled); the final-norm output rows 1..pack_k_ land packed in `h_final_[0..pack_k_)`.
     Status run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k);
+    // The graph-capturable rank-0 body of run_block (reads anchor_pos / ids from `d_step_`; launches only).
+    Status block_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits);
     Status head_and_top16(uint32_t k);
 
     Qwen4Graph&         g_;
@@ -196,13 +224,18 @@ private:
 
     // rank-0 workspaces
     DeviceBuffer        a8_, amax_, suma_;               // FITQ activation quantization scratch
+    DeviceBuffer        splitk_;                         // FITQ dense SIMT Split-K int32 partials (>= 2 MiB)
     DeviceBuffer        h_ctx_, kv_ingest_;              // ingest: [chunk, H] / [chunk, 2 * kv_dim]
     DeviceBuffer        x_[2], n_, dyn_, c_, qkv_, q_rot_, attn_ml_, attn_acc_, attn_out_, o_out_, mid_, up_, h_final_;
     DeviceBuffer        sel_proj_f32_;                   // [block, selector_rank] F32
-    DeviceBuffer        d_toks_, d_anchor_, d_out_ids_, d_out_probs_, d_out_k_;
+    // Fixed-address step block: [0, 64) DFlashStepParamsDev | [64, 128) I32 block ids [anchor, mask x (B - 1)].
+    DeviceBuffer        d_step_;
+    DeviceBuffer        d_out_ids_, d_out_probs_, d_out_k_;
     DeviceBuffer        cand_ids_dev_, cand_base_dev_;    // [block, 16] I32 / F32 on rank 0 (selector inputs)
     std::vector<RankScratch> rs_;                        // per rank
-    PinnedBuffer        pin_;                            // 4 KiB staging (block ids, anchor, merged candidates)
+    PinnedBuffer        pin_;                            // 4 KiB staging (step-block ring, merged candidates)
+    uint32_t            step_ring_ = 0;                  // rotating pinned step-block slot
+    bool                use_block_graphs_ = false;       // graph opts && !MAGNETO_Q4_DFLASH_GRAPH=0
 
     // host scratch (reserved in create)
     std::vector<int32_t> h_ids_[kQ4MaxTpRanks];
@@ -213,6 +246,9 @@ private:
 
     std::vector<SlotState> slots_;
     Qwen4DFlashStats       stats_;
+
+    // Declared last: graph execs are destroyed before any buffer they reference.
+    std::vector<BlockGraphEntry> block_graphs_;
 };
 
 } // namespace magneto::qwen4

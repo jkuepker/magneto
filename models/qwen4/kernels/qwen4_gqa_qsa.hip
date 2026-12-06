@@ -823,10 +823,34 @@ Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const
                                   const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
                                   const DeviceView& sel_idx, const DeviceView& sel_count, uint32_t sel_stride,
                                   const DeviceView& out, const DeviceView& workspace, bool rows_exact) {
-    (void)rows_exact;  // sparse lists always take the row-local split-K path
     if (batch.num_tokens == 0u) return Status::Ok();
     const Status s = check_sel(batch, sel_idx, sel_count, sel_stride);
     if (!s.ok()) return s;
+    if (!rows_exact && batch.num_tokens >= detail::kGqaSparseWmmaMinTokens &&
+        dims.num_q_heads == detail::kGqaSparseWmmaRatio * dims.num_kv_heads && dims.head_dim == kGqaHd) {
+        const Status ws = check_attn_args(batch, dims, q, gate, kv, out);
+        if (!ws.ok()) return ws;
+        detail::GqaSparseWmmaArgs a;
+        a.stream      = stream.native_handle();
+        a.q           = static_cast<const uint16_t*>(q.dev_ptr);
+        a.gate        = static_cast<const uint16_t*>(gate.dev_ptr);
+        a.k_cache     = static_cast<const uint8_t*>(kv.k.dev_ptr);
+        a.v_cache     = static_cast<const uint8_t*>(kv.v.dev_ptr);
+        a.page_table  = static_cast<const int32_t*>(kv.page_table.dev_ptr);
+        a.tok_pos     = static_cast<const int32_t*>(batch.tok_pos.dev_ptr);
+        a.tok_slot    = static_cast<const int32_t*>(batch.tok_slot.dev_ptr);
+        a.sel         = static_cast<const int32_t*>(sel_idx.dev_ptr);
+        a.sel_count   = static_cast<const int32_t*>(sel_count.dev_ptr);
+        a.out         = static_cast<uint16_t*>(out.dev_ptr);
+        a.page_stride = kv.page_stride_bytes;
+        a.max_pages   = kv.max_pages;
+        a.page_tokens = kv.page_tokens;
+        a.num_tokens  = batch.num_tokens;
+        a.sel_stride  = sel_stride;
+        a.nq          = dims.num_q_heads;
+        a.nkv         = dims.num_kv_heads;
+        return detail::gqa_sparse_wmma_run(a);
+    }
     return launch_attn_split(stream, batch, dims, q, gate, kv, static_cast<const int32_t*>(sel_idx.dev_ptr),
                              static_cast<const int32_t*>(sel_count.dev_ptr), sel_stride, out, workspace);
 }

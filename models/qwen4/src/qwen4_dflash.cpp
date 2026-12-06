@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace magneto::qwen4 {
@@ -39,11 +40,19 @@ constexpr uint32_t kAttnRowTiles   = 16;  // scratch sizing: query rows per (spl
 constexpr uint32_t kBlockAttnMaxGqa = 8;
 
 // pinned staging layout (bytes)
-constexpr uint64_t kPinToks  = 0;     // I32 [block]
-constexpr uint64_t kPinAnch  = 64;    // I32 [1]
-constexpr uint64_t kPinCandI = 128;   // I32 [block, 16]  (<= 1024 B)
-constexpr uint64_t kPinCandV = 1152;  // F32 [block, 16]  (<= 1024 B)
-constexpr uint64_t kPinBytes = 4096;
+constexpr uint64_t kPinCandI     = 128;   // I32 [block, 16]  (<= 1024 B)
+constexpr uint64_t kPinCandV     = 1152;  // F32 [block, 16]  (<= 1024 B)
+constexpr uint64_t kPinStep      = 2304;  // ring of step blocks (mirrors `d_step_`)
+constexpr uint64_t kPinStepSlots = 8;
+constexpr uint64_t kPinBytes     = 4096;
+
+// fixed-address device step block `d_step_` (one 128 B H2D per proposal)
+constexpr uint64_t kStepIdsOff = sizeof(k_dflash::DFlashStepParamsDev);  // 64: I32 block ids follow the params
+constexpr uint64_t kStepBytes  = 128;
+static_assert(kStepIdsOff == 64u, "DFlashStepParamsDev is one 64 B cacheline");
+static_assert(kStepIdsOff + uint64_t(Qwen4DFlashDrafter::kMaxBlock) * 4u <= kStepBytes, "block ids fit the step block");
+static_assert(kPinStep >= kPinCandV + 1024u, "step ring after the candidate staging");
+static_assert(kPinStep + kPinStepSlots * kStepBytes <= kPinBytes, "step ring fits the pinned staging");
 
 Status err(ErrorCode c, const std::string& m) { return Status::Err(c, "qwen4 dflash: " + m); }
 Status bad(const std::string& m) { return err(ErrorCode::InvalidArgument, m); }
@@ -288,6 +297,10 @@ Status Qwen4DFlashDrafter::create(Qwen4Graph& graph, const Qwen4DFlashOptions& o
     d->ingest_rows_cap_ = std::max<uint32_t>(1u, std::min<uint32_t>(opts.ingest_chunk_rows, graph.max_tokens()));
     d->eos_token_       = tc.eos_token_ids.empty() ? k_dflash::kDFlashNoEosToken : tc.eos_token_ids.front();
     d->slots_.assign(d->num_slots_, SlotState{});
+    d->use_block_graphs_ = go.use_hip_graphs;
+    if (const char* env_g = std::getenv("MAGNETO_Q4_DFLASH_GRAPH"); env_g != nullptr && env_g[0] == '0' && env_g[1] == '\0') {
+        d->use_block_graphs_ = false;
+    }
 
     st = graph.device(0).set_current();
     if (!st.ok()) return st;
@@ -311,6 +324,9 @@ Status Qwen4DFlashDrafter::load_weights(const std::string& fitq_path) {
         fo.allow_partial         = false;
         fo.enforce_engine_blocks = true;
         FitqFile ff = FitqFile::open(fitq_path, fo);
+
+        // `sign_in` record name -> first uploaded copy (identical bytes for every linear referencing that record).
+        std::unordered_map<std::string, const void*> sign_alias;
 
         auto load_bf16 = [&](const std::string& name, uint64_t elems, DeviceBuffer* o) -> Status {
             const FitqTensorRecord& rec = ff.require_tensor(name, /*require_known=*/true);
@@ -340,6 +356,11 @@ Status Qwen4DFlashDrafter::load_weights(const std::string& fitq_path) {
             o->s_row     = std::move(tv.s_row);
             o->sign_in   = std::move(tv.sign_in);
             o->out_signs = std::move(tv.out_signs);
+            o->sign_ptr  = o->sign_in.dev_ptr();
+            if (rec.has_sign_in && !rec.sign_in.empty() && o->sign_ptr != nullptr) {
+                const auto ins = sign_alias.emplace(rec.sign_in, o->sign_ptr);
+                if (!ins.second) o->sign_ptr = ins.first->second;
+            }
             o->rows = rows;
             o->cols = cols;
             o->rot_in = rec.rot_in;
@@ -412,6 +433,7 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
         {&a8_, a8},
         {&amax_, rows_max * 4u},
         {&suma_, rows_max * 4u},
+        {&splitk_, kernels::kFitqDenseSplitkScratchBytes},
         {&h_ctx_, ch * H * 2u},
         {&kv_ingest_, ch * 2u * kvd * 2u},
         {&x_[0], uint64_t(B) * H * 2u},
@@ -429,8 +451,7 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
         {&up_, uint64_t(B) * I * 2u},
         {&h_final_, uint64_t(B) * H * 2u},
         {&sel_proj_f32_, uint64_t(B) * cfg_.selector_rank * 4u},
-        {&d_toks_, uint64_t(B) * 4u},
-        {&d_anchor_, 4u},
+        {&d_step_, kStepBytes},
         {&d_out_ids_, uint64_t(kMaxDraftTokens) * 4u},
         {&d_out_probs_, uint64_t(kMaxDraftTokens) * 4u},
         {&d_out_k_, 4u},
@@ -468,14 +489,19 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
 // ============================================================================
 
 Status Qwen4DFlashDrafter::lin(const FLin& w, const void* x, void* out, uint32_t M, bool out_f32,
-                               uint32_t out_stride, uint32_t col_off) {
+                               uint32_t out_stride, uint32_t col_off, const FLin* prev_same_x) {
     if (M == 0) return Status::Ok();
     if (uint64_t(M) * w.cols > a8_.size() || uint64_t(M) * 4u > amax_.size() || uint64_t(M) * 4u > suma_.size()) {
         return bad("lin: rows exceed FITQ activation scratch");
     }
     void* st = g_.stream(0).native_handle();
-    kernels::launch_fitq_rotate_quant_a8(st, x, w.rot_in > 1u ? w.sign_in.dev_ptr() : nullptr, a8_.dev_ptr(),
-                                         amax_.dev_ptr(), suma_.dev_ptr(), M, w.cols, w.rot_in);
+    const void* sgn = w.rot_in > 1u ? w.sign_ptr : nullptr;
+    const bool  reuse_a8 = prev_same_x != nullptr && prev_same_x->cols == w.cols && prev_same_x->rot_in == w.rot_in &&
+                           (prev_same_x->rot_in > 1u ? prev_same_x->sign_ptr : nullptr) == sgn;
+    if (!reuse_a8) {
+        kernels::launch_fitq_rotate_quant_a8(st, x, sgn, a8_.dev_ptr(), amax_.dev_ptr(), suma_.dev_ptr(), M, w.cols,
+                                             w.rot_in);
+    }
     kernels::FitqDenseParams dp{};
     dp.M          = M;
     dp.N          = w.rows;
@@ -491,7 +517,7 @@ Status Qwen4DFlashDrafter::lin(const FLin& w, const void* x, void* out, uint32_t
     const void* osg = w.rot_out > 1u ? w.out_signs.dev_ptr() : nullptr;
     if (M <= 16u) {
         kernels::launch_fitq_dense_a8_simt(st, a8_.dev_ptr(), amax_.dev_ptr(), suma_.dev_ptr(), w.payload.dev_ptr(),
-                                           w.s_row.dev_ptr(), osg, dst, dp, nullptr);
+                                           w.s_row.dev_ptr(), osg, dst, dp, splitk_.dev_ptr());
     } else {
         kernels::launch_fitq_dense_a8_wmma(st, a8_.dev_ptr(), amax_.dev_ptr(), suma_.dev_ptr(), w.payload.dev_ptr(),
                                            w.s_row.dev_ptr(), osg, dst, dp, nullptr);
@@ -530,8 +556,11 @@ Status Qwen4DFlashDrafter::ingest_rows(uint32_t slot, uint32_t pos0, uint32_t nu
                                             0u, 0u, 0u, cfg_.rms_norm_eps);
         for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
             const Layer& L = layers_[l];
-            if (!(st = lin(L.k, h_ctx_.dev_ptr(), kv_ingest_.dev_ptr(), chunk, false, 2u * kvd, 0)).ok()) return st;
-            if (!(st = lin(L.v, h_ctx_.dev_ptr(), kv_ingest_.dev_ptr(), chunk, false, 2u * kvd, kvd)).ok()) return st;
+            // h_ctx_ is read-only from here on (only kv_ingest_ / the ring are written), so the previous layer's v_proj
+            // quantization of the same rows is still in the a8 scratch: reuse it when the input rotation matches.
+            const FLin* prev_k = (l == 0u) ? nullptr : &layers_[l - 1u].v;
+            if (!(st = lin(L.k, h_ctx_.dev_ptr(), kv_ingest_.dev_ptr(), chunk, false, 2u * kvd, 0, prev_k)).ok()) return st;
+            if (!(st = lin(L.v, h_ctx_.dev_ptr(), kv_ingest_.dev_ptr(), chunk, false, 2u * kvd, kvd, &L.k)).ok()) return st;
             uint8_t* kring = slab + uint64_t(l) * 2u * plane_bytes_;
             k_dflash::hip_launch_dflash_qk_rope_write_ring(
                 hs, kv_ingest_.dev_ptr(), L.q_norm.dev_ptr(), L.k_norm.dev_ptr(), nullptr, kring, kring + plane_bytes_,
@@ -558,31 +587,105 @@ Status Qwen4DFlashDrafter::ingest(HipStream& /*stream*/, const DrafterIngest& in
 // ============================================================================
 
 Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t /*k*/) {
-    const uint32_t H = cfg_.hidden_size, I = cfg_.intermediate_size, hd = cfg_.head_dim, B = cfg_.block_size;
-    const uint32_t G = H / cfg_.conv_group_size;
-    const uint32_t qd = cfg_.num_q_heads * hd, kvd = cfg_.num_kv_heads * hd, qkv_n = qd + 2u * kvd;
+    const uint32_t B = cfg_.block_size;
     HipStream& s0 = g_.stream(0);
-    void* hs = s0.native_handle();
 
-    // block ids [anchor, mask x (B - 1)] + anchor id -> device
-    int32_t* ids = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(pin_.host_ptr()) + kPinToks);
+    // ONE async H2D of the fixed-address step block: DFlashStepParamsDev (anchor_pos, valid_pos_lo = 0) followed by
+    // the block ids [anchor, mask x (B - 1)]. Rotating pinned slot so a host write never races a pending copy.
+    const uint64_t pin_off = kPinStep + uint64_t(step_ring_++ % kPinStepSlots) * kStepBytes;
+    uint8_t* const pin_blk = static_cast<uint8_t*>(pin_.host_ptr()) + pin_off;
+    std::memset(pin_blk, 0, kStepBytes);
+    k_dflash::DFlashStepParamsDev sp{};
+    sp.anchor_pos   = anchor_pos;
+    sp.valid_pos_lo = 0u;
+    sp.anchor_tok   = anchor;
+    std::memcpy(pin_blk, &sp, sizeof(sp));
+    int32_t ids[kMaxBlock]{};
     ids[0] = anchor;
     for (uint32_t i = 1; i < B; ++i) ids[i] = static_cast<int32_t>(cfg_.mask_token_id);
-    *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(pin_.host_ptr()) + kPinAnch) = anchor;
-    Status st = s0.upload_async(pin_.view(kPinToks, uint64_t(B) * 4u), d_toks_.view(), uint64_t(B) * 4u);
+    std::memcpy(pin_blk + kStepIdsOff, ids, uint64_t(B) * 4u);
+    Status st = s0.upload_async(pin_.view(pin_off, kStepBytes), d_step_.view(0, kStepBytes), kStepBytes);
     if (!st.ok()) return st;
-    if (!(st = s0.upload_async(pin_.view(kPinAnch, 4u), d_anchor_.view(), 4u)).ok()) return st;
 
-    if (!(st = g_.embed_tokens_rank0(d_toks_.view(0, uint64_t(B) * 4u), x_[0].view(0, uint64_t(B) * H * 2u), B)).ok()) return st;
-    k_dflash::hip_launch_dflash_rmsnorm(hs, x_[0].dev_ptr(), layers_[0].ln1.dev_ptr(), n_.dev_ptr(), B, H, 0u, 0u, 0u,
-                                        cfg_.rms_norm_eps);
-
-    uint8_t* const slab = static_cast<uint8_t*>(kv_slab_.dev_ptr()) + uint64_t(slot) * slot_bytes_;
-    const uint32_t valid_pos_lo = 0u;
+    // Same bucketed selector as the eager kernel-side choice (valid_pos_lo = 0 => ctx_lo = win_lo); with device step
+    // params the attention launcher takes `splits` verbatim, so it is part of the graph key.
     const uint32_t win_lo = anchor_pos > (cfg_.sliding_window - 1u) ? anchor_pos - (cfg_.sliding_window - 1u) : 0u;
     const uint32_t tot_k = (anchor_pos + B) - win_lo;
     const uint32_t splits = k_dflash::dflash_choose_attn_splits(
         tot_k, B, cfg_.num_kv_heads * ((cfg_.num_q_heads / cfg_.num_kv_heads + 3u) >> 2u));
+
+    auto eager = [&]() -> Status {
+        Status es = block_body(slot, anchor_pos, splits);
+        if (es.ok()) ++stats_.block_eager_runs;
+        return es;
+    };
+    if (!use_block_graphs_ || s0.is_capturing()) return eager();
+
+    // Single-device graph on rank 0 (run_block never touches rank 1). Key: everything the body bakes in by value that
+    // can change between proposals — slot (KV ring addresses), attention splits (grid) and pack_k (final-norm rows).
+    const BlockGraphKey key{slot, splits, pack_k_};
+    BlockGraphEntry* ent = nullptr;
+    for (BlockGraphEntry& e : block_graphs_) {
+        if (e.key == key) { ent = &e; break; }
+    }
+    if (ent != nullptr && ent->exec && ent->exec->valid()) {
+        if (!(st = s0.launch_graph(*ent->exec)).ok()) return st;
+        ++stats_.block_graph_launches;
+        return Status::Ok();
+    }
+    if (ent == nullptr) {
+        if (block_graphs_.size() >= kMaxBlockGraphs) block_graphs_.erase(block_graphs_.begin());  // oldest key out
+        block_graphs_.push_back(BlockGraphEntry{});
+        ent = &block_graphs_.back();
+        ent->key = key;
+    }
+    // Warm the shape eagerly first (same protocol as Qwen4Graph: graph_warmup_steps eager runs, then capture).
+    const uint32_t warm = std::max<uint32_t>(1u, g_.options().graph_warmup_steps);
+    if (ent->disabled) return eager();
+    if (ent->seen < warm) {
+        ++ent->seen;
+        return eager();
+    }
+
+    std::unique_ptr<HipGraphExec> exec;
+    Status cs = s0.begin_capture();
+    if (cs.ok()) {
+        const Status bs = block_body(slot, anchor_pos, splits);
+        const Status es = s0.end_capture(&exec);  // always end a begun capture, even if the body failed
+        cs = !bs.ok() ? bs : es;
+        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+    }
+    if (!cs.ok()) {
+        // Nothing executed during capture: discard and run this proposal (and every later one of this key) eagerly.
+        ++stats_.block_graph_capture_failures;
+        ent->disabled = true;
+        ent->exec.reset();
+        return eager();
+    }
+    ++stats_.block_graph_captures;
+    ent->exec = std::move(exec);
+    if (!(st = s0.launch_graph(*ent->exec)).ok()) return st;
+    ++stats_.block_graph_launches;
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits) {
+    const uint32_t H = cfg_.hidden_size, I = cfg_.intermediate_size, hd = cfg_.head_dim, B = cfg_.block_size;
+    const uint32_t G = H / cfg_.conv_group_size;
+    const uint32_t qd = cfg_.num_q_heads * hd, kvd = cfg_.num_kv_heads * hd, qkv_n = qd + 2u * kvd;
+    void* hs = g_.stream(0).native_handle();
+    // Fixed-address device step params: the RoPE ring write and the block attention read anchor_pos / valid_pos_lo
+    // from here (the `anchor_pos` / `valid_pos_lo` scalars below are ignored by the kernels), so a captured graph
+    // replays correctly for every anchor_pos of its key.
+    const void* dsp = d_step_.dev_ptr();
+    const uint32_t valid_pos_lo = 0u;
+
+    Status st = g_.embed_tokens_rank0(d_step_.view(kStepIdsOff, uint64_t(B) * 4u), x_[0].view(0, uint64_t(B) * H * 2u), B);
+    if (!st.ok()) return st;
+    k_dflash::hip_launch_dflash_rmsnorm(hs, x_[0].dev_ptr(), layers_[0].ln1.dev_ptr(), n_.dev_ptr(), B, H, 0u, 0u, 0u,
+                                        cfg_.rms_norm_eps);
+
+    uint8_t* const slab = static_cast<uint8_t*>(kv_slab_.dev_ptr()) + uint64_t(slot) * slot_bytes_;
 
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         const Layer& L = layers_[l];
@@ -597,17 +700,18 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
         k_dflash::hip_launch_dflash_dyn_conv(hs, n_.dev_ptr(), dyn_.dev_ptr(), L.a_base.dev_ptr(), c_.dev_ptr(), B, H, G, Kc,
                                              0u, B);
         // q / k / v -> stacked [B, qd | kvd | kvd]
+        // (q, k, v all read c_: one rotate_quant_a8 when their input rotations match)
         if (!(st = lin(L.q, c_.dev_ptr(), qkv_.dev_ptr(), B, false, qkv_n, 0)).ok()) return st;
-        if (!(st = lin(L.k, c_.dev_ptr(), qkv_.dev_ptr(), B, false, qkv_n, qd)).ok()) return st;
-        if (!(st = lin(L.v, c_.dev_ptr(), qkv_.dev_ptr(), B, false, qkv_n, qd + kvd)).ok()) return st;
+        if (!(st = lin(L.k, c_.dev_ptr(), qkv_.dev_ptr(), B, false, qkv_n, qd, &L.q)).ok()) return st;
+        if (!(st = lin(L.v, c_.dev_ptr(), qkv_.dev_ptr(), B, false, qkv_n, qd + kvd, &L.k)).ok()) return st;
         k_dflash::hip_launch_dflash_qk_rope_write_ring(
             hs, qkv_.dev_ptr(), L.q_norm.dev_ptr(), L.k_norm.dev_ptr(), q_rot_.dev_ptr(), kring, vring, B, anchor_pos,
             cfg_.num_q_heads, cfg_.num_kv_heads, hd, kKvRingCap, /*has_q=*/true, cfg_.rms_norm_eps, cfg_.rope_theta,
-            nullptr);
+            dsp);
         // SWA block attention over [window | block] (`cfg_.is_causal` == true for Qwen4 DFlash2)
         k_dflash::hip_launch_dflash_block_attn(hs, q_rot_.dev_ptr(), kring, vring, attn_ml_.dev_ptr(), attn_acc_.dev_ptr(),
                                                attn_out_.dev_ptr(), B, anchor_pos, valid_pos_lo, cfg_.num_q_heads,
-                                               cfg_.num_kv_heads, hd, kKvRingCap, cfg_.sliding_window, splits, nullptr,
+                                               cfg_.num_kv_heads, hd, kKvRingCap, cfg_.sliding_window, splits, dsp,
                                                cfg_.is_causal);
         // o_proj + attention conv branch 1 + residual + post_attention_layernorm
         if (!(st = lin(L.o, attn_out_.dev_ptr(), o_out_.dev_ptr(), B, false, H, 0)).ok()) return st;
@@ -619,7 +723,7 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
         k_dflash::hip_launch_dflash_dyn_conv(hs, n_.dev_ptr(), dyn_.dev_ptr(), L.m_base.dev_ptr(), c_.dev_ptr(), B, H, G, Kc,
                                              0u, B);
         if (!(st = lin(L.gate, c_.dev_ptr(), mid_.dev_ptr(), B, false, I, 0)).ok()) return st;
-        if (!(st = lin(L.up, c_.dev_ptr(), up_.dev_ptr(), B, false, I, 0)).ok()) return st;
+        if (!(st = lin(L.up, c_.dev_ptr(), up_.dev_ptr(), B, false, I, 0, &L.gate)).ok()) return st;
         kernels::launch_fitq_swiglu_bf16_inplace(hs, mid_.dev_ptr(), up_.dev_ptr(), uint64_t(B) * I);
         if (!(st = lin(L.down, mid_.dev_ptr(), o_out_.dev_ptr(), B, false, H, 0)).ok()) return st;
         // MLP conv branch 1 + residual + next ln1 / final norm (last layer packs rows 1..k -> h_final_[0..k))
@@ -714,7 +818,7 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     sa.hidden_proj     = sel_proj_f32_.dev_ptr();
     sa.pred_cb         = pred_cb_.dev_ptr();
     sa.succ_cb         = succ_cb_.dev_ptr();
-    sa.anchor_ids      = d_anchor_.dev_ptr();
+    sa.anchor_ids      = static_cast<const uint8_t*>(d_step_.dev_ptr()) + kStepIdsOff;  // block id 0 == anchor
     sa.out_ids         = d_out_ids_.dev_ptr();
     sa.out_probs       = d_out_probs_.dev_ptr();
     sa.out_k           = d_out_k_.dev_ptr();

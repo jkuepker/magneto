@@ -48,8 +48,9 @@ constexpr uint32_t kMaxPleHeads          = 64;           // fixed index scratch 
 constexpr uint32_t kTopPProbe            = 1024;         // partial-sort probe before a full nucleus sort
 constexpr uint32_t kGraphDisabled        = 0xFFFFFFFFu;  // graph_seen_ sentinel after a failed capture
 const std::string  kLm                   = "model.language_model.";
-// FITQ SIMT Plain8 split-K partials: int32 [kSplits, M <= 8, N <= 9216] with kSplits * N <= 4096 / 6912 / 9216 => <= 8 * 9216 * 4.
-constexpr uint64_t kFitqSplitkBytes      = 4ULL * 8u * 9216u * 4u;
+// FITQ SIMT split-K partials: >= 2 MiB for Plain8 / Packed dense SIMT split-K (`[kSplits<=4, M<=8, N<=9216]`).
+constexpr uint64_t kFitqSplitkBytes      = std::max<uint64_t>(4ULL * 8u * 9216u * 4u, 2ULL << 20);
+constexpr uint64_t kP2PTinyMaxElems      = 8192u;        // <= 32 KiB (decode T <= 4, H = 2048) -> 1-block P2P state
 constexpr uint64_t kFitqMoeSplitkBytes   = 5ULL * 8u * 2048u * 4u * 2u; // SIMT split-K w2 (T<=5, topk 8, H 2048, <=4 splits) x2 slack
 constexpr uint32_t kFitqMoeWmmaMinM      = 6;            // routed MoE: T < 6 SIMT (+fused combine), else grouped INT8 WMMA
 constexpr uint32_t kFitqWmmaMinM         = 8;           // below: SIMT A8 (decode); at/above: INT8 WMMA (prefill)
@@ -791,6 +792,7 @@ Status Qwen4Graph::init_p2p() {
     if (Status s = devices_[1]->enable_peer_access(id0); !s.ok()) return wrap(s, "enable_peer_access 1->0");
 
     ar_.resize(2);
+    ar_tiny_.resize(2);
     const uint64_t max_payload = uint64_t(opts_.max_tokens) * H_ * 4u;  // F32 partials [max_T, H]
     for (uint32_t r = 0; r < 2u; ++r) {
         if (Status s = devices_[r]->set_current(); !s.ok()) return s;
@@ -799,9 +801,22 @@ Status Qwen4Graph::init_p2p() {
             return wrap(s, "p2p_allreduce_create(rank " + std::to_string(r) + ")");
         }
         ar_[r].spin_limit = opts_.p2p_spin_limit;
+        if (Status s = k_p2p::p2p_allreduce_create(*devices_[r], int32_t(r), kP2PTinyMaxElems * 4u, 1u, &ar_tiny_[r]);
+            !s.ok()) {
+            return wrap(s, "p2p_allreduce_create_tiny(rank " + std::to_string(r) + ")");
+        }
+        ar_tiny_[r].spin_limit = opts_.p2p_spin_limit;
     }
     if (Status s = k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]); !s.ok()) return wrap(s, "p2p_allreduce_connect");
-    return k_p2p::p2p_allreduce_reset(stream(0), ar_[0], stream(1), ar_[1]);
+    if (Status s = k_p2p::p2p_allreduce_connect(ar_tiny_[0], ar_tiny_[1]); !s.ok()) {
+        return wrap(s, "p2p_allreduce_connect_tiny");
+    }
+    if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_[0], stream(1), ar_[1]); !s.ok()) return s;
+    return k_p2p::p2p_allreduce_reset(stream(0), ar_tiny_[0], stream(1), ar_tiny_[1]);
+}
+
+const k_p2p::P2PAllReduceState& Qwen4Graph::p2p_state(uint32_t r, uint64_t num_elems) const noexcept {
+    return (num_elems <= kP2PTinyMaxElems && ar_tiny_.size() == 2u) ? ar_tiny_[r] : ar_[r];
 }
 
 // Lays out every per-rank workspace view inside `base` (bump, 256 B aligned). `base` invalid => sizing pass.
@@ -1147,11 +1162,13 @@ Status Qwen4Graph::run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerE
     auto lay = [&](uint32_t r) -> const Qwen4LayerViews& {
         return mtp ? views_[r].mtp_layers[index] : views_[r].layers[index];
     };
-    // Interleaved per AllReduce segment: rank 0 then rank 1 for every phase.
+    // Interleaved per AllReduce segment: enqueue BOTH ranks' compute before either rank hits P2P spin-wait.
     Status s = Status::Ok();
     if (l0[index].ple_ordinal >= 0) s = for_each_rank([&](uint32_t r) { return phase_ple(r, lay(r), ex); });
-    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer(r, lay(r), ex); });
-    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_moe(r, lay(r), ex); });
+    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_compute(r, lay(r), ex); });
+    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_reduce(r, ex); });
+    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_moe_compute(r, lay(r), ex); });
+    if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_moe_reduce(r, ex); });
     if (!s.ok()) {
         const Status e = wrap(s, std::string(mtp ? "mtp layer " : "layer ") + std::to_string(index));
         return stream(0).is_capturing() ? e : mark_poisoned(e);
@@ -1183,7 +1200,7 @@ Status Qwen4Graph::allreduce_f32_to_bf16(uint32_t r, const DeviceView& in_f32, c
     if (in_f32.size < n * 4u || out_bf16.size < n * 2u) return bad("allreduce_f32_to_bf16: views too small");
     Status s = devices_[r]->set_current();
     if (s.ok()) {
-        s = k_p2p::launch_p2p_allreduce(stream(r), ar_[r],
+        s = k_p2p::launch_p2p_allreduce(stream(r), p2p_state(r, n),
                                         ar_args(in_f32.slice(0, n * 4u), out_bf16.slice(0, n * 2u), n, k_p2p::P2PDType::BF16));
     }
     if (!s.ok()) return stream(r).is_capturing() ? s : mark_poisoned(wrap(s, "allreduce_f32_to_bf16"));
@@ -1224,7 +1241,7 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
 // `rows_exact` (decode / verify / MTP parity) keeps every row on the same M <= 8 SIMT kernel by chunking, so a row's
 // result does not depend on how many rows share the step. Beyond 16 rows (never on those paths) it falls to WMMA.
 Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
-                               bool out_is_f32, bool rows_exact) {
+                               bool out_is_f32, bool rows_exact, bool reuse_quant) {
     if (r >= devices_.size()) return bad("linear_fitq: rank out of range");
     if (m == 0u || !w.valid() || w.rows == 0u || w.cols == 0u) return bad("linear_fitq: empty shape / invalid weight");
     if (w.kind == FitqStorageKind::Exact) {
@@ -1240,8 +1257,11 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
     if (x.size < uint64_t(m) * w.cols * 2u || y.size < uint64_t(m) * w.rows * ob) return bad("linear_fitq: views too small");
 
     void* st = stream(r).native_handle();
-    kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, w.rot_in > 1u ? w.sign_in.dev_ptr : nullptr, ws.fitq_a_i8.dev_ptr,
-                                         ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr, m, w.cols, w.rot_in);
+    if (!reuse_quant) {
+        kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, w.rot_in > 1u ? w.sign_in.dev_ptr : nullptr,
+                                             ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr, m,
+                                             w.cols, w.rot_in);
+    }
 
     kernels::FitqDenseParams fp{};
     fp.N          = w.rows;
@@ -1321,7 +1341,7 @@ Status Qwen4Graph::phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4La
                                        w.p_ws.slice(0, ple_conv_workspace_bytes(T, H_, hc_)), H_, hc_, eps);
 }
 
-Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
+Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
     RankWs&           w   = ws_[r];
     HipStream&        s   = stream(r);
     const uint32_t    T   = ex.num_tokens;
@@ -1362,10 +1382,26 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         const DeviceView o   = rows_of(w.g_o, T, uint64_t(vd) * 2u);
         const DeviceView on  = rows_of(w.g_on, T, uint64_t(vd) * 2u);
         if (cfg_.is_fitq) {
-            Q4_TRY(linear_fitq(r, x, L.f_gdn_qkv, qkv, T, false, ex.recurrent));
-            Q4_TRY(linear_fitq(r, x, L.f_gdn_z, z, T, false, ex.recurrent));
-            Q4_TRY(linear_fitq(r, x, L.f_gdn_a, a, T, false, ex.recurrent));  // exact BF16 (tiny) unless quantized
-            Q4_TRY(linear_fitq(r, x, L.f_gdn_b, b, T, false, ex.recurrent));
+            bool        have_q    = false;
+            const void* q_sign    = nullptr;
+            uint32_t    q_rot     = 0;
+            uint32_t    q_cols    = 0;
+            auto        fitq_proj = [&](const Qwen4FitqLinear& wlin, const DeviceView& dst) {
+                const bool quantized = wlin.kind == FitqStorageKind::Plain8 || wlin.kind == FitqStorageKind::Packed;
+                const void* sg       = wlin.rot_in > 1u ? wlin.sign_in.dev_ptr : nullptr;
+                const bool  reuse    = quantized && have_q && sg == q_sign && wlin.rot_in == q_rot && wlin.cols == q_cols;
+                if (quantized && !reuse) {
+                    have_q = true;
+                    q_sign = sg;
+                    q_rot  = wlin.rot_in;
+                    q_cols = wlin.cols;
+                }
+                return linear_fitq(r, x, wlin, dst, T, false, ex.recurrent, reuse);
+            };
+            Q4_TRY(fitq_proj(L.f_gdn_qkv, qkv));
+            Q4_TRY(fitq_proj(L.f_gdn_z, z));
+            Q4_TRY(fitq_proj(L.f_gdn_a, a));  // exact BF16 (tiny) unless quantized
+            Q4_TRY(fitq_proj(L.f_gdn_b, b));
         } else if (ex.recurrent && (H_ & 7u) == 0u) {
             // Decode / verify: 4 input projections in ONE launch (same SIMT order as linear_bf16 -> bit-identical).
             const MultiLinearTarget tg[4] = {{L.gdn_in_qkv, qkv, cc}, {L.gdn_in_z, z, vd},
@@ -1385,75 +1421,102 @@ Status Qwen4Graph::phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4
         else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o,
                                                w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
         Q4_TRY(launch_gated_rmsnorm_bf16(s, o, z, L.gdn_norm_w, on, T * nv, kQ4GdnHeadDim, eps));
-        if (cfg_.is_fitq) Q4_TRY(linear_fitq(r, on, L.f_gdn_out, yp, T, /*out_is_f32=*/true, ex.recurrent));
-        else Q4_TRY(linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, ex.recurrent));
-    } else {
-        // ---------------- GQA (+ replicated QSA indexer) ----------------
-        const GqaDims&    d   = gqa_dims_;
-        const uint32_t    hd  = d.head_dim, nq = d.num_q_heads, nkv = d.num_kv_heads, ko = uint32_t(L.kv_ordinal);
-        const PagedKvView kv  = pool_->kv(r, ko);
-        const DeviceView  qg  = rows_of(w.a_qg, T, uint64_t(nq) * 2u * hd * 2u);
-        const DeviceView  kr  = rows_of(w.a_k, T, uint64_t(nkv) * hd * 2u);
-        const DeviceView  vr  = rows_of(w.a_v, T, uint64_t(nkv) * hd * 2u);
-        const DeviceView  q   = rows_of(w.a_q, T, uint64_t(nq) * hd * 2u);
-        const DeviceView  gt  = rows_of(w.a_gate, T, uint64_t(nq) * hd * 2u);
-        const DeviceView  out = rows_of(w.a_out, T, uint64_t(nq) * hd * 2u);
-        const bool       qsa      = has_qsa_ && (cfg_.is_fitq ? L.f_idx_qk.valid() : L.idx_qk_proj.valid());
-        const uint32_t   iqk_dim  = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
-        const DeviceView iqk      = qsa ? rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u) : DeviceView{};
-        if (cfg_.is_fitq) {
-            Q4_TRY(linear_fitq(r, x, L.f_q, qg, T, false, ex.recurrent));
-            Q4_TRY(linear_fitq(r, x, L.f_k, kr, T, false, ex.recurrent));
-            Q4_TRY(linear_fitq(r, x, L.f_v, vr, T, false, ex.recurrent));
-            if (qsa) Q4_TRY(linear_fitq(r, x, L.f_idx_qk, iqk, T, false, ex.recurrent));
-        } else if (ex.recurrent && (H_ & 7u) == 0u) {
-            // Decode / verify: q/k/v (+ indexer qk) projections in ONE launch (bit-identical to linear_bf16).
-            const MultiLinearTarget tg[4] = {{L.q_proj, qg, 2u * nq * hd}, {L.k_proj, kr, nkv * hd},
-                                             {L.v_proj, vr, nkv * hd}, {L.idx_qk_proj, iqk, iqk_dim}};
-            Q4_TRY(launch_q4_multi_linear_bf16(s, x, tg, qsa ? 4u : 3u, T, H_, false));
-        } else {
-            Q4_TRY(linear_bf16(r, x, L.q_proj, qg, T, 2u * nq * hd, H_, false, ex.recurrent));
-            Q4_TRY(linear_bf16(r, x, L.k_proj, kr, T, nkv * hd, H_, false, ex.recurrent));
-            Q4_TRY(linear_bf16(r, x, L.v_proj, vr, T, nkv * hd, H_, false, ex.recurrent));
-            if (qsa) Q4_TRY(linear_bf16(r, x, L.idx_qk_proj, iqk, T, iqk_dim, H_, false, ex.recurrent));
-        }
-        Q4_TRY(launch_gqa_split_q_gate_rope(s, w.batch, d, qg, kr, vr, L.q_norm, L.k_norm, kv, q, gt, eps));
-
-        if (qsa) {
-            // Always run: it maintains the per-slot compressed-key groups / pending ring even when the
-            // attention below takes the exact-dense entry point.
-            const QsaBuffers bufs = pool_->qsa(r, ko);
-            Q4_TRY(launch_qsa_index_and_select(s, w.batch, qsa_dims_, iqk, L.idx_q_ln, L.idx_k_ln, bufs,
-                                               rows_of(w.a_iq, T, uint64_t(kQ4QsaHeads) * kQ4QsaHeadDim * 2u),
-                                               rows_of(w.a_ik, T, uint64_t(kQ4QsaHeadDim) * 2u),
-                                               rows_of(w.a_scores, T, uint64_t(bufs.max_groups) * 4u),
-                                               rows_of(w.a_sel_idx, T, uint64_t(kQ4QsaMaxSelected) * 4u),
-                                               rows_of(w.a_sel_cnt, T, 4u), ex.max_ctx_tokens, eps));
-        }
-        if (!qsa || ex.dense_attn) {
-            Q4_TRY(launch_gqa_dense_attn_gate(s, w.batch, d, q, gt, kv, out,
-                                              w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
-        } else {
-            Q4_TRY(launch_gqa_paged_attn_gate(s, w.batch, d, q, gt, kv, rows_of(w.a_sel_idx, T, uint64_t(kQ4QsaMaxSelected) * 4u),
-                                              rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out,
-                                              w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
-        }
-        if (cfg_.is_fitq) Q4_TRY(linear_fitq(r, out, L.f_o, yp, T, /*out_is_f32=*/true, ex.recurrent));
-        else Q4_TRY(linear_bf16(r, out, L.o_proj, yp, T, H_, nq * hd, true, ex.recurrent));
+        if (cfg_.is_fitq) return linear_fitq(r, on, L.f_gdn_out, yp, T, /*out_is_f32=*/true, ex.recurrent);
+        return linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, ex.recurrent);
     }
+
+    // ---------------- GQA (+ replicated QSA indexer) ----------------
+    const GqaDims&    d   = gqa_dims_;
+    const uint32_t    hd  = d.head_dim, nq = d.num_q_heads, nkv = d.num_kv_heads, ko = uint32_t(L.kv_ordinal);
+    const PagedKvView kv  = pool_->kv(r, ko);
+    const DeviceView  qg  = rows_of(w.a_qg, T, uint64_t(nq) * 2u * hd * 2u);
+    const DeviceView  kr  = rows_of(w.a_k, T, uint64_t(nkv) * hd * 2u);
+    const DeviceView  vr  = rows_of(w.a_v, T, uint64_t(nkv) * hd * 2u);
+    const DeviceView  q   = rows_of(w.a_q, T, uint64_t(nq) * hd * 2u);
+    const DeviceView  gt  = rows_of(w.a_gate, T, uint64_t(nq) * hd * 2u);
+    const DeviceView  out = rows_of(w.a_out, T, uint64_t(nq) * hd * 2u);
+    const bool        qsa      = has_qsa_ && (cfg_.is_fitq ? L.f_idx_qk.valid() : L.idx_qk_proj.valid());
+    const uint32_t    iqk_dim  = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
+    const DeviceView  iqk      = qsa ? rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u) : DeviceView{};
+    if (cfg_.is_fitq) {
+        bool        have_q    = false;
+        const void* q_sign    = nullptr;
+        uint32_t    q_rot     = 0;
+        uint32_t    q_cols    = 0;
+        auto        fitq_proj = [&](const Qwen4FitqLinear& wlin, const DeviceView& dst) {
+            const bool quantized = wlin.kind == FitqStorageKind::Plain8 || wlin.kind == FitqStorageKind::Packed;
+            const void* sg       = wlin.rot_in > 1u ? wlin.sign_in.dev_ptr : nullptr;
+            const bool  reuse    = quantized && have_q && sg == q_sign && wlin.rot_in == q_rot && wlin.cols == q_cols;
+            if (quantized && !reuse) {
+                have_q = true;
+                q_sign = sg;
+                q_rot  = wlin.rot_in;
+                q_cols = wlin.cols;
+            }
+            return linear_fitq(r, x, wlin, dst, T, false, ex.recurrent, reuse);
+        };
+        Q4_TRY(fitq_proj(L.f_q, qg));
+        Q4_TRY(fitq_proj(L.f_k, kr));
+        Q4_TRY(fitq_proj(L.f_v, vr));
+        if (qsa) Q4_TRY(fitq_proj(L.f_idx_qk, iqk));
+    } else if (ex.recurrent && (H_ & 7u) == 0u) {
+        // Decode / verify: q/k/v (+ indexer qk) projections in ONE launch (bit-identical to linear_bf16).
+        const MultiLinearTarget tg[4] = {{L.q_proj, qg, 2u * nq * hd}, {L.k_proj, kr, nkv * hd},
+                                         {L.v_proj, vr, nkv * hd}, {L.idx_qk_proj, iqk, iqk_dim}};
+        Q4_TRY(launch_q4_multi_linear_bf16(s, x, tg, qsa ? 4u : 3u, T, H_, false));
+    } else {
+        Q4_TRY(linear_bf16(r, x, L.q_proj, qg, T, 2u * nq * hd, H_, false, ex.recurrent));
+        Q4_TRY(linear_bf16(r, x, L.k_proj, kr, T, nkv * hd, H_, false, ex.recurrent));
+        Q4_TRY(linear_bf16(r, x, L.v_proj, vr, T, nkv * hd, H_, false, ex.recurrent));
+        if (qsa) Q4_TRY(linear_bf16(r, x, L.idx_qk_proj, iqk, T, iqk_dim, H_, false, ex.recurrent));
+    }
+    Q4_TRY(launch_gqa_split_q_gate_rope(s, w.batch, d, qg, kr, vr, L.q_norm, L.k_norm, kv, q, gt, eps));
+
+    if (qsa) {
+        // Always run: it maintains the per-slot compressed-key groups / pending ring even when the
+        // attention below takes the exact-dense entry point.
+        const QsaBuffers bufs = pool_->qsa(r, ko);
+        Q4_TRY(launch_qsa_index_and_select(s, w.batch, qsa_dims_, iqk, L.idx_q_ln, L.idx_k_ln, bufs,
+                                           rows_of(w.a_iq, T, uint64_t(kQ4QsaHeads) * kQ4QsaHeadDim * 2u),
+                                           rows_of(w.a_ik, T, uint64_t(kQ4QsaHeadDim) * 2u),
+                                           rows_of(w.a_scores, T, uint64_t(bufs.max_groups) * 4u),
+                                           rows_of(w.a_sel_idx, T, uint64_t(kQ4QsaMaxSelected) * 4u),
+                                           rows_of(w.a_sel_cnt, T, 4u), ex.max_ctx_tokens, eps));
+    }
+    if (!qsa || ex.dense_attn) {
+        Q4_TRY(launch_gqa_dense_attn_gate(s, w.batch, d, q, gt, kv, out,
+                                          w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
+    } else {
+        Q4_TRY(launch_gqa_paged_attn_gate(s, w.batch, d, q, gt, kv, rows_of(w.a_sel_idx, T, uint64_t(kQ4QsaMaxSelected) * 4u),
+                                          rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out,
+                                          w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
+    }
+    if (cfg_.is_fitq) return linear_fitq(r, out, L.f_o, yp, T, /*out_is_f32=*/true, ex.recurrent);
+    return linear_bf16(r, out, L.o_proj, yp, T, H_, nq * hd, true, ex.recurrent);
+}
+
+Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
+    RankWs&          w   = ws_[r];
+    HipStream&       s   = stream(r);
+    const uint32_t   T   = ex.num_tokens;
+    const uint64_t   H4  = uint64_t(H_) * 4u, C2 = uint64_t(C_) * 2u;
+    const DeviceView h   = rows_of(w.h, T, C2);
+    const DeviceView inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
+    const DeviceView yp  = rows_of(w.y_part, T, H4);
 
     // y = sum over ranks of the F32 partials (kept F32: no extra rounding before hc_write); h += inj * y.
     DeviceView y = yp;
     if (opts_.tp == 2u) {
-        y = rows_of(w.y, T, uint64_t(H_) * 4u);
-        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(yp, y, uint64_t(T) * H_, k_p2p::P2PDType::F32)));
+        y = rows_of(w.y, T, H4);
+        const uint64_t ne = uint64_t(T) * H_;
+        Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(yp, y, ne, k_p2p::P2PDType::F32)));
     }
     return launch_hc_write(s, h, y, Q4DType::F32, inj, T, H_, hc_);
 }
 
-// FITQ MoE phase: hc_collapse -> BF16 router (F32 logits, top-k softmax) -> routed FITQ experts (F32 `rt`) ->
-// BF16 shared expert (identical to the FP8 path) -> [TP=2 AllReduce] -> hc_write. No host syncs / allocations.
-Status Qwen4Graph::fitq_moe_dispatch(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
+// FITQ MoE compute phase: hc_collapse -> BF16 router (F32 logits, top-k softmax) -> routed FITQ experts (F32 `rt`) ->
+// BF16 shared expert -> `rt` (TP=2) or `y` (TP=1); paired with `phase_moe_reduce`.
+Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
     if (L.fitq_moe == nullptr || !L.fitq_moe->gate_up.valid() || !L.fitq_moe->down.valid()) {
         return bad("fitq_moe_dispatch: layer has no FITQ routed-expert slabs");
     }
@@ -1574,14 +1637,11 @@ Status Qwen4Graph::fitq_moe_dispatch(uint32_t r, const Qwen4LayerViews& L, const
         Q4_TRY(linear_bf16(r, mid, L.shared.down_w, dnv, T, H_, Is, true, false));
         Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
     }
-    if (tp2) {
-        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(rt, y, uint64_t(T) * H_, k_p2p::P2PDType::BF16)));
-    }
-    return launch_hc_write(s, h, y, Q4DType::BF16, inj, T, H_, hc_);
+    return Status::Ok();
 }
 
-Status Qwen4Graph::phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
-    if (cfg_.is_fitq) return fitq_moe_dispatch(r, L, ex);
+Status Qwen4Graph::phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex) {
+    if (cfg_.is_fitq) return fitq_moe_compute(r, L, ex);
     RankWs&           w   = ws_[r];
     HipStream&        s   = stream(r);
     const uint32_t    T   = ex.num_tokens, E = cfg_.num_experts, K = moe_topk_;
@@ -1631,9 +1691,22 @@ Status Qwen4Graph::phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4La
         Q4_TRY(linear_bf16(r, mid, L.shared.down_w, dn, T, H_, Is, true, false));
         Q4_TRY(launch_moe_shared_scale_add(s, rt, dn, sg, sh_out, sh_dt, T, H_));
     }
-    if (tp2) {
+    return Status::Ok();
+}
+
+Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
+    RankWs&          w   = ws_[r];
+    HipStream&       s   = stream(r);
+    const uint32_t   T   = ex.num_tokens;
+    const uint64_t   H2  = uint64_t(H_) * 2u, C2 = uint64_t(C_) * 2u;
+    const DeviceView h   = rows_of(w.h, T, C2);
+    const DeviceView inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
+    const DeviceView rt  = rows_of(w.m_routed, T, uint64_t(H_) * 4u);
+    const DeviceView y   = rows_of(w.y, T, H2);
+    if (opts_.tp == 2u) {
         // One AllReduce of the F32 partials, one RNE rounding to BF16.
-        Q4_TRY(k_p2p::launch_p2p_allreduce(s, ar_[r], ar_args(rt, y, uint64_t(T) * H_, k_p2p::P2PDType::BF16)));
+        const uint64_t ne = uint64_t(T) * H_;
+        Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(rt, y, ne, k_p2p::P2PDType::BF16)));
     }
     return launch_hc_write(s, h, y, Q4DType::BF16, inj, T, H_, hc_);
 }
@@ -2198,10 +2271,12 @@ Status Qwen4Graph::prewarm_graphs() {
     if (opts_.tp == 2u && opts_.p2p_spin_limit != 0u) {
         for (uint32_t r = 0; r < 2u; ++r) {
             uint32_t e  = 0;
+            uint32_t et = 0;
             Status   es = devices_[r]->set_current();
             if (es.ok()) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_[r], &e);
+            if (es.ok() && ar_tiny_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_tiny_[r], &et);
             if (!es.ok()) return mark_poisoned(es);
-            if (e != 0u) {
+            if (e != 0u || et != 0u) {
                 return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                           std::to_string(r) + " (prewarm)"));
             }
@@ -2341,10 +2416,12 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
         if (opts_.tp == 2u && opts_.p2p_spin_limit != 0u) {
             for (uint32_t r = 0; r < 2u; ++r) {
                 uint32_t e  = 0;
+                uint32_t et = 0;
                 Status   es = devices_[r]->set_current();
                 if (es.ok()) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_[r], &e);
+                if (es.ok() && ar_tiny_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_tiny_[r], &et);
                 if (!es.ok()) return mark_poisoned(es);
-                if (e != 0u) {
+                if (e != 0u || et != 0u) {
                     return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                               std::to_string(r)));
                 }

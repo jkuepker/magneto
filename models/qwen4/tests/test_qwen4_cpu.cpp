@@ -10,6 +10,7 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
+#include "../src/qwen4_state.hpp"
 
 #include <unistd.h>
 
@@ -1261,7 +1262,28 @@ static void test_fitq_tp_slicing() {
     }
 }
 
+static void test_state_spec_pool_monotonic() {
+    for (uint32_t slots : {1u, 2u, 4u, 8u, 16u, 32u}) {
+        uint32_t prev_records = 0;
+        for (uint32_t k = 0; k <= kQ4MaxSpecRows; ++k) {
+            Qwen4StateConfig cfg;
+            cfg.tp        = 1;
+            cfg.num_slots = slots;
+            cfg.spec_rows = k;
+            if (k == 0u) {
+                CHECK(cfg.spec_pool_slots() == 0u);
+            } else {
+                CHECK(cfg.spec_pool_slots() == std::min<uint32_t>(slots, 4u));
+            }
+            const uint32_t rec = cfg.total_records();
+            if (k > 0u) CHECK(prev_records <= rec);
+            prev_records = rec;
+        }
+    }
+}
+
 int main() {
+    test_state_spec_pool_monotonic();
     test_fitq_config();
     test_ple_int8row();
     test_ple_cache_reuse();

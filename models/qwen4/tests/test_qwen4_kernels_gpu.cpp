@@ -3705,6 +3705,124 @@ void test_dflash_block_attn_gqa8() {
     }
 }
 
+void test_gqa_qsa_wmma_sparse() {
+    std::printf("[9] GQA QSA BF16-WMMA prefill (T=64, L=2500 sparse selection vs RefSparse)\n");
+    Rng r(901);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 10u;  // 10 * 256 = 2560 >= 2500
+    const auto kinit = rand_bf16(r, static_cast<size_t>(max_pages) * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, static_cast<size_t>(max_pages) * kPageElems, 1.0);
+    KvDev kv = make_kv(1, max_pages, &kinit, &vinit);
+
+    constexpr size_t T = 64;
+    const int32_t pos0 = 2436;
+    std::vector<int32_t> pos(T), slot(T, 0), cnt(T);
+    std::vector<int32_t> sel(T * kSelStride, 0);
+    for (size_t t = 0; t < T; ++t) {
+        const int32_t pcur = pos0 + static_cast<int32_t>(t);
+        pos[t] = pcur;
+        std::vector<int32_t> lst;
+        for (int32_t p = 0; p < pcur; ++p) {
+            if ((p % 3) == static_cast<int32_t>(t % 3) && lst.size() + 1 < kSelStride) lst.push_back(p);
+        }
+        lst.push_back(pcur);
+        cnt[t] = static_cast<int32_t>(lst.size());
+        std::copy(lst.begin(), lst.end(), sel.begin() + static_cast<long>(t * kSelStride));
+    }
+
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    const std::vector<int32_t> cu = {0, static_cast<int32_t>(T)};
+    auto b     = make_batch(cu, {-1}, std::vector<int32_t>(T, -1), pos, slot);
+    auto dq    = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref  = dalloc(T * nq * HD * 2u), dout = dalloc(T * nq * HD * 2u);
+    auto dws   = dalloc(gqa_attn_workspace_bytes(static_cast<uint32_t>(T), gd));
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            static_cast<uint32_t>(kSelStride), dref.view()));
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        static_cast<uint32_t>(kSelStride), dout.view(), dws.view(), false));
+    sync();
+    const auto r_out = dl<uint16_t>(dref.view(), T * nq * HD);
+    const auto w_out = dl<uint16_t>(dout.view(), T * nq * HD);
+    size_t nan_cnt = 0;
+    for (const uint16_t h : w_out) nan_cnt += bf_isnan(h) ? 1u : 0u;
+    CHECK(nan_cnt == 0);
+    check_close("gqa qsa wmma sparse T=64 L=2500 vs ref", w_out, r_out, 5e-3, -1);
+}
+
+void test_fitq_dense_splitk_bitwise() {
+    std::printf("[10] FITQ dense SIMT split-K 0-bit-diff parity (Plain8 F32 + Packed T5/T6)\n");
+    namespace fk = magneto::kernels;
+    Rng        r(0x5A17ULL);
+    void*      st    = gpu.st->native_handle();
+    auto       d_scr = dalloc(4ull << 20);
+
+    const uint32_t N = 2048u, K = 2048u;
+    std::vector<uint16_t> sr(N);
+    for (auto& v : sr) v = f2h_pos(0.05f + 0.25f * static_cast<float>(r.uni()));
+    std::vector<uint32_t> sin(K / 32u), os(N / 32u);
+    for (auto& v : sin) v = rand_u32(r);
+    for (auto& v : os) v = rand_u32(r);
+    auto d_sr = dup(sr), d_sin = dup(sin), d_os = dup(os);
+
+    // 1. Plain8 out_is_f32=true, rot_out=128
+    {
+        std::vector<uint8_t> w(size_t(N) * K);
+        for (auto& b : w) b = static_cast<uint8_t>(r.u64() >> 24);
+        auto d_w = dup(w);
+        for (const uint32_t M : {1u, 4u, 8u}) {
+            const auto x = rand_bf16(r, size_t(M) * K, 1.0);
+            auto d_x = dup(x), d_a = dalloc(size_t(M) * K), d_amax = dalloc(M * 4u), d_suma = dalloc(M * 4u);
+            auto d_ref = dalloc(size_t(M) * N * 4u), d_got = dalloc(size_t(M) * N * 4u);
+            fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                            d_suma.dev_ptr(), M, K, K);
+            fk::FitqDenseParams dp{};
+            dp.M = M; dp.N = N; dp.K = K; dp.rot_in = K; dp.rot_out = 128u; dp.unit = 1.0f;
+            dp.kind = FitqStorageKind::Plain8; dp.code = FitqCodeType::T2; dp.out_is_f32 = true;
+            fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_w.dev_ptr(),
+                                          d_sr.dev_ptr(), d_os.dev_ptr(), d_ref.dev_ptr(), dp, nullptr);
+            fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_w.dev_ptr(),
+                                          d_sr.dev_ptr(), d_os.dev_ptr(), d_got.dev_ptr(), dp, d_scr.dev_ptr());
+            sync();
+            const auto y_ref = dl<uint32_t>(d_ref.view(), size_t(M) * N);
+            const auto y_got = dl<uint32_t>(d_got.view(), size_t(M) * N);
+            check_bits(("fitq plain8 splitk f32 M=" + std::to_string(M)).c_str(), y_ref.data(), y_got.data(),
+                       size_t(M) * N * 4u);
+        }
+    }
+
+    // 2. Packed T5 & T6, BF16 and F32 output, rot_out=128
+    for (const FitqCodeType ct : {FitqCodeType::T5, FitqCodeType::T6}) {
+        const auto* spec = fitq_code_spec(ct);
+        std::vector<uint32_t> pay(size_t(N / 16u) * (K / 16u) * spec->W);
+        for (auto& v : pay) v = rand_u32(r);
+        auto d_pay = dup(pay);
+        for (const bool out_f32 : {false, true}) {
+            for (const uint32_t M : {1u, 4u, 8u}) {
+                const auto x = rand_bf16(r, size_t(M) * K, 1.0);
+                auto d_x = dup(x), d_a = dalloc(size_t(M) * K), d_amax = dalloc(M * 4u), d_suma = dalloc(M * 4u);
+                const size_t ob = out_f32 ? 4u : 2u;
+                auto d_ref = dalloc(size_t(M) * N * ob), d_got = dalloc(size_t(M) * N * ob);
+                fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                                d_suma.dev_ptr(), M, K, K);
+                fk::FitqDenseParams dp{};
+                dp.M = M; dp.N = N; dp.K = K; dp.rot_in = K; dp.rot_out = 128u; dp.unit = 0.05f;
+                dp.kind = FitqStorageKind::Packed; dp.code = ct; dp.out_is_f32 = out_f32;
+                fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_pay.dev_ptr(),
+                                              d_sr.dev_ptr(), d_os.dev_ptr(), d_ref.dev_ptr(), dp, nullptr);
+                fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_pay.dev_ptr(),
+                                              d_sr.dev_ptr(), d_os.dev_ptr(), d_got.dev_ptr(), dp, d_scr.dev_ptr());
+                sync();
+                const auto y_ref = dl<uint8_t>(d_ref.view(), size_t(M) * N * ob);
+                const auto y_got = dl<uint8_t>(d_got.view(), size_t(M) * N * ob);
+                check_bits(("fitq packed splitk " + std::string(spec->name) + (out_f32 ? " f32 M=" : " bf16 M=") +
+                            std::to_string(M)).c_str(),
+                           y_ref.data(), y_got.data(), size_t(M) * N * ob);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3761,6 +3879,8 @@ int main() {
     test_fitq_dense_plain8_and_embed();
     test_state_pool_spec_k7_and_qsa_ring_rollback();
     test_dflash_block_attn_gqa8();
+    test_gqa_qsa_wmma_sparse();
+    test_fitq_dense_splitk_bitwise();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

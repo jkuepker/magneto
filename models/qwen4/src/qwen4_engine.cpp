@@ -716,23 +716,34 @@ private:
     // ---------------------------------------------------------------- admission
     void admit() {
         auto& pool = graph_->state_pool();
+        uint64_t reserved_unalloc = 0u;
         {
             std::lock_guard<std::mutex> lk(mu_);
             admit_demand_ = active_.load(std::memory_order_relaxed) + uint32_t(queue_.size());  // load seen by this round
+            // Sum unallocated prompt pages already committed to active prefill sequences (begin_request allocates 0 pages).
+            for (const Seq& s : seqs_) {
+                if (!s.active || s.phase != Seq::Phase::Prefill) continue;
+                const uint64_t need_s = (s.req.prompt_tokens.size() + 1u + cfg_.kv_page_tokens - 1u) /
+                                        cfg_.kv_page_tokens;
+                const uint64_t have_s = (s.prefill_pos + cfg_.kv_page_tokens - 1u) / cfg_.kv_page_tokens;
+                if (need_s > have_s) reserved_unalloc += (need_s - have_s);
+            }
         }
         for (;;) {
             if (active_.load(std::memory_order_relaxed) >= seqs_.size()) break;
             PendingRequest p;
+            uint64_t       need = 0u;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (queue_.empty()) break;
+                need = (queue_.front().req.prompt_tokens.size() + 1u + cfg_.kv_page_tokens - 1u) /
+                       cfg_.kv_page_tokens;
                 if (active_.load(std::memory_order_relaxed) > 0u) {
-                    const uint64_t need = (queue_.front().req.prompt_tokens.size() + 1u + cfg_.kv_page_tokens - 1u) /
-                                          cfg_.kv_page_tokens;
-                    if (need > pool.free_pages()) break;  // wait for running requests to release KV pages
+                    if (need + reserved_unalloc > pool.free_pages()) break;  // wait for running requests to release KV pages
                 }
                 p = std::move(queue_.front());
                 queue_.pop_front();
+                reserved_unalloc += need;
             }
             begin_request(std::move(p));
         }
@@ -1131,6 +1142,9 @@ private:
             } else {
                 per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kDFlashGroupMax}));
             }
+        }
+        if (spec_batch && graph_->state_pool().max_verify_slots() > 0u) {
+            per_group = std::max<uint32_t>(1u, std::min<uint32_t>(per_group, graph_->state_pool().max_verify_slots()));
         }
         for (size_t i = 0; i < dec.size(); i += per_group) {
             if (graph_->poisoned()) return;

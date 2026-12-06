@@ -495,19 +495,21 @@ private:
                              std::span<const uint32_t> logit_rows, uint32_t logit_offset, bool* used_graph);
 
     Status phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
-    Status phase_mixer(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
-    Status phase_moe(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    Status phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    Status phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex);
+    Status phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    Status phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex);
     // DFlash2 tap capture (rank 0, main trunk only): `x` = BF16 [T, H] collapsed activations -> tap `k`.
     Status dflash_capture_x(const DeviceView& x, uint32_t T, uint32_t k);
     // After layer `l` of the main trunk (run_body): Mean / Stream0 / FinalHc taps, and the AttnNext tail
     // (tap layer == last layer -> final_hc).
     Status dflash_tap_after_layer(uint32_t l, const BodyParams& bp);
-    // FITQ MoE (Slice F2b Call 1b): the whole MoE phase incl. hc_collapse, router, routed + shared experts,
-    // TP AllReduce and hc_write. Currently a STUB returning Ok (skips the phase).
-    Status fitq_moe_dispatch(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    // FITQ MoE compute phase (hc_collapse -> router -> routed + shared experts into `rt`/`y`); paired with phase_moe_reduce.
+    Status fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     // y[m, rows] = x[m, cols] @ w^T for a FITQ plain8 / packed / exact matrix on rank r's stream.
     Status linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
-                       bool out_is_f32, bool rows_exact);
+                       bool out_is_f32, bool rows_exact, bool reuse_quant = false);
+    const k_p2p::P2PAllReduceState& p2p_state(uint32_t r, uint64_t num_elems) const noexcept;
     // FITQ int8row lookup of `T` staged token ids (ws_[r].tok_ids) into ws_[r].x_embed [T, H] BF16.
     Status fitq_embed_lookup(uint32_t r, uint32_t T);
     Status fitq_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
@@ -529,6 +531,7 @@ private:
     // One per PLE layer; FITQ tables come from the process-wide cache so DP=2 replicas share ONE host allocation.
     std::vector<std::shared_ptr<const PleHostTables>> ple_tables_;
     std::vector<k_p2p::P2PAllReduceState>   ar_;
+    std::vector<k_p2p::P2PAllReduceState>   ar_tiny_;
     std::vector<RankWs>                     ws_;
     // DFlash2 taps (rank 0): [max_tokens, num_taps * H] BF16 + [max_tokens, H] BF16 scratch (FinalHc / last-layer tail)
     std::unique_ptr<DeviceArena>            dflash_arena_;

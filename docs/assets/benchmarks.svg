@@ -4,22 +4,22 @@
   <circle cx="48" cy="36" r="3.5" fill="#2DD4BF" />
   <text x="60" y="40" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10.5" font-weight="600" letter-spacing="0.05em" fill="#94A3B8">AMD RADEON AI PRO R9700 · RDNA 4 (GFX1201) · ROCM 10.2</text>
   <text x="32" y="82" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="30" font-weight="700" letter-spacing="-0.02em" fill="#F8FAFC">magneto</text>
-  <text x="166" y="82" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="15" font-weight="500" fill="#94A3B8">Phase 3 + Qwen4 FITQ / DFlash2</text>
+  <text x="166" y="82" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="15" font-weight="500" fill="#94A3B8">Phase 4A · gfx1201 Roofline Squeeze</text>
   <text x="32" y="104" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" fill="#64748B">Pure C++20 + ROCm/HIP Multi-Architecture Engine · Zero Python · Zero RCCL · Paired Dual-GPU HipGraphs</text>
   <rect x="914" y="32" width="334" height="26" rx="6" fill="#162032" stroke="#263449" stroke-width="1" />
-  <text x="1236" y="49" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#2DD4BF">0 WARNINGS · 1,075 / 1,075 KERNELS 0 SPILLS</text>
+  <text x="1236" y="49" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#2DD4BF">0 WARNINGS · 1,094 / 1,094 KERNELS 0 SPILLS</text>
   <text x="1248" y="82" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#94A3B8">100% T=0 BITWISE PARITY · COLD HTTP &amp; NATIVE</text>
   <text x="1248" y="102" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">1× R9700 · 2× TP=2 · 2× EP=2 · 2× DP=2</text>
   <rect x="32.0" y="122" width="293.5" height="94" rx="8" fill="#162032" stroke="#263449" stroke-width="1" />
   <rect x="33.0" y="123" width="291.5" height="2" rx="1" fill="#38BDF8" />
   <text x="48.0" y="146" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.04em" fill="#94A3B8">QWEN4-35B-A3B · 2× TP=2 FP8</text>
-  <text x="48.0" y="180" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="27" font-weight="700" fill="#F8FAFC">5,821 <tspan font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#64748B">tok/s</tspan></text>
-  <text x="48.0" y="201" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="11" fill="#94A3B8">1K prefill (0.18s TTFT) · 457.5 c=16 pure</text>
+  <text x="48.0" y="180" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="27" font-weight="700" fill="#F8FAFC">5,819 <tspan font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#64748B">tok/s</tspan></text>
+  <text x="48.0" y="201" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="11" fill="#94A3B8">1K prefill (0.18s) · 531.9 c=16 · 138.4 MTP</text>
   <rect x="339.5" y="122" width="293.5" height="94" rx="8" fill="#162032" stroke="#263449" stroke-width="1" />
   <rect x="340.5" y="123" width="291.5" height="2" rx="1" fill="#38BDF8" />
   <text x="355.5" y="146" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.04em" fill="#94A3B8">QWEN4-35B-A3B · FITQ 5.00bpw</text>
-  <text x="355.5" y="180" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="27" font-weight="700" fill="#F8FAFC">5,500 <tspan font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#64748B">tok/s</tspan></text>
-  <text x="355.5" y="201" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="11" fill="#94A3B8">TP=2 1K · 90.8 1× DFlash2 k=3 · 20.8 GiB RSS</text>
+  <text x="355.5" y="180" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="27" font-weight="700" fill="#F8FAFC">5,511 <tspan font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#64748B">tok/s</tspan></text>
+  <text x="355.5" y="201" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="11" fill="#94A3B8">TP=2 1K · 123.1 DFlash2 k=3 · 473.7 c=16</text>
   <rect x="647.0" y="122" width="293.5" height="94" rx="8" fill="#162032" stroke="#263449" stroke-width="1" />
   <rect x="648.0" y="123" width="291.5" height="2" rx="1" fill="#2DD4BF" />
   <text x="663.0" y="146" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.04em" fill="#94A3B8">INKLING-2-MINI · 2× EP=2 FITQ 2.89</text>
@@ -37,27 +37,27 @@
   <text x="469" y="261" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#94A3B8">4K Prompt</text>
   <rect x="546" y="252" width="10" height="10" rx="2" fill="#0284C7" />
   <text x="561" y="261" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#94A3B8">16K</text>
-  <text x="52" y="306" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">QWEN4-35B-A3B · MAGNETO-BENCH</text>
+  <text x="52" y="306" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">QWEN4-35B-A3B · PHASE 4A</text>
   <text x="52" y="326" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× TP=2 FP8 (off)</text>
-  <text x="612" y="326" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">5,294 / 4,678 <tspan font-weight="400" fill="#64748B">(1K 5,821 · 0.18s)</tspan></text>
+  <text x="612" y="326" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">5,479 / 4,937 <tspan font-weight="400" fill="#64748B">(1K 5,819 · 0.18s)</tspan></text>
   <rect x="52" y="333" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="52" y="333" width="344.7" height="7" rx="2" fill="#38BDF8" />
-  <rect x="52" y="342" width="304.6" height="6" rx="2" fill="#0284C7" />
+  <rect x="52" y="333" width="356.8" height="7" rx="2" fill="#38BDF8" />
+  <rect x="52" y="342" width="321.5" height="6" rx="2" fill="#0284C7" />
   <text x="52" y="376" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× TP=2 FITQ 5.00 (off)</text>
-  <text x="612" y="376" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">5,040 / 4,472 <tspan font-weight="400" fill="#64748B">(1K 5,500)</tspan></text>
+  <text x="612" y="376" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">5,210 / 4,726 <tspan font-weight="400" fill="#64748B">(1K 5,511 · 0.19s)</tspan></text>
   <rect x="52" y="383" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="52" y="383" width="328.2" height="7" rx="2" fill="#38BDF8" />
-  <rect x="52" y="392" width="291.2" height="6" rx="2" fill="#0284C7" />
+  <rect x="52" y="383" width="339.3" height="7" rx="2" fill="#38BDF8" />
+  <rect x="52" y="392" width="307.7" height="6" rx="2" fill="#0284C7" />
   <text x="52" y="426" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× TP=2 FITQ 5.00 + DFlash2</text>
-  <text x="612" y="426" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">4,912 / 4,372 <tspan font-weight="400" fill="#64748B">(1K 5,300 · 0.19s)</tspan></text>
+  <text x="612" y="426" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">5,091 / 4,611 <tspan font-weight="400" fill="#64748B">(1K 5,332 · 0.19s)</tspan></text>
   <rect x="52" y="433" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="52" y="433" width="319.9" height="7" rx="2" fill="#38BDF8" />
-  <rect x="52" y="442" width="284.7" height="6" rx="2" fill="#0284C7" />
+  <rect x="52" y="433" width="331.5" height="7" rx="2" fill="#38BDF8" />
+  <rect x="52" y="442" width="300.3" height="6" rx="2" fill="#0284C7" />
   <text x="52" y="476" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">1× FITQ 5.00 (off)</text>
-  <text x="612" y="476" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">3,876 / 3,328 <tspan font-weight="400" fill="#64748B">(1K 4,666)</tspan></text>
+  <text x="612" y="476" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#38BDF8">4,041 / 3,574 <tspan font-weight="400" fill="#64748B">(1K 4,641 · 0.22s)</tspan></text>
   <rect x="52" y="483" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="52" y="483" width="252.4" height="7" rx="2" fill="#38BDF8" />
-  <rect x="52" y="492" width="216.7" height="6" rx="2" fill="#0284C7" />
+  <rect x="52" y="483" width="263.1" height="7" rx="2" fill="#38BDF8" />
+  <rect x="52" y="492" width="232.7" height="6" rx="2" fill="#0284C7" />
   <line x1="52" y1="524" x2="612" y2="524" stroke="#263449" stroke-width="1" />
   <text x="52" y="536" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">INKLING-2-MINI · PHASE 1</text>
   <text x="52" y="556" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× EP=2 FITQ 2.89 (native)</text>
@@ -87,22 +87,22 @@
   <text x="1057" y="261" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#94A3B8">c=16</text>
   <rect x="1112" y="252" width="10" height="10" rx="2" fill="#818CF8" />
   <text x="1127" y="261" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#94A3B8">c=1 / GSM8K</text>
-  <text x="668" y="306" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">QWEN4-35B-A3B · PURE @ 1K</text>
+  <text x="668" y="306" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">QWEN4-35B-A3B · PHASE 4A</text>
   <text x="668" y="326" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× TP=2 FP8</text>
-  <text x="1228" y="326" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">457.5 <tspan font-weight="400" fill="#64748B">(88.0 c=1 · 121.7 MTP @ 4K)</tspan></text>
+  <text x="1228" y="326" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">531.9 <tspan font-weight="400" fill="#64748B">(93.3 off · 138.4 MTP @ 1K)</tspan></text>
   <rect x="668" y="333" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="668" y="333" width="291.1" height="7" rx="2" fill="#2DD4BF" />
-  <rect x="668" y="342" width="56.0" height="6" rx="2" fill="#818CF8" />
+  <rect x="668" y="333" width="338.5" height="7" rx="2" fill="#2DD4BF" />
+  <rect x="668" y="342" width="88.1" height="6" rx="2" fill="#818CF8" />
   <text x="668" y="376" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× TP=2 FITQ 5.00</text>
-  <text x="1228" y="376" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">371.1 <tspan font-weight="400" fill="#64748B">(69.3 c=1 · 81.6 DFlash2 @ 128)</tspan></text>
+  <text x="1228" y="376" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">473.7 <tspan font-weight="400" fill="#64748B">(75.7 off · 123.1 DFlash2)</tspan></text>
   <rect x="668" y="383" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="668" y="383" width="236.2" height="7" rx="2" fill="#2DD4BF" />
-  <rect x="668" y="392" width="44.1" height="6" rx="2" fill="#818CF8" />
+  <rect x="668" y="383" width="301.4" height="7" rx="2" fill="#2DD4BF" />
+  <rect x="668" y="392" width="78.3" height="6" rx="2" fill="#818CF8" />
   <text x="668" y="426" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">1× FITQ 5.00</text>
-  <text x="1228" y="426" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">270.8 <tspan font-weight="400" fill="#64748B">(63.8 c=1 · 90.8 DFlash2 k=3)</tspan></text>
+  <text x="1228" y="426" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#2DD4BF">336.9 <tspan font-weight="400" fill="#64748B">(67.7 off · 101.2 DFlash2)</tspan></text>
   <rect x="668" y="433" width="560" height="15" rx="3" fill="#0B1220" />
-  <rect x="668" y="433" width="172.3" height="7" rx="2" fill="#2DD4BF" />
-  <rect x="668" y="442" width="40.6" height="6" rx="2" fill="#818CF8" />
+  <rect x="668" y="433" width="214.4" height="7" rx="2" fill="#2DD4BF" />
+  <rect x="668" y="442" width="64.4" height="6" rx="2" fill="#818CF8" />
   <line x1="668" y1="474" x2="1228" y2="474" stroke="#263449" stroke-width="1" />
   <text x="668" y="486" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">INKLING-2-MINI · PHASE 1</text>
   <text x="668" y="506" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' font-size="12.5" font-weight="500" fill="#F8FAFC">2× EP=2 FITQ 2.89 (native)</text>
@@ -130,6 +130,6 @@
   <rect x="668" y="713" width="560" height="15" rx="3" fill="#0B1220" />
   <rect x="668" y="713" width="209.4" height="7" rx="2" fill="#2DD4BF" />
   <rect x="668" y="722" width="120.8" height="6" rx="2" fill="#818CF8" />
-  <text x="32" y="798" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">Phase 3 + Qwen4 FITQ/DFlash2 · Zero Python · Zero RCCL · Native FITQ v1.0, FP8 Safetensors &amp; .dynamo v1</text>
+  <text x="32" y="798" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">Phase 4A · Zero Python · Zero RCCL · Native FITQ v1.0, FP8 Safetensors &amp; .dynamo v1</text>
   <text x="1248" y="798" text-anchor="end" font-family='ui-monospace, "SF Mono", Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: python3 tools/render_benchmarks_chart.py</text>
 </svg>

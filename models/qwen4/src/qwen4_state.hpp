@@ -104,11 +104,11 @@ struct Qwen4StateConfig {
         return qsa_compress ? (max_model_len + qsa_compress - 1u) / qsa_compress : 0u;
     }
     uint32_t working_records() const noexcept { return 1u + spec_rows; }   // max rows of one verify window
-    // Shared verify lanes: each lane owns `spec_rows` scratch records. On 1x (32 GiB) with K > 3 only 4 slots can
-    // verify at once (the engine must cap verifying slots per step at this value); otherwise every slot can.
+    // Shared verify lanes: each lane owns `spec_rows` scratch records. On 1x (32 GiB), cap verify lanes at 4 for
+    // any spec_rows > 0 (each TP=1 GDN state record is ~60 MiB; decode groups clamp to max_verify_slots()).
     uint32_t spec_pool_slots() const noexcept {
         if (spec_rows == 0u) return 0u;
-        return (tp == 1u && spec_rows > 3u) ? std::min<uint32_t>(num_slots, 4u) : num_slots;
+        return (tp == 1u) ? std::min<uint32_t>(num_slots, 4u) : num_slots;
     }
     // Record id layout (contiguous 0 .. total_records - 1):
     //   [0, S)                      committed records (slot s starts on record s; ids are permuted by verify commits)

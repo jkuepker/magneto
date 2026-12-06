@@ -2,11 +2,13 @@
 // exact OCP E4M3FN + 128x128 block-scaled routed experts, BF16 shared expert + sigmoid gate.
 //
 // Class X (rows_exact, this TU, IEEE-strict): device-side bucketing of (token, k) pairs by expert, then one
-// wave per output row with the expert's weight row cached in registers across all of its pairs; each lane owns
-// a fixed 4-element slice of every 128-wide K block, the block partial is scaled by `weight_scale_inv[n/128,
-// kb]` in FP32 and accumulated per lane in ascending kb, then one fixed butterfly reduction. Unweighted down
-// partials go to `part[pair, n]` and `k_moe_combine` sums k ascending, so the result of token row t never
-// depends on how many rows are in the launch. Zero global atomics, zero host readbacks.
+// wave per gate/up row (two adjacent rows for down) with the expert's weight rows cached in registers across all
+// of its pairs; each lane owns fixed 16 B (gate/up) / 8 B (down) FP8 chunks, the chunk partial is scaled by its
+// `weight_scale_inv` block in FP32 and accumulated per lane in ascending chunk order, then one fixed butterfly
+// reduction. Unweighted down partials go to `part[pair, n]` and `k_moe_combine` sums k ascending; for T <= 8,
+// topk == 8, I == 256, `k_moe_down_combine_x8` fuses down + combine with the SAME per-pair dot and k order, so
+// the result of token row t never depends on how many rows are in the launch. Zero global atomics, zero host
+// readbacks.
 // Class F (rows_exact == false): grouped BF16-WMMA (in-register FP8 weight dequant) prefill lives in `qwen4_moe_fp8_wmma.hip` (fast-math).
 
 #include "qwen4_moe_internal.hpp"
@@ -46,27 +48,42 @@ __device__ __forceinline__ float fp8_e4m3fn_to_f32(uint32_t b) {
     return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
 }
 
-// 4 FP8 bytes (little-endian in `w`) . 4 BF16 activations (packed in `xv`), fixed FMA chain.
-// On gfx1200/1201 the hardware v_cvt_pk_f32_fp8 does the OCP E4M3FN decode branch-free (no per-byte
-// compare masks, which previously blew the SGPR budget in the unrolled kXMaxKb loop).
+// 4 FP8 bytes (little-endian in `w`) . 4 BF16 activations (packed in `xa` = elements 0,1 and `xb` = 2,3),
+// continuing the fixed fmaf chain `p`. On gfx1200/1201 the hardware v_cvt_pk_f32_fp8 does the OCP E4M3FN decode
+// branch-free (no per-byte compare masks, which previously blew the SGPR budget in unrolled loops).
 typedef float v2f32 __attribute__((ext_vector_type(2)));
 
-__device__ __forceinline__ float fp8x4_dot_bf16x4(uint32_t w, uint2 xv) {
+__device__ __forceinline__ float fp8x4_fma_bf16x4(uint32_t w, uint32_t xa, uint32_t xb, float p) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     const v2f32 w01 = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
     const v2f32 w23 = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
-    float p = w01[0] * bf_lo(xv.x);
-    p = fmaf(w01[1], bf_hi(xv.x), p);
-    p = fmaf(w23[0], bf_lo(xv.y), p);
-    p = fmaf(w23[1], bf_hi(xv.y), p);
-    return p;
+    p = fmaf(w01[0], bf_lo(xa), p);
+    p = fmaf(w01[1], bf_hi(xa), p);
+    p = fmaf(w23[0], bf_lo(xb), p);
+    p = fmaf(w23[1], bf_hi(xb), p);
 #else
-    float p = fp8_e4m3fn_to_f32(w & 0xFFu) * bf_lo(xv.x);
-    p = fmaf(fp8_e4m3fn_to_f32((w >> 8) & 0xFFu), bf_hi(xv.x), p);
-    p = fmaf(fp8_e4m3fn_to_f32((w >> 16) & 0xFFu), bf_lo(xv.y), p);
-    p = fmaf(fp8_e4m3fn_to_f32(w >> 24), bf_hi(xv.y), p);
-    return p;
+    p = fmaf(fp8_e4m3fn_to_f32(w & 0xFFu), bf_lo(xa), p);
+    p = fmaf(fp8_e4m3fn_to_f32((w >> 8) & 0xFFu), bf_hi(xa), p);
+    p = fmaf(fp8_e4m3fn_to_f32((w >> 16) & 0xFFu), bf_lo(xb), p);
+    p = fmaf(fp8_e4m3fn_to_f32(w >> 24), bf_hi(xb), p);
 #endif
+    return p;
+}
+
+// 16 FP8 (one 16 B chunk) . 16 BF16 (two 16 B chunks), fixed ascending chain from 0.
+__device__ __forceinline__ float fp8x16_dot_bf16x16(uint4 w, uint4 x0, uint4 x1) {
+    float p = fp8x4_fma_bf16x4(w.x, x0.x, x0.y, 0.0f);
+    p = fp8x4_fma_bf16x4(w.y, x0.z, x0.w, p);
+    p = fp8x4_fma_bf16x4(w.z, x1.x, x1.y, p);
+    p = fp8x4_fma_bf16x4(w.w, x1.z, x1.w, p);
+    return p;
+}
+
+// 8 FP8 (one 8 B chunk) . 8 BF16 (one 16 B chunk), fixed ascending chain from 0.
+__device__ __forceinline__ float fp8x8_dot_bf16x8(uint2 w, uint4 m) {
+    float p = fp8x4_fma_bf16x4(w.x, m.x, m.y, 0.0f);
+    p = fp8x4_fma_bf16x4(w.y, m.z, m.w, p);
+    return p;
 }
 
 __device__ __forceinline__ float sigmoid_f32(float v) { return 1.0f / (1.0f + expf(-v)); }
@@ -285,15 +302,17 @@ __global__ __launch_bounds__(256) void k_router_topk_bucket(const float* __restr
 
 // ---------------------------------------------------------------------------------------------------------
 // Class X routed gate/up: grid (ceil(I / 8), E_cap); block y -> active expert act[y] (early exit past n_act);
-// wave -> intermediate row i. The row's gate / up FP8 words and block scales stay in registers while the wave
-// walks every pair of the expert. Per pair the FP32 op sequence is exactly the Phase 2 kernel's (fixed 4-element
-// lane slice, fmaf(partial, scale, acc) in ascending kb, one butterfly), so it is independent of the batch.
+// wave -> intermediate row i. Lane l owns the 16 B FP8 chunks ci = 32 j + l (j < NJ, ci < H / 16) of the gate and
+// up rows (one global_load_b128 per chunk, 512 B per wave instruction) plus the per-chunk block scale
+// scale[ci / 8] (lane-varying index => VGPR, no LDS staging, no barrier); the weights stay in registers while the
+// wave walks every pair of the expert. Per pair: fixed 16-element fmaf chain per chunk, fmaf(partial, scale, acc)
+// in ascending j, one butterfly. The op sequence depends only on (row, H), never on the batch => rows_exact.
 // mid[pair, i] = bf16(silu(g) * u).
 // ---------------------------------------------------------------------------------------------------------
-constexpr uint32_t kXMaxKb = 16u;  // H <= 2048
-constexpr uint32_t kXMaxIb = 4u;   // I <= 512
+constexpr uint32_t kXMaxH = 2048u;  // Class X: H <= 2048 (NJ <= 4 gate/up chunks per lane)
+constexpr uint32_t kXMaxI = 512u;   // Class X: I <= 512  (NJ <= 2 down chunks per lane)
 
-template <bool kTopk8>
+template <bool kTopk8, uint32_t NJ>
 __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __restrict__ x,
                                                             const uint32_t* __restrict__ ws_u32,
                                                             uint32_t off_meta, uint32_t off_sorted,
@@ -302,8 +321,7 @@ __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __re
                                                             const uint8_t* __restrict__ uw,
                                                             const float* __restrict__ us,
                                                             uint16_t* __restrict__ mid,
-                                                            uint32_t hidden, uint32_t inter, uint32_t topk,
-                                                            uint32_t wpb) {
+                                                            uint32_t hidden, uint32_t inter, uint32_t topk) {
     // Workspace slices are 4B-aligned sub-ranges of one base: meta words (cnt/offs/act/scal at fixed
     // compile-time word offsets) and the sorted array. Offsets are in uint32 words from ws_u32.
     const uint32_t* cnt    = ws_u32 + off_meta + kQ4MoeMetaCnt;
@@ -311,56 +329,56 @@ __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __re
     const int32_t*  act    = reinterpret_cast<const int32_t*>(ws_u32 + off_meta + kQ4MoeMetaAct);
     const uint32_t* scal   = ws_u32 + off_meta + kQ4MoeMetaScal;
     const uint32_t* sorted = ws_u32 + off_sorted;
-    if (blockIdx.y >= scal[0]) return;
-    // Block scales live in LDS (1 KB): ds_read_b32 lands in VGPRs, so LICM cannot hoist them into SGPRs.
-    __shared__ float s_sc[kWaves][2][kXMaxKb];
-    const uint32_t lane   = threadIdx.x & 31u;
-    const uint32_t wave   = threadIdx.x >> 5;
-    const uint32_t i      = blockIdx.x * wpb + wave;  // wpb = waves per block (== kWaves)
-    const bool     active = (i < inter);
-    const uint64_t e      = static_cast<uint64_t>(act[blockIdx.y]);
-    const uint32_t c      = cnt[e];
-    if (c == 0u) return;  // block-uniform (e depends only on blockIdx.y): safe before the barrier
-    const uint32_t o    = offs[e];
+    const uint32_t  y      = blockIdx.y;
+    // n_act and act[y] are independent loads (act[] is always in bounds); issue both before the exit test.
+    const uint32_t  n_act  = scal[0];
+    const int32_t   e_raw  = act[(y < kQ4MoeMaxExperts) ? y : 0u];
+    if (y >= n_act) return;  // block-uniform; this kernel has no barriers
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t i    = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    if (i >= inter) return;  // wave-uniform
+    const uint64_t e    = static_cast<uint64_t>(static_cast<uint32_t>(e_raw));
+    const uint32_t nch  = hidden / 16u;  // 16 B FP8 chunks per row
     const uint32_t kb_n = hidden / kQ4Fp8Block;
-    const uint8_t* grow = gw;
-    const uint8_t* urow = uw;
-    if (active) {
-        grow = gw + (e * inter + i) * hidden;
-        urow = uw + (e * inter + i) * hidden;
-        const float* gsr = gs + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
-        const float* usr = us + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
-        if (lane < kb_n) {
-            s_sc[wave][0][lane] = gsr[lane];
-            s_sc[wave][1][lane] = usr[lane];
-        }
-    }
-    q4_lds_barrier();
-    if (!active) return;
+    const uint8_t* grow = gw + (e * inter + i) * hidden;
+    const uint8_t* urow = uw + (e * inter + i) * hidden;
+    const float*   gsr  = gs + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
+    const float*   usr  = us + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
 
-    uint32_t wg[kXMaxKb];
-    uint32_t wu[kXMaxKb];
+    // Weights + scales first (they depend only on e, i), then the bucket metadata (scalar loads).
+    uint4 wg[NJ];
+    uint4 wu[NJ];
+    float sg[NJ];
+    float su[NJ];
 #pragma unroll
-    for (uint32_t kb = 0u; kb < kXMaxKb; ++kb) {
-        wg[kb] = 0u;
-        wu[kb] = 0u;
-        if (kb < kb_n) {
-            const uint32_t off = kb * kQ4Fp8Block + lane * 4u;
-            wg[kb] = *reinterpret_cast<const uint32_t*>(grow + off);
-            wu[kb] = *reinterpret_cast<const uint32_t*>(urow + off);
+    for (uint32_t j = 0u; j < NJ; ++j) {
+        const uint32_t ci = j * 32u + lane;
+        wg[j] = make_uint4(0u, 0u, 0u, 0u);
+        wu[j] = make_uint4(0u, 0u, 0u, 0u);
+        sg[j] = 0.0f;
+        su[j] = 0.0f;
+        if (ci < nch) {
+            wg[j] = *reinterpret_cast<const uint4*>(grow + ci * 16u);
+            wu[j] = *reinterpret_cast<const uint4*>(urow + ci * 16u);
+            sg[j] = gsr[ci >> 3];
+            su[j] = usr[ci >> 3];
         }
     }
+    const uint32_t c = cnt[e];
+    const uint32_t o = offs[e];
     for (uint32_t m = 0u; m < c; ++m) {
         const uint32_t  pair = sorted[o + m];
         const uint16_t* xr   = x + uint64_t(kTopk8 ? (pair >> 3) : (pair / topk)) * hidden;
         float ag = 0.0f;
         float au = 0.0f;
 #pragma unroll
-        for (uint32_t kb = 0u; kb < kXMaxKb; ++kb) {
-            if (kb < kb_n) {
-                const uint2 xv = *reinterpret_cast<const uint2*>(xr + kb * kQ4Fp8Block + lane * 4u);
-                ag = fmaf(fp8x4_dot_bf16x4(wg[kb], xv), s_sc[wave][0][kb], ag);
-                au = fmaf(fp8x4_dot_bf16x4(wu[kb], xv), s_sc[wave][1][kb], au);
+        for (uint32_t j = 0u; j < NJ; ++j) {
+            const uint32_t ci = j * 32u + lane;
+            if (ci < nch) {
+                const uint4 x0 = *reinterpret_cast<const uint4*>(xr + ci * 16u);
+                const uint4 x1 = *reinterpret_cast<const uint4*>(xr + ci * 16u + 8u);
+                ag = fmaf(fp8x16_dot_bf16x16(wg[j], x0, x1), sg[j], ag);
+                au = fmaf(fp8x16_dot_bf16x16(wu[j], x0, x1), su[j], au);
             }
         }
         ag = wave32_sum(ag);
@@ -370,9 +388,26 @@ __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __re
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Class X routed down: grid (ceil(H / 8), E_cap); wave -> output column n; the down row (<= 4 words + scales)
-// stays in registers across the expert's pairs. Writes the UNWEIGHTED dot part[pair, n].
+// Class X routed down. ONE per-lane partial shared by the bucketed kernel and the fused small-T kernel below, so
+// both produce the same bits for every (pair, n): lane l owns the 8-element FP8 chunks ci = 32 j + l (j < NJ,
+// ci < I / 8) of the down row, chunk scale = scale[ci / 16]; fixed 8-element chain, fmaf(partial, scale, a) in
+// ascending j from 0.0f, then wave32_sum by the caller.
 // ---------------------------------------------------------------------------------------------------------
+template <uint32_t NJ>
+__device__ __forceinline__ float down_lane_partial(const uint2* w, const float* s, const uint4* m, uint32_t lane,
+                                                   uint32_t nch) {
+    float a = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < NJ; ++j) {
+        if (j * 32u + lane < nch) a = fmaf(fp8x8_dot_bf16x8(w[j], m[j]), s[j], a);
+    }
+    return a;
+}
+
+// Bucketed Class X down: grid (ceil(H / 16), E_cap); wave -> the two adjacent output columns n0 = 2 w', n0 + 1
+// (same 128-row scale block since n0 is even; 2 x 256 B FP8 rows per wave). The rows stay in registers across the
+// expert's pairs; the mid chunk of each pair is loaded once for both columns. Writes the UNWEIGHTED dot part[pair, n].
+template <uint32_t NJ>
 __global__ __launch_bounds__(kThreads) void k_moe_down_x(const uint16_t* __restrict__ mid,
                                                          const uint32_t* __restrict__ cnt,
                                                          const uint32_t* __restrict__ offs,
@@ -382,49 +417,123 @@ __global__ __launch_bounds__(kThreads) void k_moe_down_x(const uint16_t* __restr
                                                          const uint8_t* __restrict__ dw,
                                                          const float* __restrict__ ds,
                                                          float* __restrict__ part,
-                                                         uint32_t hidden, uint32_t inter, uint32_t wpb) {
-    if (blockIdx.y >= scal[0]) return;
+                                                         uint32_t hidden, uint32_t inter) {
+    const uint32_t y     = blockIdx.y;
+    const uint32_t n_act = scal[0];
+    const int32_t  e_raw = act[(y < kQ4MoeMaxExperts) ? y : 0u];  // always in bounds; used only if y < n_act
+    if (y >= n_act) return;  // block-uniform; no barriers in this kernel
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * wpb + (threadIdx.x >> 5);
-    if (n >= hidden) return;
-    const uint64_t e    = static_cast<uint64_t>(act[blockIdx.y]);
-    const uint32_t c    = cnt[e];
-    const uint32_t o    = offs[e];
+    const uint32_t n0   = (blockIdx.x * kWaves + (threadIdx.x >> 5)) * 2u;
+    if (n0 >= hidden) return;  // wave-uniform (hidden is even, so n0 + 1 < hidden too)
+    const uint64_t e    = static_cast<uint64_t>(static_cast<uint32_t>(e_raw));
+    const uint32_t nch  = inter / 8u;
     const uint32_t ib_n = inter / kQ4Fp8Block;
-    const uint8_t* row  = dw + (e * hidden + n) * inter;
-    const float*   sr   = ds + (e * (hidden / kQ4Fp8Block) + n / kQ4Fp8Block) * ib_n;
+    const uint8_t* r0   = dw + (e * hidden + n0) * inter;
+    const uint8_t* r1   = r0 + inter;
+    const float*   sr   = ds + (e * (hidden / kQ4Fp8Block) + n0 / kQ4Fp8Block) * ib_n;
 
-    uint32_t wd[kXMaxIb];
-    float    sd[kXMaxIb];
+    uint2 w0[NJ];
+    uint2 w1[NJ];
+    float sd[NJ];
 #pragma unroll
-    for (uint32_t ib = 0u; ib < kXMaxIb; ++ib) {
-        wd[ib] = 0u;
-        sd[ib] = 0.0f;
-        if (ib < ib_n) {
-            wd[ib] = *reinterpret_cast<const uint32_t*>(row + ib * kQ4Fp8Block + lane * 4u);
-            sd[ib] = sr[ib];
+    for (uint32_t j = 0u; j < NJ; ++j) {
+        const uint32_t ci = j * 32u + lane;
+        w0[j] = make_uint2(0u, 0u);
+        w1[j] = make_uint2(0u, 0u);
+        sd[j] = 0.0f;
+        if (ci < nch) {
+            w0[j] = *reinterpret_cast<const uint2*>(r0 + ci * 8u);
+            w1[j] = *reinterpret_cast<const uint2*>(r1 + ci * 8u);
+            sd[j] = sr[ci >> 4];
         }
     }
+    const uint32_t c = cnt[e];
+    const uint32_t o = offs[e];
     for (uint32_t m = 0u; m < c; ++m) {
         const uint32_t  pair = sorted[o + m];
         const uint16_t* mr   = mid + uint64_t(pair) * inter;
-        float a = 0.0f;
+        uint4 mv[NJ];
 #pragma unroll
-        for (uint32_t ib = 0u; ib < kXMaxIb; ++ib) {
-            if (ib < ib_n) {
-                const uint2 mv = *reinterpret_cast<const uint2*>(mr + ib * kQ4Fp8Block + lane * 4u);
-                a = fmaf(fp8x4_dot_bf16x4(wd[ib], mv), sd[ib], a);
-            }
+        for (uint32_t j = 0u; j < NJ; ++j) {
+            const uint32_t ci = j * 32u + lane;
+            mv[j] = make_uint4(0u, 0u, 0u, 0u);
+            if (ci < nch) mv[j] = *reinterpret_cast<const uint4*>(mr + ci * 8u);
         }
-        a = wave32_sum(a);
-        if (lane == 0u) part[uint64_t(pair) * hidden + n] = a;
+        const float a0 = wave32_sum(down_lane_partial<NJ>(w0, sd, mv, lane, nch));
+        const float a1 = wave32_sum(down_lane_partial<NJ>(w1, sd, mv, lane, nch));
+        if (lane == 0u) *reinterpret_cast<float2*>(part + uint64_t(pair) * hidden + n0) = make_float2(a0, a1);
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Combine (both classes): grid (ceil(H / 256), rows); thread -> n. out[t, n] = sum_k w_k * part[t * topk + k, n],
-// k ascending from 0.0f with fmaf (the Phase 2 order); ids outside [0, E) are skipped.
+// Fused Class X down + top-8 combine for small batches (T <= kXFuseMaxTokens, topk == 8, I == 256): grid
+// (ceil(H / 16), T'), block 256; block y -> token t (rows t >= T are stall-avoidance padding and exit), wave -> the
+// two adjacent output columns n0, n0 + 1. All 8 (expert row pair, scale, mid chunk, weight) loads of the token are
+// issued up front (topk compile-time 8: fully unrolled, register arrays only), then
+//   dot_k = wave32_sum(down_lane_partial<1>(...))        -- the exact bits k_moe_down_x writes to part[pair, n]
+//   out   = 0.0f; for k = 0..7 ascending: if id_k in [0, E): out = fmaf(w_k, dot_k, out)  -- k_moe_combine's order
+// so the fused row is bit-identical to the bucketed down + combine path (rows_exact across the T threshold).
+// Invalid ids load expert 0 / the pair's (unwritten, in-bounds) mid row and are discarded by the select.
 // ---------------------------------------------------------------------------------------------------------
+constexpr uint32_t kXFuseMaxTokens = 8u;
+constexpr uint32_t kXFuseInter     = 256u;  // one 8-element chunk per lane (NJ = 1, nch = 32)
+
+__global__ __launch_bounds__(kThreads) void k_moe_down_combine_x8(const uint16_t* __restrict__ mid,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const float* __restrict__ wts,
+                                                                  const uint8_t* __restrict__ dw,
+                                                                  const float* __restrict__ ds,
+                                                                  float* __restrict__ out, uint32_t tokens,
+                                                                  uint32_t hidden, uint32_t num_experts) {
+    const uint32_t t = blockIdx.y;
+    if (t >= tokens) return;  // block-uniform padding row; no barriers in this kernel
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n0   = (blockIdx.x * kWaves + (threadIdx.x >> 5)) * 2u;
+    if (n0 >= hidden) return;  // wave-uniform
+    constexpr uint32_t kI   = kXFuseInter;
+    constexpr uint32_t kIbN = kXFuseInter / kQ4Fp8Block;  // 2
+    const uint32_t     hb   = n0 / kQ4Fp8Block;
+
+    uint2 w0[8];
+    uint2 w1[8];
+    float sd[8];
+    uint4 mv[8];
+    float wk[8];
+    bool  ok[8];
+#pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t pair  = t * 8u + k;
+        const int32_t  e_raw = ids[pair];
+        ok[k] = !(e_raw < 0 || static_cast<uint32_t>(e_raw) >= num_experts);
+        const uint64_t e   = static_cast<uint64_t>(ok[k] ? static_cast<uint32_t>(e_raw) : 0u);
+        const uint8_t* r0  = dw + (e * hidden + n0) * kI;
+        w0[k] = *reinterpret_cast<const uint2*>(r0 + lane * 8u);
+        w1[k] = *reinterpret_cast<const uint2*>(r0 + kI + lane * 8u);
+        sd[k] = ds[(e * (hidden / kQ4Fp8Block) + hb) * kIbN + (lane >> 4)];
+        mv[k] = *reinterpret_cast<const uint4*>(mid + uint64_t(pair) * kI + lane * 8u);
+        wk[k] = wts[pair];
+    }
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const float a0 = wave32_sum(down_lane_partial<1>(&w0[k], &sd[k], &mv[k], lane, kI / 8u));
+        const float a1 = wave32_sum(down_lane_partial<1>(&w1[k], &sd[k], &mv[k], lane, kI / 8u));
+        if (ok[k]) {
+            acc0 = fmaf(wk[k], a0, acc0);
+            acc1 = fmaf(wk[k], a1, acc1);
+        }
+    }
+    if (lane == 0u) *reinterpret_cast<float2*>(out + uint64_t(t) * hidden + n0) = make_float2(acc0, acc1);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Combine (both classes): grid (ceil(H / 256), rows); thread -> n. out[t, n] = sum_k w_k * part[t * topk + k, n],
+// k ascending from 0.0f with fmaf (the Phase 2 order); ids outside [0, E) are skipped. Every load is unconditional
+// (part / wts rows of skipped pairs are in bounds and discarded by the select), so the topk loads are issued back to
+// back instead of one dependent ids -> part round trip per k. Same arithmetic, same bits.
+// ---------------------------------------------------------------------------------------------------------
+template <bool kTopk8>
 __global__ __launch_bounds__(256) void k_moe_combine(const float* __restrict__ part, const int32_t* __restrict__ ids,
                                                      const float* __restrict__ wts, float* __restrict__ out,
                                                      uint32_t tokens, uint32_t hidden, uint32_t num_experts,
@@ -432,12 +541,16 @@ __global__ __launch_bounds__(256) void k_moe_combine(const float* __restrict__ p
     const uint32_t t = blockIdx.y;
     const uint32_t n = blockIdx.x * 256u + threadIdx.x;
     if (t >= tokens || n >= hidden) return;
-    float acc = 0.0f;
-    for (uint32_t k = 0u; k < topk; ++k) {
-        const uint32_t pair  = t * topk + k;
+    const uint32_t kk  = kTopk8 ? 8u : topk;
+    float          acc = 0.0f;
+#pragma unroll 8
+    for (uint32_t k = 0u; k < kk; ++k) {
+        const uint32_t pair  = t * kk + k;
         const int32_t  e_raw = ids[pair];
-        if (e_raw < 0 || static_cast<uint32_t>(e_raw) >= num_experts) continue;
-        acc = fmaf(wts[pair], part[uint64_t(pair) * hidden + n], acc);
+        const float    w     = wts[pair];
+        const float    p     = part[uint64_t(pair) * hidden + n];
+        const bool     skip  = e_raw < 0 || static_cast<uint32_t>(e_raw) >= num_experts;
+        acc = skip ? acc : fmaf(w, p, acc);
     }
     out[uint64_t(t) * hidden + n] = acc;
 }
@@ -632,7 +745,7 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
     }
     if (E > kQ4MoeMaxExperts) return bad("num_experts must be <= 256");
     if (topk == 0u || topk > E) return bad("topk out of range");
-    if (rows_exact && (H > kXMaxKb * kQ4Fp8Block || I > kXMaxIb * kQ4Fp8Block)) {
+    if (rows_exact && (H > kXMaxH || I > kXMaxI)) {
         return bad("rows_exact (Class X) supports hidden <= 2048 and inter <= 512");
     }
     const uint64_t pairs = uint64_t(num_tokens) * topk;
@@ -682,39 +795,67 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
             if (!s.ok()) return s;
         }
 
+        // Small Class X batches fuse down + top-8 combine (bit-identical to the bucketed down + combine path).
+        const bool fuse_down = rows_exact && tc <= kXFuseMaxTokens && topk == 8u && I == kXFuseInter;
         if (rows_exact) {
             const uint32_t cap = static_cast<uint32_t>(std::min<uint64_t>(E, pc));
-            // Full-width blocks (wpb == kWaves). An N-split (wpb = 2 / 4) reloads the activation row 2-4x more per
-            // output column and measured +0.55 ms/token at c = 1, so it is intentionally NOT used.
-            const uint32_t wpb = kWaves;
-            const uint32_t gx1 = ceil_div(I, wpb);
-            const uint32_t gy1 = detail::moe_grid_avoid_stall(gx1, cap, wpb);
+            // Full-width blocks (kWaves waves). An N-split reloads the activation row 2-4x more per output column and
+            // measured +0.55 ms/token at c = 1, so it is intentionally NOT used.
+            const uint32_t gx1 = ceil_div(I, kWaves);
+            const uint32_t gy1 = detail::moe_grid_avoid_stall(gx1, cap, kWaves);
             // L.* are 256B-aligned byte offsets from wsb, so /4 is exact.
             const auto*    ws_u32     = reinterpret_cast<const uint32_t*>(wsb);
             const uint32_t off_meta   = static_cast<uint32_t>(L.meta / 4u);
             const uint32_t off_sorted = static_cast<uint32_t>(L.sorted / 4u);
+            const auto*    gwp = static_cast<const uint8_t*>(ex.gate_w.dev_ptr);
+            const auto*    gsp = static_cast<const float*>(ex.gate_s.dev_ptr);
+            const auto*    uwp = static_cast<const uint8_t*>(ex.up_w.dev_ptr);
+            const auto*    usp = static_cast<const float*>(ex.up_s.dev_ptr);
+            const uint32_t nj1 = ceil_div(H / 16u, 32u);  // 16 B gate/up chunks per lane (H <= 2048 => <= 4)
+            const dim3     g1(gx1, gy1);
+            const dim3     b1(kThreads);
+#define Q4_MOE_GATE_UP(TK8, NJ)                                                                                       \
+    hipLaunchKernelGGL((k_moe_gate_up_x<TK8, NJ>), g1, b1, 0, st, xc, ws_u32, off_meta, off_sorted, gwp, gsp, uwp, usp, \
+                       mid, H, I, topk)
             if (topk == 8u) {
-                hipLaunchKernelGGL(k_moe_gate_up_x<true>, dim3(gx1, gy1), dim3(wpb * 32u), 0, st, xc, ws_u32, off_meta,
-                                   off_sorted, static_cast<const uint8_t*>(ex.gate_w.dev_ptr),
-                                   static_cast<const float*>(ex.gate_s.dev_ptr), static_cast<const uint8_t*>(ex.up_w.dev_ptr),
-                                   static_cast<const float*>(ex.up_s.dev_ptr), mid, H, I, topk, wpb);
+                if (nj1 <= 1u)      Q4_MOE_GATE_UP(true, 1u);
+                else if (nj1 <= 2u) Q4_MOE_GATE_UP(true, 2u);
+                else                Q4_MOE_GATE_UP(true, 4u);
             } else {
-                hipLaunchKernelGGL(k_moe_gate_up_x<false>, dim3(gx1, gy1), dim3(wpb * 32u), 0, st, xc, ws_u32, off_meta,
-                                   off_sorted, static_cast<const uint8_t*>(ex.gate_w.dev_ptr),
-                                   static_cast<const float*>(ex.gate_s.dev_ptr), static_cast<const uint8_t*>(ex.up_w.dev_ptr),
-                                   static_cast<const float*>(ex.up_s.dev_ptr), mid, H, I, topk, wpb);
+                if (nj1 <= 1u)      Q4_MOE_GATE_UP(false, 1u);
+                else if (nj1 <= 2u) Q4_MOE_GATE_UP(false, 2u);
+                else                Q4_MOE_GATE_UP(false, 4u);
             }
+#undef Q4_MOE_GATE_UP
             s = hip_err(hipGetLastError(), "launch_moe_fp8_routed(gate_up)");
             if (!s.ok()) return s;
-            uint32_t gx2 = ceil_div(H, wpb);
-            // Extra column blocks early-return (`n >= hidden`); breaks a 2048-multiple waves/row so rows can escape the stall window.
-            if (((uint64_t(gx2) * wpb) & 2047u) == 0u) ++gx2;
-            const uint32_t gy2 = detail::moe_grid_avoid_stall(gx2, cap, wpb);
-            hipLaunchKernelGGL(k_moe_down_x, dim3(gx2, gy2), dim3(wpb * 32u), 0, st, static_cast<const uint16_t*>(mid),
-                               cnt, offs, act, scal, sorted, static_cast<const uint8_t*>(ex.down_w.dev_ptr),
-                               static_cast<const float*>(ex.down_s.dev_ptr), part, H, I, wpb);
-            s = hip_err(hipGetLastError(), "launch_moe_fp8_routed(down)");
-            if (!s.ok()) return s;
+            const auto* dwp = static_cast<const uint8_t*>(ex.down_w.dev_ptr);
+            const auto* dsp = static_cast<const float*>(ex.down_s.dev_ptr);
+            // Two output columns per wave, kWaves waves per block.
+            uint32_t gx2 = ceil_div(H, 2u * kWaves);
+            if (fuse_down) {
+                const uint32_t gy2 = detail::moe_grid_avoid_stall(gx2, tc, kWaves);  // padding rows exit (t >= tc)
+                hipLaunchKernelGGL(k_moe_down_combine_x8, dim3(gx2, gy2), dim3(kThreads), 0, st,
+                                   static_cast<const uint16_t*>(mid), idc, wc, dwp, dsp, outc, tc, H, E);
+                s = hip_err(hipGetLastError(), "launch_moe_fp8_routed(down_combine)");
+                if (!s.ok()) return s;
+            } else {
+                // Extra column blocks early-return (`n0 >= hidden`); breaks a 2048-multiple waves/row so rows can
+                // escape the stall window.
+                if (((uint64_t(gx2) * kWaves) & 2047u) == 0u) ++gx2;
+                const uint32_t gy2 = detail::moe_grid_avoid_stall(gx2, cap, kWaves);
+                if (I <= 256u) {
+                    hipLaunchKernelGGL((k_moe_down_x<1u>), dim3(gx2, gy2), dim3(kThreads), 0, st,
+                                       static_cast<const uint16_t*>(mid), cnt, offs, act, scal, sorted, dwp, dsp, part,
+                                       H, I);
+                } else {
+                    hipLaunchKernelGGL((k_moe_down_x<2u>), dim3(gx2, gy2), dim3(kThreads), 0, st,
+                                       static_cast<const uint16_t*>(mid), cnt, offs, act, scal, sorted, dwp, dsp, part,
+                                       H, I);
+                }
+                s = hip_err(hipGetLastError(), "launch_moe_fp8_routed(down)");
+                if (!s.ok()) return s;
+            }
         } else {
             detail::MoeClassFArgs fa;
             fa.stream      = stream.native_handle();
@@ -741,10 +882,16 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
             if (!s.ok()) return s;
         }
 
+        if (fuse_down) continue;  // k_moe_down_combine_x8 already wrote outc
         const uint32_t gx3 = ceil_div(H, 256u);
         const uint32_t gy3 = detail::moe_grid_avoid_stall(gx3, tc, kWaves);
-        hipLaunchKernelGGL(k_moe_combine, dim3(gx3, gy3), dim3(256), 0, st, static_cast<const float*>(part), idc, wc,
-                           outc, tc, H, E, topk);
+        if (topk == 8u) {
+            hipLaunchKernelGGL((k_moe_combine<true>), dim3(gx3, gy3), dim3(256), 0, st, static_cast<const float*>(part),
+                               idc, wc, outc, tc, H, E, topk);
+        } else {
+            hipLaunchKernelGGL((k_moe_combine<false>), dim3(gx3, gy3), dim3(256), 0, st, static_cast<const float*>(part),
+                               idc, wc, outc, tc, H, E, topk);
+        }
         s = hip_err(hipGetLastError(), "launch_moe_fp8_routed(combine)");
         if (!s.ok()) return s;
     }

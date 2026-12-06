@@ -246,6 +246,184 @@ __global__ __launch_bounds__(256) void k_gqa_attn_wmma(const uint16_t* __restric
     }
 }
 
+// Sparse QSA prefill: 1 block (256T = 8 wave32s) per (token t, KV head kvh); all 8 Q heads share every 32-key
+// K/V tile from sel[t, 0 .. cnt). Waves (0..3, 4..7) split S^T across d (64 dims/wave) and all 8 waves split O^T
+// across d (32 dims/wave), so each wave holds only 2 v8f32 accs + 4 uint4 Q slices -> 0 spills, <= 42 KB LDS.
+__global__ __launch_bounds__(256) void k_gqa_sparse_wmma(const uint16_t* __restrict__ q,
+                                                          const uint16_t* __restrict__ gate,
+                                                          const uint8_t* __restrict__ k_cache,
+                                                          const uint8_t* __restrict__ v_cache,
+                                                          const int32_t* __restrict__ page_table, uint32_t max_pages,
+                                                          uint32_t page_tokens, uint64_t page_stride,
+                                                          const int32_t* __restrict__ tok_pos,
+                                                          const int32_t* __restrict__ tok_slot,
+                                                          const int32_t* __restrict__ sel,
+                                                          const int32_t* __restrict__ sel_count,
+                                                          uint32_t num_tokens, uint32_t sel_stride,
+                                                          uint16_t* __restrict__ out, uint32_t nq, uint32_t nkv) {
+    __shared__ __attribute__((aligned(16))) uint16_t s_k[kBK * kKStride];
+    __shared__ __attribute__((aligned(16))) uint16_t s_vt[kHd * kVStride];
+    __shared__ float s_part[2][4][8][16];
+
+    const uint32_t t = blockIdx.x;
+    if (t >= num_tokens) return;  // block-uniform stall-avoidance exit before any barrier
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t w    = tid >> 5;
+    const uint32_t sub  = w >> 2;  // 0: keys 0..15, 1: keys 16..31
+    const uint32_t wg   = w & 3u;  // 64-dim K-slice of Q
+    const uint32_t kvh  = blockIdx.y;
+    const uint32_t qr   = lane & 15u;
+    const uint32_t hh   = lane >> 4;
+    const bool     q_in = qr < detail::kGqaSparseWmmaRatio;
+
+    const int32_t  slot = tok_slot[t];
+    const int32_t  pos  = tok_pos[t];
+    const int32_t  cnt  = (slot >= 0 && pos >= 0) ? sel_count[t] : 0;
+    const int32_t* tsel = sel + uint64_t(t) * sel_stride;
+
+    uint4 q_reg[4];
+    const uint16_t* qbase = q + (uint64_t(t) * nq + kvh * detail::kGqaSparseWmmaRatio + (q_in ? qr : 0u)) * kHd;
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 4u; ++ks) {
+        q_reg[ks] = (q_in && cnt > 0)
+                        ? *reinterpret_cast<const uint4*>(qbase + wg * 64u + ks * 16u + hh * 8u)
+                        : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    v8f32 o_acc[2];
+#pragma unroll
+    for (uint32_t dt_loc = 0u; dt_loc < 2u; ++dt_loc) {
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt_loc][v] = 0.0f;
+    }
+    float m_run  = kNeg;
+    float l_part = 0.0f;
+
+    for (int32_t k0 = 0; k0 < cnt; k0 += int32_t(kBK)) {
+        const uint32_t n_keys = min(kBK, uint32_t(cnt - k0));
+
+        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
+            const uint32_t r = idx >> 5, c = idx & 31u;
+            uint4 u = make_uint4(0u, 0u, 0u, 0u);
+            if (r < n_keys) {
+                const int32_t kpos = tsel[k0 + int32_t(r)];
+                if (kpos >= 0 && uint32_t(kpos) / page_tokens < max_pages) {
+                    const uint16_t* kr = kv_row_f(k_cache, page_table, max_pages, slot, uint32_t(kpos), page_tokens,
+                                                  page_stride, nkv, kvh);
+                    u = *reinterpret_cast<const uint4*>(kr + c * 8u);
+                }
+            }
+            *reinterpret_cast<uint4*>(&s_k[r * kKStride + c * 8u]) = u;
+        }
+        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
+            const uint32_t r = idx & 31u, c = idx >> 5;
+            uint4 u = make_uint4(0u, 0u, 0u, 0u);
+            if (r < n_keys) {
+                const int32_t kpos = tsel[k0 + int32_t(r)];
+                if (kpos >= 0 && uint32_t(kpos) / page_tokens < max_pages) {
+                    const uint16_t* vr = kv_row_f(v_cache, page_table, max_pages, slot, uint32_t(kpos), page_tokens,
+                                                  page_stride, nkv, kvh);
+                    u = *reinterpret_cast<const uint4*>(vr + c * 8u);
+                }
+            }
+            const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s_vt[(c * 8u + e) * kVStride + r] = static_cast<uint16_t>((wd[e >> 1] >> ((e & 1u) * 16u)) & 0xFFFFu);
+            }
+        }
+        q4_lds_barrier();
+
+        v8f32 s_acc;
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) s_acc[v] = 0.0f;
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+            const uint4 ka =
+                *reinterpret_cast<const uint4*>(&s_k[(sub * 16u + qr) * kKStride + wg * 64u + ks * 16u + hh * 8u]);
+            s_acc = wmma_bf16(u4_to_v8bf16(ka), u4_to_v8bf16(q_reg[ks]), s_acc);
+        }
+        if (q_in) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) s_part[sub][wg][qr][hh * 8u + v] = s_acc[v];
+        }
+        q4_lds_barrier();
+
+        float sv[16];
+        if (q_in) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                const uint32_t krel = hh * 8u + v;
+                const int32_t  key0 = k0 + int32_t(krel);
+                const int32_t  key1 = key0 + 16;
+                const float    sum0 = s_part[0][0][qr][krel] + s_part[0][1][qr][krel] +
+                                   s_part[0][2][qr][krel] + s_part[0][3][qr][krel];
+                const float    sum1 = s_part[1][0][qr][krel] + s_part[1][1][qr][krel] +
+                                   s_part[1][2][qr][krel] + s_part[1][3][qr][krel];
+                sv[v]      = (key0 < cnt && tsel[key0] >= 0) ? sum0 * 0.0625f : kNeg;
+                sv[8u + v] = (key1 < cnt && tsel[key1] >= 0) ? sum1 * 0.0625f : kNeg;
+            }
+        } else {
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) sv[i] = kNeg;
+        }
+        float mt = sv[0];
+#pragma unroll
+        for (uint32_t i = 1u; i < 16u; ++i) mt = fmaxf(mt, sv[i]);
+        mt = fmaxf(mt, __shfl_xor(mt, 16, 32));
+        const float m_new = fmaxf(m_run, mt);
+        const float corr  = expf(m_run - m_new);
+        float       p[16];
+        float       psum = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            p[i] = (q_in && sv[i] > kNegHalf) ? expf(sv[i] - m_new) : 0.0f;
+            psum += p[i];
+        }
+        l_part = l_part * corr + psum;
+        m_run  = m_new;
+#pragma unroll
+        for (uint32_t dt_loc = 0u; dt_loc < 2u; ++dt_loc) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt_loc][v] *= corr;
+        }
+        const uint4 pb0 =
+            make_uint4(bf_pack2(p[0], p[1]), bf_pack2(p[2], p[3]), bf_pack2(p[4], p[5]), bf_pack2(p[6], p[7]));
+        const uint4 pb1 =
+            make_uint4(bf_pack2(p[8], p[9]), bf_pack2(p[10], p[11]), bf_pack2(p[12], p[13]), bf_pack2(p[14], p[15]));
+#pragma unroll
+        for (uint32_t dt_loc = 0u; dt_loc < 2u; ++dt_loc) {
+            const uint32_t d  = (w * 2u + dt_loc) * 16u + qr;
+            const uint4    va = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + hh * 8u]);
+            const uint4    vb = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + 16u + hh * 8u]);
+            o_acc[dt_loc]     = wmma_bf16(u4_to_v8bf16(va), u4_to_v8bf16(pb0), o_acc[dt_loc]);
+            o_acc[dt_loc]     = wmma_bf16(u4_to_v8bf16(vb), u4_to_v8bf16(pb1), o_acc[dt_loc]);
+        }
+        q4_lds_barrier();
+    }
+
+    if (!q_in) return;
+    const float    l    = l_part + __shfl_xor(l_part, 16, 32);
+    const float    inv  = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const uint64_t base = (uint64_t(t) * nq + kvh * detail::kGqaSparseWmmaRatio + qr) * kHd;
+#pragma unroll
+    for (uint32_t dt_loc = 0u; dt_loc < 2u; ++dt_loc) {
+        const uint32_t d0    = (w * 2u + dt_loc) * 16u + hh * 8u;
+        const uint4    gu    = *reinterpret_cast<const uint4*>(gate + base + d0);
+        const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
+        float          o[8];
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) {
+            const float g = __uint_as_float((gw[v >> 1] << ((v & 1u) ? 0u : 16u)) & 0xFFFF0000u);
+            o[v]          = o_acc[dt_loc][v] * inv * (1.0f / (1.0f + expf(-g)));
+        }
+        *reinterpret_cast<uint4*>(out + base + d0) =
+            make_uint4(bf_pack2(o[0], o[1]), bf_pack2(o[2], o[3]), bf_pack2(o[4], o[5]), bf_pack2(o[6], o[7]));
+    }
+}
+
 } // namespace
 
 namespace detail {
@@ -267,6 +445,23 @@ Status gqa_class_f_run(const GqaClassFArgs& a) {
     const char* name = hipGetErrorName(err);
     return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
                        std::string("k_gqa_attn_wmma failed: ") + (name ? name : "unknown"));
+}
+
+Status gqa_sparse_wmma_run(const GqaSparseWmmaArgs& a) {
+    if (a.num_tokens == 0u) return Status::Ok();
+    if (a.nkv == 0u || a.nq != kGqaSparseWmmaRatio * a.nkv || a.nkv > 65535u) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_gqa_wmma: sparse WMMA requires nq == 8 * nkv");
+    }
+    const uint32_t gx = moe_grid_avoid_stall(a.nkv, a.num_tokens, 8u);
+    const auto     st = static_cast<hipStream_t>(a.stream);
+    hipLaunchKernelGGL(k_gqa_sparse_wmma, dim3(gx, a.nkv), dim3(256), 0, st, a.q, a.gate, a.k_cache, a.v_cache,
+                       a.page_table, a.max_pages, a.page_tokens, a.page_stride, a.tok_pos, a.tok_slot, a.sel,
+                       a.sel_count, a.num_tokens, a.sel_stride, a.out, a.nq, a.nkv);
+    const hipError_t err = hipGetLastError();
+    if (err == hipSuccess) return Status::Ok();
+    const char* name = hipGetErrorName(err);
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+                       std::string("k_gqa_sparse_wmma failed: ") + (name ? name : "unknown"));
 }
 
 } // namespace detail

@@ -1243,18 +1243,101 @@ void k_fitq_dense_plain8_splitk_p1(const int8_t* __restrict__ a_i8,
     }
 }
 
-__global__ __launch_bounds__(128, 2)
-void k_fitq_dense_plain8_splitk_p2(const int32_t* __restrict__ partial_i32,
-                                   const float* __restrict__ amax_f32,
-                                   const int32_t* __restrict__ sum_a_i32,
-                                   const uint16_t* __restrict__ s_row_f16,
-                                   const uint32_t* __restrict__ out_signs_u32,
-                                   uint16_t* __restrict__ y_bf16_out,
+// Split-K Packed (`t2`..`t6`) SIMT GEMV p1 for decode (`M <= 8`, `N <= 4096`, `K % 64 == 0`):
+// identical tile walk / `v_dot4_i32_iu8` lane mapping as `k_fitq_dense_a8_simt<CT, false>`, restricted to the
+// contiguous K-tile range [tj_beg, tj_end) of split `blockIdx.y`. Writes the exact (k_half-reduced) int32 partial
+// per (split, token, row) into `partial_i32[(split * M + m) * N + row]`. ZERO LDS, ZERO barriers (early return safe).
+template <int CT>
+__global__ __launch_bounds__(256, 2)
+void k_fitq_dense_packed_splitk_p1(const int8_t* __restrict__ a_i8,
+                                   const uint32_t* __restrict__ streams,
+                                   int32_t* __restrict__ partial_i32,
                                    uint32_t M,
                                    uint32_t N,
-                                   uint32_t rot_out,
-                                   uint32_t num_splits,
-                                   uint32_t ld_out) {
+                                   uint32_t K,
+                                   uint32_t num_splits) {
+    const uint32_t nb    = blockIdx.x; // 128-row output tile
+    const uint32_t split = blockIdx.y;
+    const uint32_t row0  = nb * 128u;
+    if (row0 >= N || split >= num_splits) return;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t n_sub  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t row_w  = row0 + wave * 16u;
+    if (row_w >= N) return; // wave-uniform
+    const uint32_t row_g  = row_w + n_sub;
+
+    const uint32_t nt_k   = K >> 4;
+    const uint32_t chunk  = nt_k / num_splits; // exact: K % 64 == 0 and num_splits in {2, 4}
+    const uint32_t tj_beg = split * chunk;
+    const uint32_t tj_end = (split + 1u == num_splits) ? nt_k : (tj_beg + chunk);
+
+    const uint32_t  ti     = row_w >> 4;
+    const uint32_t* row_st = streams + static_cast<uint64_t>(ti) * nt_k * FitqTraits<CT>::kW;
+    const auto      lmap   = make_fitq_tile_lane_map<CT>(lane);
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+        const uint32_t mr = min(4u, M - m0);
+        int32_t acc[4] = {0, 0, 0, 0};
+
+        if (tj_beg < tj_end) {
+            uint2 cur_regs = fetch_tile_16x16_regs<CT>(
+                row_st + static_cast<uint64_t>(tj_beg) * FitqTraits<CT>::kW, lane);
+            for (uint32_t tj = tj_beg; tj < tj_end; ++tj) {
+                uint2 next_regs = make_uint2(0u, 0u);
+                if (tj + 1u < tj_end) {
+                    next_regs = fetch_tile_16x16_regs<CT>(
+                        row_st + static_cast<uint64_t>(tj + 1u) * FitqTraits<CT>::kW, lane);
+                }
+                const uint2 q8 = unpack_tile_16x16_regs<CT>(cur_regs, lmap);
+                cur_regs = next_regs;
+                const uint32_t col_off = (tj << 4) + (k_half << 3);
+                #pragma unroll
+                for (uint32_t dm = 0u; dm < 4u; ++dm) {
+                    if (dm < mr) {
+                        const uint2 a8 = *reinterpret_cast<const uint2*>(
+                            a_i8 + static_cast<uint64_t>(m0 + dm) * K + col_off);
+                        acc[dm] = fitq_sudot4(a8.x, q8.x, acc[dm]);
+                        acc[dm] = fitq_sudot4(a8.y, q8.y, acc[dm]);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t dm = 0u; dm < 4u; ++dm) {
+            if (dm < mr) {
+                const int32_t tot = acc[dm] + __shfl_xor(acc[dm], 16);
+                if (k_half == 0u && row_g < N) {
+                    partial_i32[(static_cast<uint64_t>(split) * M + (m0 + dm)) * N + row_g] = tot;
+                }
+            }
+        }
+    }
+}
+
+// Generalized Split-K p2 (Plain8 `kC256 = 128*256, eff_unit = 1` or any Packed CT `kC256 = FitqTraits<CT>::kC256,
+// eff_unit = unit`): exact int32 sum of the `num_splits` partials (int32 wrap-around addition is associative, so the
+// total is bit-identical to the single-pass accumulator), then the SAME float epilogue / fused `R_out^{-1}` /
+// `out_signs` / BF16-or-F32 store as `k_fitq_dense_a8_simt` => 0-bit-diff (`rows_exact`) vs single-pass.
+__global__ __launch_bounds__(128, 2)
+void k_fitq_dense_splitk_p2(const int32_t* __restrict__ partial_i32,
+                            const float* __restrict__ amax_f32,
+                            const int32_t* __restrict__ sum_a_i32,
+                            const uint16_t* __restrict__ s_row_f16,
+                            const uint32_t* __restrict__ out_signs_u32,
+                            void* __restrict__ y_out,
+                            uint32_t M,
+                            uint32_t N,
+                            uint32_t rot_out,
+                            uint32_t num_splits,
+                            uint32_t ld_out,
+                            int32_t kC256,
+                            float eff_unit,
+                            bool out_is_f32) {
     const uint32_t nb   = blockIdx.x;
     const uint32_t m    = blockIdx.y;
     const uint32_t row0 = nb * 128u;
@@ -1269,9 +1352,9 @@ void k_fitq_dense_plain8_splitk_p2(const int32_t* __restrict__ partial_i32,
         for (uint32_t s = 0u; s < num_splits; ++s) {
             tot += partial_i32[(static_cast<uint64_t>(s) * M + m) * N + row_g];
         }
-        const float tok_s    = (amax_f32[m] / 127.0f) * (1.0f / 256.0f);
+        const float tok_s    = (amax_f32[m] / 127.0f) * eff_unit * (1.0f / 256.0f);
         const float centered = 256.0f * static_cast<float>(tot) -
-                               static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[m]);
+                               static_cast<float>(kC256) * static_cast<float>(sum_a_i32[m]);
         const float sr       = __half2float(__ushort_as_half(s_row_f16[row_g]));
         s_y[tid] = centered * tok_s * sr;
     } else {
@@ -1282,14 +1365,27 @@ void k_fitq_dense_plain8_splitk_p2(const int32_t* __restrict__ partial_i32,
     if (tid < 32u) {
         wave32_hadamard_lds_128_strict(s_y, tid, rot_out);
         const uint32_t col4 = tid * 4u;
-        uint16_t* dst = y_bf16_out + static_cast<uint64_t>(m) * ld_out + row0 + col4;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const uint32_t g_col = row0 + col4 + i;
-            if (g_col < N) {
-                float v = s_y[col4 + i];
-                if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
-                dst[i] = f2bf_rne(v);
+        if (out_is_f32) {
+            float* dst = static_cast<float*>(y_out) + static_cast<uint64_t>(m) * ld_out + row0 + col4;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = row0 + col4 + i;
+                if (g_col < N) {
+                    float v = s_y[col4 + i];
+                    if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                    dst[i] = v;
+                }
+            }
+        } else {
+            uint16_t* dst = static_cast<uint16_t*>(y_out) + static_cast<uint64_t>(m) * ld_out + row0 + col4;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = row0 + col4 + i;
+                if (g_col < N) {
+                    float v = s_y[col4 + i];
+                    if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                    dst[i] = f2bf_rne(v);
+                }
             }
         }
     }
@@ -2748,21 +2844,49 @@ void k_fitq_moe_count_experts(const int32_t* __restrict__ expert_ids,
     }
 }
 
-__global__ __launch_bounds__(128, 1)
+// Single-block 256-thread exact exclusive scan over ANY E (one pass per 256-expert chunk, carried total):
+// wave32 `__shfl_up` inclusive scan -> 8 wave totals in LDS (`lds_barrier()`, g_inv=0) -> per-thread exclusive
+// offset. Writes off[e] = counts[e] = exclusive prefix (cursor reset for the scatter pass) and off[E] = total.
+// Integer adds => bit-identical to the serial loop for every E (E <= 256 is a single pass).
+__global__ __launch_bounds__(256, 1)
 void k_fitq_moe_prefix_sum_off(int32_t* __restrict__ counts,
                                int32_t* __restrict__ off,
                                uint32_t E) {
-    // E <= 128: single-block exact exclusive scan, resets counts[e] = off[e] for scatter pass!
-    if (threadIdx.x == 0u) {
-        int32_t acc = 0;
-        for (uint32_t e = 0u; e < E; ++e) {
-            off[e]    = acc;
-            const int32_t c = counts[e];
-            counts[e] = acc;
-            acc += c;
+    __shared__ int32_t s_wsum[8];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    int32_t carry = 0;
+    for (uint32_t base = 0u; base < E; base += 256u) {
+        const uint32_t e = base + tid;
+        const int32_t  c = (e < E) ? counts[e] : 0;
+        int32_t scan = c;
+        #pragma unroll
+        for (uint32_t shf = 1u; shf < 32u; shf <<= 1) {
+            const int32_t v = __shfl_up(scan, static_cast<int>(shf));
+            if (lane >= shf) scan += v;
         }
-        off[E] = acc;
+        if (lane == 31u) s_wsum[wave] = scan;
+        lds_barrier();
+
+        int32_t wbase = 0;
+        int32_t total = 0;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const int32_t t = s_wsum[w];
+            if (w < wave) wbase += t;
+            total += t;
+        }
+        if (e < E) {
+            const int32_t excl = carry + wbase + (scan - c);
+            off[e]    = excl;
+            counts[e] = excl;
+        }
+        carry += total;
+        lds_barrier(); // every wave has read s_wsum before the next chunk overwrites it
     }
+    if (tid == 0u) off[E] = carry;
 }
 
 __global__ __launch_bounds__(256, 2)
@@ -3368,7 +3492,8 @@ void launch_fitq_dense_a8_simt(void* stream,
         return;
     }
     const uint32_t nb = (p.N + 127u) / 128u;
-    if (p.kind == FitqStorageKind::Plain8 && !p.out_is_f32 &&
+    // Plain8 Split-K (BF16 or F32 output; scratch <= max(4*8*1024, 2*8*3456, 1*8*9216) * 4 B = 288 KiB).
+    if (p.kind == FitqStorageKind::Plain8 &&
         splitk_f32_scratch != nullptr &&
         p.M <= 8u && p.N <= 9216u && p.K >= 1024u && (p.K % 16u) == 0u) {
         const uint32_t gx_p1 = (p.N + 7u) / 8u;
@@ -3379,15 +3504,55 @@ void launch_fitq_dense_a8_simt(void* stream,
                            static_cast<const uint8_t*>(w_payload),
                            static_cast<int32_t*>(splitk_f32_scratch),
                            p.M, p.N, p.K, kSplits);
-        hipLaunchKernelGGL(k_fitq_dense_plain8_splitk_p2,
+        const int32_t c256_p8 = 128 * 256;
+        const float   unit_p8 = 1.0f;
+        hipLaunchKernelGGL(k_fitq_dense_splitk_p2,
                            dim3(nb, p.M), dim3(128), 0, s,
                            static_cast<const int32_t*>(splitk_f32_scratch),
                            static_cast<const float*>(amax_f32),
                            static_cast<const int32_t*>(sum_a_i32),
                            static_cast<const uint16_t*>(s_row_f16),
                            static_cast<const uint32_t*>(out_signs_u32),
-                           static_cast<uint16_t*>(y_out),
-                           p.M, p.N, p.rot_out, kSplits, ld_out);
+                           y_out,
+                           p.M, p.N, p.rot_out, kSplits, ld_out,
+                           c256_p8, unit_p8, p.out_is_f32);
+        return;
+    }
+    // Packed (t2..t6) Split-K (scratch <= 4*8*2048*4 B = 2*8*4096*4 B = 256 KiB).
+    if (p.kind == FitqStorageKind::Packed &&
+        splitk_f32_scratch != nullptr &&
+        p.M <= 8u && p.N <= 4096u && p.K >= 1024u && (p.K % 64u) == 0u) {
+        const uint32_t kSplits = (p.N <= 2048u) ? 4u : 2u;
+        auto run_sk = [&]<int CT>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_packed_splitk_p1<CT>),
+                               dim3(nb, kSplits), dim3(256), 0, s,
+                               static_cast<const int8_t*>(a_i8),
+                               static_cast<const uint32_t*>(w_payload),
+                               static_cast<int32_t*>(splitk_f32_scratch),
+                               p.M, p.N, p.K, kSplits);
+            const int32_t c256 = FitqTraits<CT>::kC256;
+            const float   eff_unit = p.unit;
+            hipLaunchKernelGGL(k_fitq_dense_splitk_p2,
+                               dim3(nb, p.M), dim3(128), 0, s,
+                               static_cast<const int32_t*>(splitk_f32_scratch),
+                               static_cast<const float*>(amax_f32),
+                               static_cast<const int32_t*>(sum_a_i32),
+                               static_cast<const uint16_t*>(s_row_f16),
+                               static_cast<const uint32_t*>(out_signs_u32),
+                               y_out,
+                               p.M, p.N, p.rot_out, kSplits, ld_out,
+                               c256, eff_unit, p.out_is_f32);
+        };
+        switch (p.code) {
+            case FitqCodeType::T2:   run_sk.template operator()<0>(); break;
+            case FitqCodeType::T2P5: run_sk.template operator()<1>(); break;
+            case FitqCodeType::T3:   run_sk.template operator()<2>(); break;
+            case FitqCodeType::T3P5: run_sk.template operator()<3>(); break;
+            case FitqCodeType::T4:   run_sk.template operator()<4>(); break;
+            case FitqCodeType::T5:   run_sk.template operator()<5>(); break;
+            case FitqCodeType::T6:   run_sk.template operator()<6>(); break;
+            default: break; // unknown code: no-op, same as the single-pass dispatch below
+        }
         return;
     }
     const uint32_t gx = avoid_2048_wave_stall(nb, 1u, 256u);
@@ -3824,7 +3989,7 @@ void launch_fitq_moe_group_prep(void* stream,
     hipLaunchKernelGGL(k_fitq_moe_count_experts, dim3(gp), dim3(256), 0, s,
                        static_cast<const int32_t*>(expert_ids_i32),
                        static_cast<int32_t*>(counts_i32), total_pairs, num_experts, ep_lo, hi);
-    hipLaunchKernelGGL(k_fitq_moe_prefix_sum_off, dim3(1), dim3(128), 0, s,
+    hipLaunchKernelGGL(k_fitq_moe_prefix_sum_off, dim3(1), dim3(256), 0, s,
                        static_cast<int32_t*>(counts_i32),
                        static_cast<int32_t*>(off_i32), num_experts);
     hipLaunchKernelGGL(k_fitq_moe_assign_sorted, dim3(gp), dim3(256), 0, s,

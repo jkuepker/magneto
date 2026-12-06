@@ -85,7 +85,14 @@ void launch_fitq_rotate_quant_a8(void* stream,
 
 // 3. SIMT Dense A8 Decode / Verify (`M = 1..16`, `v_dot4_i32_iu8`, fused `R_out^{-1}`, all 7 codes + plain8).
 //    Consumes pre-rotated/quantized `a_i8 [M, K]`, `amax_f32 [M]`, `sum_a_i32 [M]`.
-//    Supports `p.out_is_f32` (raw F32 logits for `lm_head`) and optional 4-way Split-K for small-N Plain8.
+//    Supports `p.out_is_f32` (raw F32 logits for `lm_head`). With a non-null `splitk_f32_scratch` (int32 partials,
+//    stream-ordered, must not alias any input / output) decode shapes take an exact int32 Split-K path that is
+//    0-bit-diff vs the single-pass kernel (BF16 and F32 outputs, any `rot_out`):
+//      - Plain8: `M <= 8, N <= 9216, K >= 1024, K % 16 == 0` (1..4 splits, <= 288 KiB scratch);
+//        `out_is_f32 && rot_out == 1` keeps the coalesced lm_head GEMV fast path first.
+//      - Packed (t2..t6): `M <= 8, N <= 4096, K >= 1024, K % 64 == 0` (4 splits if N <= 2048 else 2, <= 256 KiB).
+//    `kFitqDenseSplitkScratchBytes` (>= every Split-K requirement) is the recommended scratch size.
+inline constexpr uint64_t kFitqDenseSplitkScratchBytes = 2ULL << 20;
 void launch_fitq_dense_a8_simt(void* stream,
                                const void* a_i8,
                                const void* amax_f32,
