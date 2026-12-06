@@ -247,6 +247,9 @@ public:
     uint64_t prefix_rank_bytes(uint32_t token_count) const noexcept;
     // Appends the committed recurrent records, KV pages, QSA groups, and QSA pending ring for `slot`
     // on `rank` into `out` via `stage`. Zero `host_ptr` derefs on device buffers.
+    Status   export_slot_prefix_append(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                       std::vector<uint8_t>* out) const;
+    // Clears `out` and delegates to `export_slot_prefix_append`.
     Status   export_slot_prefix(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
                                 std::vector<uint8_t>* out) const;
     // Uploads a prefix snapshot produced by `export_slot_prefix` into `slot` on `rank`, committing

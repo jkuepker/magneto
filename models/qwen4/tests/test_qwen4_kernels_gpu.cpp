@@ -3937,6 +3937,25 @@ void test_qwen4_prefix_cache_gpu() {
     CHECK_OK(pool->export_slot_prefix(3, 0, gpu.stage, &got_ssd));
     check_bits("qwen4_prefix_cache SSD 0-bit-diff", ref_bytes.data(), got_ssd.data(), ref_bytes.size());
 
+    // Property test: batched export/import MUST remain 0-bit-diff across unaligned/small/large staging sizes.
+    constexpr uint64_t kStageSizes[] = {64ULL << 10, 192ULL << 10, 1ULL << 20, 8ULL << 20};
+    for (uint64_t sbytes : kStageSizes) {
+        PinnedBuffer sb;
+        CHECK_OK(gpu.pool->alloc(sbytes, &sb));
+        if (!sb.valid()) continue;
+        std::vector<uint8_t> exp_b;
+        CHECK_OK(pool->export_slot_prefix(0, 0, sb, &exp_b));
+        check_bits("qwen4_prefix_cache stage-size export 0-bit-diff", ref_bytes.data(), exp_b.data(), ref_bytes.size());
+
+        pool->free_slot(3);
+        CHECK_OK(pool->allocate_slot(3));
+        CHECK_OK(pool->ensure_capacity(3, N));
+        CHECK_OK(pool->import_slot_prefix(3, 0, N, expected_ple, sb, exp_b));
+        std::vector<uint8_t> imp_b;
+        CHECK_OK(pool->export_slot_prefix(3, 0, sb, &imp_b));
+        check_bits("qwen4_prefix_cache stage-size import 0-bit-diff", ref_bytes.data(), imp_b.data(), ref_bytes.size());
+    }
+
     fs::remove_all(ssd_dir, ec);
 }
 

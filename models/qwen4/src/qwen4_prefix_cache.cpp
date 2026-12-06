@@ -616,11 +616,9 @@ Status Qwen4PrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens,
     p.rank_state_bytes = rbytes;
     if (pool.config().qsa_enabled) p.flags |= kQ4PrefixFlagQsa;
 
-    std::vector<uint8_t> tmp;
     p.data.reserve(rbytes * cfg_.tp + 65536u);
     for (uint32_t r = 0; r < cfg_.tp; ++r) {
-        if (Status st = pool.export_slot_prefix(slot, r, stage_[r], &tmp); !st.ok()) return st;
-        p.data.insert(p.data.end(), tmp.begin(), tmp.end());
+        if (Status st = pool.export_slot_prefix_append(slot, r, stage_[r], &p.data); !st.ok()) return st;
     }
 
     if (mtp != nullptr && mtp->has_pending(slot) && mtp->pending_pos(slot) + 1u == N) {

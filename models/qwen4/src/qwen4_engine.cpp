@@ -91,7 +91,9 @@ Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsuppo
     } while (0)
 
 // Spec decoding is only profitable at small batch (each verify forward must stay a single captured step).
-constexpr uint32_t kSpecMaxBatch = 8;
+constexpr uint32_t kMtpMaxBatch            = 4;    // max batch fitting one 16-row verify HipGraph at k=3
+constexpr uint32_t kDFlashMaxBatch         = 2;    // serial DFlash2 wins at c=1..2; c>=3 uses unsplit plain decode
+constexpr uint32_t kMinPrefixCaptureTokens = 256;  // skip capture overhead on tiny short prompts
 // MTP / cascade chain depth (verify window <= 4 rows). DFlash2 may go up to kQ4MaxSpecRows (block_size - 1).
 constexpr uint32_t kQ4MtpMaxK = 3;
 // DFlash2 verifies at most this many sequences per forward (B * (1 + m) <= kQ4GraphMaxRows still leaves m >= 3).
@@ -285,6 +287,11 @@ public:
         qopts.model_dir         = probe.root;
         qopts.spec_rows         = spec_k_;
         qopts.logits_rows       = std::max<uint32_t>(64u, qopts.max_seqs_per_step * (1u + qopts.spec_rows));
+        if (want_mtp) {
+            // Single-pass 2048-row MTP ingest allocates ~32 MiB of hbuf/ebuf scratch after graph creation:
+            // reserve headroom before KV auto-sizing.
+            qopts.vram_reserve_bytes += (64ULL << 20);
+        }
         if (want_dflash) {
             qopts.dflash_num_taps   = df_cfg.num_taps;
             qopts.dflash_tap_layers = df_cfg.target_layer_ids;
@@ -313,11 +320,16 @@ public:
             } else {
                 Qwen4MtpOptions mo;
                 mo.max_k        = spec_k_;
-                mo.scratch_rows = std::min<uint32_t>(128u, graph_->max_tokens());
+                mo.scratch_rows = std::min<uint32_t>(2048u, graph_->max_tokens());
                 Q4E_TRY(Qwen4MtpDrafter::create(*graph_, mo, &mtp_));
             }
         }
         const uint32_t num_slots = graph_->state_pool().num_slots();
+        if (want_mtp) {
+            // Single-pass 2048-row MTP ingest allocates ~32 MiB of hbuf/ebuf scratch after graph creation:
+            // reserve headroom before KV auto-sizing.
+            qopts.vram_reserve_bytes += (64ULL << 20);
+        }
         if (want_dflash) {
             Qwen4DFlashOptions dopt;
             dopt.fitq_path = df_path;
@@ -615,7 +627,17 @@ private:
         cb(ev);
     }
 
-    // Releases the slot and delivers the terminal event (optionally carrying the last tokens).
+        uint32_t spec_max_batch() const noexcept {
+            return (dflash_ != nullptr && mtp_ == nullptr) ? kDFlashMaxBatch : kMtpMaxBatch;
+        }
+
+        bool low_load_for_capture() const noexcept {
+            if (active_.load(std::memory_order_relaxed) > 2u) return false;
+            std::lock_guard<std::mutex> lk(mu_);
+            return queue_.empty();
+        }
+
+        // Releases the slot and delivers the terminal event (optionally carrying the last tokens).
     void finish_seq(Seq& s, FinishReason r, const int32_t* toks, uint32_t n, const std::string& err) {
         TokenStreamEvent ev;
         if (toks != nullptr) ev.token_ids.assign(toks, toks + n);
@@ -628,25 +650,37 @@ private:
             s.m.prompt_ms = ms_since(s.t_admit);
         }
         ev.metrics = s.m;
-        const uint32_t slot = s.slot;
-        TokenCallback  cb   = std::move(s.cb);
-        if (prefix_cache_ && (r == FinishReason::Stop || r == FinishReason::Length) && s.completion >= 16u) {
-            auto& pool = graph_->state_pool();
-            const uint32_t slen = pool.seq_len(slot);
-            if (slen >= 64u && slen > s.req.prompt_tokens.size()) {
-                std::vector<int32_t> full;
-                full.reserve(s.req.prompt_tokens.size() + s.gen_tokens.size());
-                full.insert(full.end(), s.req.prompt_tokens.begin(), s.req.prompt_tokens.end());
-                full.insert(full.end(), s.gen_tokens.begin(), s.gen_tokens.end());
-                const size_t cap_len = std::min<size_t>(full.size(), slen);
-                if (cap_len >= 64u && cap_len > s.req.prompt_tokens.size()) {
-                    const std::span<const int32_t> sp(full.data(), cap_len);
-                    if (!prefix_cache_->contains(sp)) {
-                        const Status cst = prefix_cache_->capture(slot, sp, pool, s.use_mtp ? mtp_.get() : nullptr,
-                                                                  s.use_dflash ? dflash_.get() : nullptr);
-                        if (!cst.ok()) {
-                            std::fprintf(stderr, "[qwen4_prefix_cache] finish capture failed: %s\n", cst.message.c_str());
-                        }
+        const uint32_t slot     = s.slot;
+        TokenCallback  cb       = std::move(s.cb);
+        const bool     want_cap = prefix_cache_ && (r == FinishReason::Stop || r == FinishReason::Length) &&
+                                  s.completion >= 16u && low_load_for_capture();
+        const bool     cap_mtp  = s.use_mtp;
+        const bool     cap_df   = s.use_dflash;
+        std::vector<int32_t> full;
+        if (want_cap) {
+            full.reserve(s.req.prompt_tokens.size() + s.gen_tokens.size());
+            full.insert(full.end(), s.req.prompt_tokens.begin(), s.req.prompt_tokens.end());
+            full.insert(full.end(), s.gen_tokens.begin(), s.gen_tokens.end());
+        }
+        s = Seq{};
+        active_.fetch_sub(1u, std::memory_order_relaxed);
+        // Deliver terminal SSE / [DONE] BEFORE prefix capture so client sees 0.0 ms capture tail latency;
+        // worker still holds gpu_mu_, so any immediate Turn-2 request will see the captured prefix on admit().
+        if (cb) {
+            cb(ev);
+            cb = nullptr;
+        }
+        if (want_cap) {
+            auto&          pool   = graph_->state_pool();
+            const uint32_t slen   = pool.seq_len(slot);
+            const size_t   cap_len = std::min<size_t>(full.size(), slen);
+            if (cap_len >= kMinPrefixCaptureTokens) {
+                const std::span<const int32_t> sp(full.data(), cap_len);
+                if (!prefix_cache_->contains(sp)) {
+                    const Status cst = prefix_cache_->capture(slot, sp, pool, cap_mtp ? mtp_.get() : nullptr,
+                                                              cap_df ? dflash_.get() : nullptr);
+                    if (!cst.ok()) {
+                        std::fprintf(stderr, "[qwen4_prefix_cache] finish capture failed: %s\n", cst.message.c_str());
                     }
                 }
             }
@@ -654,9 +688,6 @@ private:
         graph_->state_pool().free_slot(slot);
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (dflash_) dflash_->reset_slot_index(slot);
-        s = Seq{};
-        active_.fetch_sub(1u, std::memory_order_relaxed);
-        if (cb) cb(ev);
     }
 
     void fail_seq(Seq& s, const Status& st) { finish_seq(s, FinishReason::Error, nullptr, 0u, st.message); }
@@ -841,13 +872,13 @@ private:
         s.t_admit         = Clock::now();
         s.rng             = s.req.sampling.has_seed ? s.req.sampling.seed ^ 0x9E3779B97F4A7C15ULL
                                                     : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
-        const bool spec   = runtime_spec_.load(std::memory_order_relaxed);
-        s.use_mtp         = spec && mtp_ != nullptr;
-        s.use_suffix      = spec && !suffix_.empty();
-        // DFlash2 only drafts for greedy requests at low load (spec batches are <= kSpecMaxBatch sequences): above that
-        // the draft KV would have to be ingested for nothing, and a missed ingest cannot be recovered.
-        s.use_dflash      = spec && dflash_ != nullptr && !(s.req.sampling.temperature > 0.0f) &&
-                            admit_demand_ <= kSpecMaxBatch;
+        const bool spec      = runtime_spec_.load(std::memory_order_relaxed);
+        const uint32_t smax  = spec_max_batch();
+        s.use_mtp            = spec && mtp_ != nullptr && !(s.req.sampling.temperature > 0.0f) && admit_demand_ <= smax;
+        s.use_suffix         = spec && !suffix_.empty();
+        // DFlash2 only drafts for greedy requests at low load (spec batches are <= spec_max_batch() sequences): above
+        // that the draft KV would have to be ingested for nothing, and a missed ingest cannot be recovered.
+        s.use_dflash         = spec && dflash_ != nullptr && !(s.req.sampling.temperature > 0.0f) && admit_demand_ <= smax;
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (dflash_) dflash_->reset_slot_index(slot);
         if (prefix_cache_ && P >= 64u) {
@@ -989,7 +1020,9 @@ private:
             if (!mtp_->ingest_rows(s->slot, toks, pos, n, hc_taps(), 0u).ok()) mtp_failed(*s);
         }
         if (!last) return;
-        if (prefix_cache_ && P >= 64u) {
+        s->phase = Seq::Phase::Decode;
+        const bool finished = deliver(*s, &first, 1u);
+        if (!finished && prefix_cache_ && P >= kMinPrefixCaptureTokens && low_load_for_capture()) {
             const auto& pool = graph_->state_pool();
             if (pool.seq_len(s->slot) == P && !prefix_cache_->contains(s->req.prompt_tokens)) {
                 const Status cst = prefix_cache_->capture(s->slot, s->req.prompt_tokens, pool,
@@ -1000,8 +1033,6 @@ private:
                 }
             }
         }
-        s->phase = Seq::Phase::Decode;
-        deliver(*s, &first, 1u);
     }
 
     // ---------------------------------------------------------------- decode
@@ -1222,21 +1253,19 @@ private:
             if (s.active && s.phase == Seq::Phase::Decode) dec.push_back(&s);
         }
         if (dec.empty()) return;
-        const bool     spec_batch = dec.size() <= kSpecMaxBatch && spec_k_ > 0u;
+        const bool     spec_batch = dec.size() <= spec_max_batch() && spec_k_ > 0u;
         const uint32_t cap_rows   = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
         const uint32_t rows_max   = 1u + (spec_batch ? spec_k_ : 0u);
         uint32_t       per_group  = std::max<uint32_t>(1u, std::min<uint32_t>(graph_->options().max_seqs_per_step, cap_rows / rows_max));
-        if (dflash_ != nullptr) {
-            // Above kSpecMaxBatch nothing drafts any more and the draft KV is no longer ingested: drop DFlash2 for the
-            // affected requests (a later re-enable would find a hole). At <= kSpecMaxBatch, verify groups are capped at
-            // kDFlashGroupMax sequences so every one can still draft m >= 3 rows (B * (1 + m) <= 16).
-            if (!spec_batch) {
-                for (Seq* s : dec) {
-                    if (s->use_dflash) dflash_failed(*s);
-                }
-            } else {
-                per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kDFlashGroupMax}));
+        if (!spec_batch) {
+            // Above spec_max_batch() nothing drafts any more: drop speculative drafters cleanly so high-concurrency
+            // batches (c=4/8/16) run unsplit B-row plain decode HipGraphs with zero draft KV ingest overhead.
+            for (Seq* s : dec) {
+                if (s->use_dflash) dflash_failed(*s);
+                if (s->use_mtp) mtp_failed(*s);
             }
+        } else if (dflash_ != nullptr) {
+            per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kDFlashGroupMax}));
         }
         if (spec_batch && graph_->state_pool().max_verify_slots() > 0u) {
             per_group = std::max<uint32_t>(1u, std::min<uint32_t>(per_group, graph_->state_pool().max_verify_slots()));

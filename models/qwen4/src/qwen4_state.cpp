@@ -592,40 +592,113 @@ Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
 // ============================================================================
 namespace {
 
-Status download_dev_chunked(HipStream& st, const DeviceView& src, uint64_t bytes, const PinnedBuffer& stage,
-                            std::vector<uint8_t>* out) {
-    if (bytes == 0u) return Status::Ok();
-    if (!stage.valid()) return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: invalid pinned stage");
-    uint64_t off = 0;
-    while (off < bytes) {
-        const uint64_t n = std::min<uint64_t>(stage.size(), bytes - off);
-        if (Status s = st.download_async(src.slice(off, n), stage.view(0, n), n); !s.ok()) return s;
-        if (Status s = st.synchronize(); !s.ok()) return s;
-        const auto* p = static_cast<const uint8_t*>(stage.host_ptr());
-        out->insert(out->end(), p, p + n);
-        off += n;
-    }
-    return Status::Ok();
-}
+// Batches all device -> host transfers for one rank into a single contiguous staging buffer,
+// synchronizing only when `stage` fills or at `finish()` instead of once per tensor/page slice.
+struct PinnedDownloadBatch {
+    HipStream&            st;
+    const PinnedBuffer&   stage;
+    std::vector<uint8_t>* out;
+    uint64_t              write_off = 0;
+    uint64_t              used      = 0;
 
-Status upload_dev_chunked(HipStream& st, const DeviceView& dst, uint64_t bytes, const PinnedBuffer& stage,
-                          std::span<const uint8_t> src, uint64_t* io_off) {
-    if (bytes == 0u) return Status::Ok();
-    if (!stage.valid()) return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: invalid pinned stage");
-    if (*io_off + bytes > src.size()) {
-        return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: truncated prefix snapshot");
+    PinnedDownloadBatch(HipStream& stream, const PinnedBuffer& staging,
+                        std::vector<uint8_t>* dst, uint64_t initial_off) noexcept
+        : st(stream), stage(staging), out(dst), write_off(initial_off) {}
+
+    ~PinnedDownloadBatch() {
+        if (used > 0u) (void)st.synchronize();
     }
-    uint64_t off = 0;
-    while (off < bytes) {
-        const uint64_t n = std::min<uint64_t>(stage.size(), bytes - off);
-        std::memcpy(stage.host_ptr(), src.data() + *io_off + off, n);
-        if (Status s = st.upload_async(stage.view(0, n), dst.slice(off, n), n); !s.ok()) return s;
-        if (Status s = st.synchronize(); !s.ok()) return s;
-        off += n;
+
+    Status flush() noexcept {
+        if (used == 0u) return Status::Ok();
+        if (Status s = st.synchronize(); !s.ok()) {
+            used = 0u;
+            return s;
+        }
+        std::memcpy(out->data() + write_off, stage.host_ptr(), used);
+        write_off += used;
+        used = 0u;
+        return Status::Ok();
     }
-    *io_off += bytes;
-    return Status::Ok();
-}
+
+    Status enqueue(const DeviceView& src, uint64_t bytes) noexcept {
+        if (bytes == 0u) return Status::Ok();
+        if (!stage.valid() || stage.size() == 0u) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: invalid pinned stage");
+        }
+        uint64_t off = 0;
+        while (off < bytes) {
+            if (used == stage.size()) {
+                if (Status s = flush(); !s.ok()) return s;
+            }
+            const uint64_t n = std::min<uint64_t>(stage.size() - used, bytes - off);
+            if (Status s = st.download_async(src.slice(off, n), stage.view(used, n), n); !s.ok()) {
+                (void)st.synchronize();
+                used = 0u;
+                return s;
+            }
+            off += n;
+            used += n;
+        }
+        return Status::Ok();
+    }
+
+    Status finish() noexcept { return flush(); }
+};
+
+// Batches all host -> device transfers into a single contiguous staging buffer,
+// synchronizing only when `stage` fills or at `finish()`.
+struct PinnedUploadBatch {
+    HipStream&               st;
+    const PinnedBuffer&      stage;
+    std::span<const uint8_t> src;
+    uint64_t                 src_off = 0;
+    uint64_t                 used    = 0;
+
+    PinnedUploadBatch(HipStream& stream, const PinnedBuffer& staging,
+                      std::span<const uint8_t> bytes) noexcept
+        : st(stream), stage(staging), src(bytes) {}
+
+    ~PinnedUploadBatch() {
+        if (used > 0u) (void)st.synchronize();
+    }
+
+    Status flush() noexcept {
+        if (used == 0u) return Status::Ok();
+        const Status s = st.synchronize();
+        used = 0u;
+        return s;
+    }
+
+    Status enqueue(const DeviceView& dst, uint64_t bytes) noexcept {
+        if (bytes == 0u) return Status::Ok();
+        if (!stage.valid() || stage.size() == 0u) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: invalid pinned stage");
+        }
+        if (src_off + bytes > src.size()) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4_state: truncated prefix snapshot");
+        }
+        uint64_t off = 0;
+        while (off < bytes) {
+            if (used == stage.size()) {
+                if (Status s = flush(); !s.ok()) return s;
+            }
+            const uint64_t n = std::min<uint64_t>(stage.size() - used, bytes - off);
+            std::memcpy(static_cast<uint8_t*>(stage.host_ptr()) + used, src.data() + src_off, n);
+            if (Status s = st.upload_async(stage.view(used, n), dst.slice(off, n), n); !s.ok()) {
+                (void)st.synchronize();
+                used = 0u;
+                return s;
+            }
+            off += n;
+            src_off += n;
+            used += n;
+        }
+        return Status::Ok();
+    }
+
+    Status finish() noexcept { return flush(); }
+};
 
 } // namespace
 
@@ -645,36 +718,48 @@ uint64_t Qwen4StatePool::prefix_rank_bytes(uint32_t token_count) const noexcept 
 Status Qwen4StatePool::export_slot_prefix(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
                                           std::vector<uint8_t>* out) const {
     if (out == nullptr) return bad("export_slot_prefix: null out");
-    if (rank >= cfg_.tp) return bad("export_slot_prefix: rank out of range");
-    if (Status st = check_slot(slot, "export_slot_prefix"); !st.ok()) return st;
+    out->clear();
+    return export_slot_prefix_append(slot, rank, stage, out);
+}
+
+Status Qwen4StatePool::export_slot_prefix_append(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                                 std::vector<uint8_t>* out) const {
+    if (out == nullptr) return bad("export_slot_prefix_append: null out");
+    if (rank >= cfg_.tp) return bad("export_slot_prefix_append: rank out of range");
+    if (Status st = check_slot(slot, "export_slot_prefix_append"); !st.ok()) return st;
     const SlotHost& s = slots_[slot];
-    if (!s.state_valid || s.seq_len == 0u) return bad("export_slot_prefix: slot has no valid state");
-    if (s.verify_open) return bad("export_slot_prefix: verify window open");
+    if (!s.state_valid || s.seq_len == 0u) return bad("export_slot_prefix_append: slot has no valid state");
+    if (s.verify_open) return bad("export_slot_prefix_append: verify window open");
 
     const uint32_t pages = (s.seq_len + cfg_.page_tokens - 1u) / cfg_.page_tokens;
-    if (s.pages.size() < pages) return bad("export_slot_prefix: insufficient KV pages allocated");
+    if (s.pages.size() < pages) return bad("export_slot_prefix_append: insufficient KV pages allocated");
 
-    const uint64_t expect = prefix_rank_bytes(s.seq_len);
-    out->clear();
-    out->reserve(expect);
+    const uint64_t base_off = out->size();
+    const uint64_t expect   = prefix_rank_bytes(s.seq_len);
+    out->resize(base_off + expect);
 
-    if (Status d = devices_[rank]->set_current(); !d.ok()) return d;
-    HipStream& st = devices_[rank]->compute_stream();
-    const RankBuffers& rb = ranks_[rank];
-    const uint64_t rec = s.cur;
+    if (Status d = devices_[rank]->set_current(); !d.ok()) {
+        out->resize(base_off);
+        return d;
+    }
+    HipStream&         st  = devices_[rank]->compute_stream();
+    const RankBuffers& rb  = ranks_[rank];
+    const uint64_t     rec = s.cur;
 
-    auto pull = [&](const DeviceView& v, uint64_t bytes) -> Status {
-        return download_dev_chunked(st, v, bytes, stage, out);
+    PinnedDownloadBatch batch(st, stage, out, base_off);
+    auto                fail_restore = [&](Status err) {
+        out->resize(base_off);
+        return err;
     };
 
     if (const uint64_t b = cfg_.gdn_state_record_bytes(); b > 0u) {
-        if (Status e = pull(rb.gdn_state.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.gdn_state.view(rec * b, b), b); !e.ok()) return fail_restore(e);
     }
     if (const uint64_t b = cfg_.gdn_conv_record_bytes(); b > 0u) {
-        if (Status e = pull(rb.gdn_conv.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.gdn_conv.view(rec * b, b), b); !e.ok()) return fail_restore(e);
     }
     if (const uint64_t b = cfg_.ple_conv_record_bytes(); b > 0u) {
-        if (Status e = pull(rb.ple_conv.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.ple_conv.view(rec * b, b), b); !e.ok()) return fail_restore(e);
     }
 
     const uint64_t L   = cfg_.num_kv_layers();
@@ -683,8 +768,8 @@ Status Qwen4StatePool::export_slot_prefix(uint32_t slot, uint32_t rank, const Pi
         const uint64_t pid = uint64_t(s.pages[pi]);
         for (uint64_t l = 0; l < L; ++l) {
             const PagedKvView view = kv(rank, uint32_t(l));
-            if (Status e = pull(view.k.slice(pid * plb, plb), plb); !e.ok()) return e;
-            if (Status e = pull(view.v.slice(pid * plb, plb), plb); !e.ok()) return e;
+            if (Status e = batch.enqueue(view.k.slice(pid * plb, plb), plb); !e.ok()) return fail_restore(e);
+            if (Status e = batch.enqueue(view.v.slice(pid * plb, plb), plb); !e.ok()) return fail_restore(e);
         }
     }
 
@@ -694,14 +779,22 @@ Status Qwen4StatePool::export_slot_prefix(uint32_t slot, uint32_t rank, const Pi
         if (gbytes > 0u) {
             const uint64_t slot_gbase = uint64_t(slot) * L * gb;
             for (uint64_t l = 0; l < L; ++l) {
-                if (Status e = pull(rb.qsa_groups.view(slot_gbase + l * gb, gbytes), gbytes); !e.ok()) return e;
+                if (Status e = batch.enqueue(rb.qsa_groups.view(slot_gbase + l * gb, gbytes), gbytes); !e.ok()) {
+                    return fail_restore(e);
+                }
             }
         }
         const uint64_t pb = L * cfg_.qsa_pending_layer_bytes();
-        if (Status e = pull(rb.qsa_pending.view(uint64_t(slot) * pb, pb), pb); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.qsa_pending.view(uint64_t(slot) * pb, pb), pb); !e.ok()) {
+            return fail_restore(e);
+        }
     }
 
-    if (out->size() != expect) return bad("export_slot_prefix: internal byte count mismatch");
+    if (Status e = batch.finish(); !e.ok()) return fail_restore(e);
+    if (batch.write_off != base_off + expect) {
+        out->resize(base_off);
+        return bad("export_slot_prefix_append: internal byte count mismatch");
+    }
     return Status::Ok();
 }
 
@@ -718,23 +811,20 @@ Status Qwen4StatePool::import_slot_prefix(uint32_t slot, uint32_t rank, uint32_t
     if (bytes.size() != prefix_rank_bytes(token_count)) return bad("import_slot_prefix: payload size mismatch");
 
     if (Status d = devices_[rank]->set_current(); !d.ok()) return d;
-    HipStream& st = devices_[rank]->compute_stream();
-    const RankBuffers& rb = ranks_[rank];
-    const uint64_t rec = s.cur;
-    uint64_t off = 0;
+    HipStream&         st  = devices_[rank]->compute_stream();
+    const RankBuffers& rb  = ranks_[rank];
+    const uint64_t     rec = s.cur;
 
-    auto push = [&](const DeviceView& v, uint64_t b) -> Status {
-        return upload_dev_chunked(st, v, b, stage, bytes, &off);
-    };
+    PinnedUploadBatch batch(st, stage, bytes);
 
     if (const uint64_t b = cfg_.gdn_state_record_bytes(); b > 0u) {
-        if (Status e = push(rb.gdn_state.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.gdn_state.view(rec * b, b), b); !e.ok()) return e;
     }
     if (const uint64_t b = cfg_.gdn_conv_record_bytes(); b > 0u) {
-        if (Status e = push(rb.gdn_conv.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.gdn_conv.view(rec * b, b), b); !e.ok()) return e;
     }
     if (const uint64_t b = cfg_.ple_conv_record_bytes(); b > 0u) {
-        if (Status e = push(rb.ple_conv.view(rec * b, b), b); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.ple_conv.view(rec * b, b), b); !e.ok()) return e;
     }
 
     const uint64_t L   = cfg_.num_kv_layers();
@@ -743,8 +833,8 @@ Status Qwen4StatePool::import_slot_prefix(uint32_t slot, uint32_t rank, uint32_t
         const uint64_t pid = uint64_t(s.pages[pi]);
         for (uint64_t l = 0; l < L; ++l) {
             const PagedKvView view = kv(rank, uint32_t(l));
-            if (Status e = push(view.k.slice(pid * plb, plb), plb); !e.ok()) return e;
-            if (Status e = push(view.v.slice(pid * plb, plb), plb); !e.ok()) return e;
+            if (Status e = batch.enqueue(view.k.slice(pid * plb, plb), plb); !e.ok()) return e;
+            if (Status e = batch.enqueue(view.v.slice(pid * plb, plb), plb); !e.ok()) return e;
         }
     }
 
@@ -754,14 +844,17 @@ Status Qwen4StatePool::import_slot_prefix(uint32_t slot, uint32_t rank, uint32_t
         if (gbytes > 0u) {
             const uint64_t slot_gbase = uint64_t(slot) * L * gb;
             for (uint64_t l = 0; l < L; ++l) {
-                if (Status e = push(rb.qsa_groups.view(slot_gbase + l * gb, gbytes), gbytes); !e.ok()) return e;
+                if (Status e = batch.enqueue(rb.qsa_groups.view(slot_gbase + l * gb, gbytes), gbytes); !e.ok()) {
+                    return e;
+                }
             }
         }
         const uint64_t pb = L * cfg_.qsa_pending_layer_bytes();
-        if (Status e = push(rb.qsa_pending.view(uint64_t(slot) * pb, pb), pb); !e.ok()) return e;
+        if (Status e = batch.enqueue(rb.qsa_pending.view(uint64_t(slot) * pb, pb), pb); !e.ok()) return e;
     }
 
-    if (off != bytes.size()) return bad("import_slot_prefix: internal byte count mismatch");
+    if (Status e = batch.finish(); !e.ok()) return e;
+    if (batch.src_off != bytes.size()) return bad("import_slot_prefix: internal byte count mismatch");
     if (rank + 1u == cfg_.tp) {
         s.state_valid = true;
         s.seq_len     = token_count;
