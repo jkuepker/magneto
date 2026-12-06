@@ -35,6 +35,7 @@
 #include "qwen4_graph.hpp"
 #include "qwen4_mtp.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_verify_util.hpp"
 
 #include "blake3.hpp"
 
@@ -1427,7 +1428,10 @@ private:
                 while (a < it.m && sampled_[it.row0 + a] == it.tok[1u + a]) ++a;
                 for (uint32_t i = 0; i < a; ++i) out[n_out++] = it.tok[1u + i];
                 out[n_out++] = sampled_[it.row0 + a];
-                if (Status cs = graph_->state_pool().commit_verify(s.slot, a + 1u); !cs.ok()) {
+                const uint32_t n_emit = count_deliverable_tokens(
+                    out.data(), n_out, s.completion, s.m.prompt_tokens, cfg_.max_model_len, s.req.sampling);
+                const uint32_t rows_kept = verify_commit_rows(a, n_emit);
+                if (Status cs = graph_->state_pool().commit_verify(s.slot, rows_kept); !cs.ok()) {
                     fail_seq(s, cs);
                     continue;
                 }

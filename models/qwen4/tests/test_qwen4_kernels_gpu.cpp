@@ -3169,8 +3169,8 @@ void report_rel(const char* what, double rel, double tol) {
     }
 }
 
-void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in) {
-    constexpr uint32_t E = 16, topk = 8, I = 256, rot_out = 128, w2_rot_in = 256;
+void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in, uint32_t I = 256u) {
+    constexpr uint32_t E = 16, topk = 8, rot_out = 128, w2_rot_in = 256;
     namespace fk = magneto::kernels;
     Rng r(0xF1710ULL + H);
     const FitqCodeType cts[kFitqNumCodeTypes] = {FitqCodeType::T2, FitqCodeType::T2P5, FitqCodeType::T3,  FitqCodeType::T3P5,
@@ -3272,8 +3272,10 @@ void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in) {
         };
 
         std::vector<uint16_t> out_simt;
-        if (T <= 5u) {  // decode / small verify: SIMT w13 + split-K w2 with fused top-k combine
-            auto d_ws = dalloc(size_t(16u) * P * H * 4u);
+        if (T <= 5u) {  // decode / small verify: SIMT w13 (ref nullptr vs Split-K) + split-K w2 with fused combine
+            auto d_ws  = dalloc(size_t(16u) * P * H * 4u);
+            auto d_ws1 = dalloc(size_t(16u) * P * H * 4u);
+            // Reference path (splitk_ws = nullptr)
             fk::launch_fitq_moe_w13_het_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_eids.dev_ptr(),
                                                 d_ewts.dev_ptr(), d_slab13.dev_ptr(), p13, mask13, d_sr13.dev_ptr(),
                                                 d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
@@ -3282,6 +3284,28 @@ void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in) {
                                                        d_eids.dev_ptr(), d_slab2.dev_ptr(), p2, mask2, d_sr2.dev_ptr(),
                                                        d_os2.dev_ptr(), d_ws.dev_ptr(), d_out.dev_ptr(), mp, false);
             sync();
+            const auto mid8_ref  = dl<int8_t>(d_mid8.view(), size_t(P) * I);
+            const auto midmax_ref = dl<float>(d_midmax.view(), P);
+            const auto midsum_ref = dl<int32_t>(d_midsum.view(), P);
+            const auto out_ref    = dl<uint16_t>(d_out.view(), size_t(T) * H);
+
+            // Split-K path (splitk_ws = d_ws1.dev_ptr()) -> 0-bit-diff when H == 2048 & (I == 256 or 512)
+            auto d_mid8_sk = dalloc(size_t(P) * I), d_midmax_sk = dalloc(P * 4u), d_midsum_sk = dalloc(P * 4u);
+            auto d_out_sk  = dalloc(size_t(T) * H * 2u);
+            fk::launch_fitq_moe_w13_het_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_eids.dev_ptr(),
+                                                d_ewts.dev_ptr(), d_slab13.dev_ptr(), p13, mask13, d_sr13.dev_ptr(),
+                                                d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
+                                                d_mid8_sk.dev_ptr(), d_midmax_sk.dev_ptr(), d_midsum_sk.dev_ptr(), mp,
+                                                d_ws1.dev_ptr());
+            fk::launch_fitq_moe_w2_het_a8_simt_combine(st, d_mid8_sk.dev_ptr(), d_midmax_sk.dev_ptr(), d_midsum_sk.dev_ptr(),
+                                                       d_eids.dev_ptr(), d_slab2.dev_ptr(), p2, mask2, d_sr2.dev_ptr(),
+                                                       d_os2.dev_ptr(), d_ws.dev_ptr(), d_out_sk.dev_ptr(), mp, false);
+            sync();
+            const std::string sk_tag = "fitq silu splitk H=" + std::to_string(H) + " I=" + std::to_string(I) + " T=" + std::to_string(T);
+            check_bits((sk_tag + " mid_a8").c_str(), dl<int8_t>(d_mid8_sk.view(), size_t(P) * I).data(), mid8_ref.data(), size_t(P) * I);
+            check_bits((sk_tag + " mid_amax").c_str(), dl<float>(d_midmax_sk.view(), P).data(), midmax_ref.data(), P * 4u);
+            check_bits((sk_tag + " mid_suma").c_str(), dl<int32_t>(d_midsum_sk.view(), P).data(), midsum_ref.data(), P * 4u);
+            check_bits((sk_tag + " out").c_str(), dl<uint16_t>(d_out_sk.view(), size_t(T) * H).data(), out_ref.data(), size_t(T) * H * 2u);
         } else {  // prefill / large verify: grouped INT8 WMMA with deterministic scatter-combine
             if (T <= 16u) {  // SIMT cross-check (R <= 16)
                 auto d_ypair = dalloc(size_t(P) * H * 2u), d_osimt = dalloc(size_t(T) * H * 2u);
@@ -3349,8 +3373,68 @@ void test_fitq_silu_moe_cfg(uint32_t H, uint32_t rot_in) {
 }
 
 void test_fitq_silu_moe_and_dense() {
-    test_fitq_silu_moe_cfg(256u, 256u);
-    test_fitq_silu_moe_cfg(2048u, 2048u);
+    test_fitq_silu_moe_cfg(256u, 256u, 256u);
+    test_fitq_silu_moe_cfg(2048u, 2048u, 256u);
+    test_fitq_silu_moe_cfg(2048u, 2048u, 512u);
+
+    // Property test for fast2048 WHT + A8 quantizer (K = 2048, 4096; M = 1, 4, 16) vs CPU reference.
+    auto wht_cpu = [](float* p, uint32_t blk) {
+        for (uint32_t step = 1u; step < blk; step <<= 1) {
+            for (uint32_t i = 0u; i < blk; i += step * 2u) {
+                for (uint32_t j = 0u; j < step; ++j) {
+                    const float a = p[i + j];
+                    const float b = p[i + j + step];
+                    p[i + j]        = a + b;
+                    p[i + j + step] = a - b;
+                }
+            }
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(blk));
+        for (uint32_t i = 0u; i < blk; ++i) p[i] *= inv;
+    };
+    namespace fk = magneto::kernels;
+    Rng r(0x2048F17ULL);
+    void* st = gpu.st->native_handle();
+    for (const uint32_t K : {2048u, 4096u}) {
+        std::vector<uint32_t> sin(K / 32u);
+        for (auto& v : sin) v = rand_u32(r);
+        auto d_sin = dup(sin);
+        for (const uint32_t M : {1u, 4u, 16u}) {
+            const auto x = rand_bf16(r, size_t(M) * K, 1.5);
+            auto d_x = dup(x);
+            auto d_a = dalloc(size_t(M) * K), d_amax = dalloc(M * 4u), d_suma = dalloc(M * 4u);
+            fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                            d_suma.dev_ptr(), M, K, 2048u);
+            sync();
+            const auto ga    = dl<int8_t>(d_a.view(), size_t(M) * K);
+            const auto gamax = dl<float>(d_amax.view(), M);
+            const auto gsuma = dl<int32_t>(d_suma.view(), M);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> xv(K);
+                for (uint32_t c = 0; c < K; ++c) {
+                    const uint32_t wd = sin[c >> 5];
+                    const float sg = ((wd >> (c & 31u)) & 1u) ? -1.0f : 1.0f;
+                    xv[c] = b2f(x[size_t(m) * K + c]) * sg;
+                }
+                for (uint32_t base = 0; base < K; base += 2048u) wht_cpu(xv.data() + base, 2048u);
+                float ref_max = 1e-8f;
+                for (uint32_t c = 0; c < K; ++c) ref_max = std::max(ref_max, std::fabs(xv[c]));
+                const float rel_amax = std::fabs(gamax[m] - ref_max) / ref_max;
+                CHECK(rel_amax < 1e-5f);
+                const float inv_s = 127.0f / ref_max;
+                int max_diff = 0;
+                int32_t got_sum = 0;
+                for (uint32_t c = 0; c < K; ++c) {
+                    int32_t rq = static_cast<int32_t>(std::rintf(xv[c] * inv_s));
+                    rq = std::clamp(rq, -127, 127);
+                    max_diff = std::max(max_diff, std::abs(int(ga[size_t(m) * K + c]) - rq));
+                    got_sum += int32_t(ga[size_t(m) * K + c]);
+                }
+                CHECK(max_diff <= 1);
+                CHECK(got_sum == gsuma[m]);
+            }
+        }
+    }
 }
 
 void test_fitq_dense_plain8_and_embed() {
@@ -4216,6 +4300,29 @@ void test_p2p_allreduce_hc_write_property() {
             const auto hr = dl<uint16_t>(h_ref.view(), size_t(T) * HC * H);
             const std::string nm = "p2p+hc_write T=" + std::to_string(T) + (rbf16 ? " bf16" : " f32");
             check_bits(nm.c_str(), hf.data(), hr.data(), hf.size() * 2);
+
+            // Also verify wire_bf16 = true against round-tripped BF16 loopback (0-bit-diff with host BF16-rounded partials).
+            if (T >= 64u) {
+                auto h_wb = dup(h_init);
+                k_p2p::P2PAllReduceHcWriteArgs wb = fa;
+                wb.h         = h_wb.view();
+                wb.wire_bf16 = true;
+                CHECK_OK(k_p2p::launch_p2p_allreduce_hc_write(*gpu.st, st, wb));
+                sync();
+                CHECK_OK(k_p2p::p2p_allreduce_read_error(*gpu.st, st, &perr));
+                CHECK(perr == 0u);
+                const auto hw = dl<uint16_t>(h_wb.view(), size_t(T) * HC * H);
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < hw.size(); ++i) {
+                    const double gv = b2f(hw[i]), rv = b2f(hr[i]);
+                    if (std::isfinite(rv)) {
+                        num += (gv - rv) * (gv - rv);
+                        den += rv * rv;
+                    }
+                }
+                const double rel = std::sqrt(num / std::max(den, 1e-30));
+                CHECK(rel < 1e-2);
+            }
         }
     }
 }

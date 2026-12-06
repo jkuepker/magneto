@@ -184,7 +184,8 @@ k_p2p::P2PAllReduceArgs ar_args(const DeviceView& in, const DeviceView& out, uin
 }
 
 k_p2p::P2PAllReduceHcWriteArgs ar_hc_args(const DeviceView& in, const DeviceView& h, const DeviceView& inj,
-                                          uint32_t T, uint32_t H, uint32_t hc, bool round_bf16) {
+                                          uint32_t T, uint32_t H, uint32_t hc, bool round_bf16,
+                                          bool wire_bf16 = false) {
     k_p2p::P2PAllReduceHcWriteArgs a;
     a.input      = in;
     a.h          = h;
@@ -193,7 +194,16 @@ k_p2p::P2PAllReduceHcWriteArgs ar_hc_args(const DeviceView& in, const DeviceView
     a.hidden     = H;
     a.hc         = hc;
     a.round_bf16 = round_bf16;
+    a.wire_bf16  = wire_bf16;
     return a;
+}
+
+bool p2p_prefill_wire_bf16_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_Q4_P2P_WIRE_BF16");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
 }
 
 } // namespace
@@ -1537,8 +1547,9 @@ Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
     if (opts_.tp == 2u) {
         const uint64_t ne = uint64_t(T) * H_;
         if ((H_ & 3u) == 0u) {
-            return k_p2p::launch_p2p_allreduce_hc_write(s, p2p_state(r, ne),
-                                                        ar_hc_args(yp, h, inj, T, H_, hc_, /*round_bf16=*/false));
+            const bool wire_bf16 = !ex.recurrent && T >= 64u && (H_ & 7u) == 0u && p2p_prefill_wire_bf16_enabled();
+            return k_p2p::launch_p2p_allreduce_hc_write(
+                s, p2p_state(r, ne), ar_hc_args(yp, h, inj, T, H_, hc_, /*round_bf16=*/false, wire_bf16));
         }
         DeviceView y = rows_of(w.y, T, H4);
         Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(yp, y, ne, k_p2p::P2PDType::F32)));
@@ -1619,7 +1630,7 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
             st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, ids.dev_ptr, wt.dev_ptr,
             gu.streams.dev_ptr, d13, gu.code_mask, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in,
             w.fitq_moe_mid_bf16.dev_ptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr,
-            w.fitq_moe_mid_suma.dev_ptr, mp13, nullptr);
+            w.fitq_moe_mid_suma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr);
         kernels::launch_fitq_moe_w2_het_a8_simt_combine(
             st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, ids.dev_ptr,
             dn.streams.dev_ptr, d2, dn.code_mask, dn.s_row.dev_ptr, w2_osigns, w.fitq_moe_splitk.dev_ptr,
@@ -1740,8 +1751,9 @@ Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
         // One AllReduce of the F32 partials, one RNE rounding to BF16 (+ fused h += inj * y).
         const uint64_t ne = uint64_t(T) * H_;
         if ((H_ & 3u) == 0u) {
-            return k_p2p::launch_p2p_allreduce_hc_write(s, p2p_state(r, ne),
-                                                        ar_hc_args(rt, h, inj, T, H_, hc_, /*round_bf16=*/true));
+            const bool wire_bf16 = !ex.recurrent && T >= 64u && (H_ & 7u) == 0u && p2p_prefill_wire_bf16_enabled();
+            return k_p2p::launch_p2p_allreduce_hc_write(
+                s, p2p_state(r, ne), ar_hc_args(rt, h, inj, T, H_, hc_, /*round_bf16=*/true, wire_bf16));
         }
         Q4_TRY(k_p2p::launch_p2p_allreduce(s, p2p_state(r, ne), ar_args(rt, y, ne, k_p2p::P2PDType::BF16)));
     }

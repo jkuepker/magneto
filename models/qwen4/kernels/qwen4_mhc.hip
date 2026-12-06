@@ -233,12 +233,64 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x(const float* __restrict_
     }
 }
 
+constexpr uint32_t kXUpCols = 2u;
+
+// Low-VGPR streaming Class X up+mix for T == 1: keeps only 2 streams of W_up in flight (cur + nxt prefetch)
+// so occupancy doubles while maintaining 0-bit-diff with k_hc_up_mix_x<NS> (`T >= 2`).
+template <uint32_t NS>
+__global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x_t1(const float* __restrict__ hn,
+                                                               const float* __restrict__ dws,
+                                                               const uint16_t* __restrict__ w_up,
+                                                               uint16_t* __restrict__ x_out,
+                                                               uint32_t hidden, uint32_t lowrank) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t d0   = (blockIdx.x * kUpWaves + (threadIdx.x >> 5)) * kXUpCols;
+    if (d0 >= hidden) return;  // wave-uniform; no barriers
+    const bool     has_d1 = (d0 + 1u) < hidden;
+    const uint32_t c      = lane * 8u;
+    const bool     active = c < lowrank;
+    float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), x1 = x0;
+    if (active) {
+        x0 = *reinterpret_cast<const float4*>(dws + c);
+        x1 = *reinterpret_cast<const float4*>(dws + c + 4u);
+    }
+    const uint16_t* base_row = w_up + uint64_t(d0) * lowrank + c;
+    const uint64_t  s_stride = uint64_t(hidden) * lowrank;
+    uint4 wa_cur = active ? *reinterpret_cast<const uint4*>(base_row) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 wb_cur = (active && has_d1) ? *reinterpret_cast<const uint4*>(base_row + lowrank) : make_uint4(0u, 0u, 0u, 0u);
+    const float* hnr = hn + d0;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < NS; ++s) {
+        uint4 wa_nxt = make_uint4(0u, 0u, 0u, 0u);
+        uint4 wb_nxt = make_uint4(0u, 0u, 0u, 0u);
+        if (s + 1u < NS && active) {
+            const uint16_t* nrow = base_row + uint64_t(s + 1u) * s_stride;
+            wa_nxt = *reinterpret_cast<const uint4*>(nrow);
+            if (has_d1) wb_nxt = *reinterpret_cast<const uint4*>(nrow + lowrank);
+        }
+        const float da = wave32_sum(dot8(wa_cur, x0, x1, 0.0f));
+        const float db = wave32_sum(dot8(wb_cur, x0, x1, 0.0f));
+        if (lane == 0u) {
+            acc0 = fmaf(sigmoid_f32(da), hnr[uint64_t(s) * hidden], acc0);
+            if (has_d1) acc1 = fmaf(sigmoid_f32(db), hnr[uint64_t(s) * hidden + 1u], acc1);
+        }
+        wa_cur = wa_nxt;
+        wb_cur = wb_nxt;
+    }
+    if (lane == 0u) {
+        uint16_t* xo = x_out + d0;
+        xo[0] = f2bf_rne(acc0 / float(NS));
+        if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
+    }
+}
+
 // Class X up + mix: grid (ceil(H / 16)', ceil(T / 16)), block 256; wave -> the two hidden indices d0 = 2 w', d0 + 1
 // (d0 + 1 absent for odd H: wave-uniform flag), NS = hc register-resident W_up rows per index (lane holds 8 of the
 // <= 256 low-rank columns of each; rows s*H + d0 and s*H + d0 + 1 are adjacent, 1 KB contiguous per s), loops over
 // <= 16 tokens; the dws chunk of each token is loaded once for both indices. Per index exactly the arithmetic of
 // k_hc_up_mix (bit-identical to it), so each token row is independent of the group size.
-constexpr uint32_t kXUpCols = 2u;
 
 template <uint32_t NS>
 __global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x(const float* __restrict__ hn, const float* __restrict__ dws,
@@ -360,6 +412,11 @@ void launch_up_mix_x(hipStream_t st, const float* hn, const float* dws, const Hc
     const uint32_t tg  = (T + kXTokens - 1u) / kXTokens;
     const uint32_t per = kUpWaves * kXUpCols;  // hidden indices per block (8 -> 4 blocks/CU)
     const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kUpWaves);
+    if (T == 1u) {
+        hipLaunchKernelGGL((k_hc_up_mix_x_t1<NS>), dim3(gx), dim3(kUpThreads), 0, st, hn, dws,
+                           static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, w.hidden, w.lowrank);
+        return;
+    }
     hipLaunchKernelGGL((k_hc_up_mix_x<NS>), dim3(gx, tg), dim3(kUpThreads), 0, st, hn, dws,
                        static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, T, w.hidden, w.lowrank);
 }
@@ -392,21 +449,21 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const DeviceView hn  = workspace.slice(0, hn_bytes);
     auto*            dws = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace.dev_ptr) + hn_bytes);
 
-    Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
-                                            num_tokens * S, H, eps, /*weight_groups=*/S);
-    if (!s.ok()) return s;
-
     const auto     st   = static_cast<hipStream_t>(stream.native_handle());
     const uint32_t rows = R + (inj_out != nullptr ? S : 0u);
     float*         inj  = (inj_out != nullptr) ? static_cast<float*>(inj_out->dev_ptr) : nullptr;
     const uint16_t* wi  = (inj_out != nullptr) ? static_cast<const uint16_t*>(w.w_inj.dev_ptr) : nullptr;
-    const float*   hnp  = static_cast<const float*>(hn.dev_ptr);
+    float*         hnw  = static_cast<float*>(hn.dev_ptr);
+    const float*   hnp  = hnw;
     uint16_t*      xo   = static_cast<uint16_t*>(x_out.dev_ptr);
 
-    // ---- Class X (strict SIMT): multi-wave K-split down(+inj), register-resident W_up ----
+    Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
+                                            num_tokens * S, H, eps, /*weight_groups=*/S);
+    if (!s.ok()) return s;
+
+    // ---- Class X (strict SIMT): multi-wave K-split down(+inj), register-resident / T=1 streaming W_up ----
     const uint32_t nit       = static_cast<uint32_t>((K + 2047u) / 2048u);
     const bool     down_fast = nit <= 8u;
-    const bool     up_fast   = R <= 256u && (S == 1u || S == 2u || S == 4u || S == 8u);
     const uint32_t Ku        = static_cast<uint32_t>(K);
     if (down_fast) {
         if (nit <= 1u)      launch_down_x<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
@@ -417,6 +474,7 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
         hipLaunchKernelGGL(k_hc_down, dim3((rows + kWaves - 1u) / kWaves, num_tokens), dim3(kThreads), 0, st, hnp,
                            static_cast<const uint16_t*>(w.w_down.dev_ptr), wi, dws, inj, H, S, R, rows);
     }
+    const bool up_fast = R <= 256u && (S == 1u || S == 2u || S == 4u || S == 8u);
     s = hip_err(hipGetLastError(), "hc_collapse(down)");
     if (!s.ok()) return s;
     if (up_fast) {

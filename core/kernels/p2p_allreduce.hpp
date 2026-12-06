@@ -107,9 +107,10 @@ struct P2PAllReduceHcWriteArgs {
     DeviceView h;                        // in-place BF16 [num_tokens, hc, hidden] (16 B aligned)
     DeviceView inj;                      // F32 [num_tokens, hc] (16 B aligned)
     uint32_t   num_tokens = 0;
-    uint32_t   hidden     = 0;           // must be a non-zero multiple of 4
+    uint32_t   hidden     = 0;           // must be a non-zero multiple of 4 (multiple of 8 if wire_bf16)
     uint32_t   hc         = 0;           // must be non-zero (fast path: hc == 4)
     bool       round_bf16 = false;       // true: 1x RNE cast to BF16 before hc_write (MoE); false: exact F32 (mixer)
+    bool       wire_bf16  = false;       // true: quantize F32 partials to BF16 over PCIe BAR (halves wire traffic)
 };
 
 // Allocates and zeroes one rank's buffers on `dev` (synchronous; uses `dev.compute_stream()`).

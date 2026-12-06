@@ -12,6 +12,7 @@
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
 #include "../src/qwen4_prefix_cache.hpp"
 #include "../src/qwen4_state.hpp"
+#include "../src/qwen4_verify_util.hpp"
 
 #include <unistd.h>
 
@@ -1422,7 +1423,52 @@ static void test_qwen4_prefix_cache_cpu() {
     fs::remove_all(ssd_dir, ec);
 }
 
+// Property test for early-EOS / stop / max_tokens speculative verify commit length.
+void test_verify_commit_early_eos_property() {
+    for (uint32_t L : {16u, 64u, 512u}) {
+        for (uint32_t m = 1u; m <= 8u; ++m) {
+            for (uint32_t a = 0u; a <= m; ++a) {
+                const uint32_t n_out = a + 1u;
+                // Sweep stop token placed at every output position (plus no stop at stop_pos == n_out).
+                for (uint32_t stop_pos = 0u; stop_pos <= n_out; ++stop_pos) {
+                    std::array<int32_t, 16> out{};
+                    for (uint32_t i = 0u; i < n_out; ++i) out[i] = int32_t(100u + i);
+                    if (stop_pos < n_out) out[stop_pos] = (stop_pos & 1u) ? kTokImEnd : kTokEndOfText;
+                    SamplingParams sp;
+                    sp.max_tokens    = 4096u;
+                    sp.min_tokens    = 0u;
+                    sp.ignore_eos    = false;
+                    const uint32_t cur_comp = 5u;  // >= 1 token delivered (previous anchor)
+                    const uint32_t n_emit = count_deliverable_tokens(
+                        out.data(), n_out, cur_comp, L - cur_comp + 1u, L + 64u, sp);
+                    CHECK(n_emit == (stop_pos < n_out ? stop_pos + 1u : n_out));
+                    const uint32_t rows_kept = verify_commit_rows(a, n_emit);
+                    CHECK(rows_kept >= 1u && rows_kept <= a + 1u);
+                    const uint32_t pool_seq_len = L + rows_kept;
+                    const uint32_t full_size    = L + 1u + n_emit;
+                    CHECK(pool_seq_len <= full_size);
+                    CHECK(std::min(full_size, pool_seq_len) == pool_seq_len);
+                }
+                // Custom stop_token_ids + min_tokens masking + max_tokens truncation boundary.
+                {
+                    std::array<int32_t, 16> out{};
+                    for (uint32_t i = 0u; i < n_out; ++i) out[i] = int32_t(200u + i);
+                    out[0] = kTokImEnd;
+                    SamplingParams sp;
+                    sp.max_tokens = 3u;
+                    sp.min_tokens = 10u;  // EOS masked on row 0; max_tokens hits after 2 tokens (cur_comp=1)
+                    const uint32_t n_emit = count_deliverable_tokens(out.data(), n_out, 1u, L, L + 64u, sp);
+                    CHECK(n_emit == std::min(n_out, 2u));
+                    const uint32_t rows_kept = verify_commit_rows(a, n_emit);
+                    CHECK(L + rows_kept <= L + 1u + n_emit);
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_verify_commit_early_eos_property();
     test_state_spec_pool_monotonic();
     test_qwen4_prefix_cache_cpu();
     test_fitq_config();

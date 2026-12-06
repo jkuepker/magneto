@@ -225,6 +225,8 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
                                                         float* __restrict__ Pout) {
     __shared__ __attribute__((aligned(16))) float Ks[kC * kKS];  // K (then V) tile, padded rows
     __shared__ __attribute__((aligned(16))) float Am[kC * kAS];  // L -> A = (I - L)^-1 (lower triangular, rest 0)
+    __shared__ float Ls[3u * 256u];                              // saved off-diagonal L blocks: L_{2,1}, L_{3,1}, L_{3,2}
+    __shared__ float Ts[3u * 256u];                              // temporary block products for 16x16 inversion
     __shared__ float Gs[kC];
     __shared__ float Bs[kC];
     __shared__ float Cs[kC];  // beta * exp(G)
@@ -306,21 +308,89 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
     }
     q4_lds_barrier();  // L complete in Am
 
-    // (2) A = (I - L)^-1 in place, row by row: row i reads its PRE-update entries and final rows j < i.
-    for (uint32_t i = 2u; i < n; ++i) {  // n is block-uniform: every thread reaches both barriers
+    // (2) A = (I - L)^-1 via 4x4 block (16x16) triangular solve (35 barriers instead of 124, parallel off-diag GEMMs):
+    //     Stage 2.0: waves 0..3 invert the four diagonal 16x16 blocks A_{b,b} in parallel.
+    for (uint32_t i = 2u; i < 16u; ++i) {
         float      nv0 = 0.0f;
-        const bool on  = tid < i;
+        const bool on  = (w < 4u) && (lane < i);
         if (on) {
-            float a = Am[i * kAS + tid];
-            for (uint32_t j = tid + 1u; j < i; ++j) a = fmaf(Am[i * kAS + j], Am[j * kAS + tid], a);
+            const uint32_t b  = w * 16u;
+            const uint32_t r  = b + i;
+            const uint32_t c  = b + lane;
+            float          a  = Am[r * kAS + c];
+            for (uint32_t k = lane + 1u; k < i; ++k) {
+                a = fmaf(Am[r * kAS + (b + k)], Am[(b + k) * kAS + c], a);
+            }
             nv0 = a;
         }
-        q4_lds_barrier();  // all reads of row i's pre-update entries are done
-        if (on) Am[i * kAS + tid] = nv0;
-        q4_lds_barrier();  // row i final
+        q4_lds_barrier();
+        if (on) Am[(w * 16u + i) * kAS + (w * 16u + lane)] = nv0;
+        q4_lds_barrier();
     }
     if (tid < n) Am[tid * kAS + tid] = 1.0f;
+    // Save L_{2,1}, L_{3,1}, L_{3,2} before Step 2a overwrites (2,1) and (3,2).
+    {
+        const uint32_t br = tid >> 4;
+        const uint32_t bc = tid & 15u;
+        Ls[0u * 256u + tid] = Am[(32u + br) * kAS + (16u + bc)];  // L_{2,1}
+        Ls[1u * 256u + tid] = Am[(48u + br) * kAS + (16u + bc)];  // L_{3,1}
+        Ls[2u * 256u + tid] = Am[(48u + br) * kAS + (32u + bc)];  // L_{3,2}
+    }
     q4_lds_barrier();
+
+    // Off-diagonal solve helpers: C[br, bc] = sum_k X[br, k] * Y[k, bc].
+    auto mul_blk_am = [&](uint32_t px, uint32_t qx, uint32_t py, uint32_t qy, uint32_t br, uint32_t bc) {
+        float s = 0.0f;
+        const uint32_t r = px * 16u + br, cx = qx * 16u, ry = py * 16u, c = qy * 16u + bc;
+#pragma unroll
+        for (uint32_t k = 0u; k < 16u; ++k) s = fmaf(Am[r * kAS + (cx + k)], Am[(ry + k) * kAS + c], s);
+        return s;
+    };
+    auto mul_ls_am = [&](uint32_t l_idx, uint32_t py, uint32_t qy, uint32_t br, uint32_t bc) {
+        float s = 0.0f;
+        const uint32_t ry = py * 16u, c = qy * 16u + bc;
+#pragma unroll
+        for (uint32_t k = 0u; k < 16u; ++k) s = fmaf(Ls[l_idx * 256u + br * 16u + k], Am[(ry + k) * kAS + c], s);
+        return s;
+    };
+    auto mul_am_ts = [&](uint32_t px, uint32_t qx, uint32_t t_idx, uint32_t br, uint32_t bc) {
+        float s = 0.0f;
+        const uint32_t r = px * 16u + br, cx = qx * 16u;
+#pragma unroll
+        for (uint32_t k = 0u; k < 16u; ++k) s = fmaf(Am[r * kAS + (cx + k)], Ts[t_idx * 256u + k * 16u + bc], s);
+        return s;
+    };
+
+    {
+        const uint32_t br = tid >> 4;
+        const uint32_t bc = tid & 15u;
+        // Step 2a: (1,0), (2,1), (3,2)
+        if (n > 16u) Ts[0u * 256u + tid] = mul_blk_am(1u, 0u, 0u, 0u, br, bc);
+        if (n > 32u) Ts[1u * 256u + tid] = mul_blk_am(2u, 1u, 1u, 1u, br, bc);
+        if (n > 48u) Ts[2u * 256u + tid] = mul_blk_am(3u, 2u, 2u, 2u, br, bc);
+        q4_lds_barrier();
+        if (16u + br < n) Am[(16u + br) * kAS + (0u + bc)]  = mul_am_ts(1u, 1u, 0u, br, bc);
+        if (32u + br < n) Am[(32u + br) * kAS + (16u + bc)] = mul_am_ts(2u, 2u, 1u, br, bc);
+        if (48u + br < n) Am[(48u + br) * kAS + (32u + bc)] = mul_am_ts(3u, 3u, 2u, br, bc);
+        q4_lds_barrier();
+
+        // Step 2b: (2,0), (3,1)
+        if (n > 32u) Ts[0u * 256u + tid] = mul_blk_am(2u, 0u, 0u, 0u, br, bc) + mul_ls_am(0u, 1u, 0u, br, bc);
+        if (n > 48u) Ts[1u * 256u + tid] = mul_blk_am(3u, 1u, 1u, 1u, br, bc) + mul_ls_am(2u, 2u, 1u, br, bc);
+        q4_lds_barrier();
+        if (32u + br < n) Am[(32u + br) * kAS + (0u + bc)]  = mul_am_ts(2u, 2u, 0u, br, bc);
+        if (48u + br < n) Am[(48u + br) * kAS + (16u + bc)] = mul_am_ts(3u, 3u, 1u, br, bc);
+        q4_lds_barrier();
+
+        // Step 2c: (3,0)
+        if (n > 48u) {
+            Ts[0u * 256u + tid] = mul_blk_am(3u, 0u, 0u, 0u, br, bc) + mul_ls_am(1u, 1u, 0u, br, bc) +
+                                  mul_ls_am(2u, 2u, 0u, br, bc);
+        }
+        q4_lds_barrier();
+        if (48u + br < n) Am[(48u + br) * kAS + (0u + bc)] = mul_am_ts(3u, 3u, 0u, br, bc);
+        q4_lds_barrier();
+    }
 
     // (3) W[i] = sum_{j <= i} A[i][j] (beta_j e^{G_j} k_j)
     apply_A(Am, Ks, Cs, Wout, tc, n, nv, h, w, lane);
