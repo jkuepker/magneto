@@ -158,11 +158,22 @@ public:
     static constexpr uint32_t kMtpBatchMax = 8;
 
     // Drops the pending row if it is at or beyond `committed_len` (e.g. after restore_recurrent / truncation).
-    void   rollback_slot(uint32_t slot, uint32_t committed_len) noexcept;
-    bool   has_pending(uint32_t slot) const noexcept;
+    void     rollback_slot(uint32_t slot, uint32_t committed_len) noexcept;
+    bool     has_pending(uint32_t slot) const noexcept;
+    uint32_t pending_pos(uint32_t slot) const noexcept {
+        return slot < slots_.size() ? slots_[slot].pending_pos : 0u;
+    }
     void   note_verify(uint32_t slot, uint32_t proposed, uint32_t accepted) noexcept;
     const Qwen4MtpStats& stats() const noexcept { return stats_; }
     const Qwen4MtpOptions& options() const noexcept { return opts_; }
+
+    // Prefix cache pending-hidden row export/import (per TP rank).
+    uint64_t pending_row_bytes() const noexcept { return uint64_t(C_) * 2u; }
+    Status   export_slot_pending(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                 std::vector<uint8_t>* out, bool* out_valid, bool* out_consumed,
+                                 uint32_t* out_pos) const;
+    Status   import_slot_pending(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                 std::span<const uint8_t> bytes, bool valid, bool consumed, uint32_t pos);
 
 private:
     struct RankBuf {

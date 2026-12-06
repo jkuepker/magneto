@@ -1,0 +1,205 @@
+#pragma once
+
+// models/qwen4/src/qwen4_prefix_cache.hpp — Hybrid Recurrent-State Prefix Cache for Qwen4 (Slice 4B).
+//
+// PURE C++20 (ZERO <hip/...> headers): caches exact prefill boundary checkpoints in an L1 host-RAM
+// LRU tier plus an optional L2 Linux `O_DIRECT | O_CLOEXEC` NVMe SSD tier (buffered fallback if rejected).
+//
+// Cached checkpoint at exact length `N` (equal to `pool.seq_len(slot)` at capture time) stores:
+//   - Per-rank `Qwen4StatePool` state (`gdn_state`, `gdn_conv`, `ple_conv`, `pages` KV pages, QSA groups/pending)
+//   - `PleContext` (`prev1`, `prev2`)
+//   - Optional per-rank MTP pending hidden row (+ `valid` / `consumed` / `pending_pos`)
+//   - Optional rank-0 DFlash2 KV ring rows (`[0, min(N, kKvRingCap))`)
+//
+// Keying invariant:
+//   `prefix_hash = BLAKE3(build_fp || le32(N) || tokens[0..N))`
+//   Lookup strictly requires `0 < N < prompt_tokens.size()` so >= 1 suffix token executes through `forward_tokens`
+//   with `want_logits = true`. Every GPU <-> host copy streams through pre-allocated `PinnedBuffer` staging
+//   via `HipDevice::alloc_pinned` (zero runtime allocations, zero `host_ptr` derefs on device buffers).
+
+#include "magneto/hip_ctx.hpp"
+#include "magneto/kv_cache.hpp"
+#include "magneto/types.hpp"
+
+#include "qwen4/ple_host.hpp"
+
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace magneto::qwen4 {
+
+class Qwen4StatePool;
+class Qwen4MtpDrafter;
+class Qwen4DFlashDrafter;
+
+inline constexpr char     kQ4PrefixMagic[4]   = {'Q', '4', 'P', 'C'};
+inline constexpr uint32_t kQ4PrefixFormatVer  = 1u;
+inline constexpr uint8_t  kQ4PrefixFlagQsa    = 1u << 0;
+inline constexpr uint8_t  kQ4PrefixFlagMtp    = 1u << 1;
+inline constexpr uint8_t  kQ4PrefixFlagDFlash = 1u << 2;
+
+#pragma pack(push, 1)
+// On-disk 16 KiB-aligned header for persistent L2 Qwen4 prefix checkpoints (`<ssd_dir>/<build_fp>/<hex>.q4pc`).
+struct Q4PrefixSsdHeader {
+    char     magic[4];
+    uint32_t format_version;
+    uint32_t token_count;
+    uint32_t tp;
+    uint8_t  flags;
+    uint8_t  mtp_pending_valid;
+    uint8_t  mtp_consumed;
+    uint8_t  reserved_u8;
+    uint32_t mtp_pending_pos;
+    uint32_t dflash_rows;
+    int64_t  ple_prev[2];
+    uint64_t rank_state_bytes;
+    uint64_t mtp_rank_bytes;
+    uint64_t dflash_bytes;
+    uint64_t payload_bytes;
+    uint8_t  build_fp[32];
+    uint8_t  prefix_hash[32];
+    uint8_t  payload_checksum[32];
+    uint8_t  padding[kSsdFileAlign - (4 + 4 + 4 + 4 + 1 + 1 + 1 + 1 + 4 + 4 + 16 + 8 * 4 + 32 * 3)];
+};
+#pragma pack(pop)
+static_assert(sizeof(Q4PrefixSsdHeader) == kSsdFileAlign, "Q4PrefixSsdHeader must be exactly 16384 B");
+
+struct Q4PrefixCacheConfig {
+    uint64_t    ram_max_bytes = 8ULL << 30;
+    std::string ssd_dir;
+    uint64_t    ssd_max_bytes = 64ULL << 30;
+    uint64_t    stage_bytes   = 8ULL << 20;   // per-rank PinnedBuffer staging (allocated once in create())
+    Hash256     build_fp{};
+    uint32_t    tp            = 1;
+};
+
+struct Q4PrefixMatch {
+    uint32_t matched_tokens   = 0;
+    bool     from_ram         = false;
+    bool     from_ssd         = false;
+    bool     has_mtp_state    = false;
+    bool     has_dflash_state = false;
+    uint64_t ssd_bytes        = 0;
+    double   ssd_secs         = 0.0;
+};
+
+// Raw serialized entry metadata + payload (used both internally and for deterministic CPU unit tests).
+struct Q4PrefixPayload {
+    uint32_t             token_count      = 0;
+    uint32_t             tp               = 1;
+    uint8_t              flags            = 0;
+    PleContext           ple{};
+    bool                 mtp_pending_valid = false;
+    bool                 mtp_consumed      = false;
+    uint32_t             mtp_pending_pos   = 0;
+    uint32_t             dflash_rows       = 0;
+    uint64_t             rank_state_bytes  = 0;
+    uint64_t             mtp_rank_bytes    = 0;
+    uint64_t             dflash_bytes      = 0;
+    std::vector<uint8_t> data; // [rank_state_bytes * tp | mtp_rank_bytes * tp (if valid) | dflash_bytes]
+};
+
+class Qwen4PrefixCache {
+public:
+    ~Qwen4PrefixCache();
+    Qwen4PrefixCache(const Qwen4PrefixCache&) = delete;
+    Qwen4PrefixCache& operator=(const Qwen4PrefixCache&) = delete;
+
+    // `devices` may be empty for pure-CPU tests; when non-empty its size must equal `cfg.tp`, and one
+    // `cfg.stage_bytes` `PinnedBuffer` is pre-allocated on each rank.
+    static Status create(const Q4PrefixCacheConfig& cfg, std::span<HipDevice* const> devices,
+                         std::unique_ptr<Qwen4PrefixCache>* out);
+
+    static Hash256 compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept;
+
+    bool ssd_enabled() const noexcept { return ssd_enabled_; }
+    const Hash256& build_fp() const noexcept { return cfg_.build_fp; }
+
+    // Fast membership check (true iff exact token sequence `tokens` is indexed in RAM or SSD).
+    bool contains(std::span<const int32_t> tokens) const;
+
+    // Captures live GPU state of `slot` at exact sequence `tokens` (`tokens.size() == pool.seq_len(slot)`).
+    Status capture(uint32_t slot, std::span<const int32_t> tokens, const Qwen4StatePool& pool,
+                   const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash);
+
+    // Finds the longest strict cached prefix `0 < N < prompt_tokens.size()` and restores it into `slot`.
+    Status lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens, Qwen4StatePool& pool,
+                              Qwen4MtpDrafter* mtp, Qwen4DFlashDrafter* dflash, Q4PrefixMatch* out);
+
+    // Raw CPU-testable tier API (shared index / LRU / O_DIRECT SSD backend).
+    Status put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload);
+    Status lookup_raw(std::span<const int32_t> prompt_tokens, Q4PrefixPayload* out, Q4PrefixMatch* match);
+
+    uint64_t ram_used_bytes() const noexcept;
+    uint64_t ssd_used_bytes() const noexcept;
+    size_t   entry_count() const noexcept;
+    uint64_t ssd_direct_opens() const noexcept { return ssd_direct_opens_; }
+    uint64_t ssd_buffered_opens() const noexcept { return ssd_buffered_opens_; }
+
+private:
+    struct Entry {
+        Hash256                         key{};
+        uint32_t                        token_count = 0;
+        uint64_t                        payload_bytes = 0;
+        bool                            in_ram = false;
+        std::list<Hash256>::iterator    ram_lru_it{};
+        bool                            in_ssd = false;
+        std::list<Hash256>::iterator    ssd_lru_it{};
+        uint64_t                        ssd_file_bytes = 0;
+        Q4PrefixPayload                 mem_payload{};
+    };
+
+    struct Hash256Hash {
+        size_t operator()(const Hash256& h) const noexcept {
+            uint64_t a = 0, b = 0;
+            std::memcpy(&a, h.data(), 8);
+            std::memcpy(&b, h.data() + 8, 8);
+            return size_t(a ^ (b * 0x9E3779B97F4A7C15ULL));
+        }
+    };
+
+    explicit Qwen4PrefixCache(const Q4PrefixCacheConfig& cfg) : cfg_(cfg) {}
+
+    Status init_ssd();
+    void   scan_existing_ssd_dir();
+    Status write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, uint64_t* out_file_bytes);
+    Status read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, uint64_t* out_file_bytes, double* out_secs);
+    void   unlink_ssd_file(const Hash256& key) noexcept;
+    std::string ssd_file_path(const Hash256& key) const;
+
+    void   insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes, bool stored_ssd);
+    void   touch_ram_locked(Entry& e);
+    void   touch_ssd_locked(Entry& e);
+    void   evict_ram_for_locked(uint64_t need_bytes);
+    void   evict_ssd_for_locked(uint64_t need_bytes);
+    void   erase_if_orphaned_locked(std::unordered_map<Hash256, Entry, Hash256Hash>::iterator it);
+
+    int    open_direct_or_fallback(const char* path, int base_flags, uint32_t mode, bool* used_direct) noexcept;
+
+    Q4PrefixCacheConfig cfg_;
+    std::vector<PinnedBuffer> stage_;
+    bool        ssd_enabled_ = false;
+    bool        force_buffered_io_ = false;
+    std::string ssd_bucket_dir_;
+
+    mutable std::mutex                                              mu_;
+    std::unordered_map<Hash256, Entry, Hash256Hash>                 entries_;
+    std::list<Hash256>                                              ram_lru_;
+    std::list<Hash256>                                              ssd_lru_;
+    std::map<uint32_t, uint32_t, std::greater<uint32_t>>            len_counts_;
+    uint64_t                                                        ram_used_bytes_ = 0;
+    uint64_t                                                        ssd_used_bytes_ = 0;
+    uint64_t                                                        ssd_direct_opens_ = 0;
+    uint64_t                                                        ssd_buffered_opens_ = 0;
+};
+
+} // namespace magneto::qwen4

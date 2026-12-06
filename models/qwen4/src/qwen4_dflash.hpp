@@ -152,6 +152,16 @@ public:
     uint64_t weight_vram_bytes() const noexcept { return weight_bytes_; }
     uint64_t scratch_vram_bytes() const noexcept { return scratch_bytes_; }
 
+    // Prefix cache ring export/import (rank 0 only).
+    uint64_t prefix_kv_bytes(uint32_t token_count) const noexcept {
+        const uint32_t rows = std::min<uint32_t>(token_count, kKvRingCap);
+        return uint64_t(cfg_.num_layers) * 2u * uint64_t(rows) * cfg_.num_kv_heads * cfg_.head_dim * 2u;
+    }
+    Status   export_slot_kv(uint32_t slot, uint32_t token_count, const PinnedBuffer& stage,
+                            std::vector<uint8_t>* out) const;
+    Status   import_slot_kv(uint32_t slot, uint32_t token_count, const PinnedBuffer& stage,
+                            std::span<const uint8_t> bytes);
+
 private:
     // One FITQ matrix on rank 0 (t6 packed; `rot_in` from the record, `rot_out` normally 1).
     struct FLin {

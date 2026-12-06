@@ -242,6 +242,18 @@ public:
     bool   has_snapshot(uint32_t slot) const noexcept { return slots_[slot].snap_valid; }
     uint32_t snapshot_len(uint32_t slot) const noexcept { return slots_[slot].snap_len; }
 
+    // ---------------- prefix cache export / import (per-rank, pinned staging) ----------------
+    // Exact payload bytes exported for `token_count` committed tokens on one TP rank.
+    uint64_t prefix_rank_bytes(uint32_t token_count) const noexcept;
+    // Appends the committed recurrent records, KV pages, QSA groups, and QSA pending ring for `slot`
+    // on `rank` into `out` via `stage`. Zero `host_ptr` derefs on device buffers.
+    Status   export_slot_prefix(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                std::vector<uint8_t>* out) const;
+    // Uploads a prefix snapshot produced by `export_slot_prefix` into `slot` on `rank`, committing
+    // `token_count` tokens and `ple` (requires `ensure_capacity(slot, token_count)` beforehand).
+    Status   import_slot_prefix(uint32_t slot, uint32_t rank, uint32_t token_count, const PleContext& ple,
+                                const PinnedBuffer& stage, std::span<const uint8_t> bytes);
+
     // ---------------- QSA helpers ----------------
     // Complete compressed groups for a context of `len` tokens, and whether the sparse path is exact-dense.
     uint32_t qsa_valid_groups(uint32_t len) const noexcept { return cfg_.qsa_compress ? len / cfg_.qsa_compress : 0u; }

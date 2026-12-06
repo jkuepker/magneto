@@ -34,6 +34,7 @@
 
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
+#include "qwen4_prefix_cache.hpp"
 #include "qwen4_state.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -3823,6 +3825,121 @@ void test_fitq_dense_splitk_bitwise() {
     }
 }
 
+void test_qwen4_prefix_cache_gpu() {
+    namespace fs = std::filesystem;
+    const fs::path ssd_dir = fs::current_path() / "q4_pc_gpu_tmp";
+    std::error_code ec;
+    fs::remove_all(ssd_dir, ec);
+
+    Qwen4StateConfig sc;
+    sc.tp                = 1;
+    sc.num_slots         = 4;
+    sc.max_model_len     = 128;
+    sc.page_tokens       = 16;
+    sc.spec_rows         = 0;
+    sc.enable_snapshots  = true;
+    sc.num_linear_layers = 2;
+    sc.gdn_nk_local      = 1;
+    sc.gdn_nv_local      = 1;
+    sc.num_ple_layers    = 1;
+    sc.ple_channels      = 8;
+    sc.num_full_layers   = 1;
+    sc.num_mtp_layers    = 0;
+    sc.nkv_local         = 1;
+    sc.qsa_enabled       = true;
+
+    HipDevice* devs[1] = {gpu.dev.get()};
+    std::unique_ptr<Qwen4StatePool> pool;
+    CHECK_OK(Qwen4StatePool::create(sc, std::span<HipDevice* const>(devs, 1), &pool));
+    if (!pool) return;
+    sync();
+
+    constexpr uint32_t N = 26;  // 2 KV pages (ceil(26/16)), 6 valid QSA groups (26/4), 26%8 = 2 in pending
+    CHECK_OK(pool->allocate_slot(0));
+    CHECK_OK(pool->ensure_capacity(0, N));
+
+    // Populate slot 0 recurrent records, KV pages, QSA groups, QSA pending with deterministic bit patterns.
+    auto make_pat = [](uint64_t nwords, uint32_t seed) {
+        std::vector<uint32_t> w(nwords);
+        for (uint64_t i = 0; i < nwords; ++i) w[i] = seed + uint32_t(i * 2654435761u);
+        return w;
+    };
+    const uint32_t rec0 = uint32_t(pool->current_record(0));
+    const auto w_gdn_s = make_pat((sc.gdn_state_layer_bytes() / 4u) * sc.num_linear_layers, 0x100u);
+    const auto w_gdn_c = make_pat((sc.gdn_conv_layer_bytes() / 4u) * sc.num_linear_layers, 0x200u);
+    const auto w_ple_c = make_pat((sc.ple_conv_layer_bytes() / 4u) * sc.num_ple_layers, 0x300u);
+    upload_bytes(pool->gdn_state(0, 0).base.slice(uint64_t(rec0) * sc.gdn_state_record_bytes(), w_gdn_s.size() * 4u),
+                 w_gdn_s.data(), w_gdn_s.size() * 4u);
+    upload_bytes(pool->gdn_conv(0, 0).base.slice(uint64_t(rec0) * sc.gdn_conv_record_bytes(), w_gdn_c.size() * 4u),
+                 w_gdn_c.data(), w_gdn_c.size() * 4u);
+    upload_bytes(pool->ple_conv(0, 0).base.slice(uint64_t(rec0) * sc.ple_conv_record_bytes(), w_ple_c.size() * 4u),
+                 w_ple_c.data(), w_ple_c.size() * 4u);
+    sync();
+
+    // Populate QSA groups + pending ring for slot 0 so every region is non-trivial.
+    const auto qsa0 = pool->qsa(0, 0);
+    const auto w_qg = make_pat((pool->qsa_valid_groups(N) * sc.qsa_head_dim * 2u) / 4u, 0x400u);
+    const auto w_qp = make_pat((kQ4QsaPendingSlots * sc.qsa_head_dim * 2u) / 4u, 0x500u);
+    upload_bytes(qsa0.ik_groups.base.slice(0, w_qg.size() * 4u), w_qg.data(), w_qg.size() * 4u);
+    upload_bytes(qsa0.ik_pending.base.slice(0, w_qp.size() * 4u), w_qp.data(), w_qp.size() * 4u);
+    sync();
+    const PleContext expected_ple{111, 222};
+    pool->commit_tokens(0, N, expected_ple);
+
+    Q4PrefixCacheConfig cfg;
+    cfg.ram_max_bytes = pool->prefix_rank_bytes(N) + 64ULL; // room for 1 entry in RAM; inserting 2nd evicts 1st to SSD!
+    cfg.ssd_dir       = ssd_dir.string();
+    cfg.ssd_max_bytes = 16ULL << 20;
+    cfg.stage_bytes   = 1ULL << 20;
+    cfg.tp            = 1;
+    std::memset(cfg.build_fp.data(), 0x5A, 32);
+
+    std::unique_ptr<Qwen4PrefixCache> pc;
+    CHECK_OK(Qwen4PrefixCache::create(cfg, std::span<HipDevice* const>(devs, 1), &pc));
+    if (!pc) return;
+
+    std::vector<int32_t> toks(N);
+    for (uint32_t i = 0; i < N; ++i) toks[i] = int32_t(2000 + i);
+
+    std::vector<uint8_t> ref_bytes;
+    CHECK_OK(pool->export_slot_prefix(0, 0, gpu.stage, &ref_bytes));
+    CHECK(ref_bytes.size() == pool->prefix_rank_bytes(N));
+
+    CHECK_OK(pc->capture(0, toks, *pool, nullptr, nullptr));
+
+    // Restore from L1 RAM into slot 1, export slot 1, assert 0-bit-diff + exact seq_len / ple.
+    std::vector<int32_t> qtoks = toks;
+    qtoks.push_back(4242);
+    CHECK_OK(pool->allocate_slot(1));
+    Q4PrefixMatch m1{};
+    CHECK_OK(pc->lookup_and_restore(1, qtoks, *pool, nullptr, nullptr, &m1));
+    CHECK(m1.matched_tokens == N && m1.from_ram && !m1.from_ssd);
+    CHECK(pool->seq_len(1) == N && pool->ple_context(1) == expected_ple);
+    std::vector<uint8_t> got_ram;
+    CHECK_OK(pool->export_slot_prefix(1, 0, gpu.stage, &got_ram));
+    check_bits("qwen4_prefix_cache RAM 0-bit-diff", ref_bytes.data(), got_ram.data(), ref_bytes.size());
+
+    // Capture a second distinct sequence on slot 2 -> evicts first entry from RAM (kept in L2 SSD!).
+    CHECK_OK(pool->allocate_slot(2));
+    CHECK_OK(pool->ensure_capacity(2, N));
+    pool->commit_tokens(2, N, expected_ple);
+    std::vector<int32_t> toks2(N);
+    for (uint32_t i = 0; i < N; ++i) toks2[i] = int32_t(9000 + i);
+    CHECK_OK(pc->capture(2, toks2, *pool, nullptr, nullptr));
+
+    // Restore evicted first sequence from L2 SSD into slot 3 -> assert 0-bit-diff!
+    CHECK_OK(pool->allocate_slot(3));
+    Q4PrefixMatch m2{};
+    CHECK_OK(pc->lookup_and_restore(3, qtoks, *pool, nullptr, nullptr, &m2));
+    CHECK(m2.matched_tokens == N && m2.from_ssd);
+    CHECK(pool->seq_len(3) == N && pool->ple_context(3) == expected_ple);
+    std::vector<uint8_t> got_ssd;
+    CHECK_OK(pool->export_slot_prefix(3, 0, gpu.stage, &got_ssd));
+    check_bits("qwen4_prefix_cache SSD 0-bit-diff", ref_bytes.data(), got_ssd.data(), ref_bytes.size());
+
+    fs::remove_all(ssd_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -3881,6 +3998,7 @@ int main() {
     test_dflash_block_attn_gqa8();
     test_gqa_qsa_wmma_sparse();
     test_fitq_dense_splitk_bitwise();
+    test_qwen4_prefix_cache_gpu();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

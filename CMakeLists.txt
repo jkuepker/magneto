@@ -323,7 +323,7 @@ foreach(_arch IN LISTS MAGNETO_MODEL_ARCHS)
         DEVICE_LIB magneto_model_${_arch}_device
         PUBLIC_DEPS magneto_core_runtime
         PUBLIC_INCLUDES ${_pub_inc}
-        PRIVATE_INCLUDES "${_core}/kernels" "${_mdir}/kernels" "${_mdir}/src"
+        PRIVATE_INCLUDES "${_core}/kernels" "${_core}/cache" "${_mdir}/kernels" "${_mdir}/src"
     )
     if(TARGET magneto_model_${_arch})
         list(APPEND MAGNETO_MODEL_TARGETS magneto_model_${_arch})

@@ -34,6 +34,9 @@
 #include "qwen4_dflash.hpp"
 #include "qwen4_graph.hpp"
 #include "qwen4_mtp.hpp"
+#include "qwen4_prefix_cache.hpp"
+
+#include "blake3.hpp"
 
 #include "magneto/engine.hpp"
 #include "magneto/hip_ctx.hpp"
@@ -204,6 +207,7 @@ struct Seq {
     bool              use_dflash  = false;   // DFlash2 draft KV is complete (every processed row ingested)
     bool              use_suffix  = false;
     bool              first_done  = false;
+    std::vector<int32_t> gen_tokens;
     RequestMetrics    m;
     Clock::time_point t_admit;
     Clock::time_point t_first;
@@ -390,6 +394,39 @@ public:
         server_info_.dp_size            = 1u;
         server_info_.tp_size            = tp;
 
+        // ---- hybrid recurrent-state prefix cache (L1 RAM + optional L2 O_DIRECT SSD) ----
+        if (cfg_.enable_prefix_cache && cfg_.enable_ring_snapshots &&
+            (cfg_.ram_cache_max_bytes > 0u || !cfg_.ssd_cache_dir.empty())) {
+            cache::Blake3Hasher bh;
+            static constexpr char kSalt[] = "Q4PC_V1";
+            bh.update(kSalt, sizeof(kSalt) - 1u);
+            bh.update(probe.root.data(), probe.root.size());
+            bh.update(server_info_.weight_tier.data(), server_info_.weight_tier.size());
+            bh.update_u32(tp);
+            bh.update_u32(graph_->config().num_hidden_layers);
+            bh.update_u32(graph_->state_pool().config().num_kv_layers());
+            bh.update_u32(graph_->state_pool().config().qsa_enabled ? 1u : 0u);
+            bh.update_u32(graph_->state_pool().config().page_tokens);
+            bh.update_u32(mtp_ != nullptr ? 1u : 0u);
+            bh.update_u32(dflash_ != nullptr ? 1u : 0u);
+            bh.update(df_path_.data(), df_path_.size());
+            bh.update_u32(static_cast<uint32_t>(graph_->config().ple_eos()));
+
+            Q4PrefixCacheConfig pcfg;
+            pcfg.ram_max_bytes    = std::min<uint64_t>(8ULL << 30, cfg_.ram_cache_max_bytes);
+            pcfg.ssd_dir          = cfg_.ssd_cache_dir;
+            pcfg.ssd_max_bytes    = cfg_.ssd_cache_max_bytes;
+            pcfg.stage_bytes      = 8ULL << 20;
+            pcfg.build_fp         = bh.finalize();
+            pcfg.tp               = tp;
+            std::vector<HipDevice*> pdevs;
+            pdevs.reserve(tp);
+            for (uint32_t r = 0; r < tp; ++r) pdevs.push_back(devices_[r].get());
+            Q4E_TRY(Qwen4PrefixCache::create(pcfg, std::span<HipDevice* const>(pdevs.data(), pdevs.size()),
+                                             &prefix_cache_));
+            server_info_.ssd_cache_on = prefix_cache_->ssd_enabled();
+        }
+
         ready_.store(true, std::memory_order_release);
         return Status::Ok();
     }
@@ -518,6 +555,11 @@ public:
         s.hip_graph_misses_total  = graph_misses_.load(std::memory_order_relaxed);
         s.gpu_step_seconds_sum    = double(gpu_step_ns_.load(std::memory_order_relaxed)) * 1e-9;
         s.gpu_step_count          = gpu_steps_.load(std::memory_order_relaxed);
+        s.prefix_cache_hits_total = prefix_cache_hits_total_.load(std::memory_order_relaxed);
+        s.prefix_cache_queries_tot = prefix_cache_queries_tot_.load(std::memory_order_relaxed);
+        s.ssd_cache_hits_total    = ssd_cache_hits_total_.load(std::memory_order_relaxed);
+        s.ssd_cache_read_bytes_tot = ssd_cache_read_bytes_tot_.load(std::memory_order_relaxed);
+        s.ssd_cache_read_secs_tot = double(ssd_cache_read_us_tot_.load(std::memory_order_relaxed)) * 1e-6;
         s.model_arch              = "qwen4";
         s.ep_size                 = 1u;
         s.dp_size                 = 1u;
@@ -588,6 +630,27 @@ private:
         ev.metrics = s.m;
         const uint32_t slot = s.slot;
         TokenCallback  cb   = std::move(s.cb);
+        if (prefix_cache_ && (r == FinishReason::Stop || r == FinishReason::Length) && s.completion >= 16u) {
+            auto& pool = graph_->state_pool();
+            const uint32_t slen = pool.seq_len(slot);
+            if (slen >= 64u && slen > s.req.prompt_tokens.size()) {
+                std::vector<int32_t> full;
+                full.reserve(s.req.prompt_tokens.size() + s.gen_tokens.size());
+                full.insert(full.end(), s.req.prompt_tokens.begin(), s.req.prompt_tokens.end());
+                full.insert(full.end(), s.gen_tokens.begin(), s.gen_tokens.end());
+                const size_t cap_len = std::min<size_t>(full.size(), slen);
+                if (cap_len >= 64u && cap_len > s.req.prompt_tokens.size()) {
+                    const std::span<const int32_t> sp(full.data(), cap_len);
+                    if (!prefix_cache_->contains(sp)) {
+                        const Status cst = prefix_cache_->capture(slot, sp, pool, s.use_mtp ? mtp_.get() : nullptr,
+                                                                  s.use_dflash ? dflash_.get() : nullptr);
+                        if (!cst.ok()) {
+                            std::fprintf(stderr, "[qwen4_prefix_cache] finish capture failed: %s\n", cst.message.c_str());
+                        }
+                    }
+                }
+            }
+        }
         graph_->state_pool().free_slot(slot);
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (dflash_) dflash_->reset_slot_index(slot);
@@ -609,6 +672,7 @@ private:
             const int32_t  t   = toks[i];
             const uint32_t gen = ++s.completion;
             used.push_back(t);
+            s.gen_tokens.push_back(t);
             s.anchor = t;
             bool stop = false;
             if (!sp.ignore_eos && gen >= sp.min_tokens) {
@@ -786,6 +850,26 @@ private:
                             admit_demand_ <= kSpecMaxBatch;
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (dflash_) dflash_->reset_slot_index(slot);
+        if (prefix_cache_ && P >= 64u) {
+            prefix_cache_queries_tot_.fetch_add(1u, std::memory_order_relaxed);
+            Q4PrefixMatch match{};
+            const Status  rst = prefix_cache_->lookup_and_restore(
+                slot, s.req.prompt_tokens, pool, s.use_mtp ? mtp_.get() : nullptr,
+                s.use_dflash ? dflash_.get() : nullptr, &match);
+            if (rst.ok() && match.matched_tokens > 0u && match.matched_tokens < P) {
+                s.prefill_pos     = match.matched_tokens;
+                s.m.cached_tokens = match.matched_tokens;
+                prefix_cache_hits_total_.fetch_add(1u, std::memory_order_relaxed);
+                if (match.from_ssd) {
+                    ssd_cache_hits_total_.fetch_add(1u, std::memory_order_relaxed);
+                    ssd_cache_read_bytes_tot_.fetch_add(match.ssd_bytes, std::memory_order_relaxed);
+                    const uint64_t us = static_cast<uint64_t>(std::max(0.0, match.ssd_secs) * 1e6);
+                    ssd_cache_read_us_tot_.fetch_add(us, std::memory_order_relaxed);
+                }
+                if (s.use_mtp && !match.has_mtp_state) mtp_failed(s);
+                if (s.use_dflash && !match.has_dflash_state) dflash_failed(s);
+            }
+        }
         if (s.use_suffix) {
             suffix_[slot]->reset();
             suffix_[slot]->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
@@ -905,6 +989,17 @@ private:
             if (!mtp_->ingest_rows(s->slot, toks, pos, n, hc_taps(), 0u).ok()) mtp_failed(*s);
         }
         if (!last) return;
+        if (prefix_cache_ && P >= 64u) {
+            const auto& pool = graph_->state_pool();
+            if (pool.seq_len(s->slot) == P && !prefix_cache_->contains(s->req.prompt_tokens)) {
+                const Status cst = prefix_cache_->capture(s->slot, s->req.prompt_tokens, pool,
+                                                          s->use_mtp ? mtp_.get() : nullptr,
+                                                          s->use_dflash ? dflash_.get() : nullptr);
+                if (!cst.ok()) {
+                    std::fprintf(stderr, "[qwen4_prefix_cache] prefill capture failed: %s\n", cst.message.c_str());
+                }
+            }
+        }
         s->phase = Seq::Phase::Decode;
         deliver(*s, &first, 1u);
     }
@@ -1423,6 +1518,7 @@ private:
     std::unique_ptr<Qwen4Graph>                   graph_;
     std::unique_ptr<Qwen4MtpDrafter>              mtp_;
     std::unique_ptr<Qwen4DFlashDrafter>           dflash_;   // declared after graph_: destroyed first
+    std::unique_ptr<Qwen4PrefixCache>             prefix_cache_;
     std::string                                   df_path_;
     std::vector<std::unique_ptr<SuffixAutomaton>> suffix_;   // per slot (empty when no suffix drafting)
 
@@ -1476,6 +1572,8 @@ private:
     std::atomic<uint64_t> kv_pages_total_{0}, kv_pages_free_{0};
     std::atomic<uint64_t> graph_hits_{0}, graph_misses_{0};
     std::atomic<uint64_t> gpu_step_ns_{0}, gpu_steps_{0};
+    std::atomic<uint64_t> prefix_cache_queries_tot_{0}, prefix_cache_hits_total_{0};
+    std::atomic<uint64_t> ssd_cache_hits_total_{0}, ssd_cache_read_bytes_tot_{0}, ssd_cache_read_us_tot_{0};
 };
 
 } // namespace

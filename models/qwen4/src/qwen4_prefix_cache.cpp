@@ -1,0 +1,736 @@
+// models/qwen4/src/qwen4_prefix_cache.cpp — Hybrid Recurrent-State Prefix Cache for Qwen4 (Slice 4B).
+// Pure C++20 (zero <hip/...>): L1 host-RAM LRU + L2 Linux O_DIRECT NVMe SSD (with buffered fallback).
+
+#include "qwen4_prefix_cache.hpp"
+
+#include "blake3.hpp"
+#include "qwen4_dflash.hpp"
+#include "qwen4_mtp.hpp"
+#include "qwen4_state.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <utility>
+
+namespace magneto::qwen4 {
+
+namespace {
+
+constexpr uint64_t align_up_16k(uint64_t n) noexcept { return (n + kSsdFileAlign - 1ULL) & ~(kSsdFileAlign - 1ULL); }
+
+struct AlignedBuf {
+    void*    ptr  = nullptr;
+    uint64_t size = 0;
+
+    AlignedBuf() = default;
+    ~AlignedBuf() { std::free(ptr); }
+    AlignedBuf(const AlignedBuf&) = delete;
+    AlignedBuf& operator=(const AlignedBuf&) = delete;
+
+    Status alloc(uint64_t bytes) noexcept {
+        std::free(ptr);
+        ptr  = nullptr;
+        size = 0;
+        const uint64_t aligned = std::max<uint64_t>(kSsdFileAlign, align_up_16k(bytes));
+        void* p = nullptr;
+        if (::posix_memalign(&p, size_t(kSsdFileAlign), size_t(aligned)) != 0 || p == nullptr) {
+            return Status::Err(ErrorCode::OutOfMemory, "qwen4_prefix_cache: aligned alloc failed");
+        }
+        ptr  = p;
+        size = aligned;
+        return Status::Ok();
+    }
+};
+
+struct FdCloser {
+    int fd = -1;
+    explicit FdCloser(int f) noexcept : fd(f) {}
+    ~FdCloser() {
+        if (fd >= 0) ::close(fd);
+    }
+    FdCloser(const FdCloser&) = delete;
+    FdCloser& operator=(const FdCloser&) = delete;
+};
+
+Status pread_all(int fd, void* dst, uint64_t bytes, uint64_t off) noexcept {
+    auto*    ptr = static_cast<uint8_t*>(dst);
+    uint64_t rem = bytes;
+    while (rem > 0) {
+        const ssize_t n = ::pread(fd, ptr, static_cast<size_t>(rem), static_cast<off_t>(off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return Status::Err(ErrorCode::IoError, std::string("pread failed: ") + std::strerror(errno));
+        }
+        if (n == 0) return Status::Err(ErrorCode::IoError, "pread hit unexpected EOF");
+        ptr += n;
+        off += static_cast<uint64_t>(n);
+        rem -= static_cast<uint64_t>(n);
+    }
+    return Status::Ok();
+}
+
+Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t off) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(src);
+    uint64_t    rem = bytes;
+    while (rem > 0) {
+        const ssize_t n = ::pwrite(fd, ptr, static_cast<size_t>(rem), static_cast<off_t>(off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return Status::Err(ErrorCode::IoError, std::string("pwrite failed: ") + std::strerror(errno));
+        }
+        ptr += n;
+        off += static_cast<uint64_t>(n);
+        rem -= static_cast<uint64_t>(n);
+    }
+    return Status::Ok();
+}
+
+} // namespace
+
+Qwen4PrefixCache::~Qwen4PrefixCache() = default;
+
+Hash256 Qwen4PrefixCache::compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept {
+    cache::Blake3Hasher h;
+    h.update(build_fp.data(), build_fp.size());
+    h.update_u32(static_cast<uint32_t>(tokens.size()));
+    if (!tokens.empty()) h.update(tokens.data(), tokens.size() * sizeof(int32_t));
+    return h.finalize();
+}
+
+Status Qwen4PrefixCache::create(const Q4PrefixCacheConfig& cfg, std::span<HipDevice* const> devices,
+                                std::unique_ptr<Qwen4PrefixCache>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: null out");
+    out->reset();
+    if (cfg.tp != 1u && cfg.tp != 2u) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: tp must be 1 or 2");
+    }
+    if (!devices.empty() && devices.size() != cfg.tp) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: devices size mismatch");
+    }
+
+    std::unique_ptr<Qwen4PrefixCache> pc(new Qwen4PrefixCache(cfg));
+    if (!devices.empty()) {
+        const uint64_t sbytes = std::max<uint64_t>(cfg.stage_bytes, 1ULL << 20);
+        pc->stage_.resize(devices.size());
+        for (size_t r = 0; r < devices.size(); ++r) {
+            if (devices[r] == nullptr) {
+                return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: null HipDevice");
+            }
+            if (Status st = devices[r]->alloc_pinned(sbytes, &pc->stage_[r]); !st.ok()) return st;
+        }
+    }
+    if (!cfg.ssd_dir.empty() && cfg.ssd_max_bytes >= kSsdFileAlign * 2u) {
+        if (Status st = pc->init_ssd(); !st.ok()) return st;
+    }
+    *out = std::move(pc);
+    return Status::Ok();
+}
+
+int Qwen4PrefixCache::open_direct_or_fallback(const char* path, int base_flags, uint32_t mode,
+                                              bool* used_direct) noexcept {
+    if (used_direct != nullptr) *used_direct = false;
+#if defined(O_DIRECT)
+    if (!force_buffered_io_) {
+        const int fd = ::open(path, base_flags | O_DIRECT | O_CLOEXEC, static_cast<mode_t>(mode));
+        if (fd >= 0) {
+            if (used_direct != nullptr) *used_direct = true;
+            ++ssd_direct_opens_;
+            return fd;
+        }
+        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+            force_buffered_io_ = true;
+        } else {
+            return -1;
+        }
+    }
+#endif
+    const int fd = ::open(path, base_flags | O_CLOEXEC, static_cast<mode_t>(mode));
+    if (fd >= 0) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        ++ssd_buffered_opens_;
+    }
+    return fd;
+}
+
+std::string Qwen4PrefixCache::ssd_file_path(const Hash256& key) const {
+    return ssd_bucket_dir_ + "/" + cache::hash_to_hex(key) + ".q4pc";
+}
+
+Status Qwen4PrefixCache::init_ssd() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    ssd_bucket_dir_ = (fs::path(cfg_.ssd_dir) / cache::hash_to_hex(cfg_.build_fp)).string();
+    fs::create_directories(ssd_bucket_dir_, ec);
+    if (ec) {
+        return Status::Err(ErrorCode::IoError, "qwen4_prefix_cache: create_directories failed: " + ec.message());
+    }
+    ssd_enabled_ = true;
+    scan_existing_ssd_dir();
+    return Status::Ok();
+}
+
+void Qwen4PrefixCache::scan_existing_ssd_dir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    struct DiskItem {
+        Hash256                   key{};
+        uint32_t                  token_count = 0;
+        uint64_t                  payload_bytes = 0;
+        uint64_t                  file_bytes = 0;
+        fs::file_time_type        mtime{};
+    };
+    std::vector<DiskItem> found;
+
+    for (fs::directory_iterator it(ssd_bucket_dir_, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const fs::path p = it->path();
+        if (p.extension() == ".tmp") {
+            fs::remove(p, ec);
+            continue;
+        }
+        if (p.extension() != ".q4pc") continue;
+
+        const uint64_t fsz = it->file_size(ec);
+        if (ec || fsz < kSsdFileAlign || (fsz % kSsdFileAlign) != 0u) {
+            fs::remove(p, ec);
+            continue;
+        }
+
+        bool direct = false;
+        FdCloser f{open_direct_or_fallback(p.c_str(), O_RDONLY, 0u, &direct)};
+        if (f.fd < 0) continue;
+
+        AlignedBuf hbuf;
+        if (!hbuf.alloc(kSsdFileAlign).ok()) continue;
+        if (!pread_all(f.fd, hbuf.ptr, kSsdFileAlign, 0u).ok()) {
+            fs::remove(p, ec);
+            continue;
+        }
+        Q4PrefixSsdHeader hdr{};
+        std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
+        if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
+            hdr.tp != cfg_.tp || hdr.token_count == 0u ||
+            std::memcmp(hdr.build_fp, cfg_.build_fp.data(), 32) != 0 ||
+            align_up_16k(kSsdFileAlign + hdr.payload_bytes) != fsz) {
+            fs::remove(p, ec);
+            continue;
+        }
+
+        Hash256 key{};
+        std::memcpy(key.data(), hdr.prefix_hash, 32);
+        const fs::file_time_type mt = fs::last_write_time(p, ec);
+        found.push_back(DiskItem{key, hdr.token_count, hdr.payload_bytes, fsz, mt});
+    }
+
+    std::sort(found.begin(), found.end(), [](const DiskItem& a, const DiskItem& b) { return a.mtime < b.mtime; });
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const DiskItem& d : found) {
+        if (entries_.count(d.key) != 0u) continue;
+        Entry e;
+        e.key            = d.key;
+        e.token_count    = d.token_count;
+        e.payload_bytes  = d.payload_bytes;
+        e.in_ssd         = true;
+        e.ssd_file_bytes = d.file_bytes;
+        ssd_lru_.push_front(d.key);
+        e.ssd_lru_it     = ssd_lru_.begin();
+        ssd_used_bytes_ += d.file_bytes;
+        entries_.emplace(d.key, std::move(e));
+        ++len_counts_[d.token_count];
+    }
+    evict_ssd_for_locked(0u);
+}
+
+void Qwen4PrefixCache::unlink_ssd_file(const Hash256& key) noexcept {
+    if (!ssd_enabled_) return;
+    std::error_code ec;
+    std::filesystem::remove(ssd_file_path(key), ec);
+}
+
+Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, uint64_t* out_file_bytes) {
+    const uint64_t total_bytes = align_up_16k(kSsdFileAlign + p.data.size());
+    AlignedBuf buf;
+    if (Status st = buf.alloc(total_bytes); !st.ok()) return st;
+    std::memset(buf.ptr, 0, total_bytes);
+
+    Q4PrefixSsdHeader hdr{};
+    std::memcpy(hdr.magic, kQ4PrefixMagic, 4);
+    hdr.format_version    = kQ4PrefixFormatVer;
+    hdr.token_count       = p.token_count;
+    hdr.tp                = p.tp;
+    hdr.flags             = p.flags;
+    hdr.mtp_pending_valid = p.mtp_pending_valid ? 1u : 0u;
+    hdr.mtp_consumed      = p.mtp_consumed ? 1u : 0u;
+    hdr.mtp_pending_pos   = p.mtp_pending_pos;
+    hdr.dflash_rows       = p.dflash_rows;
+    hdr.ple_prev[0]       = p.ple.prev1;
+    hdr.ple_prev[1]       = p.ple.prev2;
+    hdr.rank_state_bytes  = p.rank_state_bytes;
+    hdr.mtp_rank_bytes    = p.mtp_rank_bytes;
+    hdr.dflash_bytes      = p.dflash_bytes;
+    hdr.payload_bytes     = p.data.size();
+    std::memcpy(hdr.build_fp, cfg_.build_fp.data(), 32);
+    std::memcpy(hdr.prefix_hash, key.data(), 32);
+    const Hash256 csum = cache::blake3_ssd_payload_checksum(p.data.data(), p.data.size());
+    std::memcpy(hdr.payload_checksum, csum.data(), 32);
+
+    std::memcpy(buf.ptr, &hdr, sizeof(hdr));
+    if (!p.data.empty()) std::memcpy(static_cast<uint8_t*>(buf.ptr) + kSsdFileAlign, p.data.data(), p.data.size());
+
+    const std::string final_p = ssd_file_path(key);
+    const std::string tmp_p   = final_p + ".tmp";
+    bool direct = false;
+    {
+        FdCloser f{open_direct_or_fallback(tmp_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644u, &direct)};
+        if (f.fd < 0) {
+            return Status::Err(ErrorCode::IoError, std::string("open write failed: ") + std::strerror(errno));
+        }
+        Status ws = pwrite_all(f.fd, buf.ptr, total_bytes, 0u);
+        if (!ws.ok()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_p, ec);
+            return ws;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_p, final_p, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_p, ec);
+        return Status::Err(ErrorCode::IoError, "rename failed: " + ec.message());
+    }
+    *out_file_bytes = total_bytes;
+    return Status::Ok();
+}
+
+Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, uint64_t* out_file_bytes,
+                                        double* out_secs) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string path = ssd_file_path(key);
+    bool direct = false;
+    FdCloser f{open_direct_or_fallback(path.c_str(), O_RDONLY, 0u, &direct)};
+    if (f.fd < 0) return Status::Err(ErrorCode::IoError, std::string("open read failed: ") + std::strerror(errno));
+
+    AlignedBuf hbuf;
+    if (Status st = hbuf.alloc(kSsdFileAlign); !st.ok()) return st;
+    if (Status st = pread_all(f.fd, hbuf.ptr, kSsdFileAlign, 0u); !st.ok()) return st;
+
+    Q4PrefixSsdHeader hdr{};
+    std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
+        hdr.tp != cfg_.tp || std::memcmp(hdr.build_fp, cfg_.build_fp.data(), 32) != 0 ||
+        std::memcmp(hdr.prefix_hash, key.data(), 32) != 0) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: header mismatch");
+    }
+
+    const uint64_t file_bytes = align_up_16k(kSsdFileAlign + hdr.payload_bytes);
+    const uint64_t body_bytes = file_bytes - kSsdFileAlign;
+    AlignedBuf pbuf;
+    if (Status st = pbuf.alloc(std::max<uint64_t>(kSsdFileAlign, body_bytes)); !st.ok()) return st;
+    if (body_bytes > 0u) {
+        if (Status st = pread_all(f.fd, pbuf.ptr, body_bytes, kSsdFileAlign); !st.ok()) return st;
+    }
+
+    const Hash256 got_csum = cache::blake3_ssd_payload_checksum(pbuf.ptr, hdr.payload_bytes);
+    if (std::memcmp(got_csum.data(), hdr.payload_checksum, 32) != 0) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: payload checksum mismatch");
+    }
+
+    out->token_count       = hdr.token_count;
+    out->tp                = hdr.tp;
+    out->flags             = hdr.flags;
+    out->ple               = PleContext{hdr.ple_prev[0], hdr.ple_prev[1]};
+    out->mtp_pending_valid = hdr.mtp_pending_valid != 0u;
+    out->mtp_consumed      = hdr.mtp_consumed != 0u;
+    out->mtp_pending_pos   = hdr.mtp_pending_pos;
+    out->dflash_rows       = hdr.dflash_rows;
+    out->rank_state_bytes  = hdr.rank_state_bytes;
+    out->mtp_rank_bytes    = hdr.mtp_rank_bytes;
+    out->dflash_bytes      = hdr.dflash_bytes;
+    out->data.resize(hdr.payload_bytes);
+    if (hdr.payload_bytes > 0u) std::memcpy(out->data.data(), pbuf.ptr, hdr.payload_bytes);
+
+    *out_file_bytes = file_bytes;
+    *out_secs       = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return Status::Ok();
+}
+
+void Qwen4PrefixCache::touch_ram_locked(Entry& e) {
+    if (!e.in_ram) return;
+    ram_lru_.splice(ram_lru_.begin(), ram_lru_, e.ram_lru_it);
+    e.ram_lru_it = ram_lru_.begin();
+}
+
+void Qwen4PrefixCache::touch_ssd_locked(Entry& e) {
+    if (!e.in_ssd) return;
+    ssd_lru_.splice(ssd_lru_.begin(), ssd_lru_, e.ssd_lru_it);
+    e.ssd_lru_it = ssd_lru_.begin();
+}
+
+void Qwen4PrefixCache::erase_if_orphaned_locked(std::unordered_map<Hash256, Entry, Hash256Hash>::iterator it) {
+    if (it == entries_.end()) return;
+    if (it->second.in_ram || it->second.in_ssd) return;
+    const auto lc = len_counts_.find(it->second.token_count);
+    if (lc != len_counts_.end()) {
+        if (--lc->second == 0u) len_counts_.erase(lc);
+    }
+    entries_.erase(it);
+}
+
+void Qwen4PrefixCache::evict_ram_for_locked(uint64_t need_bytes) {
+    while (!ram_lru_.empty() && ram_used_bytes_ + need_bytes > cfg_.ram_max_bytes) {
+        const Hash256 k = ram_lru_.back();
+        ram_lru_.pop_back();
+        auto it = entries_.find(k);
+        if (it == entries_.end()) continue;
+        Entry& e = it->second;
+        if (e.in_ram) {
+            ram_used_bytes_ -= e.mem_payload.data.size();
+            e.mem_payload.data.clear();
+            e.mem_payload.data.shrink_to_fit();
+            e.in_ram = false;
+        }
+        erase_if_orphaned_locked(it);
+    }
+}
+
+void Qwen4PrefixCache::evict_ssd_for_locked(uint64_t need_bytes) {
+    while (!ssd_lru_.empty() && ssd_used_bytes_ + need_bytes > cfg_.ssd_max_bytes) {
+        const Hash256 k = ssd_lru_.back();
+        ssd_lru_.pop_back();
+        auto it = entries_.find(k);
+        if (it == entries_.end()) continue;
+        Entry& e = it->second;
+        if (e.in_ssd) {
+            ssd_used_bytes_ -= e.ssd_file_bytes;
+            e.ssd_file_bytes = 0;
+            e.in_ssd = false;
+            unlink_ssd_file(k);
+        }
+        erase_if_orphaned_locked(it);
+    }
+}
+
+void Qwen4PrefixCache::insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes,
+                                           bool stored_ssd) {
+    const uint64_t pbytes = payload.data.size();
+    const bool store_ram = cfg_.ram_max_bytes >= pbytes && pbytes > 0u;
+    if (!store_ram && !stored_ssd) return;
+
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        Entry& e = it->second;
+        if (store_ram && !e.in_ram) {
+            evict_ram_for_locked(pbytes);
+            e.mem_payload = std::move(payload);
+            e.in_ram      = true;
+            ram_lru_.push_front(key);
+            e.ram_lru_it  = ram_lru_.begin();
+            ram_used_bytes_ += pbytes;
+        } else if (e.in_ram) {
+            touch_ram_locked(e);
+        }
+        if (stored_ssd && !e.in_ssd) {
+            evict_ssd_for_locked(ssd_file_bytes);
+            e.in_ssd         = true;
+            e.ssd_file_bytes = ssd_file_bytes;
+            ssd_lru_.push_front(key);
+            e.ssd_lru_it     = ssd_lru_.begin();
+            ssd_used_bytes_ += ssd_file_bytes;
+        } else if (e.in_ssd) {
+            touch_ssd_locked(e);
+        }
+        return;
+    }
+
+    Entry e;
+    e.key           = key;
+    e.token_count   = payload.token_count;
+    e.payload_bytes = pbytes;
+    if (store_ram) {
+        evict_ram_for_locked(pbytes);
+        e.in_ram      = true;
+        e.mem_payload = std::move(payload);
+        ram_lru_.push_front(key);
+        e.ram_lru_it  = ram_lru_.begin();
+        ram_used_bytes_ += pbytes;
+    }
+    if (stored_ssd) {
+        evict_ssd_for_locked(ssd_file_bytes);
+        e.in_ssd         = true;
+        e.ssd_file_bytes = ssd_file_bytes;
+        ssd_lru_.push_front(key);
+        e.ssd_lru_it     = ssd_lru_.begin();
+        ssd_used_bytes_ += ssd_file_bytes;
+    }
+    ++len_counts_[e.token_count];
+    entries_.emplace(key, std::move(e));
+}
+
+bool Qwen4PrefixCache::contains(std::span<const int32_t> tokens) const {
+    if (tokens.empty()) return false;
+    const Hash256 key = compute_key(cfg_.build_fp, tokens);
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.count(key) != 0u;
+}
+
+uint64_t Qwen4PrefixCache::ram_used_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ram_used_bytes_;
+}
+
+uint64_t Qwen4PrefixCache::ssd_used_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ssd_used_bytes_;
+}
+
+size_t Qwen4PrefixCache::entry_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+}
+
+Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload) {
+    if (tokens.empty() || payload.token_count != tokens.size()) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: put_raw token count mismatch");
+    }
+    if (payload.tp != cfg_.tp) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: put_raw tp mismatch");
+    }
+    const Hash256 key = compute_key(cfg_.build_fp, tokens);
+
+    uint64_t ssd_file_bytes = 0;
+    bool stored_ssd = false;
+    if (ssd_enabled_ && align_up_16k(kSsdFileAlign + payload.data.size()) <= cfg_.ssd_max_bytes) {
+        if (write_ssd_entry(key, payload, &ssd_file_bytes).ok()) stored_ssd = true;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    insert_entry_locked(key, std::move(payload), ssd_file_bytes, stored_ssd);
+    return Status::Ok();
+}
+
+Status Qwen4PrefixCache::lookup_raw(std::span<const int32_t> prompt_tokens, Q4PrefixPayload* out,
+                                    Q4PrefixMatch* match) {
+    if (out == nullptr || match == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: null lookup output");
+    }
+    *match = Q4PrefixMatch{};
+    if (prompt_tokens.size() < 2u) return Status::Ok();
+
+    // Candidate strict-prefix lengths (`0 < N < prompt_tokens.size()`), sorted descending.
+    std::vector<uint32_t> cand_lens;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [len, cnt] : len_counts_) {
+            if (cnt > 0u && len > 0u && len < prompt_tokens.size()) cand_lens.push_back(len);
+        }
+    }
+
+    for (uint32_t N : cand_lens) {
+        const Hash256 key = compute_key(cfg_.build_fp, prompt_tokens.subspan(0, N));
+        bool need_ssd = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = entries_.find(key);
+            if (it == entries_.end()) continue;
+            Entry& e = it->second;
+            if (e.in_ram) {
+                touch_ram_locked(e);
+                *out                    = e.mem_payload;
+                match->matched_tokens   = N;
+                match->from_ram         = true;
+                match->has_mtp_state    = (e.mem_payload.flags & kQ4PrefixFlagMtp) != 0u;
+                match->has_dflash_state = (e.mem_payload.flags & kQ4PrefixFlagDFlash) != 0u;
+                return Status::Ok();
+            }
+            need_ssd = e.in_ssd;
+        }
+
+        if (need_ssd && ssd_enabled_) {
+            Q4PrefixPayload disk_payload;
+            uint64_t fbytes = 0;
+            double secs = 0.0;
+            if (read_ssd_entry(key, &disk_payload, &fbytes, &secs).ok() && disk_payload.token_count == N) {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = entries_.find(key);
+                if (it != entries_.end()) touch_ssd_locked(it->second);
+                match->matched_tokens   = N;
+                match->from_ssd         = true;
+                match->ssd_bytes        = fbytes;
+                match->ssd_secs         = secs;
+                match->has_mtp_state    = (disk_payload.flags & kQ4PrefixFlagMtp) != 0u;
+                match->has_dflash_state = (disk_payload.flags & kQ4PrefixFlagDFlash) != 0u;
+                *out = disk_payload;
+                if (it != entries_.end() && !it->second.in_ram && cfg_.ram_max_bytes >= disk_payload.data.size() &&
+                    !disk_payload.data.empty()) {
+                    evict_ram_for_locked(disk_payload.data.size());
+                    it->second.mem_payload = std::move(disk_payload);
+                    it->second.in_ram      = true;
+                    ram_lru_.push_front(key);
+                    it->second.ram_lru_it  = ram_lru_.begin();
+                    ram_used_bytes_ += it->second.mem_payload.data.size();
+                }
+                return Status::Ok();
+            } else {
+                // Remove corrupt / vanished SSD entry from index cleanly.
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = entries_.find(key);
+                if (it != entries_.end() && it->second.in_ssd) {
+                    ssd_lru_.erase(it->second.ssd_lru_it);
+                    ssd_used_bytes_ -= it->second.ssd_file_bytes;
+                    it->second.in_ssd = false;
+                    it->second.ssd_file_bytes = 0;
+                    unlink_ssd_file(key);
+                    erase_if_orphaned_locked(it);
+                }
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status Qwen4PrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens, const Qwen4StatePool& pool,
+                                 const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash) {
+    if (stage_.size() != cfg_.tp) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: no GPU staging buffers");
+    }
+    if (tokens.empty() || tokens.size() != pool.seq_len(slot)) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: capture length != pool.seq_len(slot)");
+    }
+    const uint32_t N = uint32_t(tokens.size());
+    const uint64_t rbytes = pool.prefix_rank_bytes(N);
+
+    Q4PrefixPayload p;
+    p.token_count      = N;
+    p.tp               = cfg_.tp;
+    p.ple              = pool.ple_context(slot);
+    p.rank_state_bytes = rbytes;
+    if (pool.config().qsa_enabled) p.flags |= kQ4PrefixFlagQsa;
+
+    std::vector<uint8_t> tmp;
+    p.data.reserve(rbytes * cfg_.tp + 65536u);
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        if (Status st = pool.export_slot_prefix(slot, r, stage_[r], &tmp); !st.ok()) return st;
+        p.data.insert(p.data.end(), tmp.begin(), tmp.end());
+    }
+
+    if (mtp != nullptr && mtp->has_pending(slot) && mtp->pending_pos(slot) + 1u == N) {
+        std::vector<uint8_t> mtmp;
+        bool all_valid = true;
+        bool consumed = false;
+        uint32_t pos = 0;
+        const size_t mark = p.data.size();
+        for (uint32_t r = 0; r < cfg_.tp; ++r) {
+            bool v = false;
+            bool c = false;
+            uint32_t mp = 0;
+            if (!mtp->export_slot_pending(slot, r, stage_[r], &mtmp, &v, &c, &mp).ok() || !v) {
+                all_valid = false;
+                break;
+            }
+            if (r == 0u) {
+                consumed = c;
+                pos      = mp;
+            }
+            p.data.insert(p.data.end(), mtmp.begin(), mtmp.end());
+        }
+        if (all_valid) {
+            p.flags |= kQ4PrefixFlagMtp;
+            p.mtp_pending_valid = true;
+            p.mtp_consumed      = consumed;
+            p.mtp_pending_pos   = pos;
+            p.mtp_rank_bytes    = mtp->pending_row_bytes();
+        } else {
+            p.data.resize(mark);
+        }
+    }
+
+    if (dflash != nullptr && dflash->kv_len(slot) >= N) {
+        std::vector<uint8_t> dtmp;
+        if (dflash->export_slot_kv(slot, N, stage_[0], &dtmp).ok()) {
+            p.flags |= kQ4PrefixFlagDFlash;
+            p.dflash_rows  = N;
+            p.dflash_bytes = dtmp.size();
+            p.data.insert(p.data.end(), dtmp.begin(), dtmp.end());
+        }
+    }
+
+    return put_raw(tokens, std::move(p));
+}
+
+Status Qwen4PrefixCache::lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens, Qwen4StatePool& pool,
+                                              Qwen4MtpDrafter* mtp, Qwen4DFlashDrafter* dflash, Q4PrefixMatch* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: null out");
+    if (stage_.size() != cfg_.tp) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: no GPU staging buffers");
+    }
+
+    Q4PrefixPayload p;
+    if (Status st = lookup_raw(prompt_tokens, &p, out); !st.ok() || out->matched_tokens == 0u) return st;
+
+    const uint32_t N = p.token_count;
+    const uint64_t expected_total =
+        p.rank_state_bytes * cfg_.tp + (p.mtp_pending_valid ? p.mtp_rank_bytes * cfg_.tp : 0u) + p.dflash_bytes;
+    if (p.data.size() != expected_total) {
+        *out = Q4PrefixMatch{};
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: corrupt payload section sizes");
+    }
+    if (Status st = pool.ensure_capacity(slot, N); !st.ok()) {
+        *out = Q4PrefixMatch{};
+        return st;
+    }
+
+    uint64_t off = 0;
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        const std::span<const uint8_t> slice(p.data.data() + off, p.rank_state_bytes);
+        if (Status st = pool.import_slot_prefix(slot, r, N, p.ple, stage_[r], slice); !st.ok()) {
+            *out = Q4PrefixMatch{};
+            return st;
+        }
+        off += p.rank_state_bytes;
+    }
+
+    if (mtp != nullptr && (p.flags & kQ4PrefixFlagMtp) != 0u && p.mtp_pending_valid) {
+        bool ok = true;
+        for (uint32_t r = 0; r < cfg_.tp; ++r) {
+            const std::span<const uint8_t> slice(p.data.data() + off, p.mtp_rank_bytes);
+            if (!mtp->import_slot_pending(slot, r, stage_[r], slice, true, p.mtp_consumed, p.mtp_pending_pos).ok()) {
+                ok = false;
+            }
+            off += p.mtp_rank_bytes;
+        }
+        out->has_mtp_state = ok;
+        if (!ok) mtp->rollback_slot(slot, 0u);
+    } else if ((p.flags & kQ4PrefixFlagMtp) != 0u && p.mtp_pending_valid) {
+        off += p.mtp_rank_bytes * cfg_.tp;
+        out->has_mtp_state = false;
+    } else {
+        out->has_mtp_state = false;
+    }
+
+    if (dflash != nullptr && (p.flags & kQ4PrefixFlagDFlash) != 0u && p.dflash_rows >= N) {
+        const std::span<const uint8_t> slice(p.data.data() + off, p.dflash_bytes);
+        if (dflash->import_slot_kv(slot, N, stage_[0], slice).ok()) {
+            out->has_dflash_state = true;
+        } else {
+            out->has_dflash_state = false;
+            dflash->reset_slot_index(slot);
+        }
+        off += p.dflash_bytes;
+    } else {
+        out->has_dflash_state = false;
+    }
+
+    return Status::Ok();
+}
+
+} // namespace magneto::qwen4

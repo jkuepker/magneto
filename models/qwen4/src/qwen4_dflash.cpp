@@ -892,4 +892,77 @@ void Qwen4DFlashDrafter::rollback_slot(uint32_t slot, uint32_t committed_len) no
     slots_[slot].kv_len = std::min<uint32_t>(slots_[slot].kv_len, committed_len);
 }
 
+Status Qwen4DFlashDrafter::export_slot_kv(uint32_t slot, uint32_t token_count, const PinnedBuffer& stage,
+                                          std::vector<uint8_t>* out) const {
+    if (out == nullptr) return bad("export_slot_kv: null out");
+    if (slot >= slots_.size()) return bad("export_slot_kv: slot out of range");
+    if (token_count == 0u || token_count > slots_[slot].kv_len) return bad("export_slot_kv: token_count exceeds kv_len");
+    const uint32_t rows = std::min<uint32_t>(token_count, kKvRingCap);
+    const uint64_t row_bytes = uint64_t(cfg_.num_kv_heads) * cfg_.head_dim * 2u;
+    const uint64_t span_bytes = uint64_t(rows) * row_bytes;
+    const uint64_t expect = prefix_kv_bytes(token_count);
+    if (!stage.valid()) return bad("export_slot_kv: invalid pinned stage");
+
+    out->clear();
+    out->reserve(expect);
+    Status st = g_.device(0).set_current();
+    if (!st.ok()) return st;
+    HipStream& s0 = g_.stream(0);
+    const uint64_t base = uint64_t(slot) * slot_bytes_;
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        for (uint32_t kv_i = 0; kv_i < 2u; ++kv_i) {
+            const uint64_t plane_off = base + (uint64_t(l) * 2u + kv_i) * plane_bytes_;
+            uint64_t off = 0;
+            while (off < span_bytes) {
+                const uint64_t n = std::min<uint64_t>(stage.size(), span_bytes - off);
+                if (!(st = s0.download_async(kv_slab_.view(plane_off + off, n), stage.view(0, n), n)).ok()) return st;
+                if (!(st = s0.synchronize()).ok()) return st;
+                const auto* p = static_cast<const uint8_t*>(stage.host_ptr());
+                out->insert(out->end(), p, p + n);
+                off += n;
+            }
+        }
+    }
+    if (out->size() != expect) return bad("export_slot_kv: internal byte count mismatch");
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::import_slot_kv(uint32_t slot, uint32_t token_count, const PinnedBuffer& stage,
+                                          std::span<const uint8_t> bytes) {
+    if (slot >= slots_.size()) return bad("import_slot_kv: slot out of range");
+    if (token_count == 0u) {
+        slots_[slot].kv_len = 0u;
+        return Status::Ok();
+    }
+    const uint64_t expect = prefix_kv_bytes(token_count);
+    if (bytes.size() != expect) return bad("import_slot_kv: payload size mismatch");
+    if (!stage.valid()) return bad("import_slot_kv: invalid pinned stage");
+
+    const uint32_t rows = std::min<uint32_t>(token_count, kKvRingCap);
+    const uint64_t row_bytes = uint64_t(cfg_.num_kv_heads) * cfg_.head_dim * 2u;
+    const uint64_t span_bytes = uint64_t(rows) * row_bytes;
+    Status st = g_.device(0).set_current();
+    if (!st.ok()) return st;
+    HipStream& s0 = g_.stream(0);
+    const uint64_t base = uint64_t(slot) * slot_bytes_;
+    uint64_t src_off = 0;
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        for (uint32_t kv_i = 0; kv_i < 2u; ++kv_i) {
+            const uint64_t plane_off = base + (uint64_t(l) * 2u + kv_i) * plane_bytes_;
+            uint64_t off = 0;
+            while (off < span_bytes) {
+                const uint64_t n = std::min<uint64_t>(stage.size(), span_bytes - off);
+                std::memcpy(stage.host_ptr(), bytes.data() + src_off, n);
+                if (!(st = s0.upload_async(stage.view(0, n), kv_slab_.view(plane_off + off, n), n)).ok()) return st;
+                if (!(st = s0.synchronize()).ok()) return st;
+                off += n;
+                src_off += n;
+            }
+        }
+    }
+    if (src_off != bytes.size()) return bad("import_slot_kv: internal byte count mismatch");
+    slots_[slot].kv_len = token_count;
+    return Status::Ok();
+}
+
 } // namespace magneto::qwen4

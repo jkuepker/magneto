@@ -10,6 +10,7 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
+#include "../src/qwen4_prefix_cache.hpp"
 #include "../src/qwen4_state.hpp"
 
 #include <unistd.h>
@@ -1282,8 +1283,148 @@ static void test_state_spec_pool_monotonic() {
     }
 }
 
+static void test_qwen4_prefix_cache_cpu() {
+    namespace fs = std::filesystem;
+    const fs::path ssd_dir = fs::path(tmp_dir()) / "q4_pc_cpu_ssd";
+    std::error_code ec;
+    fs::remove_all(ssd_dir, ec);
+
+    auto make_fp = [](uint8_t salt) {
+        Hash256 h{};
+        for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>((i * 17u + salt) & 0xFFu);
+        return h;
+    };
+    auto make_payload = [](uint32_t tok_cnt, uint8_t tag, uint32_t sz) {
+        Q4PrefixPayload p;
+        p.token_count      = tok_cnt;
+        p.tp               = 1u;
+        p.flags            = kQ4PrefixFlagQsa;
+        p.ple              = PleContext{int64_t(tok_cnt) + 1, int64_t(tok_cnt)};
+        p.rank_state_bytes = sz;
+        p.data.resize(sz);
+        for (uint32_t i = 0; i < sz; ++i) p.data[i] = static_cast<uint8_t>((tag + i * 31u) & 0xFFu);
+        return p;
+    };
+
+    const Hash256 fp = make_fp(7u);
+    {
+        Q4PrefixCacheConfig cfg;
+        cfg.ram_max_bytes = 2500u;  // holds 2 entries of 1024 B, evicts oldest on 3rd
+        cfg.ssd_dir       = ssd_dir.string();
+        cfg.ssd_max_bytes = 128ULL << 10; // 128 KiB holds up to 4 x 32 KiB entries (16 KiB header + 16 KiB aligned data)
+        cfg.build_fp      = fp;
+        cfg.tp            = 1u;
+
+        std::unique_ptr<Qwen4PrefixCache> pc;
+        CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+        if (!pc) return;
+
+        std::vector<int32_t> p100(100), p200(200), p250(250);
+        for (uint32_t i = 0; i < 250; ++i) {
+            if (i < 100) p100[i] = int32_t(1000 + i);
+            if (i < 200) p200[i] = int32_t(1000 + i);
+            p250[i] = int32_t(1000 + i);
+        }
+        CHECK_OK(pc->put_raw(p100, make_payload(100u, 11u, 1024u)));
+
+        // Strict-prefix invariant: exact same length NEVER matches.
+        Q4PrefixPayload got{};
+        Q4PrefixMatch   m{};
+        CHECK_OK(pc->lookup_raw(p100, &got, &m));
+        CHECK(m.matched_tokens == 0u);
+
+        // Longest strict prefix selection (N = 200 > N = 100 for prompt of length 250).
+        CHECK_OK(pc->put_raw(p200, make_payload(200u, 22u, 1024u)));
+        CHECK_OK(pc->lookup_raw(p250, &got, &m));
+        CHECK(m.matched_tokens == 200u && m.from_ram && !m.from_ssd && got.data == make_payload(200u, 22u, 1024u).data);
+
+        // Fill RAM past 2500 B -> evicts p200 or p100 from RAM (oldest first: p100).
+        std::vector<int32_t> p150(150);
+        for (uint32_t i = 0; i < 150; ++i) p150[i] = int32_t(5000 + i);
+        CHECK_OK(pc->put_raw(p150, make_payload(150u, 33u, 1024u)));
+        CHECK(pc->ram_used_bytes() <= cfg.ram_max_bytes);
+
+        // Lookup p100 prefix via extended prompt p100 + [99]: must hit L2 SSD cleanly!
+        std::vector<int32_t> p101 = p100;
+        p101.push_back(99);
+        CHECK_OK(pc->lookup_raw(p101, &got, &m));
+        CHECK(m.matched_tokens == 100u && m.from_ssd && got.data == make_payload(100u, 11u, 1024u).data);
+    }
+
+    // Restart recovery with empty RAM: SSD scan reloads entries matching `fp`.
+    {
+        Q4PrefixCacheConfig cfg;
+        cfg.ram_max_bytes = 0u;
+        cfg.ssd_dir       = ssd_dir.string();
+        cfg.ssd_max_bytes = 128ULL << 10;
+        cfg.build_fp      = fp;
+        cfg.tp            = 1u;
+        std::unique_ptr<Qwen4PrefixCache> pc;
+        CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+        std::vector<int32_t> p201(201);
+        for (uint32_t i = 0; i < 201; ++i) p201[i] = int32_t(1000 + i);
+        Q4PrefixPayload got{};
+        Q4PrefixMatch   m{};
+        CHECK_OK(pc->lookup_raw(p201, &got, &m));
+        CHECK(m.matched_tokens == 200u && m.from_ssd && !m.from_ram);
+        CHECK(got.data == make_payload(200u, 22u, 1024u).data);
+    }
+
+    // build_fp mismatch rejects SSD entries cleanly.
+    {
+        Q4PrefixCacheConfig cfg;
+        cfg.ram_max_bytes = 1ULL << 20;
+        cfg.ssd_dir       = ssd_dir.string();
+        cfg.ssd_max_bytes = 128ULL << 10;
+        cfg.build_fp      = make_fp(99u);
+        cfg.tp            = 1u;
+        std::unique_ptr<Qwen4PrefixCache> pc;
+        CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+        std::vector<int32_t> p201(201);
+        for (uint32_t i = 0; i < 201; ++i) p201[i] = int32_t(1000 + i);
+        Q4PrefixPayload got{};
+        Q4PrefixMatch   m{};
+        CHECK_OK(pc->lookup_raw(p201, &got, &m));
+        CHECK(m.matched_tokens == 0u);
+    }
+
+    // Property check across 50 random token sequences + LRU SSD quota bound.
+    {
+        Q4PrefixCacheConfig cfg;
+        cfg.ram_max_bytes = 4096u;
+        cfg.ssd_dir       = (ssd_dir / "prop").string();
+        cfg.ssd_max_bytes = 64ULL << 10;  // 2 files max (32 KiB/file)
+        cfg.build_fp      = fp;
+        cfg.tp            = 1u;
+        std::unique_ptr<Qwen4PrefixCache> pc;
+        CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+        uint64_t rng = 0xCAFEBABE12345678ULL;
+        for (int iter = 0; iter < 50; ++iter) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            const uint32_t n = 32u + uint32_t((rng >> 32) % 96u);
+            std::vector<int32_t> toks(n);
+            for (uint32_t j = 0; j < n; ++j) {
+                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                toks[j] = int32_t((rng >> 16) & 0x7FFF);
+            }
+            const auto pl = make_payload(n, uint8_t(iter), 512u);
+            CHECK_OK(pc->put_raw(toks, pl));
+            CHECK(pc->ssd_used_bytes() <= cfg.ssd_max_bytes);
+            CHECK(pc->ram_used_bytes() <= cfg.ram_max_bytes);
+            toks.push_back(777);
+            Q4PrefixPayload got{};
+            Q4PrefixMatch   m{};
+            CHECK_OK(pc->lookup_raw(toks, &got, &m));
+            CHECK(m.matched_tokens == n);
+            CHECK(got.data == pl.data);
+        }
+    }
+    fs::remove_all(ssd_dir, ec);
+}
+
 int main() {
     test_state_spec_pool_monotonic();
+    test_qwen4_prefix_cache_cpu();
     test_fitq_config();
     test_ple_int8row();
     test_ple_cache_reuse();

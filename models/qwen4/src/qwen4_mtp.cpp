@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -819,5 +820,52 @@ Status Qwen4MtpDrafter::prewarm_draft_graphs() {
 }
 
 Status Qwen4MtpDrafter::prewarm_graphs(IStatePool& /*pool*/) { return prewarm_draft_graphs(); }
+
+Status Qwen4MtpDrafter::export_slot_pending(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                            std::vector<uint8_t>* out, bool* out_valid, bool* out_consumed,
+                                            uint32_t* out_pos) const {
+    if (out == nullptr || out_valid == nullptr || out_consumed == nullptr || out_pos == nullptr) {
+        return bad("export_slot_pending: null output");
+    }
+    if (slot >= slots_.size()) return bad("export_slot_pending: slot out of range");
+    if (rank >= rb_.size()) return bad("export_slot_pending: rank out of range");
+    const SlotInfo& si = slots_[slot];
+    *out_valid    = si.pending_valid;
+    *out_consumed = si.consumed;
+    *out_pos      = si.pending_pos;
+    out->clear();
+    if (!si.pending_valid) return Status::Ok();
+    const uint64_t cb = pending_row_bytes();
+    if (!stage.valid() || stage.size() < cb) return bad("export_slot_pending: pinned stage too small");
+    MTP_TRY(g_.device(rank).set_current());
+    HipStream& st = g_.stream(rank);
+    MTP_TRY(st.download_async(rb_[rank].hidden.view(uint64_t(slot) * cb, cb), stage.view(0, cb), cb));
+    MTP_TRY(st.synchronize());
+    const auto* p = static_cast<const uint8_t*>(stage.host_ptr());
+    out->insert(out->end(), p, p + cb);
+    return Status::Ok();
+}
+
+Status Qwen4MtpDrafter::import_slot_pending(uint32_t slot, uint32_t rank, const PinnedBuffer& stage,
+                                            std::span<const uint8_t> bytes, bool valid, bool consumed, uint32_t pos) {
+    if (slot >= slots_.size()) return bad("import_slot_pending: slot out of range");
+    if (rank >= rb_.size()) return bad("import_slot_pending: rank out of range");
+    if (!valid) {
+        slots_[slot] = SlotInfo{};
+        return Status::Ok();
+    }
+    const uint64_t cb = pending_row_bytes();
+    if (bytes.size() != cb) return bad("import_slot_pending: payload size mismatch");
+    if (!stage.valid() || stage.size() < cb) return bad("import_slot_pending: pinned stage too small");
+    MTP_TRY(g_.device(rank).set_current());
+    HipStream& st = g_.stream(rank);
+    std::memcpy(stage.host_ptr(), bytes.data(), cb);
+    MTP_TRY(st.upload_async(stage.view(0, cb), rb_[rank].hidden.view(uint64_t(slot) * cb, cb), cb));
+    MTP_TRY(st.synchronize());
+    if (rank + 1u == rb_.size()) {
+        slots_[slot] = SlotInfo{true, consumed, pos};
+    }
+    return Status::Ok();
+}
 
 } // namespace magneto::qwen4
