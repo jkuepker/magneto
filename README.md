@@ -8,26 +8,26 @@
   <strong>Ground-up pure C++20 + ROCm/HIP multi-architecture inference engine targeting 1× and 2× AMD Radeon AI PRO R9700 (<code>gfx1201</code>, RDNA 4, 32 GiB GDDR6, PCIe Gen5 P2P).</strong>
 </p>
 
-Zero Python, zero PyTorch, zero garbage collection, and zero RCCL in the serving hot path — engineered natively for discrete GDDR6 VRAM with unified runtime abstractions (`IModelGraph`, `IStatePool`, `ISpecDrafter`, `ITokenizer`), wave32 SIMT & RDNA 4 BF16/FP8/INT8 WMMA kernels (`1131/1131` compiled `gfx1201` kernels with zero register spills), `hipBLASLt`, paired single-device Dual-GPU `HipGraph`s synchronized via 2 µs `SCOPE_SYSTEM` P2P flags, Linux `epoll` + `eventfd` OpenAI HTTP/SSE streaming, and `O_DIRECT` NVMe prefix caching.
+Zero Python, zero PyTorch, zero garbage collection, and zero RCCL in the serving hot path — engineered natively for discrete GDDR6 VRAM with unified runtime abstractions (`IModelGraph`, `IStatePool`, `ISpecDrafter`, `ITokenizer`), wave32 SIMT & RDNA 4 BF16/FP8/INT8 WMMA kernels (`1133/1133` compiled `gfx1201` kernels with zero register spills), `hipBLASLt`, paired single-device Dual-GPU `HipGraph`s synchronized via 2 µs `SCOPE_SYSTEM` P2P flags, Linux `epoll` + `eventfd` OpenAI HTTP/SSE streaming, and `O_DIRECT` NVMe prefix caching.
 
 ---
 
 ## Benchmarks (1× & 2× AMD Radeon AI PRO R9700 · `gfx1201` · ROCm 10.2)
 
-### `Qwen/Qwen4-35B-A3B` (Phase 5C Native & Official `localeval` HTTP · `FP8` & FITQ `5.00bpw`)
+### `Qwen/Qwen4-35B-A3B` (Phase 5D Native & Official `localeval` HTTP · `FP8` & FITQ `5.00bpw`)
 
 | Configuration | Topology & Mode | Decode `c=1` (`128 / 1K / 4K / 16K`) | Batched `c=4 / c=16` | Prefill (`1K / 4K / 16K`) | TTFT (`1K / 4K / 16K`) | Verification & Quality |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen4-35B-A3B-FP8` (native)** | `2× TP=2`, `spec=off` | **`101.8 / 99.5 / 95.2 / 87.2`** | **`268.7 / 550.2`** *(pure @ 1K; `549.3` 128, `386.4` 16K)* | **`7,082.5 / 7,406.1 / 6,390.2`** | **`0.17 / 0.60 / 2.68 s`** | G1-Q `short 1.31e-3`, `code 1.41e-4`, `mean 1.54e-2`, `0/14` misses, `0` nonfinite |
-| **`Qwen4-35B-A3B-FP8` (native)** | `2× TP=2`, `spec=mtp` | **`113.3 / 137.4 / 105.1 / 91.6`** | **`338.8 / 550.6`** *(pure @ 1K; `386.9` 16K)* | **`6,094.2 / 6,250.9 / 5,460.5`** | `0.19 / 0.70 / 3.12 s` | `T=0` MTP `12/12` exact (`#16339` · `2048`-row ingest) |
-| **`Qwen4-35B-A3B-FP8` (`localeval` HTTP)** | `2× TP=2`, `spec=mtp` | `111.2 / 116.2 / 105.2 / 99.3` *(pk `221.6`)* | **`224.5 / 358.1`** *(e2e)* | **`6,035 / 6,122 / 5,148`** *(srv `6,349`, marg `8,755`)* | **`0.16 / 0.67 / 3.23 s`** | **GSM8K `0.960` (`24/25`) @ `145.8 tok/s` (`19.2 s`)** · `0` cache capture errors |
+| **`Qwen4-35B-A3B-FP8` (native)** | `2× TP=2`, `spec=off` | **`101.4 / 99.4 / 95.5 / 87.0`** | **`268.5 / 556.5`** *(pure @ 128; `549.7` 1K, `388.5` 16K)* | **`7,483.4 / 7,710.4 / 6,618.6`** | **`0.16 / 0.57 / 2.59 s`** | G1-Q `short 1.31e-3`, `code 1.41e-4`, `mean 1.47e-2`, `0/14` misses, `0` nonfinite |
+| **`Qwen4-35B-A3B-FP8` (native)** | `2× TP=2`, `spec=mtp` | **`132.6 / 107.2` *(`rep0 140.9`)* `/ 125.9 / 110.3`** | **`328.4 / 555.6`** *(pure; `251.9` `c=4@16K`, `388.0` `c=16@16K`)* | **`7,453.1 / 7,592.3 / 6,381.8`** | **`0.16 / 0.58 / 2.69 s`** | `T=0` MTP `12/12` exact (**`+21.5%`** 4K prefill via Class-F MTP) |
+| **`Qwen4-35B-A3B-FP8` (`localeval` HTTP)** | `2× TP=2`, `spec=mtp` | **`129.9 / 117.5 / 114.7 / 101.7`** *(pk `252.8`)* | **`240.5 / 356.9`** *(e2e `+7.1%` `c=4`)* | **`7,333 / 7,573 / 5,909`** *(srv `7,719`, marg `11,143`)* | **`0.14 / 0.54 / 2.82 s`** | **GSM8K `0.960` (`24/25`) @ `141.9 tok/s` (`19.2 s`)** · `0` capture fails |
 | **`Qwen4-35B-A3B-FP8` (native 4A)** | `2× TP=2`, `spec=dflash` | `93.3 /` **`125.6`** `/ 86.9 / 99.2` *(128t `k=3`: **`120.6`**)* | `213.3 / 515.9` *(pure)* | `5,665.7 / 5,355.3 / 4,834.0` | `0.18 / 0.76 / 3.39 s` | `T=0` DFlash2 `12/12` exact (`+29.3%` ungated `128t`) |
-| **`Qwen4-35B-A3B-FITQ-5.00` (native)** | `2× TP=2`, `spec=off` | `93.4 / 92.2 / 88.6 / 81.2` | **`266.5 / 504.3`** *(pure; 16K `356.8`)* | **`6,625.3 / 6,553.1 / 5,999.8`** | `0.18 / 0.66 / 2.84 s` | Split-K `w13` (`I=256/512`) + `fast2048` + `wire_bf16` |
-| **`Qwen4-35B-A3B-FITQ-5.00` (native)** | `2× TP=2`, `spec=dflash` | **`178.9(3.41) / 106.6 / 95.5 / 101.5(2.76)`** | **`266.5 / 504.4`** *(pure; `+7.5%` `c=4`, 16K `356.6`)* | **`6,431.6 / 6,645.7 / 5,830.1`** | `0.18 / 0.66 / 2.92 s` | `T=0` DFlash2 `12/12` exact (`+11.8%` 4K prefill vs 5B) |
-| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `2× TP=2`, `spec=dflash` | `108.5 / 110.2 / 90.8 / 85.7` *(pk `269.8`)* | **`196.4 / 320.7`** *(e2e `+8.8% / +4.9%`)* | **`5,680 / 6,471 / 5,474`** *(srv `6,711`, marg `7,458`)* | **`0.17 / 0.63 / 3.04 s`** | **GSM8K `0.960` (`24/25`) @ `168.9 tok/s` (`18.6 s`)** · `0` cache capture errors |
-| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `2× DP=2`, `spec=dflash` | `81.7 / 87.2 / 74.7 / 71.9` | **`203.4 / 399.5`** *(e2e `+11.2% / +3.5%`)* | **`4,737 / 4,764 / 4,016`** *(srv `4,880`)* | `0.21 / 0.86 / 4.15 s` | Shared host-RAM PLE `DP=2` (`0.32 / 0.92 s` batched TTFT) |
+| **`Qwen4-35B-A3B-FITQ-5.00` (native)** | `2× TP=2`, `spec=off` | **`98.2 / 94.5 / 92.5 / 84.5`** | **`270.9 / 527.8`** *(pure; `524.5` 1K, `372.0` 16K)* | **`6,765.4 / 7,059.4 / 6,156.9`** | **`0.17 / 0.62 / 2.77 s`** | `Plain8` 1-pass + 8-row Split-K (`+7.7%` 4K prefill, `+4.3–5.1%` `c=16`) |
+| **`Qwen4-35B-A3B-FITQ-5.00` (native)** | `2× TP=2`, `spec=dflash` | **`117.2 / 104.5 / 99.2` *(`rep0 125.7`)* `/ 84.7`** | **`270.7 / 527.9`** *(pure; `+4.2–5.1%` `c=16`, `371.7` 16K)* | **`6,604.7 / 6,678.9 / 5,984.9`** | **`0.18 / 0.65 / 2.85 s`** | `T=0` DFlash2 `12/12` exact (`rows_exact` 0-bit-diff preserved) |
+| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `2× TP=2`, `spec=dflash` | **`99.0 / 117.3 / 95.0 / 82.3`** *(pk `211.8`)* | **`198.4 / 332.3`** *(e2e `+3.6%` `c=16`)* | **`6,486 / 6,598 / 5,665`** *(srv `6,927`, marg `9,010`)* | **`0.15 / 0.62 / 2.94 s`** | **GSM8K `0.960` (`24/25`) @ `169.3 tok/s` (`17.3 s`)** · `0` capture fails |
+| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `2× DP=2`, `spec=dflash` | **`101.8 / 81.4 / 85.6 / 72.7`** | **`207.2 / 416.0`** *(e2e `+4.1%` `c=16`)* | **`5,009 / 5,028 / 4,239`** *(srv `5,177`)* | **`0.20 / 0.81 / 3.93 s`** | Shared host-RAM PLE `DP=2` (`0.33 / 0.89 s` batched TTFT) |
 | **`Qwen4-35B-A3B-FITQ-5.00` (native 4A)** | `1×`, `spec=off` | `67.7 / 67.7 / 66.0 / 64.2` | `193.4 / 336.9` *(pure)* | `4,640.6 / 4,040.9 / 3,573.5` | `0.22 / 1.01 / 4.58 s` | `+24.4% c=16` vs F2b (`verify_golden` `0.0267`, `0` nonfinite) |
-| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `1×`, `spec=dflash` | **`93.4 / 101.9 / 78.2 / 70.7`** *(pk `168.7`)* | **`157.1 / 235.8`** *(e2e `+6.0% / +3.3%`)* | **`4,772 / 4,700 / 3,990`** *(srv `4,987`, marg `6,436`)* | `0.21 / 0.87 / 4.17 s` | `T=0` DFlash2 `12/12` exact · fits on single 32 GiB R9700 |
+| **`Qwen4-35B-A3B-FITQ-5.00` (`localeval`)** | `1×`, `spec=dflash` | **`89.3 / 96.6 / 76.4 / 72.0`** *(pk `153.8`)* | **`157.9 / 243.1`** *(e2e `+3.1%` `c=16`)* | **`5,066 / 5,000 / 4,195`** *(srv `5,204`, marg `7,033`)* | **`0.20 / 0.82 / 3.97 s`** | `T=0` DFlash2 `12/12` exact · **5K** 4K prefill on single 32 GiB R9700 |
 
 #### Hybrid Recurrent-State Prefix Cache (`Qwen4PrefixCache` · L1 RAM + L2 `O_DIRECT` SSD @ 4096 Tokens, Phase 5A Batched DMA)
 
@@ -52,8 +52,8 @@ Zero Python, zero PyTorch, zero garbage collection, and zero RCCL in the serving
 <details>
 <summary>Verify gates & regenerate chart</summary>
 
-- **Compiler & ISA:** `0` warnings (`-Wall -Wextra -Werror`) across host and device builds; **`1131/1131`** compiled `gfx1201` kernels in `magneto-bench` & `magneto-serve` at `PRIV=0, VSP=0, SSP=0`.
-- **Tests:** `6/6` CPU ctests (`0.55 s`) and **`10/10` GPU ctests (`51.06 s`) PASS** (`core_hip`, `p2p_allreduce` + `wire_bf16` loopback, `inkling2` FITQ/EXL3/attention/MoE/forward/DFlash2, `qwen4` FP8/GDN/mHC/GQA/QSA/Split-K/causal-DFlash2 + `{64K,192K,1M,8M}` staging prefix-cache + Phase 5B/5C FITQ `Split-K w13` / `fast2048` / 4-block GDN / grouped-QSA / early-EOS verify property tests); `FP8 MTP` (`12/12`), `FITQ5` (`12/12`), & `INK289` (`9/9`) `T=0` parity sweeps + `4/4` official `localeval 0.4.0` HTTP configs (`0.960` GSM8K) PASS.
+- **Compiler & ISA:** `0` warnings (`-Wall -Wextra -Werror`) across host and device builds; **`1133/1133`** compiled `gfx1201` kernels in `magneto-bench` & `magneto-serve` at `PRIV=0, VSP=0, SSP=0`.
+- **Tests:** `6/6` CPU ctests (`0.75 s`, incl. `mtp_use_class_f` & profit-gate property tests) and **`10/10` GPU ctests (`50.40 s`) PASS** (`core_hip`, `p2p_allreduce` + `wire_bf16` loopback, `inkling2` FITQ/EXL3/attention/MoE/forward/DFlash2, `qwen4` FP8/GDN/mHC/GQA/QSA/Split-K/causal-DFlash2 + `{64K,192K,1M,8M}` staging prefix-cache + FITQ `Split-K w13` / `fast2048` / 4-block GDN / grouped-QSA / early-EOS verify property tests); `35B FP8 KL21` **`0.014673`** (`0/14`, `0` nonfinite); `FP8 MTP` (`12/12`), `FITQ5` (`12/12`), & `INK289` (`9/9`) `T=0` parity sweeps + `4/4` official `localeval 0.4.0` HTTP configs (`0.960` GSM8K) PASS.
 - **Regenerate chart:** `python3 tools/render_benchmarks_chart.py` (plus `resvg-py` for `docs/assets/benchmarks.png`).
 
 </details>

@@ -4,8 +4,9 @@
 //                        L = -beta_i (k_i . k_j) e^{G_i - G_j} (j < i), P = (q_i . k_j) e^{G_i - G_j} (j <= i)   [exact FP32 SIMT]
 //                        A = (I - L)^-1                              [FP32 SIMT, one thread per column, registers]
 //                        W = A (beta e^G k),  U = A (beta v)          [WMMA]       -> workspace W, U, P (F32)
-//   k_gdn_chunk_scan : pass 2, grid (nv * 8, seq slots), 256 thr: a block owns S[:, 16 v columns] (F32, LDS) and
-//                      sweeps the chunks of its sequence:
+//   k_gdn_chunk_scan : pass 2, grid (nv * 8, seq slots), 256 thr: a block owns S[:, 16 v columns] (F32, registers;
+//                      its (hi, lo) BF16 split is published transposed in LDS each chunk) and sweeps the chunks of its
+//                      sequence:
 //                        v' = U - W S,  o = e^G (Q S) + P v',  S = S e^{G_last} + (k e^{G_last - G})^T v'
 //                      All matmuls are WMMA; the state S, gates, A, and every accumulation stay FP32.
 //
@@ -402,7 +403,43 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
     apply_A(Am, Ks, Bs, Uout, tc, n, nv, h, w, lane);
 }
 
-// grid (nv * 8 [+ 1 padding block], seq slots), block 256 (8 waves). LDS ~21 KB: S[:, 16 cols] stays resident.
+// (hi, lo) BF16 fragment pair <-> 2 x 16 B of LDS (both 16 B aligned).
+__device__ __forceinline__ HL lds_load_hl(const uint16_t* hi, const uint16_t* lo) {
+    HL r;
+    r.hi = __builtin_bit_cast(v8bf16, *reinterpret_cast<const uint4*>(hi));
+    r.lo = __builtin_bit_cast(v8bf16, *reinterpret_cast<const uint4*>(lo));
+    return r;
+}
+__device__ __forceinline__ void lds_store_hl(uint16_t* hi, uint16_t* lo, const HL& x) {
+    *reinterpret_cast<uint4*>(hi) = __builtin_bit_cast(uint4, x.hi);
+    *reinterpret_cast<uint4*>(lo) = __builtin_bit_cast(uint4, x.lo);
+}
+
+constexpr uint32_t kShS = kD + 8u;  // padded BF16 row stride of the transposed S^T hi / lo tiles (272 B = 17 x 16 B)
+constexpr uint32_t kUpS = kC + 8u;  // padded BF16 row stride of the transposed v'^T hi / lo tiles (144 B = 9 x 16 B)
+
+// grid (nv * 8 [+ 1 padding block], seq slots), block 256 (8 waves). LDS 16,128 B (<= 16 KB: 8 blocks per WGP).
+//   * S[:, 16 cols] is REGISTER-resident: wave w owns rows 16 w .. 16 w + 15 (its (c) accumulator, layout lane l ->
+//     column l & 15, rows 8 (l >> 4) + e). Each chunk the owner publishes the (hi, lo) BF16 split of its rows as S^T
+//     in LDS, so (a) loads ready-split B fragments with two 16 B reads (no per-wave F32 S reads + re-splits).
+//   * (a) waves 0..3 = W S (-> v' = U - W S, published split as v'^T), waves 4..7 = Q S, row tile mt = w & 3, full K
+//     in two accumulators (K halves 0..63 / 64..127, summed in the same order as the former split-K + LDS reduction:
+//     bit-identical, no reduction buffer / barrier).
+//   * (b) P v' k-tiles ks <= mt are split: wave 4 + mt ("holder", owns e^G (Q S) and o) takes [max(mt - 1, 0), mt],
+//     wave mt ("helper") takes [0, mt - 1) (<= 2 tiles per wave; was 4 on wave 3 with waves 4..7 idle). Helper
+//     partials go through Ob and the holder adds them after the NEXT barrier (chunk_gates of the next chunk / the
+//     post-loop barrier), so the split adds no barrier. Only the FP32 sum order of the BF16 output o changes; S, v'
+//     and every value feeding S are bit-identical to the unsplit kernel.
+//   * 3 barriers per chunk (chunk_gates x 2 + "v' complete"), was 5. Hazards (writer -> reader, separating barrier):
+//       Gs:      chunk_gates(c+1) write   vs  Es / EGs / g_last read (c)         -> "v' complete"(c)
+//       Es/EGs:  write after chunk_gates(c) -> (b)/(c) read (c)                   -> "v' complete"(c)
+//                write (c+1)              vs  (b)/(c) read (c)                    -> chunk_gates(c+1)
+//       Ob:      helper (b) write (c)     ->  holder flush read (c+1 / post-loop) -> chunk_gates(c+1) / post-loop
+//                holder flush read (c+1)  vs  helper (b) write (c+1)             -> "v' complete"(c+1)
+//       S^T:     (c) write (c) / init     ->  (a) read (c+1)                      -> chunk_gates(c+1)
+//                (a) read (c)             vs  (c) write (c)                       -> "v' complete"(c)
+//       v'^T:    (a) write (c)            ->  (b)/(c) read (c)                    -> "v' complete"(c)
+//                (b)/(c) read (c)         vs  (a) write (c+1)                     -> chunk_gates(c+1)
 __global__ __launch_bounds__(256) void k_gdn_chunk_scan(const float* __restrict__ q, const float* __restrict__ k,
                                                         const float* __restrict__ g, const float* __restrict__ Win,
                                                         const float* __restrict__ Uin, const float* __restrict__ Pin,
@@ -411,149 +448,179 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_scan(const float* __restrict_
                                                         const int32_t* __restrict__ seq_in,
                                                         const int32_t* __restrict__ tok_out, uint16_t* __restrict__ o,
                                                         uint32_t num_seqs, uint32_t nv) {
-    __shared__ __attribute__((aligned(16))) float Ss[kD * kScanV];  // S[:, v tile], [d][16]
-    __shared__ __attribute__((aligned(16))) float Up[kC * kScanV];  // v' = U - W S, rows >= n are 0
-    __shared__ __attribute__((aligned(16))) float Red[2u * 4u * 32u * 8u];  // split-K partials of (W S, Q S)
-    __shared__ float Gs[kC];
-    __shared__ float Es[kC];   // exp(G_last - G_i), 0 for i >= n
-    __shared__ float EGs[kC];  // exp(G_i), 0 for i >= n
+    __shared__ __attribute__((aligned(16))) uint16_t Sh[kScanV * kShS];  // S^T hi: [v][d], BF16 RNE(S)
+    __shared__ __attribute__((aligned(16))) uint16_t Sl[kScanV * kShS];  // S^T lo: [v][d], BF16 RNE(S - hi)
+    __shared__ __attribute__((aligned(16))) uint16_t Uh[kScanV * kUpS];  // v'^T hi: [v][i], rows i >= n are 0
+    __shared__ __attribute__((aligned(16))) uint16_t Ul[kScanV * kUpS];  // v'^T lo
+    __shared__ __attribute__((aligned(16))) float    Ob[2u * 8u * 32u];  // helper P v' partials of row tiles 2, 3
+    __shared__ __attribute__((aligned(16))) float    Gs[kC];
+    __shared__ __attribute__((aligned(16))) float    Es[kC];   // exp(G_last - G_i), 0 for i >= n
+    __shared__ __attribute__((aligned(16))) float    EGs[kC];  // exp(G_i), 0 for i >= n
 
     const uint32_t h = blockIdx.x >> 3;  // kScanTile == 8
     if (h >= nv) return;  // block-uniform: padding block added by the launcher to dodge the 2048-wave stall
     const uint32_t s = blockIdx.y;
     if (s >= num_seqs) return;  // uniform
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t w    = tid >> 5;
-    const uint32_t r16  = lane & 15u;
-    const uint32_t hh   = lane >> 4;
-    const uint32_t mt   = w & 3u;  // row tile of the (W S, Q S, P v') products
-    const uint32_t kh   = w >> 2;  // K half of the split-K products
-    const uint32_t v0   = (blockIdx.x % kScanTile) * kScanV;
-    const int32_t  t0   = cu_seqlens[s];
-    const int32_t  t1   = cu_seqlens[s + 1u];
-    const int32_t  rin  = seq_in[s];
-    const uint64_t hoff = uint64_t(h) * kD * kD;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t w      = tid >> 5;
+    const uint32_t r16    = lane & 15u;
+    const uint32_t hh     = lane >> 4;
+    const uint32_t mt     = w & 3u;    // row tile of the (W S | Q S) and P v' products
+    const bool     holder = w >= 4u;   // waves 4..7: Q S and o; waves 0..3: W S and v'
+    const uint32_t v0     = (blockIdx.x % kScanTile) * kScanV;
+    const int32_t  t0     = cu_seqlens[s];
+    const int32_t  t1     = cu_seqlens[s + 1u];
+    const int32_t  rin    = seq_in[s];
+    const uint64_t hoff   = uint64_t(h) * kD * kD;
+    // (b) k-tile share of this wave (wave-uniform): tiles [bk0, bk0 + bcnt).
+    const uint32_t bsplit = mt >= 2u ? mt - 1u : 0u;
+    const uint32_t bk0    = holder ? bsplit : 0u;
+    const uint32_t bcnt   = holder ? (mt + 1u - bsplit) : bsplit;
+    // Lane-owned slices of the transposed hi / lo tiles: S^T row v = r16, d = 16 w + 8 hh .. + 8.
+    const uint32_t sh_own = r16 * kShS + w * 16u + hh * 8u;
 
-    for (uint32_t idx = tid; idx < kD * kScanV; idx += 256u) {
-        const uint32_t d = idx >> 4, c = idx & 15u;
-        Ss[idx] = rin >= 0 ? state[uint64_t(rin) * rec_f32 + hoff + uint64_t(d) * kD + v0 + c] : 0.0f;
+    v8f32 sacc = zero8();  // S[16 w + 8 hh + e][v0 + r16]
+    if (rin >= 0) {
+        const float* sp = state + uint64_t(rin) * rec_f32 + hoff + v0 + r16;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) sacc[e] = sp[uint64_t(w * 16u + hh * 8u + e) * kD];
     }
+    lds_store_hl(Sh + sh_own, Sl + sh_own, split_hl(sacc));
+
+    // Pending o tile of the holder (chunk ptc, pn rows; pn == 0: none), completed after the next barrier.
+    v8f32    opend = zero8();
+    uint32_t ptc = 0u, pn = 0u;
+    auto flush_o = [&]() {
+        if (holder && mt * 16u < pn) {  // wave-uniform
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                float x = opend[e];
+                if (mt >= 2u) x += Ob[((mt - 2u) * 8u + e) * 32u + lane];
+                const uint32_t i = mt * 16u + hh * 8u + e;
+                if (i < pn) o[rb(ptc, i, nv, h) + v0 + r16] = f2bf_rne(x);
+            }
+        }
+    };
 
     for (int32_t c0 = t0; c0 < t1; c0 += static_cast<int32_t>(kC)) {
         const uint32_t n  = static_cast<uint32_t>((t1 - c0) < static_cast<int32_t>(kC) ? (t1 - c0) : static_cast<int32_t>(kC));
         const uint32_t tc = static_cast<uint32_t>(c0);
 
-        q4_lds_barrier();  // previous chunk is done with Gs / Es / EGs / Up / Red / Ss (and the Ss init is visible)
+        // No leading barrier: the two barriers inside chunk_gates separate this chunk's LDS writes from the previous
+        // chunk's reads (see the hazard table above); chunk_gates itself only writes Gs, last read before "v' complete".
         chunk_gates(g, nullptr, Gs, nullptr, tc, n, nv, h, tid);  // barrier inside: Gs visible
         const float g_last = Gs[n - 1u];
         if (tid < kC) {
             Es[tid]  = tid < n ? expf(g_last - Gs[tid]) : 0.0f;
             EGs[tid] = tid < n ? expf(Gs[tid]) : 0.0f;
         }
+        flush_o();  // o of the previous chunk (its helper partials in Ob are visible)
 
-        // (a) split-K partials of W S and Q S for row tile mt (K half kh): both share the S fragments.
-        v8f32 accw = zero8(), accq = zero8();
-        if (mt * 16u < n) {  // wave-uniform
+        // (a) X S for row tile mt over the full K (X = W on waves 0..3, Q on waves 4..7); S^T fragments come pre-split.
+        v8f32 xa0 = zero8(), xa1 = zero8();  // K halves: d < 64, d >= 64
+        if (mt * 16u < n) {                  // wave-uniform
             const uint32_t i  = mt * 16u + r16;
             const bool     ok = i < n;
+            const float*   X  = holder ? q : Win;
 #pragma unroll
-            for (uint32_t kk = 0u; kk < 4u; ++kk) {
-                const uint32_t d0 = (kh * 4u + kk) * 16u + hh * 8u;
-                v8f32          sv;
-#pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) sv[e] = Ss[(d0 + e) * kScanV + r16];
-                const HL sb = split_hl(sv);
-                v8f32    wv = zero8(), qv = zero8();
-                if (ok) {
-                    wv = load8(Win + rb(tc, i, nv, h) + d0);
-                    qv = load8(q + rb(tc, i, nv, h) + d0);
-                }
-                accw = wmma3(accw, split_hl(wv), sb);
-                accq = wmma3(accq, split_hl(qv), sb);
+            for (uint32_t kk = 0u; kk < 8u; ++kk) {
+                const uint32_t d0 = kk * 16u + hh * 8u;
+                const HL       sb = lds_load_hl(Sh + r16 * kShS + d0, Sl + r16 * kShS + d0);
+                v8f32          xv = zero8();
+                if (ok) xv = load8(X + rb(tc, i, nv, h) + d0);
+                if (kk < 4u) xa0 = wmma3(xa0, split_hl(xv), sb);
+                else         xa1 = wmma3(xa1, split_hl(xv), sb);
             }
         }
-        if (kh == 1u) {
+        v8f32 xs;  // W S (waves 0..3) or Q S (waves 4..7); same sum order as the former kh0 + kh1 reduction
 #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
-                Red[((0u * 4u + mt) * 32u + lane) * 8u + e] = accw[e];
-                Red[((1u * 4u + mt) * 32u + lane) * 8u + e] = accq[e];
-            }
-        }
-        q4_lds_barrier();
-        if (kh == 0u) {
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
-                accw[e] += Red[((0u * 4u + mt) * 32u + lane) * 8u + e];
-                accq[e] += Red[((1u * 4u + mt) * 32u + lane) * 8u + e];
-                const uint32_t i = mt * 16u + hh * 8u + e;
-                Up[i * kScanV + r16] = i < n ? Uin[rb(tc, i, nv, h) + v0 + r16] - accw[e] : 0.0f;
-            }
-        }
-        q4_lds_barrier();  // Up complete
-
-        // (b) o = e^G (Q S) + P v'   (waves 0..3; P is lower triangular, so k-tiles ks <= mt)
-        if (kh == 0u) {
-            v8f32 oa;
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) oa[e] = accq[e] * EGs[mt * 16u + hh * 8u + e];
-            if (mt * 16u < n) {  // wave-uniform
-                const uint32_t i  = mt * 16u + r16;
-                const bool     ok = i < n;
-#pragma unroll
-                for (uint32_t ks = 0u; ks < 4u; ++ks) {
-                    if (ks <= mt && ks * 16u < n) {
-                        v8f32 pv = zero8();
-                        if (ok) pv = load8(Pin + ri(tc, i, nv, h) * kC + ks * 16u + hh * 8u);
-                        v8f32 uv;
-#pragma unroll
-                        for (uint32_t e = 0u; e < 8u; ++e) uv[e] = Up[(ks * 16u + hh * 8u + e) * kScanV + r16];
-                        oa = wmma3(oa, split_hl(pv), split_hl(uv));
-                    }
-                }
-            }
+        for (uint32_t e = 0u; e < 8u; ++e) xs[e] = xa0[e] + xa1[e];
+        if (!holder) {  // v' = U - W S for rows mt * 16 + 8 hh + e, published as v'^T (hi, lo)
+            v8f32 up;
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
                 const uint32_t i = mt * 16u + hh * 8u + e;
-                if (i < n) o[rb(tc, i, nv, h) + v0 + r16] = f2bf_rne(oa[e]);
+                up[e]            = i < n ? Uin[rb(tc, i, nv, h) + v0 + r16] - xs[e] : 0.0f;
             }
+            const uint32_t uo = r16 * kUpS + mt * 16u + hh * 8u;
+            lds_store_hl(Uh + uo, Ul + uo, split_hl(up));
         }
 
-        // (c) S[16 w + .., :] = S e^{G_last} + sum_i (k_i e^{G_last - G_i}) (x) v'_i   (wave w owns d-tile w; nobody
-        // reads S any more in this chunk, so the in-place update is race-free)
+        // Global operands of (b) and (c) do not depend on S / v': issue them before the barrier. Rows >= n (possibly
+        // past T in the last chunk) are never loaded and stay zero.
+        v8f32 pv[2];
+#pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            pv[p]            = zero8();
+            const uint32_t i = mt * 16u + r16;
+            if (p < bcnt && mt * 16u < n && i < n) pv[p] = load8(Pin + ri(tc, i, nv, h) * kC + (bk0 + p) * 16u + hh * 8u);
+        }
+        v8f32 kr[4];  // raw k[i][16 w + r16], i = 16 ks + 8 hh + e
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = ks * 16u + hh * 8u + e;
+                kr[ks][e]        = i < n ? k[rb(tc, i, nv, h) + w * 16u + r16] : 0.0f;
+            }
+        }
+        q4_lds_barrier();  // v'^T complete, Es / EGs visible, every wave is done reading S^T
+
+        // (b) o = e^G (Q S) + P v'   (P is lower triangular: k-tiles ks <= mt, shared by holder and helper)
+        if (mt * 16u < n) {  // wave-uniform
+            v8f32 ob = zero8();
+            if (holder) {
+                const v8f32 eg = load8(EGs + mt * 16u + hh * 8u);
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) ob[e] = xs[e] * eg[e];
+            }
+#pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                if (p < bcnt) {  // wave-uniform
+                    const uint32_t uo = r16 * kUpS + (bk0 + p) * 16u + hh * 8u;
+                    ob                = wmma3(ob, split_hl(pv[p]), lds_load_hl(Uh + uo, Ul + uo));
+                }
+            }
+            if (holder) {
+                opend = ob;
+            } else if (bcnt != 0u) {  // helper of row tile 2 or 3
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) Ob[((mt - 2u) * 8u + e) * 32u + lane] = ob[e];
+            }
+        }
+        ptc = tc;
+        pn  = n;
+
+        // (c) S[16 w + .., :] = S e^{G_last} + sum_i (k_i e^{G_last - G_i}) (x) v'_i   (wave w owns d-tile w in
+        // registers), then publish the new S^T split (every (a) read of S^T is behind the barrier above).
         {
             const float e_last = expf(g_last);
-            v8f32       sacc;
 #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) sacc[e] = Ss[(w * 16u + hh * 8u + e) * kScanV + r16] * e_last;
+            for (uint32_t e = 0u; e < 8u; ++e) sacc[e] = sacc[e] * e_last;
 #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 if (ks * 16u < n) {  // wave-uniform
-                    v8f32 kv, uv;
+                    const v8f32 es = load8(Es + ks * 16u + hh * 8u);  // 0 for i >= n (kr is 0 there too)
+                    v8f32       kv;
 #pragma unroll
-                    for (uint32_t e = 0u; e < 8u; ++e) {
-                        const uint32_t i = ks * 16u + hh * 8u + e;
-                        float          x = 0.0f;
-                        if (i < n) x = k[rb(tc, i, nv, h) + w * 16u + r16] * Es[i];
-                        kv[e] = x;
-                        uv[e] = Up[i * kScanV + r16];
-                    }
-                    sacc = wmma3(sacc, split_hl(kv), split_hl(uv));
+                    for (uint32_t e = 0u; e < 8u; ++e) kv[e] = kr[ks][e] * es[e];
+                    const uint32_t uo = r16 * kUpS + ks * 16u + hh * 8u;
+                    sacc              = wmma3(sacc, split_hl(kv), lds_load_hl(Uh + uo, Ul + uo));
                 }
             }
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) Ss[(w * 16u + hh * 8u + e) * kScanV + r16] = sacc[e];
+            lds_store_hl(Sh + sh_own, Sl + sh_own, split_hl(sacc));
         }
     }
 
-    q4_lds_barrier();  // the final S was written by different lanes than the ones that store it
+    q4_lds_barrier();  // helper partials of the last chunk
+    flush_o();
     if (t1 > t0) {
         const int32_t ro = tok_out[t1 - 1];
         if (ro >= 0) {
-            for (uint32_t idx = tid; idx < kD * kScanV; idx += 256u) {
-                const uint32_t d = idx >> 4, c = idx & 15u;
-                state[uint64_t(ro) * rec_f32 + hoff + uint64_t(d) * kD + v0 + c] = Ss[idx];
-            }
+            float* sp = state + uint64_t(ro) * rec_f32 + hoff + v0 + r16;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) sp[uint64_t(w * 16u + hh * 8u + e) * kD] = sacc[e];
         }
     }
 }

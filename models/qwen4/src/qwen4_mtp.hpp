@@ -42,6 +42,7 @@
 
 #include "qwen4_graph.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -49,6 +50,124 @@
 #include <vector>
 
 namespace magneto::qwen4 {
+
+// Class F (prefill-class kernels: hipBLASLt / grouped FP8 WMMA MoE / chunk-wire BF16 allreduce, `ex.recurrent = false`) vs
+// Class X (rows-exact SIMT, `ex.recurrent = true`) for one MTP sub-batch of `n` rows. Class F only for long catch-up
+// segments (> kQ4RecurrentMaxSegment rows) that neither feed a chained step (keep_chain) nor produce draft logits
+// (want_head): the MTP KV rows it writes are draft-quality only (never affect verified output), so bit-parity with the
+// SIMT path is not required there.
+constexpr bool mtp_use_class_f(uint32_t n, bool keep_chain, bool want_head) noexcept {
+    return n > kQ4RecurrentMaxSegment && !keep_chain && !want_head;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// MTP (B, m) profit gate policy (pure host logic, no HIP). One bucket per group size B; cell[m] = measured step with m drafts.
+// A speculative step commits E[accepted + 1] tokens per sequence in t_ver(B, m); a plain step commits 1 in t_dec(B).
+// Drafting stays on while acc(best m) * t_dec > margin * t_ver(best m).
+//
+// Cold-start robustness (the `spec_acc = 0/1`, c = 1, 4K case): (1) the FIRST sample of every cell is discarded (it carries
+// HipGraph capture / cold-cache latency and a cold MTP KV, so it is neither a valid t_ver nor a valid acceptance rate);
+// (2) acceptance starts from an optimistic prior of kQ4GatePriorN pseudo-samples at 1 + kQ4GatePriorRate * m tokens per
+// step and moves with weight max(alpha, 1 / (n + 1 + priorN)), so a single early miss cannot flip the decision while a
+// sustained miss streak still converges below break-even within a handful of samples; (3) one step's time is clipped at
+// kQ4GateMsClip x the running estimate so a one-off stall cannot poison t_ver.
+inline constexpr double   kQ4GateAlpha = 0.2, kQ4GateMargin = 1.05, kQ4GatePriorRate = 0.5, kQ4GateMsClip = 3.0;
+inline constexpr uint32_t kQ4GatePriorN = 2, kQ4GateMinSamples = 3, kQ4GateProbeEvery = 64, kQ4GateProbeLen = 4,
+                          kQ4GateRefreshEvery = 256, kQ4GateRefreshLen = 2;
+
+struct Qwen4GateCell {
+    double   ms  = 0.0;  // EMA of the whole group step (draft + forward + commit + ingest)
+    double   acc = 1.0;  // EMA of tokens committed per sequence (accepted + 1)
+    uint32_t n   = 0;    // accepted samples (warm-up sample excluded)
+    uint32_t raw = 0;    // all recorded samples
+};
+struct Qwen4GateBucket {
+    Qwen4GateCell cell[kQ4MaxSpecRows + 1];
+    uint32_t      off_steps = 0, on_steps = 0, probe_left = 0, refresh_left = 0;
+};
+
+// Legacy EMA record (DFlash2 gate): first sample seeds the cell, alpha afterwards.
+inline void qwen4_gate_record_ema(Qwen4GateCell& c, double ms, double acc) noexcept {
+    if (c.n == 0u) {
+        c.ms  = ms;
+        c.acc = acc;
+    } else {
+        c.ms += kQ4GateAlpha * (ms - c.ms);
+        c.acc += kQ4GateAlpha * (acc - c.acc);
+    }
+    ++c.n;
+    ++c.raw;
+}
+
+// MTP record for draft depth `m` (m == 0: plain step, acc is 1 by construction).
+inline void qwen4_gate_record(Qwen4GateCell& c, uint32_t m, double ms, double acc) noexcept {
+    if (c.raw++ == 0u) return;  // warm-up sample: discarded
+    if (c.n == 0u) {
+        const double prior = m == 0u ? 1.0 : 1.0 + kQ4GatePriorRate * double(m);
+        c.ms               = ms;
+        c.acc              = prior + (acc - prior) / double(1u + kQ4GatePriorN);
+    } else {
+        const double w = std::max(kQ4GateAlpha, 1.0 / double(c.n + 1u + kQ4GatePriorN));
+        c.ms += kQ4GateAlpha * (std::min(ms, kQ4GateMsClip * c.ms) - c.ms);
+        c.acc += w * (acc - c.acc);
+    }
+    ++c.n;
+}
+
+inline bool qwen4_gate_profitable(const Qwen4GateCell& best, double t_dec_ms, double margin = kQ4GateMargin) noexcept {
+    return best.acc * t_dec_ms > margin * best.ms;
+}
+
+// Best measured m in [1, m_max] by committed tokens per ms (1 when nothing is measured).
+inline uint32_t qwen4_gate_best_m(const Qwen4GateBucket& g, uint32_t m_max) noexcept {
+    uint32_t best = 1;
+    double   rate = -1.0;
+    for (uint32_t m = 1; m <= m_max && m <= kQ4MaxSpecRows; ++m) {
+        const Qwen4GateCell& c = g.cell[m];
+        if (c.n == 0u || c.ms <= 0.0) continue;
+        if (const double r = c.acc / c.ms; r > rate) {
+            rate = r;
+            best = m;
+        }
+    }
+    return best;
+}
+
+// MTP-only draft depth choice for the next group step of this bucket (0 = plain decode). Plain cell and every m are
+// measured first; gated off => every kQ4GateProbeEvery steps the best cell is re-probed for kQ4GateProbeLen steps; gated on
+// => every kQ4GateRefreshEvery steps t_dec is refreshed (kQ4GateRefreshLen plain steps), so neither state is sticky.
+inline uint32_t qwen4_gate_choose(Qwen4GateBucket& g, uint32_t m_max) noexcept {
+    m_max = std::min<uint32_t>(m_max, kQ4MaxSpecRows);
+    if (m_max == 0u) return 0u;
+    if (g.refresh_left > 0u) {
+        --g.refresh_left;
+        return 0u;
+    }
+    if (g.probe_left > 0u) {
+        --g.probe_left;
+        return qwen4_gate_best_m(g, m_max);
+    }
+    if (g.cell[0].n < kQ4GateMinSamples) return 0u;
+    for (uint32_t m = 1; m <= m_max; ++m) {
+        if (g.cell[m].n < kQ4GateMinSamples) return m;  // explore
+    }
+    const uint32_t       best = qwen4_gate_best_m(g, m_max);
+    const Qwen4GateCell& c    = g.cell[best];
+    if (qwen4_gate_profitable(c, g.cell[0].ms)) {
+        g.off_steps = 0;
+        if (++g.on_steps >= kQ4GateRefreshEvery) {
+            g.on_steps      = 0;
+            g.refresh_left = kQ4GateRefreshLen;
+        }
+        return best;
+    }
+    g.on_steps = 0;
+    if (++g.off_steps >= kQ4GateProbeEvery) {
+        g.off_steps  = 0;
+        g.probe_left = kQ4GateProbeLen;
+    }
+    return 0u;
+}
 
 struct Qwen4MtpOptions {
     uint32_t max_k        = 1;     // drafts per proposal, 1..min(kQ4MaxSpecRows, graph spec_rows, kMaxDraftTokens)
@@ -204,7 +323,8 @@ private:
 
     // Shared head of run_rows / the batched step: pre-fc norms + fc_embedding / fc_hidden + broadcast add over `n` rows
     // (embed_rows(r)[0:n] and hbuf[r][0:n] are consumed IN PLACE, residual(r)[0:n] is written). Capture-safe.
-    Status pre_fc(uint32_t n);
+    // rows_exact == false (Class F) routes the two fc GEMMs to hipBLASLt.
+    Status pre_fc(uint32_t n, bool rows_exact = true);
     // The whole batched step body (pre_fc + layer + chain copy [n, C] + head rows 0..n-1): identical for every call
     // with the same (n, ex), which is what the paired HipGraph replays.
     Status draft_body(uint32_t n, const Qwen4LayerExec& ex);

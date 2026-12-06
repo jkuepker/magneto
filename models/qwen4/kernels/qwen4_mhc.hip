@@ -61,6 +61,24 @@ __device__ __forceinline__ void q4_lds_barrier() {
 __device__ __forceinline__ float sigmoid_f32(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float silu_f32(float v) { return v / (1.0f + expf(-v)); }
 
+// Class F (prefill, hipBLASLt-backed) ONLY: this TU is IEEE-strict, where expf and `1 / x` expand to long software
+// sequences. Hardware v_exp_f32 / v_rcp_f32 (~1 ulp each, same form as inkling2 moe_mxfp8.hip) keep ~1e-6 relative
+// accuracy. Saturation: v -> -inf: exp2(+inf) = +inf, rcp(+inf) = 0 (silu -> -0, as v / (1 + inf)); v -> +inf:
+// exp2(-inf) = 0, rcp(1) = 1; arguments below -126 flush to 0 (1 + 0 = 1); NaN propagates. The Class X (rows_exact)
+// kernels and the inj sigmoid keep the strict sigmoid_f32 / silu_f32 above.
+__device__ __forceinline__ float sigmoid_f32_fast(float v) {
+    const float arg = -1.4426950408889634f * v;
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    float e, r;
+    asm("v_exp_f32 %0, %1" : "=v"(e) : "v"(arg));
+    asm("v_rcp_f32 %0, %1" : "=v"(r) : "v"(1.0f + e));
+    return r;
+#else
+    return 1.0f / (1.0f + exp2f(arg));
+#endif
+}
+__device__ __forceinline__ float silu_f32_fast(float v) { return v * sigmoid_f32_fast(v); }
+
 // Per-lane partial of (BF16 row w) . (F32 vector x) over [0, len), lane-strided by 8 elements x 32 lanes.
 __device__ __forceinline__ float lane_dot_bf16_f32(const uint16_t* __restrict__ w, const float* __restrict__ x,
                                                    uint32_t len, uint32_t lane) {
@@ -585,7 +603,7 @@ __global__ __launch_bounds__(256) void k_hc_silu_split(const float* __restrict__
                                                        uint16_t* __restrict__ d_lo, uint64_t n, float inv_hc) {
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-        const float    d  = silu_f32(d_raw[i] * inv_hc);
+        const float    d  = silu_f32_fast(d_raw[i] * inv_hc);
         const uint16_t dh = f2bf_rne(d);
         d_hi[i]           = dh;
         d_lo[i]           = f2bf_rne(d - bf2f(dh));
@@ -726,14 +744,48 @@ __global__ __launch_bounds__(256) void k_hc_up_epilogue_vec4(const float* __rest
         const uint64_t j  = base + uint64_t(s) * hidden;
         const float4   uv = *reinterpret_cast<const float4*>(u_raw + j);
         const float4   hv = *reinterpret_cast<const float4*>(hn + j);
-        a0 = fmaf(sigmoid_f32(uv.x), hv.x, a0);
-        a1 = fmaf(sigmoid_f32(uv.y), hv.y, a1);
-        a2 = fmaf(sigmoid_f32(uv.z), hv.z, a2);
-        a3 = fmaf(sigmoid_f32(uv.w), hv.w, a3);
+        a0 = fmaf(sigmoid_f32_fast(uv.x), hv.x, a0);
+        a1 = fmaf(sigmoid_f32_fast(uv.y), hv.y, a1);
+        a2 = fmaf(sigmoid_f32_fast(uv.z), hv.z, a2);
+        a3 = fmaf(sigmoid_f32_fast(uv.w), hv.w, a3);
     }
     const uint32_t p0 = bf_pack2(a0 * 0.25f, a1 * 0.25f);
     const uint32_t p1 = bf_pack2(a2 * 0.25f, a3 * 0.25f);
     *reinterpret_cast<uint2*>(x_out + uint64_t(t) * hidden + d) = make_uint2(p0, p1);
+}
+
+// 8-wide Class F epilogue for hc == 4, H % 8 == 0, 16B-aligned u_raw, hn & x_out: thread -> 8 columns (16 x 16 B
+// loads in flight, one 16 B store). Per element the exact arithmetic of k_hc_up_epilogue_vec4.
+__global__ __launch_bounds__(256) void k_hc_up_epilogue_vec8(const float* __restrict__ u_raw,
+                                                             const float* __restrict__ hn,
+                                                             uint16_t* __restrict__ x_out, uint32_t num_tokens,
+                                                             uint32_t hidden) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = (blockIdx.x * 256u + threadIdx.x) * 8u;
+    if (t >= num_tokens || d >= hidden) return;  // stall-avoidance padding rows / tail threads; no barriers
+    const uint64_t base = uint64_t(t) * 4u * hidden + d;
+    float          a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint64_t j   = base + uint64_t(s) * hidden;
+        const float4   uv0 = *reinterpret_cast<const float4*>(u_raw + j);
+        const float4   uv1 = *reinterpret_cast<const float4*>(u_raw + j + 4u);
+        const float4   hv0 = *reinterpret_cast<const float4*>(hn + j);
+        const float4   hv1 = *reinterpret_cast<const float4*>(hn + j + 4u);
+        a0 = fmaf(sigmoid_f32_fast(uv0.x), hv0.x, a0);
+        a1 = fmaf(sigmoid_f32_fast(uv0.y), hv0.y, a1);
+        a2 = fmaf(sigmoid_f32_fast(uv0.z), hv0.z, a2);
+        a3 = fmaf(sigmoid_f32_fast(uv0.w), hv0.w, a3);
+        a4 = fmaf(sigmoid_f32_fast(uv1.x), hv1.x, a4);
+        a5 = fmaf(sigmoid_f32_fast(uv1.y), hv1.y, a5);
+        a6 = fmaf(sigmoid_f32_fast(uv1.z), hv1.z, a6);
+        a7 = fmaf(sigmoid_f32_fast(uv1.w), hv1.w, a7);
+    }
+    const uint32_t p0 = bf_pack2(a0 * 0.25f, a1 * 0.25f);
+    const uint32_t p1 = bf_pack2(a2 * 0.25f, a3 * 0.25f);
+    const uint32_t p2 = bf_pack2(a4 * 0.25f, a5 * 0.25f);
+    const uint32_t p3 = bf_pack2(a6 * 0.25f, a7 * 0.25f);
+    *reinterpret_cast<uint4*>(x_out + uint64_t(t) * hidden + d) = make_uint4(p0, p1, p2, p3);
 }
 
 // Class F collapse (see the header comment): norm + split -> [inj] -> hi/lo down GEMMs -> silu + split -> hi/lo up
@@ -827,8 +879,16 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     if (!s.ok()) return s;
     s = blt.gemm_bf16_to_f32(stream, dlo, w.w_up, u, num_tokens, Ku, R, false, true, 1.0f, 1.0f);
     if (!s.ok()) return s;
-    if (S == 4u && (H & 3u) == 0u && aligned16(u) && aligned16(hn) &&
-        (reinterpret_cast<uintptr_t>(x_out.dev_ptr) & 7u) == 0u && num_tokens <= 65535u) {
+    const bool      epi_vec = S == 4u && aligned16(u) && aligned16(hn) && num_tokens <= 65535u;
+    const uintptr_t xo_addr = reinterpret_cast<uintptr_t>(x_out.dev_ptr);
+    if (epi_vec && (H & 7u) == 0u && (xo_addr & 15u) == 0u) {
+        // Grid from host shapes only (HipGraph-safe); padding rows exit before touching memory.
+        const uint32_t gx = (H / 8u + 255u) / 256u;
+        const uint32_t gy = detail::moe_grid_avoid_stall(gx, num_tokens, 8u);
+        hipLaunchKernelGGL(k_hc_up_epilogue_vec8, dim3(gx, gy), dim3(256), 0, st,
+                           static_cast<const float*>(u.dev_ptr), static_cast<const float*>(hn.dev_ptr),
+                           static_cast<uint16_t*>(x_out.dev_ptr), num_tokens, H);
+    } else if (epi_vec && (H & 3u) == 0u && (xo_addr & 7u) == 0u) {
         const uint32_t gx = (H / 4u + 255u) / 256u;
         const uint32_t gy = detail::moe_grid_avoid_stall(gx, num_tokens, 8u);
         hipLaunchKernelGGL(k_hc_up_epilogue_vec4, dim3(gx, gy), dim3(256), 0, st,

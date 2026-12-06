@@ -31,16 +31,16 @@ MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'
 KPI_CARDS = [
     {
         "eyebrow": "QWEN4-35B-A3B · 2× TP=2 FP8",
-        "value": "7,406",
+        "value": "7,710",
         "unit": "tok/s",
-        "detail": "4K +12.3% (6,122 HTTP) · 550.6 c=16 · 0.960 GSM8K",
+        "detail": "4K +4.1% · 7,573 HTTP (+23.7%) · 556.5 c=16 · 0.960",
         "accent": PREFILL_4K,
     },
     {
         "eyebrow": "QWEN4-35B-A3B · FITQ 5.00bpw",
-        "value": "6,646",
+        "value": "7,059",
         "unit": "tok/s",
-        "detail": "TP=2 4K (6,471 HTTP) · 399.5 DP=2 · 178.9 c=1 df",
+        "detail": "TP=2 4K (+7.7%) · 527.9 c=16 · 416.0 DP=2 · 1× 5K",
         "accent": PREFILL_4K,
     },
     {
@@ -61,12 +61,12 @@ KPI_CARDS = [
 
 PREFILL_GROUPS = [
     (
-        "QWEN4-35B-A3B · PHASE 5C (NATIVE & HTTP)",
+        "QWEN4-35B-A3B · PHASE 5D (NATIVE & HTTP)",
         [
-            ("2× TP=2 FP8 (native / HTTP)", 7406, 6390, "7,406 / 6,390", "1K 7,083 · HTTP 6,122 / 5,148"),
-            ("2× TP=2 FITQ 5.00 (native / HTTP)", 6646, 5830, "6,646 / 5,830", "HTTP 6,471 / 5,474 · 0.63s"),
-            ("2× DP=2 FITQ 5.00 + DFlash2 (HTTP)", 4764, 4016, "4,764 / 4,016", "1K 4,737 · srv 4,842"),
-            ("1× FITQ 5.00 + DFlash2 (HTTP)", 4700, 3990, "4,700 / 3,990", "1K 4,772 · +6.1% vs 5B"),
+            ("2× TP=2 FP8 + MTP (native / HTTP)", 7710, 6619, "7,710 / 6,619", "HTTP MTP 7,573 (+23.7%) / 5,909"),
+            ("2× TP=2 FITQ 5.00 (native / HTTP)", 7059, 6157, "7,059 / 6,157", "HTTP 6,598 / 5,665 · 0.62s"),
+            ("2× DP=2 FITQ 5.00 + DFlash2 (HTTP)", 5028, 4239, "5,028 / 4,239", "1K 5,009 · +5.5% vs 5C"),
+            ("1× FITQ 5.00 + DFlash2 (HTTP)", 5000, 4195, "5,000 / 4,195", "1K 5,066 · +6.4% vs 5C"),
         ],
     ),
     (
@@ -82,12 +82,12 @@ PREFILL_GROUPS = [
 
 DECODE_GROUPS = [
     (
-        "QWEN4-35B-A3B · PHASE 5C (NATIVE & HTTP)",
+        "QWEN4-35B-A3B · PHASE 5D (NATIVE & HTTP)",
         [
-            ("2× TP=2 FP8 (native + MTP)", 550.6, 137.4, "550.6", "137.4 MTP · 358.1 HTTP c=16"),
-            ("2× TP=2 FITQ 5.00 (native + DFlash2)", 504.4, 178.9, "504.4", "178.9 c=1 df · 320.7 HTTP c=16"),
-            ("2× DP=2 FITQ 5.00 (HTTP DFlash2)", 399.5, 87.2, "399.5", "203.4 c=4 · 0.92s c=16 TTFT"),
-            ("1× FITQ 5.00 (HTTP DFlash2)", 235.8, 101.9, "235.8", "157.1 c=4 · peak 168.7 tok/s"),
+            ("2× TP=2 FP8 (native + MTP)", 556.5, 132.6, "556.5", "132.6 / 125.9 4K MTP · 356.9 HTTP"),
+            ("2× TP=2 FITQ 5.00 (native + DFlash2)", 527.9, 117.3, "527.9", "+4.7% c=16 · 332.3 HTTP · 0.960"),
+            ("2× DP=2 FITQ 5.00 (HTTP DFlash2)", 416.0, 101.8, "416.0", "+4.1% c=16 · 207.2 c=4 · 0.89s"),
+            ("1× FITQ 5.00 (HTTP DFlash2)", 243.1, 96.6, "243.1", "+3.1% c=16 · 157.9 c=4 · 5K prefill"),
         ],
     ),
     (
@@ -118,10 +118,10 @@ def render_svg() -> str:
         f'  <circle cx="48" cy="36" r="3.5" fill="{DECODE_C16}" />',
         f'  <text x="60" y="40" font-family=\'{MONO}\' font-size="10.5" font-weight="600" letter-spacing="0.05em" fill="{TEXT_SECONDARY}">AMD RADEON AI PRO R9700 · RDNA 4 (GFX1201) · ROCM 10.2</text>',
         f'  <text x="32" y="82" font-family=\'{SANS}\' font-size="30" font-weight="700" letter-spacing="-0.02em" fill="{TEXT_PRIMARY}">magneto</text>',
-        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Phase 5C · Dual R9700 (Qwen4 &amp; Inkling-2-Mini)</text>',
-        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP Multi-Architecture Engine · Zero Python · Zero RCCL · P2P Wire BF16 + 4-Block GDN</text>',
+        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Phase 5D · Dual R9700 (Qwen4 &amp; Inkling-2-Mini)</text>',
+        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP Multi-Architecture Engine · Zero Python · Zero RCCL · Class-F MTP + 2-Stage WMMA MoE</text>',
         f'  <rect x="916" y="32" width="332" height="26" rx="6" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
-        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 1131 / 1131 KERNELS 0 SPILLS</text>',
+        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 1133 / 1133 KERNELS 0 SPILLS</text>',
         f'  <text x="1248" y="82" text-anchor="end" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">0.960 GSM8K (ALL TIERS) · 100% T=0 BITWISE PARITY</text>',
         f'  <text x="1248" y="102" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× R9700 · 2× TP=2 · 2× EP=2 · 2× DP=2</text>',
     ])
@@ -219,7 +219,7 @@ def render_svg() -> str:
 
     # Footer
     parts.extend([
-        f'  <text x="32" y="798" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Phase 5C · Zero Python · Zero RCCL · P2P Wire BF16 · FITQ Split-K · O_DIRECT SSD Cache</text>',
+        f'  <text x="32" y="798" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Phase 5D · Zero Python · Zero RCCL · MTP Class-F · Reg-Resident GDN · 8-Row FITQ Split-K · O_DIRECT SSD</text>',
         f'  <text x="1248" y="798" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: python3 tools/render_benchmarks_chart.py</text>',
         "</svg>",
         "",

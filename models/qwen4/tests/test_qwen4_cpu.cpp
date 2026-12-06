@@ -10,6 +10,7 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
+#include "../src/qwen4_mtp.hpp"
 #include "../src/qwen4_prefix_cache.hpp"
 #include "../src/qwen4_state.hpp"
 #include "../src/qwen4_verify_util.hpp"
@@ -1467,7 +1468,141 @@ void test_verify_commit_early_eos_property() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// MTP Class-F selection + (B, m) profit gate policy (pure host logic from qwen4_mtp.hpp)
+static void test_mtp_use_class_f_property() {
+    static_assert(mtp_use_class_f(kQ4RecurrentMaxSegment + 1u, false, false));
+    static_assert(!mtp_use_class_f(kQ4RecurrentMaxSegment, false, false));
+    for (uint32_t n = 1; n <= 4096u; ++n) {
+        for (int mask = 0; mask < 4; ++mask) {
+            const bool keep = (mask & 1) != 0, head = (mask & 2) != 0;
+            const bool want = n > kQ4RecurrentMaxSegment && !keep && !head;
+            CHECK(mtp_use_class_f(n, keep, head) == want);
+            if (keep || head) CHECK(!mtp_use_class_f(n, keep, head));  // chained / head rows are always rows-exact
+        }
+        if (n <= kQ4RecurrentMaxSegment) CHECK(!mtp_use_class_f(n, false, false));  // decode / verify windows stay SIMT
+    }
+    CHECK(!mtp_use_class_f(kQ4RecurrentMaxSegment, false, false));
+    CHECK(mtp_use_class_f(kQ4RecurrentMaxSegment + 1u, false, false));
+}
+
+namespace {
+// One simulated bucket: t_dec ms plain, t_ver(m) = t_dec * (1 + 0.1 m); `hit(step, m)` -> committed tokens per sequence.
+struct GateSim {
+    Qwen4GateBucket g{};
+    double          t_dec = 10.0;
+    uint32_t        m_max = 3;
+    uint32_t        step  = 0;
+    uint32_t        step_m(const std::function<uint32_t(uint32_t, uint32_t)>& commits) {
+        const uint32_t m  = qwen4_gate_choose(g, m_max);
+        const double   ms = m == 0u ? t_dec : t_dec * (1.0 + 0.1 * double(m));
+        qwen4_gate_record(g.cell[m], m, ms, m == 0u ? 1.0 : double(commits(step, m)));
+        ++step;
+        return m;
+    }
+    double on_fraction(uint32_t steps, const std::function<uint32_t(uint32_t, uint32_t)>& commits) {
+        uint32_t on = 0;
+        for (uint32_t i = 0; i < steps; ++i) on += step_m(commits) > 0u ? 1u : 0u;
+        return double(on) / double(steps);
+    }
+};
+}  // namespace
+
+static void test_mtp_gate_policy() {
+    const auto good = [](uint32_t, uint32_t m) { return 1u + (m + 1u) / 2u + (m > 2u ? 1u : 0u); };  // ~ 2-3 tokens/step
+    const auto zero = [](uint32_t, uint32_t) { return 1u; };                                           // never accepts
+
+    // record(): the first sample of a cell is a discarded warm-up; priors keep a single miss from dominating.
+    {
+        Qwen4GateCell c;
+        qwen4_gate_record(c, 1, 500.0, 1.0);  // cold sample (graph capture + cold KV)
+        CHECK(c.n == 0u && c.raw == 1u && c.ms == 0.0);
+        qwen4_gate_record(c, 1, 11.0, 1.0);   // first real sample, a miss
+        CHECK(c.n == 1u && c.ms == 11.0);
+        CHECK(c.acc > 1.3 && c.acc < 1.4);    // prior 1.5, one pseudo-weighted miss
+        qwen4_gate_record(c, 1, 1000.0, 2.0); // one-off stall is clipped to kQ4GateMsClip x the estimate
+        CHECK(c.ms <= 11.0 + kQ4GateAlpha * (kQ4GateMsClip * 11.0 - 11.0) + 1e-9);
+        Qwen4GateCell p;  // plain cell: acc stays exactly 1
+        for (int i = 0; i < 10; ++i) qwen4_gate_record(p, 0, 10.0, 1.0);
+        CHECK(p.acc == 1.0 && p.n == 9u);
+    }
+
+    // m_max == 0 (c=16: no rows left for drafts): always plain, no counters touched.
+    {
+        Qwen4GateBucket g{};
+        for (int i = 0; i < 50; ++i) CHECK(qwen4_gate_choose(g, 0) == 0u);
+        CHECK(g.off_steps == 0u && g.on_steps == 0u && g.probe_left == 0u && g.refresh_left == 0u);
+    }
+
+    // Cold start c=1: warm-up miss (0/1) at every m, any single miss within the first samples: MTP stays on.
+    for (uint32_t m_max : {1u, 3u}) {
+        for (uint32_t miss = 0; miss < 12u; ++miss) {
+            GateSim s;
+            s.m_max     = m_max;
+            const auto cold = [&](uint32_t step, uint32_t m) { return step == miss ? 1u : good(step, m); };
+            (void)s.on_fraction(60, cold);  // exploration
+            CHECK(s.on_fraction(200, good) > 0.9);
+        }
+        GateSim s;  // warm-up sample of EVERY cell is a miss with a cold (huge) step time
+        s.m_max = m_max;
+        for (uint32_t i = 0; i < 40u; ++i) {
+            const uint32_t m = qwen4_gate_choose(s.g, m_max);
+            const bool     cold_cell = s.g.cell[m].raw == 0u;
+            qwen4_gate_record(s.g.cell[m], m, cold_cell ? 400.0 : (m == 0u ? 10.0 : 10.0 * (1.0 + 0.1 * m)),
+                              cold_cell ? 1.0 : (m == 0u ? 1.0 : double(good(i, m))));
+        }
+        CHECK(s.on_fraction(200, good) > 0.9);
+    }
+
+    // Sustained zero acceptance gates MTP off (only probes / refreshes remain), for B=1 and B=4 style ratios.
+    for (uint32_t m_max : {1u, 3u}) {
+        GateSim s;
+        s.m_max = m_max;
+        (void)s.on_fraction(1500, zero);
+        CHECK(s.on_fraction(256, zero) < 0.15);
+    }
+    // B=4 / B=16-like bucket: verify cost 60% above plain, ~1.5 tokens/step => unprofitable once measured.
+    {
+        Qwen4GateBucket g{};
+        for (uint32_t i = 0; i < 400u; ++i) {
+            const uint32_t m = qwen4_gate_choose(g, 2);
+            qwen4_gate_record(g.cell[m], m, m == 0u ? 10.0 : 10.0 * (1.0 + 0.8 * m), m == 0u ? 1.0 : 1.5);
+        }
+        uint32_t on = 0;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            const uint32_t m = qwen4_gate_choose(g, 2);
+            on += m > 0u ? 1u : 0u;
+            qwen4_gate_record(g.cell[m], m, m == 0u ? 10.0 : 10.0 * (1.0 + 0.8 * m), m == 0u ? 1.0 : 1.5);
+        }
+        CHECK(on < 20u);
+    }
+
+    // Recovery: gated off by zero acceptance, acceptance returns => the periodic re-probe re-enables MTP.
+    {
+        GateSim s;
+        (void)s.on_fraction(1500, zero);
+        CHECK(s.on_fraction(300, zero) < 0.15);
+        (void)s.on_fraction(400, good);
+        CHECK(s.on_fraction(200, good) > 0.9);
+    }
+    // A profitable steady state still refreshes t_dec (kGateRefreshLen plain steps every kGateRefreshEvery on-steps).
+    {
+        GateSim s;
+        (void)s.on_fraction(100, good);
+        const double f = s.on_fraction(2000, good);
+        CHECK(f > 0.98 && f < 1.0);
+    }
+    // best_m never reads past kQ4MaxSpecRows and returns 1 when nothing is measured.
+    {
+        Qwen4GateBucket g{};
+        CHECK(qwen4_gate_best_m(g, 1000u) == 1u);
+        CHECK(qwen4_gate_choose(g, 1000u) == 0u);  // plain cell unmeasured first
+    }
+}
+
 int main() {
+    test_mtp_use_class_f_property();
+    test_mtp_gate_policy();
     test_verify_commit_early_eos_property();
     test_state_spec_pool_monotonic();
     test_qwen4_prefix_cache_cpu();

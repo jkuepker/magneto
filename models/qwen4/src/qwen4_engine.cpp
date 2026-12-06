@@ -1136,19 +1136,13 @@ private:
     // MTP drafting stays on while EMA(acc) * t_dec(B) > 1.05 * t_ver(B, m) for the best measured m. Unmeasured cells are
     // explored first; while gated off, every kGateProbeEvery steps the best cell is re-probed for kGateProbeLen steps, and
     // while on, t_dec is refreshed every kGateRefreshEvery steps (kGateRefreshLen plain steps), so neither state is sticky.
-    static constexpr double   kGateAlpha = 0.2, kGateMargin = 1.05;
-    static constexpr uint32_t kGateMinSamples = 3, kGateProbeEvery = 64, kGateProbeLen = 4, kGateRefreshEvery = 256,
-                              kGateRefreshLen = 2;
+    // The MTP policy (cold-start robust record + choose) lives in qwen4_mtp.hpp (qwen4_gate_*, unit-tested on the CPU); the
+    // DFlash2 branches below keep the legacy EMA policy.
+    static constexpr uint32_t kGateRefreshEvery = kQ4GateRefreshEvery, kGateRefreshLen = kQ4GateRefreshLen,
+                              kGateProbeLen = kQ4GateProbeLen;
 
-    struct GateCell {
-        double   ms  = 0.0;  // EMA of the whole group step (draft + forward + commit + ingest)
-        double   acc = 1.0;  // EMA of tokens committed per sequence (accepted + 1)
-        uint32_t n   = 0;
-    };
-    struct GateBucket {
-        GateCell cell[kQ4MaxSpecRows + 1];
-        uint32_t off_steps = 0, on_steps = 0, probe_left = 0, refresh_left = 0;
-    };
+    using GateCell   = Qwen4GateCell;
+    using GateBucket = Qwen4GateBucket;
     struct GroupOutcome {
         bool     valid = false;
         uint32_t seqs = 0, commits = 0;
@@ -1178,23 +1172,14 @@ private:
             }
             return best;
         }
-        uint32_t best = 1;
-        double   rate = -1.0;
-        for (uint32_t m = 1; m <= m_max; ++m) {
-            const GateCell& c = g.cell[m];
-            if (c.n == 0u || c.ms <= 0.0) continue;
-            if (const double r = c.acc / c.ms; r > rate) {
-                rate = r;
-                best = m;
-            }
-        }
-        return best;
+        return qwen4_gate_best_m(g, m_max);
     }
 
     uint32_t gate_choose(uint32_t B) {
         GateBucket&    g     = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)];
         const uint32_t m_max = gate_m_max(B);
         if (m_max == 0u) return 0u;
+        if (dflash_ == nullptr) return qwen4_gate_choose(g, m_max);  // MTP policy (unit-tested helper)
         if (g.refresh_left > 0u) {
             --g.refresh_left;
             return 0u;
@@ -1203,23 +1188,16 @@ private:
             --g.probe_left;
             return gate_best_m(g, m_max);
         }
-        if (dflash_ != nullptr) {
-            // DFlash2 runs the full block_size drafter pass regardless of m; compare m_lo vs m_max vs 0.
-            const uint32_t m_lo = std::min<uint32_t>(3u, m_max);
-            if (g.cell[m_lo].n < 6u) return m_lo;
-            if (m_max > m_lo && g.cell[m_max].n < 4u) return m_max;
-            if (g.cell[0].n < 2u) return 0u;
-        } else {
-            if (g.cell[0].n < kGateMinSamples) return 0u;
-            for (uint32_t m = 1; m <= m_max; ++m) {
-                if (g.cell[m].n < kGateMinSamples) return m;  // explore
-            }
-        }
+        // DFlash2 runs the full block_size drafter pass regardless of m; compare m_lo vs m_max vs 0.
+        const uint32_t m_lo = std::min<uint32_t>(3u, m_max);
+        if (g.cell[m_lo].n < 6u) return m_lo;
+        if (m_max > m_lo && g.cell[m_max].n < 4u) return m_max;
+        if (g.cell[0].n < 2u) return 0u;
         const uint32_t  best        = gate_best_m(g, m_max);
         const GateCell& c           = g.cell[best];
-        const double    margin      = dflash_ != nullptr ? 1.02 : kGateMargin;
-        const uint32_t  probe_every = dflash_ != nullptr ? 32u : kGateProbeEvery;
-        if (c.acc * g.cell[0].ms > margin * c.ms) {
+        const double    margin      = 1.02;
+        const uint32_t  probe_every = 32u;
+        if (qwen4_gate_profitable(c, g.cell[0].ms, margin)) {
             g.off_steps = 0;
             if (++g.on_steps >= kGateRefreshEvery) {
                 g.on_steps      = 0;
@@ -1237,14 +1215,8 @@ private:
 
     void gate_record(uint32_t B, uint32_t m, double ms, double acc) {
         GateCell& c = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)].cell[std::min<uint32_t>(m, kQ4MaxSpecRows)];
-        if (c.n == 0u) {
-            c.ms  = ms;
-            c.acc = acc;
-        } else {
-            c.ms += kGateAlpha * (ms - c.ms);
-            c.acc += kGateAlpha * (acc - c.acc);
-        }
-        ++c.n;
+        if (dflash_ != nullptr) qwen4_gate_record_ema(c, ms, acc);
+        else qwen4_gate_record(c, std::min<uint32_t>(m, kQ4MaxSpecRows), ms, acc);
     }
 
     void run_decode_step() {

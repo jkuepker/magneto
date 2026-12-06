@@ -39,6 +39,14 @@ struct TapSrc {
     uint32_t   src_rank = 0;
 };
 
+// True when any rank reads its tap rows from another rank's buffer (peer copy).
+bool taps_cross_rank(const std::array<TapSrc, kQ4MaxTpRanks>& src, uint32_t tp) {
+    for (uint32_t r = 0; r < tp; ++r) {
+        if (src[r].src_rank != r) return true;
+    }
+    return false;
+}
+
 // Stages a descriptor of `pos.size()` rows over `in.size()` sequences (cu_seqlens `cu`) with the embedding gather
 // (one H2D + one gather kernel per rank). The spans only need to stay valid for the call.
 Status stage_desc(Qwen4Graph& g, std::span<const int32_t> cu, std::span<const int32_t> in, std::span<const int32_t> out,
@@ -148,7 +156,7 @@ Status Qwen4MtpDrafter::copy_rows_rank(uint32_t r, const DeviceView& src, uint32
 
 // ---------------------------------------------------------------------------------------------------------
 // pre-fc norms + fc_embedding / fc_hidden + broadcast add over `n` rows (in place on embed_rows / hbuf; writes residual).
-Status Qwen4MtpDrafter::pre_fc(uint32_t n) {
+Status Qwen4MtpDrafter::pre_fc(uint32_t n, bool rows_exact) {
     const uint64_t eb = uint64_t(H_) * 2u, cb = uint64_t(C_) * 2u;
     return g_.for_each_rank([&](uint32_t r) -> Status {
         HipStream&            s = g_.stream(r);
@@ -160,10 +168,10 @@ Status Qwen4MtpDrafter::pre_fc(uint32_t n) {
         const DeviceView      res = rows_of(g_.residual(r), n, cb);
         // e = fc_embedding(pre_fc_norm_embedding(embed))
         MTP_TRY(launch_zero_centered_rmsnorm_bf16(s, x, v.mtp_pre_fc_norm_embedding, x, n, H_, float(g_.config().rms_norm_eps)));
-        MTP_TRY(g_.linear_bf16(r, x, v.mtp_fc_embedding, e, n, H_, H_, false, /*rows_exact=*/true));
+        MTP_TRY(g_.linear_bf16(r, x, v.mtp_fc_embedding, e, n, H_, H_, false, rows_exact));
         // hh = fc_hidden(pre_fc_norm_hidden(hidden).view(hc, H)) -> residual (BF16)
         MTP_TRY(launch_zero_centered_rmsnorm_bf16(s, h, v.mtp_pre_fc_norm_hidden, h, n, C_, float(g_.config().rms_norm_eps)));
-        MTP_TRY(g_.linear_bf16(r, h, v.mtp_fc_hidden, res, n * hc_, H_, H_, false, /*rows_exact=*/true));
+        MTP_TRY(g_.linear_bf16(r, h, v.mtp_fc_hidden, res, n * hc_, H_, H_, false, rows_exact));
         // residual[t, s, :] = bf16(hh + 1.0 * e[t, :])  (broadcast add, torch-exact BF16 rounding)
         return launch_hc_write(s, res, e, Q4DType::BF16, b.ones.view(), n, H_, hc_);
     });
@@ -185,12 +193,14 @@ Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, 
     MTP_TRY(stage_desc(g_, cu_, in_, out_, pos_, slot_ids_, ids.first(n)));
 
     const uint64_t cb = uint64_t(C_) * 2u;
-    MTP_TRY(pre_fc(n));
+    // Long pure catch-up segments (no chained step, no head) take the prefill-class kernels; the rest stays rows-exact.
+    const bool class_f = mtp_use_class_f(n, keep_chain, want_head);
+    MTP_TRY(pre_fc(n, !class_f));
 
     Qwen4LayerExec ex;
     ex.num_tokens     = n;
     ex.num_seqs       = 1;
-    ex.recurrent      = true;
+    ex.recurrent      = !class_f;
     ex.max_ctx_tokens = first_pos + n;
     ex.dense_attn     = !g_.state_pool().config().qsa_enabled || ex.max_ctx_tokens <= kQ4QsaMaxSelected;
     MTP_TRY(g_.run_decoder_layer(/*mtp=*/true, 0u, ex));
@@ -204,7 +214,8 @@ Status Qwen4MtpDrafter::run_rows(uint32_t slot, uint32_t first_pos, uint32_t n, 
         const uint32_t last = n - 1u;
         MTP_TRY(g_.run_logits_head(/*mtp=*/true, std::span<const uint32_t>(&last, 1u), 0u, /*rows_exact=*/true));
     }
-    MTP_TRY(g_.sync_all());
+    // No sync_all: every consumer is same-stream ordered (the next stage_batch drains the pinned blob itself, sample_row0's
+    // download_sync drains the head, ingest_rows / ingest_batch sync once at their end when cross-rank copies exist).
     stats_.mtp_rows += n;
     return Status::Ok();
 }
@@ -306,7 +317,7 @@ Status Qwen4MtpDrafter::ingest_rows(uint32_t slot, std::span<const int32_t> toke
         const uint32_t first_pos   = use_pending ? pos0 - 1u : pos0;
         for (uint32_t done = 0; done < total;) {
             const uint32_t cnt = std::min(opts_.scratch_rows, total - done);
-            MTP_TRY(g_.sync_all());
+            // (no sync_all: ensure_capacity's page-table upload is same-stream ordered and synchronous)
             MTP_TRY(g_.state_pool().ensure_capacity(slot, first_pos + done + cnt));
             ids_.resize(cnt);
             for (uint32_t j = 0; j < cnt; ++j) ids_[j] = tokens[use_pending ? done + j : done + j + 1u];
@@ -334,7 +345,9 @@ Status Qwen4MtpDrafter::ingest_rows(uint32_t slot, std::span<const int32_t> toke
         return copy_rows_rank(r, src[r].view.slice(uint64_t(tap_row_offset + num_rows - 1u) * cb, cb), src[r].src_rank,
                               rb_[r].hidden.view(uint64_t(slot) * cb, cb), cb);
     }));
-    MTP_TRY(g_.sync_all());
+    // Needed only when a peer copy read rank-0 taps (the next forward could overwrite them before the copy ran); same-rank
+    // copies are ordered ahead of the next forward on their own stream.
+    if (taps_cross_rank(src, tp_)) MTP_TRY(g_.sync_all());
     si.pending_valid = true;
     si.consumed      = false;
     si.pending_pos   = pos0 + num_rows - 1u;
@@ -375,7 +388,6 @@ Status Qwen4MtpDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_t a
     if (k == 0u) return Status::Ok();
 
     const uint64_t cb = uint64_t(C_) * 2u;
-    MTP_TRY(g_.sync_all());
     MTP_TRY(g_.state_pool().ensure_capacity(slot, anchor_pos - 1u + k));
 
     const bool need_p = confidence_cut > 0.0f;
@@ -595,7 +607,6 @@ Status Qwen4MtpDrafter::propose_batch(std::span<const Qwen4MtpBatchItem> items, 
     work_.clear();
     const uint32_t max_len = g_.options().max_model_len;
     const uint32_t vocab   = g_.config().vocab_size;
-    bool           synced  = false;
     for (size_t i = 0; i < items.size(); ++i) {
         const Qwen4MtpBatchItem& it = items[i];
         if (it.slot >= num_slots_ || !g_.state_pool().slot_active(it.slot)) {
@@ -622,10 +633,6 @@ Status Qwen4MtpDrafter::propose_batch(std::span<const Qwen4MtpBatchItem> items, 
             if (propose_tokens(it.slot, it.anchor, it.anchor_pos, k, 0.0f, &rng, it.confidence_cut, &d).ok()) out[i] = d;
             else out[i].invalid = true;
             continue;
-        }
-        if (!synced) {
-            MTP_TRY(g_.sync_all());
-            synced = true;
         }
         if (!g_.state_pool().ensure_capacity(it.slot, it.anchor_pos - 1u + k).ok()) {
             out[i].invalid = true;
@@ -662,7 +669,6 @@ Status Qwen4MtpDrafter::run_multi(uint32_t n_seqs, uint32_t n_rows, uint32_t max
     ex.max_ctx_tokens = max_pos_plus1;
     ex.dense_attn     = !g_.state_pool().config().qsa_enabled || ex.max_ctx_tokens <= kQ4QsaMaxSelected;
     MTP_TRY(g_.run_decoder_layer(/*mtp=*/true, 0u, ex));
-    MTP_TRY(g_.sync_all());
     stats_.mtp_rows += n_rows;
     return Status::Ok();
 }
@@ -685,7 +691,10 @@ Status Qwen4MtpDrafter::ingest_batch(std::span<const Qwen4MtpIngestItem> items,
         else src[r] = {taps[0], 0u};
     }
     const uint32_t max_len = g_.options().max_model_len;
-    MTP_TRY(g_.sync_all());
+    // Peer-copied taps (rank 1 reading rank-0 buffers) may still be produced on rank 0's stream: drain first. Same-rank taps
+    // (TP=1, or the TP=2 hc_states(r) alias on the hot decode path) are ordered on their own stream.
+    const bool cross = taps_cross_rank(src, tp_);
+    if (cross) MTP_TRY(g_.sync_all());
 
     // Validation (== ingest_rows) + per-item plan. Work reuse: idx = item, slot, anchor_pos = first MTP position of the
     // catch-up rows, k = catch-up row count (0: store pending only), anchor = 1 when the pending row leads the rows.
@@ -777,7 +786,7 @@ Status Qwen4MtpDrafter::ingest_batch(std::span<const Qwen4MtpIngestItem> items,
             return Status::Ok();
         });
     }
-    if (st.ok()) st = g_.sync_all();
+    if (st.ok() && cross) st = g_.sync_all();
     if (!st.ok()) {
         for (const Work& wk : work_) failed[wk.idx] = 1u;
         return st;
