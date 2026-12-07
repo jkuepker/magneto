@@ -2754,10 +2754,10 @@ void k_fitq_plain8_inproj5_wmma_bm16(const int8_t* __restrict__ a_i8,
 // 4d. Split-K `BM = 16` Packed INT8 WMMA (`S=4` for small-N large-K e.g. DFlash2-6.00bpw)
 // ============================================================================
 
-template <int CT>
+template <int CT, bool IS_PLAIN8>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
-                                         const uint32_t* __restrict__ streams,
+                                         const void* __restrict__ w_payload,
                                          int32_t* __restrict__ partial_i32,
                                          uint32_t M,
                                          uint32_t N,
@@ -2779,7 +2779,16 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
     const uint32_t k_half = lane >> 4;
     const uint32_t rows   = min(BM, M);
 
-    __shared__ int8_t sh_x[2][BM][BK_STRIDE];
+    struct LdsPlain8 {
+        int8_t  x[2][BM][BK_STRIDE];
+        uint8_t w[BN][BK_STRIDE];
+    };
+    struct LdsPacked {
+        int8_t  x[2][BM][BK_STRIDE];
+        uint8_t w[1][1];
+    };
+    using LdsT = typename std::conditional<IS_PLAIN8, LdsPlain8, LdsPacked>::type;
+    __shared__ LdsT sh;
 
     const uint32_t total_kc = (K + BK - 1u) / BK;
     const uint32_t kc_chunk = (total_kc + num_splits - 1u) / num_splits;
@@ -2789,9 +2798,11 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
     v8i32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
     if (kc_beg < kc_end) {
-        const uint32_t nt_k       = K >> 4;
-        const auto lmap           = make_fitq_tile_lane_map<CT>(lane);
-        const uint32_t row_w      = n0 + wave * 16u;
+        const uint32_t  nt_k      = K >> 4;
+        const auto      lmap      = make_fitq_tile_lane_map<CT>(lane);
+        const uint32_t  row_w     = n0 + wave * 16u;
+        const uint32_t* streams   = static_cast<const uint32_t*>(w_payload);
+        const uint8_t*  p8_u8     = static_cast<const uint8_t*>(w_payload);
         const uint32_t* w_row_ptr = streams + static_cast<uint64_t>(row_w >> 4) * nt_k * FitqTraits<CT>::kW;
 
         auto prefetch_x = [&](uint32_t k_off) -> uint4 {
@@ -2809,12 +2820,40 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
             if (tid < 64u) {
                 const uint32_t r_loc = tid >> 2;
                 const uint32_t c_loc = (tid & 3u) << 4;
-                *reinterpret_cast<uint4*>(&sh_x[buf_idx][r_loc][c_loc]) = v;
+                *reinterpret_cast<uint4*>(&sh.x[buf_idx][r_loc][c_loc]) = v;
+            }
+        };
+        auto prefetch_w_p8 = [&](uint32_t k_off, uint4 out_regs[2]) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                const uint32_t v     = tid + i * 256u;
+                const uint32_t r_loc = v >> 2;
+                const uint32_t c_loc = (v & 3u) << 4;
+                uint4 val = make_uint4(0u, 0u, 0u, 0u);
+                if ((n0 + r_loc) < N && (k_off + c_loc) < K) {
+                    val = *reinterpret_cast<const uint4*>(
+                        p8_u8 + static_cast<uint64_t>(n0 + r_loc) * K + k_off + c_loc);
+                }
+                out_regs[i] = val;
+            }
+        };
+        auto store_w_p8 = [&](const uint4 in_regs[2]) {
+            if constexpr (IS_PLAIN8) {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    const uint32_t v     = tid + i * 256u;
+                    const uint32_t r_loc = v >> 2;
+                    const uint32_t c_loc = (v & 3u) << 4;
+                    *reinterpret_cast<uint4*>(&sh.w[r_loc][c_loc]) = in_regs[i];
+                }
             }
         };
 
         uint32_t buf = 0u;
+        uint4 w_p8_regs[2];
+        if constexpr (IS_PLAIN8) prefetch_w_p8(kc_beg * BK, w_p8_regs);
         store_x(0u, prefetch_x(kc_beg * BK));
+        store_w_p8(w_p8_regs);
         lds_barrier();
 
         for (uint32_t kc = kc_beg; kc < kc_end; ++kc) {
@@ -2824,31 +2863,49 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
             const bool     has_next = (kc + 1u < kc_end);
 
             uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
-            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+            uint4 w_p8_next[2];
+            if (has_next) {
+                x_next = prefetch_x((kc + 1u) * BK);
+                if constexpr (IS_PLAIN8) prefetch_w_p8((kc + 1u) * BK, w_p8_next);
+            }
 
-            uint2 w_cur = (row_w < N && sub_lim > 0u)
-                ? fetch_tile_16x16_regs<CT>(w_row_ptr + static_cast<uint64_t>(k_base >> 4) * FitqTraits<CT>::kW, lane)
-                : make_uint2(0u, 0u);
+            uint2 w_cur = make_uint2(0u, 0u);
+            if constexpr (!IS_PLAIN8) {
+                if (row_w < N && sub_lim > 0u) {
+                    w_cur = fetch_tile_16x16_regs<CT>(
+                        w_row_ptr + static_cast<uint64_t>(k_base >> 4) * FitqTraits<CT>::kW, lane);
+                }
+            }
 
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 if (ks >= sub_lim) break;
                 const uint32_t k_sub_off = ks * 16u + (k_half << 3);
                 uint2 w_nxt = make_uint2(0u, 0u);
-                if (ks + 1u < sub_lim && row_w < N) {
-                    w_nxt = fetch_tile_16x16_regs<CT>(
-                        w_row_ptr + static_cast<uint64_t>((k_base >> 4) + ks + 1u) * FitqTraits<CT>::kW, lane);
+                if constexpr (!IS_PLAIN8) {
+                    if (ks + 1u < sub_lim && row_w < N) {
+                        w_nxt = fetch_tile_16x16_regs<CT>(
+                            w_row_ptr + static_cast<uint64_t>((k_base >> 4) + ks + 1u) * FitqTraits<CT>::kW, lane);
+                    }
                 }
-                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh_x[buf][l_idx][k_sub_off]);
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.x[buf][l_idx][k_sub_off]);
                 uint2 b_frag = make_uint2(0u, 0u);
                 if (row_w < N) {
-                    b_frag = unpack_tile_16x16_regs<CT>(w_cur, lmap);
-                    w_cur = w_nxt;
+                    if constexpr (IS_PLAIN8) {
+                        b_frag = *reinterpret_cast<const uint2*>(&sh.w[wave * 16u + l_idx][k_sub_off]);
+                    } else {
+                        b_frag = unpack_tile_16x16_regs<CT>(w_cur, lmap);
+                        w_cur = w_nxt;
+                    }
                 }
                 acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
             }
 
             if (has_next) {
+                if constexpr (IS_PLAIN8) {
+                    lds_barrier();
+                    store_w_p8(w_p8_next);
+                }
                 store_x(next_buf, x_next);
                 lds_barrier();
                 buf = next_buf;
@@ -2874,14 +2931,15 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p2(const int32_t* __restrict__ partial_i32
                                          const int32_t* __restrict__ sum_a_i32,
                                          const uint16_t* __restrict__ s_row_f16,
                                          const uint32_t* __restrict__ out_signs_u32,
-                                         uint16_t* __restrict__ y_bf16_out,
+                                         void* __restrict__ y_out,
                                          uint32_t M,
                                          uint32_t N,
                                          uint32_t rot_out,
                                          uint32_t num_splits,
                                          uint32_t ld_out,
                                          float unit,
-                                         int32_t kC256) {
+                                         int32_t kC256,
+                                         bool out_is_f32) {
     const uint32_t nb   = blockIdx.x;
     const uint32_t m    = blockIdx.y;
     const uint32_t row0 = nb * 128u;
@@ -2909,14 +2967,27 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p2(const int32_t* __restrict__ partial_i32
     if (tid < 32u) {
         wave32_hadamard_lds_128_strict(s_y, tid, rot_out);
         const uint32_t col4 = tid * 4u;
-        uint16_t* dst = y_bf16_out + static_cast<uint64_t>(m) * ld_out + row0 + col4;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const uint32_t g_col = row0 + col4 + i;
-            if (g_col < N) {
-                float v = s_y[col4 + i];
-                if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
-                dst[i] = f2bf_rne(v);
+        if (out_is_f32) {
+            float* dst = static_cast<float*>(y_out) + static_cast<uint64_t>(m) * ld_out + row0 + col4;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = row0 + col4 + i;
+                if (g_col < N) {
+                    float v = s_y[col4 + i];
+                    if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                    dst[i] = v;
+                }
+            }
+        } else {
+            uint16_t* dst = static_cast<uint16_t*>(y_out) + static_cast<uint64_t>(m) * ld_out + row0 + col4;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = row0 + col4 + i;
+                if (g_col < N) {
+                    float v = s_y[col4 + i];
+                    if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                    dst[i] = f2bf_rne(v);
+                }
             }
         }
     }
@@ -2955,14 +3026,17 @@ void launch_fitq_dense_a8_wmma(void* stream,
                       : (use_bm64 ? ((p.M + 63u) / 64u) : ((p.M + 127u) / 128u));
     const uint32_t ld_out = (p.out_stride > 0u) ? p.out_stride : p.N;
 
-    if (use_bm16 && splitk_ws != nullptr && p.kind != FitqStorageKind::Plain8 &&
-        !p.out_is_f32 && p.N <= 3072u && p.K >= 2304u && p.rot_out <= 128u) {
-        constexpr uint32_t kSplits = 4u;
-        auto run_sk = [&]<int CT>() {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_wmma_bm16_splitk_p1<CT>),
+    const uint32_t kSplits = (p.N <= 4096u) ? 4u : 2u;
+    if (use_bm16 && splitk_ws != nullptr &&
+        (p.kind == FitqStorageKind::Plain8 || p.kind == FitqStorageKind::Packed) &&
+        p.N <= 8192u && p.K >= 2048u && p.rot_out <= 128u) {
+        auto run_sk = [&]<int CT, bool IS_P8>() {
+            const float   eff_unit = IS_P8 ? 1.0f : p.unit;
+            const int32_t c256     = IS_P8 ? (128 * 256) : FitqTraits<CT>::kC256;
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_wmma_bm16_splitk_p1<CT, IS_P8>),
                                dim3(gx, 1u, kSplits), dim3(256), 0, s,
                                static_cast<const int8_t*>(a_i8),
-                               static_cast<const uint32_t*>(w_payload),
+                               w_payload,
                                static_cast<int32_t*>(splitk_ws),
                                p.M, p.N, p.K, kSplits);
             hipLaunchKernelGGL(k_fitq_dense_a8_wmma_bm16_splitk_p2,
@@ -2972,17 +3046,21 @@ void launch_fitq_dense_a8_wmma(void* stream,
                                static_cast<const int32_t*>(sum_a_i32),
                                static_cast<const uint16_t*>(s_row_f16),
                                static_cast<const uint32_t*>(out_signs_u32),
-                               static_cast<uint16_t*>(y_bf16_out),
-                               p.M, p.N, p.rot_out, kSplits, ld_out, p.unit, FitqTraits<CT>::kC256);
+                               y_bf16_out,
+                               p.M, p.N, p.rot_out, kSplits, ld_out, eff_unit, c256, p.out_is_f32);
         };
+        if (p.kind == FitqStorageKind::Plain8) {
+            run_sk.template operator()<0, true>();
+            return;
+        }
         switch (p.code) {
-            case FitqCodeType::T2:   run_sk.template operator()<0>(); return;
-            case FitqCodeType::T2P5: run_sk.template operator()<1>(); return;
-            case FitqCodeType::T3:   run_sk.template operator()<2>(); return;
-            case FitqCodeType::T3P5: run_sk.template operator()<3>(); return;
-            case FitqCodeType::T4:   run_sk.template operator()<4>(); return;
-            case FitqCodeType::T5:   run_sk.template operator()<5>(); return;
-            case FitqCodeType::T6:   run_sk.template operator()<6>(); return;
+            case FitqCodeType::T2:   run_sk.template operator()<0, false>(); return;
+            case FitqCodeType::T2P5: run_sk.template operator()<1, false>(); return;
+            case FitqCodeType::T3:   run_sk.template operator()<2, false>(); return;
+            case FitqCodeType::T3P5: run_sk.template operator()<3, false>(); return;
+            case FitqCodeType::T4:   run_sk.template operator()<4, false>(); return;
+            case FitqCodeType::T5:   run_sk.template operator()<5, false>(); return;
+            case FitqCodeType::T6:   run_sk.template operator()<6, false>(); return;
             default: break;
         }
     }

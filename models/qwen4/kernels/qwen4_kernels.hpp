@@ -143,6 +143,11 @@ struct MultiLinearTarget {
 Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const MultiLinearTarget* targets,
                                    uint32_t count, uint32_t T, uint32_t K, bool f32_out);
 
+// Fused Split-K (8 waves across K) tiny-N dual projection: y_a = x @ w_a^T, y_b = x @ w_b^T (BF16 in & out,
+// 2 * N blocks of 256 threads). Deterministic fixed wave-ascending reduction -> rows_exact (0-bit-diff across T).
+Status launch_q4_gdn_ab_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w_a, const DeviceView& w_b,
+                             const DeviceView& y_a, const DeviceView& y_b, uint32_t T, uint32_t N, uint32_t K);
+
 // ============================================================================
 // 2. mHC 4-stream hyper-connections (`qwen4_mhc.hip`, §3.3)
 // ============================================================================

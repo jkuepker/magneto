@@ -1379,9 +1379,14 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
     const void* out_signs = w.rot_out > 1u ? w.out_signs.dev_ptr : nullptr;
     const bool  simt      = m < kFitqWmmaMinM || (rows_exact && m <= 16u);
     if (!simt) {
-        fp.M = m;
+        fp.M                     = m;
+        const uint32_t sk_splits = (w.rows <= 4096u) ? 4u : 2u;
+        void*          sk_ws     = (m <= 16u && w.rows <= 8192u &&
+                                    uint64_t(sk_splits) * m * w.rows * sizeof(int32_t) <= ws.fitq_splitk.size)
+                                       ? ws.fitq_splitk.dev_ptr
+                                       : nullptr;
         kernels::launch_fitq_dense_a8_wmma(st, ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr,
-                                           w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, y.dev_ptr, fp);
+                                           w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, y.dev_ptr, fp, sk_ws);
         return Status::Ok();
     }
     const uint32_t chunk = rows_exact ? kFitqSimtChunk : m;
@@ -1460,7 +1465,7 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
     const DeviceView  inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
     const DeviceView  yp = rows_of(w.y_part, T, uint64_t(H_) * 4u);
 
-    Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
+    Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, d_exact));
 
     // DFlash2 taps on the attn-collapsed activations (rank 0, main trunk only): AttnCur = layer l itself,
     // AttnNext = the collapse of layer l + 1 (== the collapsed residual after tap layer l).
@@ -1511,8 +1516,13 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
             Q4_TRY(fitq_proj(L.f_gdn_qkv, qkv, d_exact));
             Q4_TRY(fitq_proj(L.f_gdn_z, z, d_exact));
             // gdn_in_a / gdn_in_b (N = 32 / TP): tiny N never goes to hipBLASLt / WMMA (see kBlasLtMinN).
-            Q4_TRY(fitq_proj(L.f_gdn_a, a, d_exact || nv < kBlasLtMinN));  // exact BF16 (tiny) unless quantized
-            Q4_TRY(fitq_proj(L.f_gdn_b, b, d_exact || nv < kBlasLtMinN));
+            if (L.f_gdn_a.kind == FitqStorageKind::Exact && L.f_gdn_b.kind == FitqStorageKind::Exact &&
+                T <= 16u && (H_ & 7u) == 0u) {
+                Q4_TRY(launch_q4_gdn_ab_bf16(s, x, L.f_gdn_a.exact_bf16, L.f_gdn_b.exact_bf16, a, b, T, nv, H_));
+            } else {
+                Q4_TRY(fitq_proj(L.f_gdn_a, a, d_exact || nv < kBlasLtMinN));  // exact BF16 (tiny) unless quantized
+                Q4_TRY(fitq_proj(L.f_gdn_b, b, d_exact || nv < kBlasLtMinN));
+            }
         } else if (d_exact && (H_ & 7u) == 0u) {
             // Decode / verify: 4 input projections in ONE launch (same SIMT order as linear_bf16 -> bit-identical).
             const MultiLinearTarget tg[4] = {{L.gdn_in_qkv, qkv, cc}, {L.gdn_in_z, z, vd},
@@ -1521,10 +1531,14 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
         } else {
             Q4_TRY(linear_bf16(r, x, L.gdn_in_qkv, qkv, T, cc, H_, false, d_exact));
             Q4_TRY(linear_bf16(r, x, L.gdn_in_z, z, T, vd, H_, false, d_exact));
-            // Tiny N (TP=2: 16, TP=1: 32): SIMT GEMV (always valid, <= 128 KiB of weights) instead of a hipBLASLt
-            // launch that can fail algo selection and is pure launch overhead at M = 16.
-            Q4_TRY(linear_bf16(r, x, L.gdn_in_a, a, T, nv, H_, false, d_exact || nv < kBlasLtMinN));
-            Q4_TRY(linear_bf16(r, x, L.gdn_in_b, b, T, nv, H_, false, d_exact || nv < kBlasLtMinN));
+            if (T <= 16u && nv < kBlasLtMinN && (H_ & 7u) == 0u) {
+                Q4_TRY(launch_q4_gdn_ab_bf16(s, x, L.gdn_in_a, L.gdn_in_b, a, b, T, nv, H_));
+            } else {
+                // Tiny N (TP=2: 16, TP=1: 32): SIMT GEMV (always valid, <= 128 KiB of weights) instead of a hipBLASLt
+                // launch that can fail algo selection and is pure launch overhead at M = 16.
+                Q4_TRY(linear_bf16(r, x, L.gdn_in_a, a, T, nv, H_, false, d_exact || nv < kBlasLtMinN));
+                Q4_TRY(linear_bf16(r, x, L.gdn_in_b, b, T, nv, H_, false, d_exact || nv < kBlasLtMinN));
+            }
         }
         Q4_TRY(launch_gdn_conv_qk_beta_g(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
                                          pool_->gdn_conv(r, lo), q, k, v, be, g,
@@ -1654,8 +1668,9 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
     const uint32_t   Is  = shared_inter_local_;
     const DeviceView sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, Is, H_));
 
-    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
-    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs)));
+    const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
+    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
+    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact));
     Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
 
     // ---- routed FITQ experts -> rt (F32 [T, H]) ----
@@ -1776,9 +1791,10 @@ Status Qwen4Graph::phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
     const uint32_t    Is  = shared_inter_local_;
     const DeviceView  sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, Is, H_));
 
-    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, /*rows_exact=*/ex.recurrent));
+    const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
+    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
     // Replicated router (F32 logits): identical inputs on both ranks => identical top-k.
-    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs)));
+    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact));
     const DeviceView rws = w.m_routed_ws.slice(0, moe_routed_workspace_bytes(T, K, moe_inter_local_, H_));
     // Small batches (decode / verify): router + bucketing in ONE launch; the routed launcher then skips its bucket.
     const bool fused_route = T <= kQ4MoeNSplitMaxTokens && K <= 8u && E <= kQ4MoeMaxExperts && (E % 32u) == 0u;
@@ -2171,8 +2187,8 @@ Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logi
         if (!s.ok()) return stream(0).is_capturing() ? s : mark_poisoned(wrap(s, "hc_states copy"));
     }
     if (!logit_rows.empty()) {
-        Q4_TRY(run_logits_head(false, logit_rows, logit_offset, qwen4_dense_rows_exact(bp.ex.recurrent, T, bp.ex.num_seqs),
-                               bp.greedy_hs, bp.ex.recurrent));
+        const bool d_exact = qwen4_dense_rows_exact(bp.ex.recurrent, T, bp.ex.num_seqs);
+        Q4_TRY(run_logits_head(false, logit_rows, logit_offset, d_exact, bp.greedy_hs, d_exact));
     }
     return Status::Ok();
 }

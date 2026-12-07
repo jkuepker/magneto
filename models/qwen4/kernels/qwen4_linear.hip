@@ -216,6 +216,92 @@ void launch_ml(hipStream_t st, const uint16_t* x, const MlParams& p, uint32_t mb
     else               hipLaunchKernelGGL((k_q4_multi_linear<16, OutT>), grid, block, 0, st, x, p);
 }
 
+__device__ __forceinline__ void lds_barrier_linear() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+template <int MB>
+__global__ __launch_bounds__(256) void k_q4_gdn_ab_bf16(const uint16_t* __restrict__ X,
+                                                        const uint16_t* __restrict__ w_a,
+                                                        const uint16_t* __restrict__ w_b,
+                                                        uint16_t* __restrict__ y_a,
+                                                        uint16_t* __restrict__ y_b,
+                                                        uint32_t T, uint32_t N, uint32_t K, uint32_t flags) {
+    __shared__ float s_red[MB][8];
+    const uint32_t   r_idx  = blockIdx.x;
+    const bool       is_a   = r_idx < N;
+    const uint32_t   row    = is_a ? r_idx : (r_idx - N);
+    if (row >= N) return;
+    const uint32_t   m0     = blockIdx.y * static_cast<uint32_t>(MB);
+    if (m0 >= T) return;
+    const uint32_t   m_valid = (T - m0 < static_cast<uint32_t>(MB)) ? (T - m0) : static_cast<uint32_t>(MB);
+    const uint32_t   tid     = threadIdx.x;
+    const uint32_t   wave    = tid >> 5;
+    const uint32_t   lane    = tid & 31u;
+    const bool       x_a16   = (flags & 1u) != 0u;
+    const bool       w_a16   = (flags & (is_a ? 2u : 4u)) != 0u;
+    const uint16_t*  wrow    = (is_a ? w_a : w_b) + static_cast<uint64_t>(row) * K;
+    uint16_t*        ydst    = is_a ? y_a : y_b;
+    const uint16_t*  Xb      = X + static_cast<uint64_t>(m0) * K;
+    const uint32_t   k8      = K >> 3;
+
+    float acc[MB];
+#pragma unroll
+    for (int m = 0; m < MB; ++m) acc[m] = 0.0f;
+
+    if (K == 2048u && x_a16 && w_a16) {
+        const uint4 wv = reinterpret_cast<const uint4*>(wrow)[tid];
+        float4      w0, w1;
+        bf_unpack8_f4(wv, w0, w1);
+#pragma unroll
+        for (int m = 0; m < MB; ++m) {
+            if (static_cast<uint32_t>(m) < m_valid) {
+                const uint4 xv = reinterpret_cast<const uint4*>(Xb + static_cast<uint64_t>(m) * 2048u)[tid];
+                float4      x0, x1;
+                bf_unpack8_f4(xv, x0, x1);
+                acc[m] = bf_dot8_f4(w0, w1, x0, x1);
+            }
+        }
+    } else {
+        for (uint32_t c = tid; c < k8; c += 256u) {
+            const uint4 wv = bf_load8(wrow + static_cast<uint64_t>(c) * 8u, w_a16);
+            float4      w0, w1;
+            bf_unpack8_f4(wv, w0, w1);
+#pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                if (static_cast<uint32_t>(m) < m_valid) {
+                    const uint4 xv = bf_load8(Xb + static_cast<uint64_t>(m) * K + static_cast<uint64_t>(c) * 8u, x_a16);
+                    float4      x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    acc[m] += bf_dot8_f4(w0, w1, x0, x1);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MB; ++m) {
+        if (static_cast<uint32_t>(m) < m_valid) {
+            const float ws = wave32_sum(acc[m]);
+            if (lane == 0u) s_red[m][wave] = ws;
+        }
+    }
+    lds_barrier_linear();
+
+    if (tid < m_valid) {
+        float tot = s_red[tid][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) tot += s_red[tid][w];
+        ydst[static_cast<uint64_t>(m0 + tid) * N + row] = f2bf_rne(tot);
+    }
+}
+
 }  // namespace
 
 Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const MultiLinearTarget* targets,
@@ -261,6 +347,42 @@ Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const
     if (f32_out) launch_ml<float>(st, xp, p, mb, dim3(gx, gy, 1u));
     else         launch_ml<uint16_t>(st, xp, p, mb, dim3(gx, gy, 1u));
     return hip_err(hipGetLastError(), "launch_q4_multi_linear_bf16");
+}
+
+Status launch_q4_gdn_ab_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w_a, const DeviceView& w_b,
+                             const DeviceView& y_a, const DeviceView& y_b, uint32_t T, uint32_t N, uint32_t K) {
+    if (T == 0u) return Status::Ok();
+    if (N == 0u || K == 0u || (K & 7u) != 0u) return bad("gdn_ab: invalid N / K");
+    if (x.dev_ptr == nullptr || x.size < uint64_t(T) * K * 2u) return bad("gdn_ab: x too small");
+    if (w_a.dev_ptr == nullptr || w_a.size < uint64_t(N) * K * 2u || w_b.dev_ptr == nullptr ||
+        w_b.size < uint64_t(N) * K * 2u) {
+        return bad("gdn_ab: w_a/w_b too small");
+    }
+    if (y_a.dev_ptr == nullptr || y_a.size < uint64_t(T) * N * 2u || y_b.dev_ptr == nullptr ||
+        y_b.size < uint64_t(T) * N * 2u) {
+        return bad("gdn_ab: y_a/y_b too small");
+    }
+
+    uint32_t flags = ((reinterpret_cast<uintptr_t>(x.dev_ptr) & 15u) == 0u) ? 1u : 0u;
+    if ((reinterpret_cast<uintptr_t>(w_a.dev_ptr) & 15u) == 0u) flags |= 2u;
+    if ((reinterpret_cast<uintptr_t>(w_b.dev_ptr) & 15u) == 0u) flags |= 4u;
+
+    const uint32_t mb   = (T == 1u) ? 1u : ((T <= 4u) ? 4u : ((T <= 8u) ? 8u : 16u));
+    const uint32_t gy   = (T + mb - 1u) / mb;
+    const uint32_t gx   = kernels::avoid_2048_wave_stall(2u * N, gy, 256u);
+    const dim3     grid(gx, gy, 1u);
+    const dim3     block(256u, 1u, 1u);
+    const auto     st   = static_cast<hipStream_t>(stream.native_handle());
+    const auto*    xp   = static_cast<const uint16_t*>(x.dev_ptr);
+    const auto*    wap  = static_cast<const uint16_t*>(w_a.dev_ptr);
+    const auto*    wbp  = static_cast<const uint16_t*>(w_b.dev_ptr);
+    auto*          yap  = static_cast<uint16_t*>(y_a.dev_ptr);
+    auto*          ybp  = static_cast<uint16_t*>(y_b.dev_ptr);
+    if (mb == 1u)      hipLaunchKernelGGL((k_q4_gdn_ab_bf16<1>), grid, block, 0, st, xp, wap, wbp, yap, ybp, T, N, K, flags);
+    else if (mb == 4u) hipLaunchKernelGGL((k_q4_gdn_ab_bf16<4>), grid, block, 0, st, xp, wap, wbp, yap, ybp, T, N, K, flags);
+    else if (mb == 8u) hipLaunchKernelGGL((k_q4_gdn_ab_bf16<8>), grid, block, 0, st, xp, wap, wbp, yap, ybp, T, N, K, flags);
+    else               hipLaunchKernelGGL((k_q4_gdn_ab_bf16<16>), grid, block, 0, st, xp, wap, wbp, yap, ybp, T, N, K, flags);
+    return hip_err(hipGetLastError(), "launch_q4_gdn_ab_bf16");
 }
 
 }  // namespace magneto::qwen4

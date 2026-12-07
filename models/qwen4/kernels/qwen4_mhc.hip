@@ -1281,6 +1281,23 @@ constexpr uint32_t kFBC = kWaves * 16u; // up-kernel hidden columns per block (w
 
 __device__ __forceinline__ v8bf16 u4_to_v8bf16(uint4 u) { return __builtin_bit_cast(v8bf16, u); }
 
+// Bit-exact int8x8 -> 8 BF16 vector: every int8 in [-128, 127] has <= 7 significant bits, so its FP32 top 16 bits
+// equal its BF16 representation with zero rounding error.
+__device__ __forceinline__ v8bf16 i8x8_to_v8bf16(uint2 wv) {
+    const int32_t w0 = static_cast<int32_t>(wv.x);
+    const int32_t w1 = static_cast<int32_t>(wv.y);
+    auto pair = [](int32_t a, int32_t b) -> uint32_t {
+        const uint32_t ha = __float_as_uint(static_cast<float>(a)) >> 16;
+        const uint32_t hb = __float_as_uint(static_cast<float>(b)) & 0xFFFF0000u;
+        return ha | hb;
+    };
+    return __builtin_bit_cast(v8bf16, make_uint4(
+        pair(static_cast<int8_t>(w0),       static_cast<int8_t>(w0 >> 8)),
+        pair(static_cast<int8_t>(w0 >> 16), static_cast<int8_t>(w0 >> 24)),
+        pair(static_cast<int8_t>(w1),       static_cast<int8_t>(w1 >> 8)),
+        pair(static_cast<int8_t>(w1 >> 16), static_cast<int8_t>(w1 >> 24))));
+}
+
 __device__ __forceinline__ v8f32 wmma_bf16(v8bf16 a, v8bf16 b, v8f32 c) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
@@ -1671,6 +1688,305 @@ Status hc_collapse_f_wmma(HipStream& stream, const HcWeights& w, const DeviceVie
     return hip_err(hipGetLastError(), "hc_collapse_f(up_mix_wmma)");
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Exact int8->bf16 WMMA hc_i8 for !rows_exact small/medium batches T in [9, 16] (e.g. c=16 decode):
+//   - k_hc_down_x_i8_wmma_p1<kWithInj>: Split-K=4 over K=8192, grid (R/16 + kWithInj, 4) = 64..68 blocks.
+//     Stages hn[T, 128] split (hi, lo) in 8 KiB LDS; each wave reads uint2 (8 int8) of w_down_i8 directly into
+//     i8x8_to_v8bf16 + wmma_bf16. kWithInj tail block accumulates exact BF16 w_inj F32 dots across 256 threads.
+//   - k_hc_down_x_i8_wmma_p2<kWithInj>: reduces the 4 Split-K partials -> w_down_s / 4 + silu -> dws (& inj).
+//   - k_hc_up_mix_x_i8_wmma: grid (H/32 = 64) blocks x 8 waves (s = wid & 3, c16 = wid >> 2); stages dws[T, R]
+//     (hi, lo) once, runs w_up_i8 WMMA across K=R, scales by w_up_s, folds sigmoid * hn, reduces over s=0..3 -> BF16.
+// ---------------------------------------------------------------------------------------------------------
+constexpr uint32_t kI8WmmaSplits = 4u;
+
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_wmma_p1(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const uint16_t* __restrict__ w_inj,
+    float* __restrict__ partial, float* __restrict__ partial_inj, uint32_t num_tokens, uint32_t lowrank) {
+    constexpr uint32_t kSliceK = kFK / kI8WmmaSplits;  // 2048
+    const uint32_t     r_tiles = lowrank >> 4;
+    const uint32_t     b_tile  = blockIdx.x;
+    const uint32_t     split   = blockIdx.y;
+    const uint32_t     tid     = threadIdx.x;
+    const uint32_t     lane    = tid & 31u;
+    const uint32_t     wid     = tid >> 5;
+    const uint32_t     k0_sp   = split * kSliceK;
+
+    if (b_tile < r_tiles) {
+        union DownShared {
+            struct {
+                uint4 hi[kFBM][16];
+                uint4 lo[kFBM][16];
+            } hl;
+            float red[8][kFBM][16];  // 8 KiB, aliases hl
+        };
+        __shared__ DownShared sh;
+
+        const uint32_t r0    = b_tile * 16u;
+        const uint32_t tm    = tid >> 4;
+        const uint32_t c8    = tid & 15u;
+        const bool     tm_ok = tm < num_tokens;
+        const uint32_t l_idx = lane & 15u;
+        const uint32_t h_hlf = lane >> 4;
+        const uint4    z4    = make_uint4(0u, 0u, 0u, 0u);
+        v8f32          acc_hi = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        v8f32          acc_lo = acc_hi;
+
+        for (uint32_t kc = 0u; kc < kSliceK; kc += 128u) {
+            const uint32_t k_cur = k0_sp + kc;
+            uint4 hi = z4, lo = z4;
+            if (tm_ok) {
+                const float* xp = hn + uint64_t(tm) * kFK + k_cur + c8 * 8u;
+                const float4 a  = *reinterpret_cast<const float4*>(xp);
+                const float4 b  = *reinterpret_cast<const float4*>(xp + 4u);
+                hi = make_uint4(bf_pack2(a.x, a.y), bf_pack2(a.z, a.w), bf_pack2(b.x, b.y), bf_pack2(b.z, b.w));
+                lo = make_uint4(bf_pack2(a.x - bf_lo(hi.x), a.y - bf_hi(hi.x)),
+                                bf_pack2(a.z - bf_lo(hi.y), a.w - bf_hi(hi.y)),
+                                bf_pack2(b.x - bf_lo(hi.z), b.y - bf_hi(hi.z)),
+                                bf_pack2(b.z - bf_lo(hi.w), b.w - bf_hi(hi.w)));
+            }
+            sh.hl.hi[tm][c8 ^ tm] = hi;
+            sh.hl.lo[tm][c8 ^ tm] = lo;
+            q4_lds_barrier();
+
+            const uint2  wv = *reinterpret_cast<const uint2*>(
+                w_down_i8 + uint64_t(r0 + l_idx) * kFK + k_cur + wid * 16u + h_hlf * 8u);
+            const v8bf16 wf = i8x8_to_v8bf16(wv);
+            const uint32_t xc = (wid * 2u + h_hlf) ^ l_idx;
+            acc_hi = wmma_bf16(wf, u4_to_v8bf16(sh.hl.hi[l_idx][xc]), acc_hi);
+            acc_lo = wmma_bf16(wf, u4_to_v8bf16(sh.hl.lo[l_idx][xc]), acc_lo);
+            q4_lds_barrier();
+        }
+        const v8f32 acc = acc_hi + acc_lo;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) sh.red[wid][l_idx][h_hlf * 8u + j] = acc[j];
+        q4_lds_barrier();
+
+        if (tid < num_tokens * 16u) {
+            const uint32_t t = tid >> 4;
+            const uint32_t r = tid & 15u;
+            float          s = sh.red[0][t][r];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) s += sh.red[w][t][r];
+            partial[(uint64_t(split) * num_tokens + t) * lowrank + r0 + r] = s;
+        }
+    } else if constexpr (kWithInj) {
+        if (b_tile == r_tiles) {
+            __shared__ float s_inj_red[kFBM][4][kWaves];
+            const uint64_t   k_col = uint64_t(k0_sp) + tid * 8u;
+            const uint4      wi0   = *reinterpret_cast<const uint4*>(w_inj + k_col);
+            const uint4      wi1   = *reinterpret_cast<const uint4*>(w_inj + uint64_t(kFK) + k_col);
+            const uint4      wi2   = *reinterpret_cast<const uint4*>(w_inj + 2ull * kFK + k_col);
+            const uint4      wi3   = *reinterpret_cast<const uint4*>(w_inj + 3ull * kFK + k_col);
+            for (uint32_t t = 0u; t < num_tokens; ++t) {
+                const float* xp = hn + uint64_t(t) * kFK + k_col;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
+                const float  d0 = wave32_sum(dot8(wi0, x0, x1, 0.0f));
+                const float  d1 = wave32_sum(dot8(wi1, x0, x1, 0.0f));
+                const float  d2 = wave32_sum(dot8(wi2, x0, x1, 0.0f));
+                const float  d3 = wave32_sum(dot8(wi3, x0, x1, 0.0f));
+                if (lane == 0u) {
+                    s_inj_red[t][0][wid] = d0;
+                    s_inj_red[t][1][wid] = d1;
+                    s_inj_red[t][2][wid] = d2;
+                    s_inj_red[t][3][wid] = d3;
+                }
+            }
+            q4_lds_barrier();
+            if (tid < num_tokens * 4u) {
+                const uint32_t t = tid >> 2;
+                const uint32_t s = tid & 3u;
+                float          acc = s_inj_red[t][s][0];
+#pragma unroll
+                for (uint32_t w = 1u; w < kWaves; ++w) acc += s_inj_red[t][s][w];
+                partial_inj[(uint64_t(split) * num_tokens + t) * 4u + s] = acc;
+            }
+        }
+    }
+}
+
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_wmma_p2(
+    const float* __restrict__ partial, const float* __restrict__ partial_inj, const float* __restrict__ w_down_s,
+    float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens, uint32_t lowrank) {
+    const uint32_t r_tiles = lowrank >> 4;
+    const uint32_t b_tile  = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    if (b_tile < r_tiles) {
+        if (tid < num_tokens * 16u) {
+            const uint32_t t = tid >> 4;
+            const uint32_t r = b_tile * 16u + (tid & 15u);
+            const uint64_t s_stride = uint64_t(num_tokens) * lowrank;
+            float          sum      = partial[uint64_t(t) * lowrank + r];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < kI8WmmaSplits; ++sp) {
+                sum += partial[uint64_t(sp) * s_stride + uint64_t(t) * lowrank + r];
+            }
+            dws[uint64_t(t) * lowrank + r] = silu_f32_fast((sum * w_down_s[r]) * 0.25f);
+        }
+    } else if constexpr (kWithInj) {
+        if (b_tile == r_tiles && tid < num_tokens * 4u) {
+            const uint32_t t        = tid >> 2;
+            const uint32_t s        = tid & 3u;
+            const uint64_t s_stride = uint64_t(num_tokens) * 4u;
+            float          sum      = partial_inj[uint64_t(t) * 4u + s];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < kI8WmmaSplits; ++sp) {
+                sum += partial_inj[uint64_t(sp) * s_stride + uint64_t(t) * 4u + s];
+            }
+            inj[uint64_t(t) * 4u + s] = 2.0f * sigmoid_f32(sum * 0.25f);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kThreads) void k_hc_up_mix_x_i8_wmma(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, uint32_t num_tokens, uint32_t lowrank) {
+    __shared__ uint4 s_dlo[kFBM][32];  // 8 KiB
+    __shared__ union {
+        uint4 dhi[kFBM][32];           // 8 KiB
+        float acc[4][kFBM][32];        // 8 KiB
+    } sh;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r8  = lowrank >> 3;
+    for (uint32_t idx = tid; idx < kFBM * r8; idx += kThreads) {
+        const uint32_t tm = idx / r8;
+        const uint32_t c8 = idx % r8;
+        float4         a  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4         b  = a;
+        if (tm < num_tokens) {
+            const float* dp = dws + uint64_t(tm) * lowrank + c8 * 8u;
+            a = *reinterpret_cast<const float4*>(dp);
+            b = *reinterpret_cast<const float4*>(dp + 4u);
+        }
+        const uint4 hi = make_uint4(bf_pack2(a.x, a.y), bf_pack2(a.z, a.w), bf_pack2(b.x, b.y), bf_pack2(b.z, b.w));
+        const uint4 lo = make_uint4(bf_pack2(a.x - bf_lo(hi.x), a.y - bf_hi(hi.x)),
+                                    bf_pack2(a.z - bf_lo(hi.y), a.w - bf_hi(hi.y)),
+                                    bf_pack2(b.x - bf_lo(hi.z), b.y - bf_hi(hi.z)),
+                                    bf_pack2(b.z - bf_lo(hi.w), b.w - bf_hi(hi.w)));
+        sh.dhi[tm][c8 ^ tm] = hi;
+        s_dlo[tm][c8 ^ tm]  = lo;
+    }
+    q4_lds_barrier();
+
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wid    = tid >> 5;
+    const uint32_t s      = wid & 3u;
+    const uint32_t c16    = wid >> 2;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t h_hlf  = lane >> 4;
+    const uint32_t c_tile = blockIdx.x * 32u + c16 * 16u;
+    v8f32          u_hi   = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32          u_lo   = u_hi;
+
+#pragma unroll 1
+    for (uint32_t rk = 0u; rk < lowrank; rk += 16u) {
+        const uint2 wv = *reinterpret_cast<const uint2*>(
+            w_up_i8 + uint64_t(s * kFH + c_tile + l_idx) * lowrank + rk + h_hlf * 8u);
+        const v8bf16   wf = i8x8_to_v8bf16(wv);
+        const uint32_t xc = ((rk >> 3) + h_hlf) ^ l_idx;
+        u_hi = wmma_bf16(wf, u4_to_v8bf16(sh.dhi[l_idx][xc]), u_hi);
+        u_lo = wmma_bf16(wf, u4_to_v8bf16(s_dlo[l_idx][xc]), u_lo);
+    }
+    q4_lds_barrier();  // ensure all waves finished reading sh.dhi before reusing sh.acc
+
+    if (l_idx < num_tokens) {
+        const v8f32  u   = u_hi + u_lo;
+        const float* wsp = w_up_s + s * kFH + c_tile + h_hlf * 8u;
+        const float4 ws0 = *reinterpret_cast<const float4*>(wsp);
+        const float4 ws1 = *reinterpret_cast<const float4*>(wsp + 4u);
+        const float* hnp = hn + uint64_t(l_idx) * kFK + s * kFH + c_tile + h_hlf * 8u;
+        const float4 hn0 = *reinterpret_cast<const float4*>(hnp);
+        const float4 hn1 = *reinterpret_cast<const float4*>(hnp + 4u);
+        const uint32_t c_off = c16 * 16u + h_hlf * 8u;
+        sh.acc[s][l_idx][c_off + 0u] = sigmoid_f32_fast(u[0] * ws0.x) * hn0.x;
+        sh.acc[s][l_idx][c_off + 1u] = sigmoid_f32_fast(u[1] * ws0.y) * hn0.y;
+        sh.acc[s][l_idx][c_off + 2u] = sigmoid_f32_fast(u[2] * ws0.z) * hn0.z;
+        sh.acc[s][l_idx][c_off + 3u] = sigmoid_f32_fast(u[3] * ws0.w) * hn0.w;
+        sh.acc[s][l_idx][c_off + 4u] = sigmoid_f32_fast(u[4] * ws1.x) * hn1.x;
+        sh.acc[s][l_idx][c_off + 5u] = sigmoid_f32_fast(u[5] * ws1.y) * hn1.y;
+        sh.acc[s][l_idx][c_off + 6u] = sigmoid_f32_fast(u[6] * ws1.z) * hn1.z;
+        sh.acc[s][l_idx][c_off + 7u] = sigmoid_f32_fast(u[7] * ws1.w) * hn1.w;
+    }
+    q4_lds_barrier();
+
+    if (tid < num_tokens * 4u) {
+        const uint32_t t   = tid >> 2;
+        const uint32_t c8  = (tid & 3u) * 8u;
+        float          v[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) v[j] = sh.acc[0][t][c8 + j];
+#pragma unroll
+        for (uint32_t ss = 1u; ss < 4u; ++ss) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) v[j] += sh.acc[ss][t][c8 + j];
+        }
+        *reinterpret_cast<uint4*>(x_out + uint64_t(t) * kFH + blockIdx.x * 32u + c8) = make_uint4(
+            bf_pack2(v[0] * 0.25f, v[1] * 0.25f), bf_pack2(v[2] * 0.25f, v[3] * 0.25f),
+            bf_pack2(v[4] * 0.25f, v[5] * 0.25f), bf_pack2(v[6] * 0.25f, v[7] * 0.25f));
+    }
+}
+
+bool hc_i8_wmma_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_I8_WMMA");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
+Status hc_collapse_f_i8_wmma(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                             const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps) {
+    const uint32_t R = w.lowrank;
+    const HcClassFLayout L = hc_class_f_layout(num_tokens, kFH, 4u, R);
+    const DeviceView hn    = workspace.slice(L.hn, uint64_t(num_tokens) * kFK * 4u);
+    const uint64_t part_bytes = q4_align256(uint64_t(kI8WmmaSplits) * num_tokens * R * 4u);
+    const uint64_t inj_bytes  = q4_align256(uint64_t(kI8WmmaSplits) * num_tokens * 4u * 4u);
+    if (!fits(workspace.slice(L.u, workspace.size - L.u), part_bytes + inj_bytes)) {
+        return bad("hc_i8_wmma workspace too small");
+    }
+    const auto* part_ptr    = static_cast<float*>(workspace.slice(L.u, part_bytes).dev_ptr);
+    const auto* part_inj    = static_cast<float*>(workspace.slice(L.u + part_bytes, inj_bytes).dev_ptr);
+    auto*       part        = const_cast<float*>(part_ptr);
+    auto*       part_inj_rw = const_cast<float*>(part_inj);
+    float*      dws         = static_cast<float*>(workspace.slice(L.draw, uint64_t(num_tokens) * R * 4u).dev_ptr);
+
+    Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
+                                            num_tokens * 4u, kFH, eps, /*weight_groups=*/4u);
+    if (!s.ok()) return s;
+
+    const auto     st      = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t r_tiles = R >> 4;
+    const uint32_t gx1     = r_tiles + (inj_out != nullptr ? 1u : 0u);
+    const auto*    hnp     = static_cast<const float*>(hn.dev_ptr);
+    const auto*    wdi     = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
+    const auto*    wds     = static_cast<const float*>(w.w_down_s.dev_ptr);
+    const auto*    wip     = static_cast<const uint16_t*>(w.w_inj.dev_ptr);
+    const auto*    wui     = static_cast<const int8_t*>(w.w_up_i8.dev_ptr);
+    const auto*    wus     = static_cast<const float*>(w.w_up_s.dev_ptr);
+    float*         injp    = inj_out != nullptr ? static_cast<float*>(inj_out->dev_ptr) : nullptr;
+
+    if (inj_out != nullptr) {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p1<true>), dim3(gx1, kI8WmmaSplits), dim3(kThreads), 0, st,
+                           hnp, wdi, wip, part, part_inj_rw, num_tokens, R);
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p2<true>), dim3(gx1), dim3(kThreads), 0, st,
+                           part, part_inj_rw, wds, dws, injp, num_tokens, R);
+    } else {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p1<false>), dim3(gx1, kI8WmmaSplits), dim3(kThreads), 0, st,
+                           hnp, wdi, nullptr, part, nullptr, num_tokens, R);
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p2<false>), dim3(gx1), dim3(kThreads), 0, st,
+                           part, nullptr, wds, dws, nullptr, num_tokens, R);
+    }
+    s = hip_err(hipGetLastError(), "hc_collapse_f(i8_wmma_down)");
+    if (!s.ok()) return s;
+
+    hipLaunchKernelGGL(k_hc_up_mix_x_i8_wmma, dim3(kFH / 32u), dim3(kThreads), 0, st,
+                       hnp, dws, wui, wus, static_cast<uint16_t*>(x_out.dev_ptr), num_tokens, R);
+    return hip_err(hipGetLastError(), "hc_collapse_f(i8_wmma_up)");
+}
+
 // Class F collapse (see the header comment): fused WMMA path above when the shape allows, else norm + split -> [inj]
 // -> hi/lo down GEMMs -> silu + split -> hi/lo up GEMMs -> sigmoid * hn mean epilogue. Enqueue-only
 // (HipGraph-capturable), deterministic for a given T.
@@ -1681,8 +1997,22 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     const uint32_t H = w.hidden;
     const uint32_t S = w.hc;
     const uint32_t R = w.lowrank;
-    if (!hc_class_f_supported(kQ4HcClassFMinTokens, H, S, R)) return bad("class F needs hc == 4, hc*H and lowrank % 16 == 0");
+    if (!hc_class_f_supported(kQ4HcClassFMinTokens, H, S, R) || num_tokens < 9u) {
+        return bad("class F needs hc == 4, hc*H and lowrank % 16 == 0, T >= 9");
+    }
     const uint64_t K = uint64_t(S) * H;
+    const bool use_down_i8 = w.w_down_i8.dev_ptr != nullptr && w.w_down_s.dev_ptr != nullptr &&
+                             fits(w.w_down_i8, uint64_t(R) * K) && fits(w.w_down_s, uint64_t(R) * 4u) &&
+                             aligned8(w.w_down_i8);
+    const bool use_up_i8   = w.w_up_i8.dev_ptr != nullptr && w.w_up_s.dev_ptr != nullptr &&
+                             fits(w.w_up_i8, K * R) && fits(w.w_up_s, K * 4u) && aligned8(w.w_up_i8);
+    const bool can_i8_wmma = num_tokens <= 16u && S == 4u && H == kFH && (R % 16u) == 0u && R <= 256u &&
+                             use_down_i8 && use_up_i8 && aligned16(h) && aligned16(w.norm_w) &&
+                             aligned16(x_out) && (inj_out == nullptr || aligned16(w.w_inj)) &&
+                             hc_i8_wmma_enabled();
+    if (num_tokens < kQ4HcClassFMinTokens && !can_i8_wmma) {
+        return bad("class F needs T >= 16 (or hc_i8_wmma for T in 9..15)");
+    }
     if (!fits(h, uint64_t(num_tokens) * K * 2u)) return bad("h too small");
     if (!fits(x_out, uint64_t(num_tokens) * H * 2u)) return bad("x_out too small");
     if (!fits(w.norm_w, K * 2u)) return bad("norm_w too small (need [hc * H] BF16)");
@@ -1694,6 +2024,9 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     }
     if (!fits(workspace, hc_class_f_workspace_bytes(num_tokens, H, S, R)) || !aligned16(workspace)) {
         return bad("class F workspace too small / unaligned");
+    }
+    if (can_i8_wmma) {
+        return hc_collapse_f_i8_wmma(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
     }
     // Fused 2-kernel WMMA path (covers the production hc = 4, H = 2048, lowrank = 256 for large prefills T >= 256):
     // below 256 tokens (1..8 blocks on 64 CUs, including chat KL21 T = 16 and T = 128 short prefill) hipBLASLt is both

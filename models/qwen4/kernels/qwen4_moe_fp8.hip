@@ -345,45 +345,72 @@ __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __re
     const float*   gsr  = gs + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
     const float*   usr  = us + (e * (inter / kQ4Fp8Block) + i / kQ4Fp8Block) * kb_n;
 
-    // Weights + scales first (they depend only on e, i), then the bucket metadata (scalar loads).
-    uint4 wg[NJ];
-    uint4 wu[NJ];
-    float sg[NJ];
-    float su[NJ];
-#pragma unroll
-    for (uint32_t j = 0u; j < NJ; ++j) {
-        const uint32_t ci = j * 32u + lane;
-        wg[j] = make_uint4(0u, 0u, 0u, 0u);
-        wu[j] = make_uint4(0u, 0u, 0u, 0u);
-        sg[j] = 0.0f;
-        su[j] = 0.0f;
-        if (ci < nch) {
-            wg[j] = *reinterpret_cast<const uint4*>(grow + ci * 16u);
-            wu[j] = *reinterpret_cast<const uint4*>(urow + ci * 16u);
-            sg[j] = gsr[ci >> 3];
-            su[j] = usr[ci >> 3];
-        }
-    }
+    // Stream K chunks in 4-token tiles with 1-step weight/scale prefetch: keeps VGPRs low (~2x occupancy)
+    // while keeping the exact ascending j = 0..NJ-1 fmaf chain -> 0-bit-diff (rows_exact).
     const uint32_t c = cnt[e];
     const uint32_t o = offs[e];
-    for (uint32_t m = 0u; m < c; ++m) {
-        const uint32_t  pair = sorted[o + m];
-        const uint16_t* xr   = x + uint64_t(kTopk8 ? (pair >> 3) : (pair / topk)) * hidden;
-        float ag = 0.0f;
-        float au = 0.0f;
+    for (uint32_t m0 = 0u; m0 < c; m0 += 4u) {
+        const uint32_t  mc = (c - m0) < 4u ? (c - m0) : 4u;
+        uint32_t        pair[4];
+        const uint16_t* xr[4];
+#pragma unroll
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            pair[m] = (m < mc) ? sorted[o + m0 + m] : 0u;
+            xr[m]   = (m < mc) ? (x + uint64_t(kTopk8 ? (pair[m] >> 3) : (pair[m] / topk)) * hidden) : x;
+        }
+        float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        uint4 wg_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint4 wu_cur = make_uint4(0u, 0u, 0u, 0u);
+        float sg_cur = 0.0f;
+        float su_cur = 0.0f;
+        if (lane < nch) {
+            wg_cur = *reinterpret_cast<const uint4*>(grow + lane * 16u);
+            wu_cur = *reinterpret_cast<const uint4*>(urow + lane * 16u);
+            sg_cur = gsr[lane >> 3];
+            su_cur = usr[lane >> 3];
+        }
 #pragma unroll
         for (uint32_t j = 0u; j < NJ; ++j) {
+            uint4 wg_nxt = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wu_nxt = make_uint4(0u, 0u, 0u, 0u);
+            float sg_nxt = 0.0f;
+            float su_nxt = 0.0f;
+            if (j + 1u < NJ) {
+                const uint32_t ci_n = (j + 1u) * 32u + lane;
+                if (ci_n < nch) {
+                    wg_nxt = *reinterpret_cast<const uint4*>(grow + ci_n * 16u);
+                    wu_nxt = *reinterpret_cast<const uint4*>(urow + ci_n * 16u);
+                    sg_nxt = gsr[ci_n >> 3];
+                    su_nxt = usr[ci_n >> 3];
+                }
+            }
             const uint32_t ci = j * 32u + lane;
             if (ci < nch) {
-                const uint4 x0 = *reinterpret_cast<const uint4*>(xr + ci * 16u);
-                const uint4 x1 = *reinterpret_cast<const uint4*>(xr + ci * 16u + 8u);
-                ag = fmaf(fp8x16_dot_bf16x16(wg[j], x0, x1), sg[j], ag);
-                au = fmaf(fp8x16_dot_bf16x16(wu[j], x0, x1), su[j], au);
+#pragma unroll
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    if (m < mc) {
+                        const uint4 x0 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u);
+                        const uint4 x1 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u + 8u);
+                        ag[m] = fmaf(fp8x16_dot_bf16x16(wg_cur, x0, x1), sg_cur, ag[m]);
+                        au[m] = fmaf(fp8x16_dot_bf16x16(wu_cur, x0, x1), su_cur, au[m]);
+                    }
+                }
+            }
+            wg_cur = wg_nxt;
+            wu_cur = wu_nxt;
+            sg_cur = sg_nxt;
+            su_cur = su_nxt;
+        }
+#pragma unroll
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            if (m < mc) {
+                const float gtot = wave32_sum(ag[m]);
+                const float utot = wave32_sum(au[m]);
+                if (lane == 0u) mid[uint64_t(pair[m]) * inter + i] = f2bf_rne(silu_f32(gtot) * utot);
             }
         }
-        ag = wave32_sum(ag);
-        au = wave32_sum(au);
-        if (lane == 0u) mid[uint64_t(pair) * inter + i] = f2bf_rne(silu_f32(ag) * au);
     }
 }
 
