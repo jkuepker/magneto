@@ -11,8 +11,8 @@
 //
 //   Recurrent "records" (one record = the state of ONE sequence version across ALL layers of a kind):
 //     record ids are contiguous 0 .. total_records-1: [0,S) committed (slot s starts on s), [S,2S) snapshots
-//     (if enabled; slot s -> S+s), then `spec_pool_slots` shared verify lanes x `spec_rows` scratch records
-//     (spec_rows = K <= 7; 0 = spec off). On 1x with K > 3 only 4 lanes exist (see max_verify_slots()).
+//     (if enabled; slot s -> S+s), then a flat shared pool of `actual_spec_scratch_records()` scratch records
+//     (auto-sized when spec_rows > 0: up to 16 on TP=1, 24 on TP=2, enough for 1x15-draft verify or multi-slot verify).
 //     gdn_state : [records][num_linear_layers][nv_local][128 k][128 v] F32   (30 MiB / record on TP=2)
 //     gdn_conv  : [records][num_linear_layers][3][conv_channels_local] BF16   (0.70 MiB / record on TP=2)
 //     ple_conv  : [records][num_ple_layers][9][hc * H] BF16                   (144 KiB / record)
@@ -24,18 +24,17 @@
 //     page_table: I32 [num_slots][max_pages] (replicated, identical physical page ids on every rank)
 //   QSA (replicated, per kv layer, per slot; record index = slot):
 //     ik_groups : [slot][kv_layer][max_groups][128] BF16  (max_groups = max_model_len / 4)
-//     ik_pending: [slot][kv_layer][8][128] BF16           (ring indexed pos & 7)
+//     ik_pending: [slot][kv_layer][16][128] BF16          (ring indexed pos & 15)
 //
-// Speculative verify (R = rows <= kQ4MaxVerifyRows = 8):
+// Speculative verify (R = rows <= kQ4MaxVerifyRows = 16):
 //   row 0 (the last committed-but-unprocessed token, always accepted) writes the CURRENT committed record in
-//   place; rows 1..R-1 write the scratch records of one shared verify lane. `commit_verify(slot, kept)` with
-//   kept >= 2 SWAPS the committed record id with lane record kept-2 (no copies; the old record id returns to the
-//   lane); the lane is freed on commit. KV / ik_groups roll back by length truncation. The QSA pending ring
-//   (8 entries, index pos & 7) is NOT truncation-safe: a rejected row at position q overwrites ring entry q & 7,
-//   which may still hold a committed position p = q - 8 of the current incomplete group. A window of <= 8 rows
-//   never aliases two of its own rows, so accepted rows' entries are always intact. `begin_verify` backs the
-//   ring up and, when new_len / 4 == old_len / 4 && old_len % 4 != 0, `repair_qsa_pending` restores the entries
-//   of positions [4*(old_len/4), old_len) (ring indices (4*(old_len/4)) & 7 .. + old_len % 4) from the backup.
+//   place; rows 1..R-1 take R - 1 records from the shared flat scratch pool. `commit_verify(slot, kept)` with
+//   kept >= 2 SWAPS the committed record id with scratch record kept-2 and returns all R - 1 records to the
+//   flat pool. KV / ik_groups roll back by length truncation. The QSA pending ring (16 entries, index pos & 15)
+//   is NOT truncation-safe: a rejected row at position q overwrites ring entry q & 15, which may still hold a
+//   committed position p = q - 16 of the current incomplete group. A window of <= 16 rows never aliases two
+//   of its own rows, so accepted rows' entries are always intact. `begin_verify` backs the ring up and, when
+//   new_len / 4 == old_len / 4 && old_len % 4 != 0, `repair_qsa_pending` restores [4*(old_len/4), old_len).
 //
 // Thread-safety: none (driven by the single engine / graph thread).
 
@@ -58,10 +57,10 @@
 namespace magneto::qwen4 {
 
 inline constexpr uint32_t kQ4MaxTpRanks      = 2;
-inline constexpr uint32_t kQ4MaxVerifyRows   = 8;   // verify window <= 8 rows (K <= 7 drafts + the anchor row)
-inline constexpr uint32_t kQ4MaxSpecRows     = kQ4MaxVerifyRows - 1; // K <= 7 extra recurrent versions
-// QSA pending ring entries per (slot, kv layer), indexed pos & 7. MUST equal `kRing` in qwen4_gqa_qsa.hip.
-inline constexpr uint32_t kQ4QsaPendingSlots = 2u * kQ4QsaCompress;
+inline constexpr uint32_t kQ4MaxVerifyRows   = 16;  // verify window <= 16 rows (K <= 15 drafts + the anchor row)
+inline constexpr uint32_t kQ4MaxSpecRows     = kQ4MaxVerifyRows - 1; // K <= 15 extra recurrent versions
+// QSA pending ring entries per (slot, kv layer), indexed pos & 15. MUST equal `kRing` in qwen4_gqa_qsa.hip.
+inline constexpr uint32_t kQ4QsaPendingSlots = 4u * kQ4QsaCompress;
 static_assert(kQ4QsaPendingSlots >= kQ4MaxVerifyRows && (kQ4QsaPendingSlots & (kQ4QsaPendingSlots - 1u)) == 0u &&
                   kQ4QsaPendingSlots % kQ4QsaCompress == 0u,
               "pending ring must cover a verify window, be a power of two and hold whole compress groups");
@@ -75,8 +74,9 @@ struct Qwen4StateConfig {
     uint32_t num_pages          = 0;              // > 0: explicit physical KV pages (per rank, all kv layers)
     uint64_t kv_budget_bytes    = 0;              // > 0 (and num_pages == 0): KV slab budget per rank
     uint64_t vram_reserve_bytes = 1ULL << 30;     // auto-size margin left free on every rank
-    uint32_t spec_rows          = 0;              // K extra recurrent versions per verifying slot (0 = spec off, <= 7)
-    bool     enable_snapshots   = true;           // one snapshot record per slot (prefix cache / rollback)
+    uint32_t spec_rows             = 0;           // K extra recurrent versions per verifying slot (0 = spec off, <= 15)
+    uint32_t spec_scratch_records  = 0;           // > 0: explicit flat scratch pool size; 0: auto-size (16 TP=1 / 24 TP=2)
+    bool     enable_snapshots      = true;        // one snapshot record per slot (prefix cache / rollback)
 
     // ---- geometry (TP-local) ----
     uint32_t num_linear_layers  = 0;
@@ -104,19 +104,26 @@ struct Qwen4StateConfig {
         return qsa_compress ? (max_model_len + qsa_compress - 1u) / qsa_compress : 0u;
     }
     uint32_t working_records() const noexcept { return 1u + spec_rows; }   // max rows of one verify window
-    // Shared verify lanes: each lane owns `spec_rows` scratch records. On 1x (32 GiB), cap verify lanes at 4 for
-    // any spec_rows > 0 (each TP=1 GDN state record is ~60 MiB; decode groups clamp to max_verify_slots()).
-    uint32_t spec_pool_slots() const noexcept {
+    // Flat shared verify scratch pool size: when `spec_rows == 0`, 0; otherwise auto-sized cleanly
+    // (`16` records on 1x / `24` records on TP=2) or explicit `spec_scratch_records`.
+    uint32_t actual_spec_scratch_records() const noexcept {
         if (spec_rows == 0u) return 0u;
-        return (tp == 1u) ? std::min<uint32_t>(num_slots, 4u) : num_slots;
+        if (spec_scratch_records > 0u) return spec_scratch_records;
+        const uint64_t want     = uint64_t(num_slots) * spec_rows;
+        const uint32_t auto_cap = (tp == 1u) ? 16u : 24u;
+        return std::max<uint32_t>(spec_rows, uint32_t(std::min<uint64_t>(want, auto_cap)));
+    }
+    uint32_t spec_pool_slots() const noexcept {
+        const uint32_t sr = actual_spec_scratch_records();
+        return sr > 0u ? std::min<uint32_t>(num_slots, sr) : 0u;
     }
     // Record id layout (contiguous 0 .. total_records - 1):
     //   [0, S)                      committed records (slot s starts on record s; ids are permuted by verify commits)
     //   [S, 2S)                     snapshot records (only when enable_snapshots), snapshot of slot s = S + s (fixed)
-    //   [scratch_base, total)       spec_pool_slots lanes x spec_rows scratch records
+    //   [scratch_base, total)       flat shared scratch records
     uint32_t snapshot_record(uint32_t slot) const noexcept { return num_slots + slot; }
     uint32_t scratch_base() const noexcept { return num_slots * (enable_snapshots ? 2u : 1u); }
-    uint32_t total_records() const noexcept { return scratch_base() + spec_pool_slots() * spec_rows; }
+    uint32_t total_records() const noexcept { return scratch_base() + actual_spec_scratch_records(); }
     uint32_t gdn_conv_channels() const noexcept { return (2u * gdn_nk_local + gdn_nv_local) * gdn_head_dim; }
 
     // Per-layer record sizes (256 B rounded) and full-record sizes (all layers of the kind).
@@ -147,9 +154,11 @@ struct Qwen4StateMetrics {
     uint32_t tp                     = 1;
     uint32_t num_slots              = 0;
     uint32_t total_records          = 0;   // committed + snapshot + shared verify scratch
-    uint32_t spec_pool_slots        = 0;   // max slots with an open multi-row verify window (shared lanes)
+    uint32_t spec_pool_slots        = 0;   // max slots that may concurrently hold >= 1 scratch record
     uint32_t spec_rows              = 0;
-    uint32_t verify_lanes_free      = 0;
+    uint32_t verify_lanes_free      = 0;   // alias of spec_scratch_free (remaining flat scratch records)
+    uint32_t spec_scratch_records   = 0;
+    uint32_t spec_scratch_free      = 0;
     uint64_t gdn_state_bytes        = 0;
     uint64_t gdn_conv_bytes         = 0;
     uint64_t ple_conv_bytes         = 0;
@@ -200,10 +209,10 @@ public:
     uint32_t free_pages() const noexcept { return uint32_t(free_pages_.size()); }
 
     // ---------------- recurrent records ----------------
-    // Max slots that may hold an open multi-row (rows >= 2) verify window at once (shared scratch lanes).
-    // `begin_verify` returns ErrorCode::Busy (state untouched) when rows >= 2 and every lane is taken, so the
-    // caller must cap verifying slots per step at this value (the others decode with rows == 1).
+    // Max slots that may hold an open multi-row (rows >= 2) verify window at once (1+ scratch records available).
     uint32_t max_verify_slots() const noexcept { return cfg_.spec_pool_slots(); }
+    uint32_t free_scratch_records() const noexcept { return uint32_t(free_scratch_.size()); }
+    uint32_t total_scratch_records() const noexcept { return cfg_.actual_spec_scratch_records(); }
     // Record the next step reads (-1 when !state_valid) and writes (always the current working record).
     int32_t state_in_record(uint32_t slot) const noexcept;
     int32_t current_record(uint32_t slot) const noexcept;
@@ -215,10 +224,10 @@ public:
     void commit_tokens(uint32_t slot, uint32_t new_len, const PleContext& ple) noexcept;
 
     // ---------------- speculative verify ----------------
-    // Opens a verify window of `rows` (1..min(8, 1 + spec_rows)) starting at seq_len(slot). Writes the
+    // Opens a verify window of `rows` (1..min(16, 1 + spec_rows)) starting at seq_len(slot). Writes the
     // per-row OUTPUT record ids into `out_row_records[0..rows)` (row 0 = current record, in place; rows 1.. =
-    // scratch records of one shared verify lane, taken only when rows >= 2) and backs up the QSA pending ring on
-    // every rank (stream-ordered d2d). Requires state_valid(slot). Busy if no verify lane is free.
+    // scratch records taken from the flat shared pool when rows >= 2) and backs up the QSA pending ring on
+    // every rank (stream-ordered d2d). Requires state_valid(slot). Busy if fewer than `rows - 1` scratch records are free.
     Status begin_verify(uint32_t slot, uint32_t rows, std::span<int32_t> out_row_records);
     // Post-row PLE contexts recorded by the graph for the open window (row r = context after row r).
     void   set_verify_ple(uint32_t slot, uint32_t row, const PleContext& ctx) noexcept;
@@ -292,10 +301,11 @@ private:
         PleContext ple;
         std::vector<int32_t> pages;     // physical page ids (capacity reserved at create)
 
-        bool       verify_open = false;
-        uint32_t   verify_rows = 0;
-        uint32_t   verify_base = 0;
-        int32_t    verify_lane = -1;    // shared lane held while a rows >= 2 window is open
+        bool       verify_open       = false;
+        uint32_t   verify_rows       = 0;
+        uint32_t   verify_base       = 0;
+        uint32_t   verify_rec_count  = 0; // scratch records borrowed from free_scratch_ (rows - 1)
+        std::array<int32_t, kQ4MaxSpecRows> verify_recs{};
         std::array<PleContext, kQ4MaxVerifyRows> verify_ple{};
 
         bool       snap_valid       = false;
@@ -318,10 +328,9 @@ private:
     std::vector<HipDevice*> devices_;
     std::vector<RankBuffers> ranks_;
     std::vector<SlotHost>   slots_;
-    std::vector<int32_t>    free_pages_;  // LIFO stack of free physical page ids
-    std::vector<int32_t>    pt_host_;     // host mirror of the page table [num_slots][max_pages]
-    std::vector<int32_t>    lane_rec_;    // [spec_pool_slots][spec_rows] scratch record ids (permuted by commits)
-    std::vector<uint32_t>   free_lanes_;  // free verify lanes
+    std::vector<int32_t>    free_pages_;   // LIFO stack of free physical page ids
+    std::vector<int32_t>    pt_host_;      // host mirror of the page table [num_slots][max_pages]
+    std::vector<int32_t>    free_scratch_; // LIFO stack of free shared verify scratch record ids
     uint64_t                bytes_per_rank_ = 0;
 };
 

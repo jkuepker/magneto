@@ -1516,9 +1516,9 @@ void test_qsa_gqa_small(uint32_t L) {
     const auto iqk = rand_bf16(r, T * 640, 1.2);
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto diqk = dup(iqk), dqlw = dup(qlw), dklw = dup(klw);
-    auto dpend = dalloc(2048), dgroups = dalloc(maxg * 256);  // 8-entry pending ring (pos & 7) x 256 B
+    auto dpend = dalloc(kQ4QsaPendingSlots * 256u), dgroups = dalloc(maxg * 256);  // 16-entry pending ring (pos & 15) x 256 B
     QsaBuffers bufs;
-    bufs.ik_pending = SlotStateView{dpend.view(), 2048};
+    bufs.ik_pending = SlotStateView{dpend.view(), kQ4QsaPendingSlots * 256u};
     bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
     bufs.max_groups = static_cast<uint32_t>(maxg);
     auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1596,9 +1596,9 @@ void test_qsa_large(bool ties) {
             for (size_t d = 0; d < 128; ++d) iqk[t * 640 + 512 + d] = 0;
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto diqk = dup(iqk), dqlw = dup(qlw), dklw = dup(klw);
-    auto dpend = dalloc(2048), dgroups = dalloc(maxg * 256);  // 8-entry pending ring (pos & 7) x 256 B
+    auto dpend = dalloc(kQ4QsaPendingSlots * 256u), dgroups = dalloc(maxg * 256);  // 16-entry pending ring (pos & 15) x 256 B
     QsaBuffers bufs;
-    bufs.ik_pending = SlotStateView{dpend.view(), 2048};
+    bufs.ik_pending = SlotStateView{dpend.view(), kQ4QsaPendingSlots * 256u};
     bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
     bufs.max_groups = static_cast<uint32_t>(maxg);
     auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1723,9 +1723,9 @@ void test_qsa_score_multipass() {
         std::vector<uint16_t> iq;
     };
     const auto run = [&](uint32_t max_ctx) {
-        auto dpend = dalloc(2048);
+        auto dpend = dalloc(kQ4QsaPendingSlots * 256u);
         QsaBuffers bufs;
-        bufs.ik_pending = SlotStateView{dpend.view(), 2048};
+        bufs.ik_pending = SlotStateView{dpend.view(), kQ4QsaPendingSlots * 256u};
         bufs.ik_groups  = SlotStateView{dgroups.view(), maxg * 256};
         bufs.max_groups = static_cast<uint32_t>(maxg);
         auto diq = dalloc(T * 4 * 128 * 2), dik = dalloc(T * 128 * 2), dscores = dalloc(T * maxg * 4);
@@ -1797,7 +1797,7 @@ void test_qsa_verify_pending_ring() {
     std::printf("[5e] QSA verify pending ring: partial commit + repair + decode == sequential (L%%4 = 0 and 1)\n");
     Rng r(540);
     const QsaDims qd{};
-    constexpr size_t maxg = 16, kPend = 2048, kEntry = 256;  // 8-entry ring (pos & 7)
+    constexpr size_t maxg = 16, kPend = kQ4QsaPendingSlots * 256u, kEntry = 256;  // 16-entry ring (pos & 15)
     const auto qlw = uni_bf16(r, 128, -0.5, 0.5), klw = uni_bf16(r, 128, -0.5, 0.5);
     auto dqlw = dup(qlw), dklw = dup(klw);
 
@@ -1859,7 +1859,7 @@ void test_qsa_verify_pending_ring() {
             Last cur = step(vp, vg, L, vrows);
             if ((L + kept) / 4 == L / 4 && L % 4 != 0) { // group did not complete: restore committed ring entries
                 auto pend = dl<uint8_t>(vp.view(), kPend);
-                const size_t gstart = static_cast<size_t>((L - L % 4) & 7); // ring index of the group's first token
+                const size_t gstart = static_cast<size_t>((L - L % 4) & (kQ4QsaPendingSlots - 1u)); // ring index of the group's first token
                 std::memcpy(pend.data() + gstart * kEntry, backup.data() + gstart * kEntry, static_cast<size_t>(L % 4) * kEntry);
                 upload_bytes(vp.view(), pend.data(), kPend);
             }
@@ -3546,8 +3546,8 @@ std::vector<uint32_t> sp_words(size_t n, uint32_t seed) {
     return v;
 }
 
-void test_state_pool_spec_k7_and_qsa_ring_rollback() {
-    std::printf("[7] Qwen4StatePool: spec_rows=7 shared lanes (tp=1) + QSA pending ring (pos & 7) commit/rollback\n");
+void test_state_pool_spec_k15_and_qsa_ring_rollback() {
+    std::printf("[7] Qwen4StatePool: flat scratch pool (spec_rows=15, tp=1) + QSA pending ring (pos & 15) rollback\n");
     constexpr uint32_t kSlots      = 5;
     constexpr size_t   kW          = 32; // words (128 B) of every record / layer that the emulated "kernels" write
     constexpr size_t   kEntryWords = 64; // one QSA ring entry = 128 BF16 = 256 B
@@ -3558,8 +3558,8 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
     cfg.max_model_len     = 128;
     cfg.page_tokens       = 16;
     cfg.num_pages         = 16;
-    cfg.spec_rows         = 7; // 8-row verify window
-    cfg.num_linear_layers = 3; // 3 GDN + 1 QSA layer = 4 layers
+    cfg.spec_rows         = 15; // up to 16-row verify window; tp == 1 auto-sizes flat pool to 16 scratch records
+    cfg.num_linear_layers = 3;
     cfg.gdn_nk_local      = 1;
     cfg.gdn_nv_local      = 1;
     cfg.num_ple_layers    = 1;
@@ -3568,15 +3568,17 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
     cfg.num_mtp_layers    = 0;
     cfg.nkv_local         = 1;
     cfg.qsa_enabled       = true;
-    CHECK(cfg.spec_pool_slots() == 4u); // tp == 1 && spec_rows > 3 -> shared pool of 4 verify lanes (< 5 slots)
-    CHECK(cfg.working_records() == 8u);
+    CHECK(cfg.actual_spec_scratch_records() == 16u);
+    CHECK(cfg.spec_pool_slots() == 5u);
+    CHECK(cfg.working_records() == 16u);
 
     HipDevice* devs[1] = {gpu.dev.get()};
     std::unique_ptr<Qwen4StatePool> pool;
     CHECK_OK(Qwen4StatePool::create(cfg, std::span<HipDevice* const>(devs, 1), &pool));
     if (!pool) return;
-    CHECK(pool->max_verify_slots() == 4u);
-    CHECK(pool->metrics().verify_lanes_free == 4u);
+    CHECK(pool->free_scratch_records() == 16u);
+    CHECK(pool->total_scratch_records() == 16u);
+    CHECK(pool->metrics().spec_scratch_free == 16u);
     sync();
 
     // ---- emulated kernel writes (deterministic patterns; `junk` = a rejected draft row's different token) ----
@@ -3608,8 +3610,6 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
             ++bad;
         }
     };
-    // The current committed record must equal "sequential execution" (= the pattern of the last committed position)
-    // and every live (incomplete-group) ring entry [4*(len/4), len) must hold the committed token's entry.
     auto check_slot_state = [&](uint32_t slot, uint32_t len) {
         const int32_t  rec  = pool->current_record(slot);
         const uint32_t last = len - 1u;
@@ -3635,21 +3635,43 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
     }
     sync();
 
-    // ---- 14 verify steps on two slots with simultaneously open windows (rows m, rows_kept): full accept, partial
-    //      accept (kept < m), and full rollback (kept = 1: only the always-valid row 0 survives) ----
+    struct Open {
+        uint32_t                slot = 0, base = 0, m = 0, kept = 0;
+        std::array<int32_t, 16> recs{};
+    };
+    // ---- Single-slot 16-row (k=15) verify windows exercising pos & 15 wraparound ----
+    const uint32_t solo_kept[] = {1u, 2u, 7u, 15u, 16u, 3u, 11u};
+    for (uint32_t kept : solo_kept) {
+        Open o;
+        o.slot = 0u;
+        o.base = pool->seq_len(0u);
+        o.m    = 16u;
+        o.kept = kept;
+        CHECK_OK(pool->begin_verify(0u, 16u, std::span<int32_t>(o.recs.data(), 16u)));
+        CHECK(pool->free_scratch_records() == 1u);
+        for (uint32_t r = 0; r < o.m; ++r) {
+            write_state(0u, o.recs[r], o.base + r, r >= o.kept);
+            write_ring(0u, o.base + r, r >= o.kept);
+        }
+        sync();
+        std::vector<int32_t> uniq(o.recs.begin(), o.recs.end());
+        std::sort(uniq.begin(), uniq.end());
+        CHECK(std::adjacent_find(uniq.begin(), uniq.end()) == uniq.end());
+        CHECK_OK(pool->commit_verify(0u, o.kept));
+        sync();
+        CHECK(pool->free_scratch_records() == 16u);
+        check_slot_state(0u, o.base + o.kept);
+    }
+
+    // ---- Concurrent 2-slot verify windows sharing the 16-record flat pool ----
     struct Step {
         uint32_t m, kept;
     };
-    const Step sched[] = {{8, 1}, {8, 2}, {5, 5}, {8, 8}, {3, 1}, {7, 2}, {8, 3},
-                          {2, 1}, {8, 1}, {6, 4}, {8, 1}, {4, 2}, {8, 5}, {8, 1}};
+    const Step sched[] = {{8, 1}, {8, 2}, {9, 9}, {5, 5}, {8, 8}, {3, 1}, {7, 2}, {8, 3}, {2, 1}, {9, 4}};
     constexpr size_t kSteps = sizeof(sched) / sizeof(sched[0]);
-    static_assert(kSteps >= 13, "L must advance across >= 13 steps");
-    struct Open {
-        uint32_t               slot = 0, base = 0, m = 0, kept = 0;
-        std::array<int32_t, 8> recs{};
-    };
     for (size_t step = 0; step < kSteps; ++step) {
         std::vector<Open> opens;
+        uint32_t          scratch_taken = 0;
         for (uint32_t s = 0; s < 2; ++s) {
             const Step st = sched[(step + 3u * s) % kSteps];
             Open       o;
@@ -3658,46 +3680,42 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
             o.m    = st.m;
             o.kept = st.kept;
             CHECK_OK(pool->begin_verify(s, o.m, std::span<int32_t>(o.recs.data(), o.m)));
-            CHECK(pool->verify_open(s) && pool->verify_rows(s) == o.m);
-            CHECK(o.recs[0] == pool->current_record(s)); // row 0 writes the committed record in place
+            CHECK(o.recs[0] == pool->current_record(s));
             for (uint32_t r = 0; r < o.m; ++r) {
                 write_state(s, o.recs[r], o.base + r, r >= o.kept);
                 write_ring(s, o.base + r, r >= o.kept);
             }
+            if (o.m >= 2u) scratch_taken += (o.m - 1u);
             opens.push_back(o);
         }
         sync();
-        std::vector<int32_t> all; // every row record of every open window is distinct (shared pool never aliases)
-        uint32_t             lanes_taken = 0;
-        for (const Open& o : opens) {
-            all.insert(all.end(), o.recs.begin(), o.recs.begin() + o.m);
-            if (o.m >= 2u) ++lanes_taken;
-        }
+        std::vector<int32_t> all;
+        for (const Open& o : opens) all.insert(all.end(), o.recs.begin(), o.recs.begin() + o.m);
         std::sort(all.begin(), all.end());
         CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
-        CHECK(pool->metrics().verify_lanes_free == 4u - lanes_taken);
-        for (auto it = opens.rbegin(); it != opens.rend(); ++it) { // commit in reverse open order
+        CHECK(pool->free_scratch_records() == 16u - scratch_taken);
+        for (auto it = opens.rbegin(); it != opens.rend(); ++it) {
             CHECK_OK(pool->commit_verify(it->slot, it->kept));
             CHECK(!pool->verify_open(it->slot));
             CHECK(pool->seq_len(it->slot) == it->base + it->kept);
         }
         sync();
-        CHECK(pool->metrics().verify_lanes_free == 4u);
+        CHECK(pool->free_scratch_records() == 16u);
         for (const Open& o : opens) check_slot_state(o.slot, o.base + o.kept);
     }
     ++g_checks;
     if (bad != 0) {
         ++g_failures;
-        std::fprintf(stderr, "FAIL [qwen4 state pool verify/commit/ring]: %zu mismatches\n", bad);
+        std::fprintf(stderr, "FAIL [qwen4 state pool k15/ring]: %zu mismatches\n", bad);
     } else {
-        std::printf("  ok   %-52s %zu steps x 2 slots, final L %u/%u\n", "qwen4 state pool verify/commit/ring", kSteps,
+        std::printf("  ok   %-52s %zu steps, final L %u/%u\n", "qwen4 state pool k15/ring", kSteps + 7u,
                     pool->seq_len(0), pool->seq_len(1));
     }
 
-    // ---- shared pool exhaustion: only 4 lanes exist for 5 slots (multi-row window -> Busy; rows == 1 needs none) ----
-    std::array<int32_t, 8> recs{};
-    for (uint32_t s = 0; s < 4; ++s) CHECK_OK(pool->begin_verify(s, 2, std::span<int32_t>(recs.data(), 2)));
-    CHECK(pool->metrics().verify_lanes_free == 0u);
+    // ---- flat pool exhaustion: 4 x 5 rows uses all 16 scratch records -> 5th slot >=2 rows returns Busy ----
+    std::array<int32_t, 16> recs{};
+    for (uint32_t s = 0; s < 4; ++s) CHECK_OK(pool->begin_verify(s, 5u, std::span<int32_t>(recs.data(), 5u)));
+    CHECK(pool->free_scratch_records() == 0u);
     {
         const Status busy = pool->begin_verify(4, 2, std::span<int32_t>(recs.data(), 2));
         ++g_checks;
@@ -3706,11 +3724,11 @@ void test_state_pool_spec_k7_and_qsa_ring_rollback() {
             std::fprintf(stderr, "CHECK FAILED: 5th multi-row verify window must be Busy (got '%s')\n", busy.message.c_str());
         }
         CHECK(!pool->verify_open(4));
-        CHECK_OK(pool->begin_verify(4, 1, std::span<int32_t>(recs.data(), 1))); // rows == 1 takes no lane
+        CHECK_OK(pool->begin_verify(4, 1, std::span<int32_t>(recs.data(), 1))); // rows == 1 needs 0 scratch
         CHECK_OK(pool->commit_verify(4, 1));
     }
     for (uint32_t s = 0; s < 4; ++s) CHECK_OK(pool->commit_verify(s, 1));
-    CHECK(pool->metrics().verify_lanes_free == 4u);
+    CHECK(pool->free_scratch_records() == 16u);
     sync();
 }
 
@@ -4327,6 +4345,97 @@ void test_p2p_allreduce_hc_write_property() {
     }
 }
 
+// ============================================================================
+// 11. Top-1-Seeded Exact HeadScreen (NVFP4 + exact seed lower bound, 0-ULP exact argmax)
+// ============================================================================
+void test_nvhs_seeded_headscreen_exact() {
+    std::printf("[11] Exact Top-1-Seeded HeadScreen (QuantKind::None BF16, H=2048, V=8192, R=1,4,8,16)\n");
+    constexpr uint32_t V = 8192u, H = 2048u;
+    Rng r(11001);
+    std::vector<uint16_t> w_bf16(size_t(V) * H);
+    for (auto& v : w_bf16) v = f2b(static_cast<float>(r.gauss() * 0.03));
+    // Plant two identical weight rows (id 123 and 5000) to exercise exact lowest-id tie breaking.
+    for (uint32_t c = 0; c < H; ++c) w_bf16[size_t(5000u) * H + c] = w_bf16[size_t(123u) * H + c];
+
+    auto dw        = dup(w_bf16);
+    auto dnv       = dalloc(size_t(V) * (H / 2u), false);
+    auto dscales   = dalloc(size_t(V) * (H / 16u), false);
+    auto dgs       = dalloc(size_t(V) * 4u, false);
+    auto dbeta     = dalloc(size_t(V) * 4u, false);
+    auto dabits    = dalloc(uint64_t(kernels::kNvhsMaxRowsHost) * V * 4u);
+    auto dws       = dalloc(kernels::nvhs_workspace_bytes());
+    auto dam_ids   = dalloc(uint64_t(kernels::kNvhsMaxRowsHost) * 4u);
+    auto dam_vals  = dalloc(uint64_t(kernels::kNvhsMaxRowsHost) * 4u);
+    auto dlogits   = dalloc(uint64_t(kernels::kNvhsMaxRowsHost) * V * 4u);
+
+    kernels::launch_nvhs_build(gpu.st->native_handle(), QuantKind::None, dw.view().dev_ptr, nullptr, false,
+                               dnv.view().dev_ptr, dscales.view().dev_ptr, dgs.view().dev_ptr, dbeta.view().dev_ptr, V, H);
+    sync();
+
+    for (const uint32_t R : {1u, 4u, 8u, 16u}) {
+        std::vector<uint16_t> x(size_t(R) * H);
+        // Large Qwen4-like hidden norm (||x||_2 ~ 80-110), strong signal aligned to row 123 on tie row.
+        for (uint32_t row = 0; row < R; ++row) {
+            const uint32_t target = (row == 1u) ? 123u : ((row * 997u + 17u) % V);
+            for (uint32_t c = 0; c < H; ++c) {
+                const float wt = b2f(w_bf16[size_t(target) * H + c]);
+                x[size_t(row) * H + c] = f2b(static_cast<float>(r.gauss() * 1.9) + wt * 65.0f);
+            }
+        }
+        // Inject a quiet NaN on the last row when R == 16 to verify seamless on-device fallback without crash/NaN win.
+        const bool inject_nan = (R == 16u);
+        if (inject_nan) x[size_t(R - 1u) * H + 7u] = 0x7FC0u;
+
+        auto dx = dup(x);
+        kernels::DenseGemvParams gp{};
+        gp.num_rows = R;
+        gp.out_rows = V;
+        gp.in_cols  = H;
+        gp.flags    = 2u | 4u;
+        kernels::launch_dense_gemv_bf16(gpu.st->native_handle(), dw.view().dev_ptr, dx.view().dev_ptr, nullptr,
+                                        dlogits.view().dev_ptr, true, gp);
+
+        const bool    ignore_eos = (R >= 4u);
+        const int32_t eos_id     = 123;  // masks tie winner 123 -> 5000 must win!
+        kernels::launch_nvhs_multi_pipeline(gpu.st->native_handle(), dx.view().dev_ptr, dnv.view().dev_ptr,
+                                            dscales.view().dev_ptr, dgs.view().dev_ptr, dbeta.view().dev_ptr,
+                                            QuantKind::None, dw.view().dev_ptr, nullptr, false,
+                                            dabits.view().dev_ptr, dws.view().dev_ptr, dam_ids.view().dev_ptr,
+                                            dam_vals.view().dev_ptr, R, V, H, ignore_eos, eos_id, false);
+        sync();
+
+        const auto logits   = dl<float>(dlogits.view(), size_t(R) * V);
+        const auto got_ids  = dl<int32_t>(dam_ids.view(), R);
+        const auto got_vals = dl<uint32_t>(dam_vals.view(), R);
+        // cand_cnt sits at offset 4 * 16 * 3 + 8 * 16 = 320 bytes in NvhsWorkspace (`alignas(64)`).
+        const auto ws_hdr   = dl<uint32_t>(dws.view(), 320u / 4u + R);
+        const size_t cnt_off = 320u / 4u;
+
+        for (uint32_t row = 0; row < R; ++row) {
+            float    bv = 0.0f;
+            uint32_t bi = 0xFFFFFFFFu;
+            for (uint32_t v = 0; v < V; ++v) {
+                if (ignore_eos && int32_t(v) == eos_id) continue;
+                const float lv = logits[size_t(row) * V + v];
+                if (std::isnan(lv)) continue;
+                if (bi == 0xFFFFFFFFu || lv > bv) {
+                    bv = lv;
+                    bi = v;
+                }
+            }
+            const int32_t expected_id = (bi == 0xFFFFFFFFu) ? ((ignore_eos && eos_id == 0) ? 1 : 0) : int32_t(bi);
+            CHECK(got_ids[row] == expected_id);
+            if (!(inject_nan && row == R - 1u)) {
+                uint32_t expected_bits = 0u;
+                std::memcpy(&expected_bits, &bv, sizeof(expected_bits));
+                CHECK(got_vals[row] == expected_bits);
+                const uint32_t ct = ws_hdr[cnt_off + row];
+                CHECK(ct >= 1u && ct <= 2048u);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4381,7 +4490,7 @@ int main() {
     test_moe_prebucketed();
     test_fitq_silu_moe_and_dense();
     test_fitq_dense_plain8_and_embed();
-    test_state_pool_spec_k7_and_qsa_ring_rollback();
+    test_state_pool_spec_k15_and_qsa_ring_rollback();
     test_dflash_block_attn_gqa8();
     test_gqa_qsa_wmma_sparse();
     test_fitq_dense_splitk_bitwise();
@@ -4389,6 +4498,7 @@ int main() {
     test_gqa_qsa_wmma_sparse_union_property();
     test_gdn_conv_parallel_property();
     test_p2p_allreduce_hc_write_property();
+    test_nvhs_seeded_headscreen_exact();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

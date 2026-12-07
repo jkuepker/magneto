@@ -6,12 +6,50 @@
 // when `finish_seq()` captures into `Qwen4PrefixCache`.
 
 #include "qwen4/constants.hpp"
+#include "qwen4_state.hpp"
 #include "magneto/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <vector>
 
 namespace magneto::qwen4 {
+
+struct Qwen4PackedPrefillCand {
+    uint32_t seq_idx   = 0;
+    uint64_t order     = 0;
+    uint32_t remaining = 0;
+};
+
+struct Qwen4PackedPrefillItem {
+    uint32_t seq_idx = 0;
+    uint32_t count   = 0;
+    uint32_t tok_off = 0;
+};
+
+// Packs waiting prefill sequences in FIFO `order` up to `chunk_budget` total tokens and `max_seqs` segments.
+// The final packed candidate is truncated cleanly to fit the remaining token budget.
+inline void qwen4_plan_packed_prefill(std::vector<Qwen4PackedPrefillCand>& cands,
+                                      uint32_t chunk_budget,
+                                      uint32_t max_seqs,
+                                      std::vector<Qwen4PackedPrefillItem>* out) {
+    out->clear();
+    if (chunk_budget == 0u || max_seqs == 0u || cands.empty()) return;
+    std::sort(cands.begin(), cands.end(), [](const Qwen4PackedPrefillCand& a, const Qwen4PackedPrefillCand& b) {
+        return a.order < b.order;
+    });
+    uint32_t budget  = chunk_budget;
+    uint32_t tok_off = 0u;
+    for (const Qwen4PackedPrefillCand& c : cands) {
+        if (out->size() >= max_seqs || budget == 0u) break;
+        if (c.remaining == 0u) continue;
+        const uint32_t n = std::min(c.remaining, budget);
+        out->push_back(Qwen4PackedPrefillItem{c.seq_idx, n, tok_off});
+        tok_off += n;
+        budget -= n;
+    }
+}
 
 // Returns how many leading tokens of `toks[0..n)` `deliver()` will consume before stopping on EOS,
 // `stop_token_ids`, `max_tokens`, or `max_model_len` (mirrors `Qwen4Engine::deliver()` exactly).
@@ -63,6 +101,55 @@ constexpr bool qwen4_spec_batch_allowed(uint32_t active_seqs,
                                         uint32_t spec_max_batch,
                                         uint32_t spec_k) noexcept {
     return active_seqs <= spec_max_batch && spec_k > 0u;
+}
+
+struct Qwen4HybridMergeResult {
+    std::array<int32_t, kQ4MaxSpecRows> ids{};
+    uint32_t                            count       = 0;
+    bool                                from_suffix = false;
+};
+
+// Combines Stage-1 neural drafts (`neural_ids[0..nd)`) with Stage-0 online suffix prompt-lookup drafts
+// (`suffix_ids[0..ns)`), capping output length at `min(cap, kQ4MaxSpecRows)`:
+//  1. Agreement (`nd > 0 && ns > 0 && suffix_ids[0] == neural_ids[0]`):
+//     when `ns > nd`, extend using `suffix_ids[0..min(ns, cap))` (`from_suffix = true`);
+//     otherwise keep the neural drafts (`from_suffix = false`).
+//  2. Neural-only (`nd > 0` without first-token agreement): keep neural drafts (never override with unconfirmed copy).
+//  3. Neural abstained (`nd == 0`) with strong suffix match (`ns >= confident_fallback_len`): use suffix drafts.
+//  4. Otherwise: empty draft (`count = 0`).
+inline Qwen4HybridMergeResult qwen4_hybrid_merge_drafts(const int32_t* neural_ids,
+                                                        uint32_t       nd,
+                                                        const int32_t* suffix_ids,
+                                                        uint32_t       ns,
+                                                        uint32_t       cap,
+                                                        uint32_t       confident_fallback_len = 4u) noexcept {
+    Qwen4HybridMergeResult res;
+    cap = std::min<uint32_t>(cap, kQ4MaxSpecRows);
+    if (cap == 0u) return res;
+    if (nd > 0u && ns > 0u && suffix_ids[0] == neural_ids[0]) {
+        if (ns > nd) {
+            res.count       = std::min(ns, cap);
+            res.from_suffix = true;
+            for (uint32_t i = 0u; i < res.count; ++i) res.ids[i] = suffix_ids[i];
+        } else {
+            res.count       = std::min(nd, cap);
+            res.from_suffix = false;
+            for (uint32_t i = 0u; i < res.count; ++i) res.ids[i] = neural_ids[i];
+        }
+        return res;
+    }
+    if (nd > 0u) {
+        res.count       = std::min(nd, cap);
+        res.from_suffix = false;
+        for (uint32_t i = 0u; i < res.count; ++i) res.ids[i] = neural_ids[i];
+        return res;
+    }
+    if (ns >= confident_fallback_len) {
+        res.count       = std::min(ns, cap);
+        res.from_suffix = true;
+        for (uint32_t i = 0u; i < res.count; ++i) res.ids[i] = suffix_ids[i];
+    }
+    return res;
 }
 
 } // namespace magneto::qwen4

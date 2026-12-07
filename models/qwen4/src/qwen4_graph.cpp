@@ -42,7 +42,7 @@ namespace magneto::qwen4 {
 
 namespace {
 
-constexpr uint64_t kPleStagingSliceBytes = 8ULL << 20;   // max pinned PLE slice per (rank, table)
+constexpr uint64_t kPleAllPinnedCapBytes = 24ULL << 20;  // <= 24 MiB/rank contiguous pinned PLE staging (<= 48 MiB TP=2)
 constexpr uint32_t kBlobAlignInts        = 64;           // 256 B section alignment inside the descriptor blob
 constexpr uint32_t kMaxPleHeads          = 64;           // fixed index scratch for the PLE gather
 constexpr uint32_t kTopPProbe            = 1024;         // partial-sort probe before a full nucleus sort
@@ -280,12 +280,12 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     if (out == nullptr) return bad("create: null out");
     out->reset();
     if (opts.tp != 1u && opts.tp != 2u) return unsupported("tp must be 1 or 2");
-    if (opts.max_tokens < kQ4MaxVerifyRows || opts.max_tokens > 65535u) return bad("max_tokens must be in [8, 65535]");
+    if (opts.max_tokens < kQ4MaxVerifyRows || opts.max_tokens > 65535u) return bad("max_tokens must be in [16, 65535]");
     if (opts.max_seqs_per_step == 0u || opts.max_seqs_per_step > 65535u) return bad("max_seqs_per_step out of range");
     if (opts.max_slots == 0u) return bad("max_slots must be > 0");
-    if (opts.spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 7");
-    if (opts.logits_rows < std::max<uint32_t>({opts.max_seqs_per_step, 8u, 1u + opts.spec_rows}))
-        return bad("logits_rows must be >= max(max_seqs_per_step, 8, 1 + spec_rows)");
+    if (opts.spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 15");
+    if (opts.logits_rows < std::max<uint32_t>({opts.max_seqs_per_step, kQ4MaxVerifyRows, 1u + opts.spec_rows}))
+        return bad("logits_rows must be >= max(max_seqs_per_step, 16, 1 + spec_rows)");
     if (opts.dflash_num_taps > kQ4DFlashMaxTaps) return bad("dflash_num_taps must be <= 8");
     if (opts.p2p_blocks > k_p2p::kP2PMaxBlocks) return bad("p2p_blocks must be <= 64");
 
@@ -908,8 +908,7 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.hs_abits  = take(uint64_t(kernels::kNvhsMaxRowsHost) * Vl * 4u);
         w.hs_ws     = take(kernels::nvhs_workspace_bytes());
     }
-    w.ple_fp8.assign(ple_tables_.size(), DeviceView{});
-    for (DeviceView& v : w.ple_fp8) v = take(MT * ple_bpt_);
+    w.ple_all = ple_tables_.empty() ? DeviceView{} : take(uint64_t(ple_tables_.size()) * q4_align256(MT * ple_bpt_));
 
     // ---- union scratch (phases are stream-ordered, never live at the same time) ----
     const uint64_t u0 = off;
@@ -999,8 +998,11 @@ Status Qwen4Graph::init_workspaces() {
     uint64_t bytes = 0;
     if (Status s = carve_workspace(0, DeviceView{}, &bytes); !s.ok()) return s;  // sizing pass
 
-    const uint64_t piece_rows = std::max<uint64_t>(1u, std::min<uint64_t>(opts_.max_tokens,
-                                                    ple_bpt_ ? kPleStagingSliceBytes / ple_bpt_ : 1u));
+    const uint64_t max_ple_bytes = uint64_t(ple_tables_.size()) * q4_align256(uint64_t(opts_.max_tokens) * ple_bpt_);
+    const uint64_t pin_ple_bytes = ple_tables_.empty()
+                                       ? 0u
+                                       : std::max<uint64_t>(q4_align256(ple_bpt_),
+                                                              std::min<uint64_t>(max_ple_bytes, kPleAllPinnedCapBytes));
     for (uint32_t r = 0; r < tp; ++r) {
         RankWs& w = ws_[r];
         if (Status s = devices_[r]->set_current(); !s.ok()) return s;
@@ -1015,10 +1017,8 @@ Status Qwen4Graph::init_workspaces() {
         if (Status s = devices_[r]->pinned_pool().alloc(uint64_t(blob_ints_) * 4u, &w.pin_blob); !s.ok()) {
             return wrap(s, "pinned descriptor blob");
         }
-        w.pin_ple.clear();
-        w.pin_ple.resize(ple_tables_.size());
-        for (PinnedBuffer& pb : w.pin_ple) {
-            if (Status s = devices_[r]->pinned_pool().alloc(piece_rows * ple_bpt_, &pb); !s.ok()) {
+        if (!ple_tables_.empty()) {
+            if (Status s = devices_[r]->pinned_pool().alloc(pin_ple_bytes, &w.pin_ple_all); !s.ok()) {
                 return wrap(s, "pinned PLE staging");
             }
         }
@@ -1371,13 +1371,15 @@ Status Qwen4Graph::phase_ple(uint32_t r, const Qwen4LayerViews& L, const Qwen4La
 
     // e = bf16(fp8(rows) * weight_scale); k = e @ key_proj^T; v = e @ value_proj^T (hipBLASLt, BF16 out).
     // FITQ: the host already dequantized the int8row rows to BF16 (D elements = ple_bpt_ / 2 per token), no GPU convert.
+    const uint64_t   t_stride = q4_align256(uint64_t(T) * D);
+    const DeviceView ple_tab  = w.ple_all.slice(uint64_t(ord) * t_stride, uint64_t(T) * D);
     if (cfg_.is_fitq) {
         const uint32_t Dm = D / 2u;
-        const DeviceView eb = rows_of(w.ple_fp8[ord], T, uint64_t(Dm) * 2u);
+        const DeviceView eb = rows_of(ple_tab, T, uint64_t(Dm) * 2u);
         Q4_TRY(linear_bf16(r, eb, L.ple_key_proj, k, T, C_, Dm, false, d_exact));
         Q4_TRY(linear_bf16(r, eb, L.ple_value_proj, v, T, H_, Dm, false, d_exact));
     } else {
-        Q4_TRY(launch_ple_fp8_to_bf16(s, rows_of(w.ple_fp8[ord], T, D), e, uint64_t(T) * D, ple_tables_[ord]->weight_scale()));
+        Q4_TRY(launch_ple_fp8_to_bf16(s, rows_of(ple_tab, T, D), e, uint64_t(T) * D, ple_tables_[ord]->weight_scale()));
         Q4_TRY(linear_bf16(r, e, L.ple_key_proj, k, T, C_, D, false, d_exact));
         Q4_TRY(linear_bf16(r, e, L.ple_value_proj, v, T, H_, D, false, d_exact));
     }
@@ -1850,7 +1852,7 @@ Status Qwen4Graph::validate_request(const Qwen4ForwardRequest& req) {
         }
         if (pool_->verify_open(q.slot)) return err("a verify window is open on the slot (commit_verify first)");
         if (q.verify) {
-            if (q.tokens.size() > max_verify) return err("verify window exceeds min(8, 1 + spec_rows) rows");
+            if (q.tokens.size() > max_verify) return err("verify window exceeds min(16, 1 + spec_rows) rows");
             if (!pool_->state_valid(q.slot)) return err("verify needs committed state (prefill first)");
         }
         for (int32_t id : q.tokens) {
@@ -1923,48 +1925,85 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
     d.gather_embed  = false;  // ids ride the blob; run_body's enter_residual gathers + enters in one kernel
     Q4_TRY(stage_batch(d));
 
-    // ---- PLE rows: host gather (exact I64 hash) -> pinned slice (<= 8 MiB) -> one H2D per rank ----
+    // ---- PLE rows: host gather (exact I64 hash) -> contiguous pinned staging -> coalesced H2D per rank ----
     if (ple_tables_.empty()) return Status::Ok();
-    const int32_t  eos = cfg_.ple_eos();
-    const uint64_t bpt = ple_bpt_;
-    for (uint32_t t = 0; t < uint32_t(ple_tables_.size()); ++t) {
-        const PleHostTables& tab   = *ple_tables_[t];
-        const uint32_t       piece = uint32_t(ws_[0].pin_ple[t].size() / bpt);
-        const uint32_t       rd = tab.row_dim(), nh = tab.num_heads();
-        uint8_t*             dst = static_cast<uint8_t*>(ws_[0].pin_ple[t].host_ptr());
-        for (uint32_t r0 = 0; r0 < T; r0 += piece) {
-            const uint32_t rn = std::min(piece, T - r0);
-            if (r0 > 0u) {
-                if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);  // the slice is being reused
-            }
-            std::array<int64_t, kMaxPleHeads> idx{};
-            uint32_t                          rr = 0;
-            for (const Segment& g : segs) {
-                const Qwen4SeqInput& q   = req.seqs[g.seq];
-                PleContext           ctx = seq_ctx_[g.seq];  // context BEFORE this segment (same for every table)
-                for (uint32_t i = 0; i < g.count; ++i, ++rr) {
-                    const int32_t tok = q.tokens[g.offset + i];
-                    if (rr >= r0 && rr < r0 + rn) {
-                        tab.compute_ngram_indices(ctx, tok, idx.data());
-                        uint8_t* p = dst + uint64_t(rr - r0) * bpt;
-                        if (tab.storage() == PleStorage::Int8Row) {  // host dequant -> BF16 rows (bpt = nh * rd * 2)
-                            for (uint32_t hh = 0; hh < nh; ++hh) {
-                                const uint64_t gr = uint64_t(idx[hh]);
-                                ple_dequant_int8row_bf16(tab.row(gr), tab.scale_f16(gr), rd,
-                                                         reinterpret_cast<uint16_t*>(p + uint64_t(hh) * rd * 2u));
-                            }
-                        } else {
-                            for (uint32_t hh = 0; hh < nh; ++hh) std::memcpy(p + uint64_t(hh) * rd, tab.row(uint64_t(idx[hh])), rd);
-                        }
-                    }
-                    ctx = ctx.advanced(tok, eos);
+    const int32_t  eos        = cfg_.ple_eos();
+    const uint64_t bpt        = ple_bpt_;
+    const uint32_t num_tables = uint32_t(ple_tables_.size());
+    const uint64_t t_stride   = q4_align256(uint64_t(T) * bpt);
+    const uint64_t pin_cap    = ws_[0].pin_ple_all.size();
+
+    ple_tok_ctx_.clear();
+    ple_tok_ctx_.reserve(T);
+    for (const Segment& g : segs) {
+        const Qwen4SeqInput& q   = req.seqs[g.seq];
+        PleContext           ctx = seq_ctx_[g.seq];
+        for (uint32_t i = 0; i < g.count; ++i) {
+            const int32_t tok = q.tokens[g.offset + i];
+            ple_tok_ctx_.push_back(PleTokCtx{tok, ctx});
+            ctx = ctx.advanced(tok, eos);
+        }
+    }
+
+    auto fill_table_rows = [&](const PleHostTables& tab, uint32_t r0, uint32_t rn, uint8_t* dst) {
+        const uint32_t rd = tab.row_dim(), nh = tab.num_heads();
+        std::array<int64_t, kMaxPleHeads> idx{};
+        for (uint32_t rr = r0; rr < r0 + rn; ++rr) {
+            const PleTokCtx& tc = ple_tok_ctx_[rr];
+            tab.compute_ngram_indices(tc.ctx, tc.tok, idx.data());
+            uint8_t* p = dst + uint64_t(rr - r0) * bpt;
+            if (tab.storage() == PleStorage::Int8Row) {
+                for (uint32_t hh = 0; hh < nh; ++hh) {
+                    const uint64_t gr = uint64_t(idx[hh]);
+                    ple_dequant_int8row_bf16(tab.row(gr), tab.scale_f16(gr), rd,
+                                             reinterpret_cast<uint16_t*>(p + uint64_t(hh) * rd * 2u));
                 }
+            } else {
+                for (uint32_t hh = 0; hh < nh; ++hh) std::memcpy(p + uint64_t(hh) * rd, tab.row(uint64_t(idx[hh])), rd);
             }
-            const uint64_t bytes = uint64_t(rn) * bpt;
+        }
+    };
+
+    if (t_stride <= pin_cap) {
+        const uint32_t tables_per_chunk = std::max<uint32_t>(1u, uint32_t(pin_cap / t_stride));
+        uint8_t* const dst_base         = static_cast<uint8_t*>(ws_[0].pin_ple_all.host_ptr());
+        for (uint32_t t0 = 0; t0 < num_tables; t0 += tables_per_chunk) {
+            const uint32_t t1 = std::min(num_tables, t0 + tables_per_chunk);
+            if (t0 > 0u) {
+                if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);  // pinned buffer reuse
+            }
+            for (uint32_t t = t0; t < t1; ++t) {
+                fill_table_rows(*ple_tables_[t], 0u, T, dst_base + uint64_t(t - t0) * t_stride);
+            }
+            const uint64_t bytes = uint64_t(t1 - t0) * t_stride;
             Status         s     = for_each_rank([&](uint32_t r) -> Status {
                 RankWs& w = ws_[r];
-                if (r > 0u) std::memcpy(w.pin_ple[t].host_ptr(), dst, bytes);
-                return stream(r).upload_async(w.pin_ple[t].view(), w.ple_fp8[t].slice(uint64_t(r0) * bpt, bytes), bytes);
+                if (r > 0u) std::memcpy(w.pin_ple_all.host_ptr(), dst_base, bytes);
+                return stream(r).upload_async(w.pin_ple_all.view(0u, bytes),
+                                              w.ple_all.slice(uint64_t(t0) * t_stride, bytes), bytes);
+            });
+            if (!s.ok()) return mark_poisoned(wrap(s, "PLE upload"));
+            m_.ple_h2d_bytes += bytes * opts_.tp;
+        }
+        return Status::Ok();
+    }
+
+    // Fallback when a single table slice exceeds `pin_ple_all` (very large `T * ple_bpt_`).
+    const uint32_t piece    = std::max<uint32_t>(1u, uint32_t(pin_cap / bpt));
+    uint8_t* const dst_base = static_cast<uint8_t*>(ws_[0].pin_ple_all.host_ptr());
+    for (uint32_t t = 0; t < num_tables; ++t) {
+        for (uint32_t r0 = 0; r0 < T; r0 += piece) {
+            const uint32_t rn = std::min(piece, T - r0);
+            if (t > 0u || r0 > 0u) {
+                if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);
+            }
+            fill_table_rows(*ple_tables_[t], r0, rn, dst_base);
+            const uint64_t bytes = uint64_t(rn) * bpt;
+            const uint64_t d_off = uint64_t(t) * t_stride + uint64_t(r0) * bpt;
+            Status         s     = for_each_rank([&](uint32_t r) -> Status {
+                RankWs& w = ws_[r];
+                if (r > 0u) std::memcpy(w.pin_ple_all.host_ptr(), dst_base, bytes);
+                return stream(r).upload_async(w.pin_ple_all.view(0u, bytes), w.ple_all.slice(d_off, bytes), bytes);
             });
             if (!s.ok()) return mark_poisoned(wrap(s, "PLE upload"));
             m_.ple_h2d_bytes += bytes * opts_.tp;
@@ -2251,7 +2290,7 @@ Status Qwen4Graph::prewarm_graphs() {
 
     // Dummy PLE rows must decode to finite values: zero the FP8 staging rows.
     Status zs = for_each_rank([&](uint32_t r) -> Status {
-        for (const DeviceView& v : ws_[r].ple_fp8) Q4_TRY(stream(r).memset_async(v, 0u, v.size));
+        if (ws_[r].ple_all.valid()) Q4_TRY(stream(r).memset_async(ws_[r].ple_all, 0u, ws_[r].ple_all.size));
         return Status::Ok();
     });
     if (!zs.ok()) return mark_poisoned(wrap(zs, "prewarm_graphs"));
@@ -2293,7 +2332,7 @@ Status Qwen4Graph::prewarm_graphs() {
         BodyParams bp;
         bp.ex.num_tokens     = T;
         bp.ex.num_seqs       = S;
-        bp.ex.recurrent      = R <= kQ4RecurrentMaxSegment;
+        bp.ex.recurrent      = verify || (R <= kQ4RecurrentMaxSegment);
         bp.ex.max_ctx_tokens = opts_.max_model_len;  // graph-eligible shapes always use the slot-capacity QSA grid
         bp.ex.dense_attn     = false;
         bp.want_hc_states    = want_hc;
@@ -2322,7 +2361,7 @@ Status Qwen4Graph::prewarm_graphs() {
         return Status::Ok();
     };
 
-    for (uint32_t hc_taps = 0; hc_taps <= (spec ? 1u : 0u); ++hc_taps) {
+    for (uint32_t hc_taps = 0; hc_taps <= ((spec && has_mtp_) ? 1u : 0u); ++hc_taps) {
         const bool want_hc = hc_taps != 0u;
         for (uint32_t hs = 0; hs <= (hs_on_ ? 1u : 0u); ++hs) {  // full-logits head, then the greedy HeadScreen head
             for (uint32_t b = 1; b <= max_b; ++b) Q4_TRY(shape(b, 1u, false, want_hc, hs != 0u));
@@ -2428,7 +2467,7 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
         for (const Segment& g : segs_) {
             const Qwen4SeqInput& q    = req.seqs[g.seq];
             const bool           last = g.offset + g.count == q.tokens.size();
-            recurrent  = recurrent && g.count <= kQ4RecurrentMaxSegment;
+            recurrent  = recurrent && (q.verify || g.count <= kQ4RecurrentMaxSegment);
             verify     = verify || q.verify;
             all_single = all_single && g.count == 1u;
             max_ctx    = std::max(max_ctx, q.pos0 + g.offset + g.count);

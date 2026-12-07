@@ -1267,22 +1267,108 @@ static void test_fitq_tp_slicing() {
 }
 
 static void test_state_spec_pool_monotonic() {
-    for (uint32_t slots : {1u, 2u, 4u, 8u, 16u, 32u}) {
-        uint32_t prev_records = 0;
-        for (uint32_t k = 0; k <= kQ4MaxSpecRows; ++k) {
-            Qwen4StateConfig cfg;
-            cfg.tp        = 1;
-            cfg.num_slots = slots;
-            cfg.spec_rows = k;
-            if (k == 0u) {
-                CHECK(cfg.spec_pool_slots() == 0u);
-            } else {
-                CHECK(cfg.spec_pool_slots() == std::min<uint32_t>(slots, 4u));
+    for (uint32_t tp : {1u, 2u}) {
+        for (uint32_t slots : {1u, 2u, 4u, 8u, 16u, 32u}) {
+            uint32_t prev_records = 0;
+            for (uint32_t k = 0; k <= kQ4MaxSpecRows; ++k) {
+                Qwen4StateConfig cfg;
+                cfg.tp        = tp;
+                cfg.num_slots = slots;
+                cfg.spec_rows = k;
+                const uint32_t cap = (tp == 1u) ? 16u : 24u;
+                if (k == 0u) {
+                    CHECK(cfg.actual_spec_scratch_records() == 0u);
+                    CHECK(cfg.spec_pool_slots() == 0u);
+                } else {
+                    const uint32_t want = std::max<uint32_t>(k, std::min<uint32_t>(slots * k, cap));
+                    CHECK(cfg.actual_spec_scratch_records() == want);
+                    CHECK(cfg.spec_pool_slots() == std::min<uint32_t>(slots, want));
+                }
+                const uint32_t rec = cfg.total_records();
+                if (k > 0u) CHECK(prev_records <= rec);
+                prev_records = rec;
             }
-            const uint32_t rec = cfg.total_records();
-            if (k > 0u) CHECK(prev_records <= rec);
-            prev_records = rec;
         }
+    }
+}
+
+static void test_packed_prefill_planner() {
+    std::vector<Qwen4PackedPrefillItem> plan;
+    // Empty & zero budgets.
+    {
+        std::vector<Qwen4PackedPrefillCand> empty;
+        qwen4_plan_packed_prefill(empty, 2048u, 16u, &plan);
+        CHECK(plan.empty());
+        std::vector<Qwen4PackedPrefillCand> one{{0u, 1u, 100u}};
+        qwen4_plan_packed_prefill(one, 0u, 16u, &plan);
+        CHECK(plan.empty());
+        qwen4_plan_packed_prefill(one, 2048u, 0u, &plan);
+        CHECK(plan.empty());
+    }
+    // FIFO ordering + partial split on tail + continuous tok_off.
+    {
+        std::vector<Qwen4PackedPrefillCand> cands{
+            {3u, 30u, 500u},
+            {1u, 10u, 800u},
+            {0u, 20u, 900u},
+            {2u, 40u, 300u},
+        };
+        qwen4_plan_packed_prefill(cands, 2048u, 16u, &plan);
+        // Order: seq 1 (800), seq 0 (900 -> 1700), seq 3 (348 remaining of 500 -> 2048). seq 2 excluded.
+        CHECK(plan.size() == 3u);
+        CHECK(plan[0].seq_idx == 1u && plan[0].count == 800u && plan[0].tok_off == 0u);
+        CHECK(plan[1].seq_idx == 0u && plan[1].count == 900u && plan[1].tok_off == 800u);
+        CHECK(plan[2].seq_idx == 3u && plan[2].count == 348u && plan[2].tok_off == 1700u);
+    }
+    // Respects max_seqs cap even when budget remains.
+    {
+        std::vector<Qwen4PackedPrefillCand> cands;
+        for (uint32_t i = 0; i < 8u; ++i) cands.push_back({7u - i, 100u + (7u - i), 64u});
+        qwen4_plan_packed_prefill(cands, 2048u, 4u, &plan);
+        CHECK(plan.size() == 4u);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            CHECK(plan[i].seq_idx == i && plan[i].count == 64u && plan[i].tok_off == i * 64u);
+        }
+    }
+}
+
+static void test_hybrid_merge_drafts_policy() {
+    const int32_t neural[7] = {10, 11, 12, 13, 14, 15, 16};
+    const int32_t suf_agree[16] = {10, 11, 12, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212};
+    const int32_t suf_disagree[8] = {99, 100, 101, 102, 103, 104, 105, 106};
+
+    // 1. Agreement + suffix longer than neural -> extend up to min(ns, cap, 15).
+    {
+        const auto r = qwen4_hybrid_merge_drafts(neural, 3u, suf_agree, 15u, 15u);
+        CHECK(r.count == 15u && r.from_suffix);
+        for (uint32_t i = 0; i < 15u; ++i) CHECK(r.ids[i] == suf_agree[i]);
+    }
+    // 2. Agreement + suffix shorter or equal to neural -> keep neural.
+    {
+        const auto r = qwen4_hybrid_merge_drafts(neural, 5u, suf_agree, 5u, 15u);
+        CHECK(r.count == 5u && !r.from_suffix);
+        for (uint32_t i = 0; i < 5u; ++i) CHECK(r.ids[i] == neural[i]);
+    }
+    // 3. Disagreement -> never override neural with unconfirmed suffix.
+    {
+        const auto r = qwen4_hybrid_merge_drafts(neural, 3u, suf_disagree, 8u, 15u);
+        CHECK(r.count == 3u && !r.from_suffix);
+        for (uint32_t i = 0; i < 3u; ++i) CHECK(r.ids[i] == neural[i]);
+    }
+    // 4. Neural abstained (nd == 0): only use suffix when ns >= confident_fallback_len (4).
+    {
+        const auto r_weak = qwen4_hybrid_merge_drafts(nullptr, 0u, suf_disagree, 3u, 15u);
+        CHECK(r_weak.count == 0u && !r_weak.from_suffix);
+        const auto r_strong = qwen4_hybrid_merge_drafts(nullptr, 0u, suf_disagree, 6u, 15u);
+        CHECK(r_strong.count == 6u && r_strong.from_suffix);
+        for (uint32_t i = 0; i < 6u; ++i) CHECK(r_strong.ids[i] == suf_disagree[i]);
+    }
+    // 5. Cap clamping (< kQ4MaxSpecRows and == 0).
+    {
+        const auto r_cap = qwen4_hybrid_merge_drafts(neural, 3u, suf_agree, 15u, 9u);
+        CHECK(r_cap.count == 9u && r_cap.from_suffix);
+        const auto r_zero = qwen4_hybrid_merge_drafts(neural, 3u, suf_agree, 15u, 0u);
+        CHECK(r_zero.count == 0u && !r_zero.from_suffix);
     }
 }
 
@@ -1653,6 +1739,8 @@ static void test_burst_spec_admission_policy() {
 
 int main() {
     test_burst_spec_admission_policy();
+    test_packed_prefill_planner();
+    test_hybrid_merge_drafts_policy();
     test_dense_rows_exact_policy();
     test_mtp_use_class_f_property();
     test_mtp_gate_policy();

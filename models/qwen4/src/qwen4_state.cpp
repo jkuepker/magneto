@@ -64,7 +64,7 @@ Status Qwen4StateConfig::validate() const {
     if (num_slots == 0u || num_slots > 65535u) return bad("num_slots must be in [1, 65535]");
     if (max_model_len == 0u) return bad("max_model_len must be > 0");
     if (page_tokens == 0u) return bad("page_tokens must be > 0");
-    if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 7 (verify window <= 8 rows / QSA pending ring)");
+    if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 15 (verify window <= 16 rows / QSA pending ring)");
     if (num_linear_layers > 0u) {
         if (gdn_head_dim != kQ4GdnHeadDim) return bad("GDN head_dim must be 128");
         if (gdn_nk_local == 0u || gdn_nv_local == 0u || gdn_nv_local % gdn_nk_local != 0u) {
@@ -175,11 +175,9 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
         sh.cur = slot_i++;   // committed record id (clear_slot never resets it: ids are permuted by commits)
         p->clear_slot(sh);
     }
-    const uint32_t lanes = cfg.spec_pool_slots();
-    p->lane_rec_.resize(size_t(lanes) * cfg.spec_rows);
-    for (uint32_t i = 0; i < p->lane_rec_.size(); ++i) p->lane_rec_[i] = int32_t(cfg.scratch_base() + i);
-    p->free_lanes_.reserve(lanes);
-    for (uint32_t l = lanes; l-- > 0;) p->free_lanes_.push_back(l);
+    const uint32_t scratch_cnt = cfg.actual_spec_scratch_records();
+    p->free_scratch_.reserve(scratch_cnt);
+    for (uint32_t i = scratch_cnt; i-- > 0;) p->free_scratch_.push_back(int32_t(cfg.scratch_base() + i));
     p->free_pages_.reserve(num_pages);
     for (uint64_t i = num_pages; i-- > 0;) p->free_pages_.push_back(int32_t(i));
     p->pt_host_.assign(S * max_pages, 0);
@@ -203,9 +201,8 @@ void Qwen4StatePool::release_pages(SlotHost& s) noexcept {
 }
 
 void Qwen4StatePool::release_lane(SlotHost& s) noexcept {
-    if (s.verify_lane >= 0) {
-        free_lanes_.push_back(uint32_t(s.verify_lane));   // capacity reserved at create
-        s.verify_lane = -1;
+    while (s.verify_rec_count > 0u) {
+        free_scratch_.push_back(s.verify_recs[--s.verify_rec_count]);  // capacity reserved at create
     }
 }
 
@@ -409,20 +406,26 @@ Status Qwen4StatePool::begin_verify(uint32_t slot, uint32_t rows, std::span<int3
     }
     if (out_row_records.size() < rows) return bad("begin_verify: out_row_records too small");
     if (s.verify_open) return bad("begin_verify: a verify window is already open on the slot");
-    int32_t lane = -1;
     if (rows >= 2u) {
-        if (free_lanes_.empty()) {
-            return Status::Err(ErrorCode::Busy, "qwen4_state: no free verify lane (max_verify_slots = " +
-                                                    std::to_string(max_verify_slots()) + ")");
+        const uint32_t need = rows - 1u;
+        if (free_scratch_.size() < need) {
+            return Status::Err(ErrorCode::Busy, "qwen4_state: insufficient free scratch records (need " +
+                                                    std::to_string(need) + ", free " +
+                                                    std::to_string(free_scratch_.size()) + ")");
         }
-        lane = int32_t(free_lanes_.back());
-        free_lanes_.pop_back();
+        s.verify_rec_count = need;
+        for (uint32_t r = 0u; r < need; ++r) {
+            const int32_t rec = free_scratch_.back();
+            free_scratch_.pop_back();
+            s.verify_recs[r] = rec;
+        }
+    } else {
+        s.verify_rec_count = 0u;
     }
-    s.verify_lane      = lane;
     out_row_records[0] = int32_t(s.cur);
     s.verify_ple[0]    = s.ple;
     for (uint32_t r = 1; r < rows; ++r) {
-        out_row_records[r] = lane_rec_[size_t(lane) * cfg_.spec_rows + (r - 1u)];
+        out_row_records[r] = s.verify_recs[r - 1u];
         s.verify_ple[r]    = s.ple;
     }
     s.verify_open = true;
@@ -442,8 +445,8 @@ Status Qwen4StatePool::commit_verify(uint32_t slot, uint32_t rows_kept) {
     if (rows_kept == 0u || rows_kept > s.verify_rows) return bad("commit_verify: rows_kept out of range");
     const uint32_t old_len = s.verify_base;
     const uint32_t new_len = old_len + rows_kept;
-    if (rows_kept >= 2u) {   // O(1) swap: the accepted scratch record becomes committed, the old one joins the lane
-        int32_t& rec = lane_rec_[size_t(s.verify_lane) * cfg_.spec_rows + (rows_kept - 2u)];
+    if (rows_kept >= 2u) {   // O(1) swap: the accepted scratch record becomes committed, the old one joins free_scratch_
+        int32_t& rec = s.verify_recs[rows_kept - 2u];
         const int32_t old_cur = int32_t(s.cur);
         s.cur = uint32_t(rec);
         rec   = old_cur;
@@ -562,9 +565,11 @@ Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
     m.tp                = cfg_.tp;
     m.num_slots         = cfg_.num_slots;
     m.total_records     = cfg_.total_records();
-    m.spec_pool_slots   = cfg_.spec_pool_slots();
-    m.spec_rows         = cfg_.spec_rows;
-    m.verify_lanes_free = uint32_t(free_lanes_.size());
+    m.spec_pool_slots      = cfg_.spec_pool_slots();
+    m.spec_rows            = cfg_.spec_rows;
+    m.verify_lanes_free    = uint32_t(free_scratch_.size());
+    m.spec_scratch_records = cfg_.actual_spec_scratch_records();
+    m.spec_scratch_free    = uint32_t(free_scratch_.size());
     m.gdn_state_bytes   = R * cfg_.gdn_state_record_bytes();
     m.gdn_conv_bytes    = R * cfg_.gdn_conv_record_bytes();
     m.ple_conv_bytes    = R * cfg_.ple_conv_record_bytes();

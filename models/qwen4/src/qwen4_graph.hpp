@@ -78,7 +78,7 @@ struct Qwen4GraphOptions {
     uint32_t    num_kv_pages          = 0;       // 0 => kv_budget_bytes, else auto from free VRAM
     uint64_t    kv_budget_bytes       = 0;       // per rank
     uint64_t    vram_reserve_bytes    = 1ULL << 30;
-    uint32_t    spec_rows             = 0;       // K extra recurrent versions (K <= kQ4MaxSpecRows = 7); 0 = spec off
+    uint32_t    spec_rows             = 0;       // K extra recurrent versions (K <= kQ4MaxSpecRows = 15); 0 = spec off
     // DFlash2 target taps (rank 0 only): after the main trunk (never the MTP layer) `dflash_taps()` holds
     // [max_tokens, dflash_num_taps * H] BF16, token-major interleaved: tap k of token t at ((t * num_taps + k) * H)
     // (see dflash_taps_rank0()).
@@ -459,7 +459,7 @@ private:
         DeviceView fitq_moe_a_sorted, fitq_moe_amax_sorted, fitq_moe_suma_sorted, fitq_moe_wts_sorted;
         DeviceView fitq_moe_pair_pos, fitq_moe_src_pair, fitq_moe_exp_cnt, fitq_moe_exp_off;
         DeviceView fitq_moe_ypair, fitq_moe_splitk;
-        std::vector<DeviceView> ple_fp8;          // per PLE table [max_T, bytes_per_token] U8 (FITQ: BF16 rows)
+        DeviceView ple_all;                        // [num_ple_layers] tables packed at q4_align256(T * ple_bpt_) stride
         // union scratch: PLE
         DeviceView p_e, p_k, p_v, p_gv, p_ws;
         // union scratch: GDN
@@ -471,7 +471,7 @@ private:
         DeviceView m_logits, m_ids, m_w, m_routed, m_routed_ws, m_shared_ws;
         // pinned staging
         PinnedBuffer pin_blob;
-        std::vector<PinnedBuffer> pin_ple;
+        PinnedBuffer pin_ple_all;
     };
     struct PairedGraph {
         std::array<std::unique_ptr<HipGraphExec>, kQ4MaxTpRanks> g{};
@@ -585,6 +585,11 @@ private:
     std::vector<uint32_t>      sub_logit_rows_;   // token rows (within the sub-batch) that produce logits
     std::vector<Qwen4LogitRow> result_rows_;
     std::vector<Qwen4LogitRow> sub_row_ids_;
+    struct PleTokCtx {
+        int32_t    tok = 0;
+        PleContext ctx{};
+    };
+    std::vector<PleTokCtx>     ple_tok_ctx_;
     std::vector<PleContext>    seq_ctx_;
     std::vector<std::array<int32_t, kQ4MaxVerifyRows>> seq_vrec_;
     std::vector<int32_t>       embed_ids_;

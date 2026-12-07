@@ -250,11 +250,13 @@ public:
         if (mode == SpecMode::DFlash2Tree) {
             return unsupported("spec mode 'dflash2_tree' (tree verification) is not implemented for qwen4; use --spec dflash (chain)");
         }
-        const bool want_suffix = mode == SpecMode::SuffixOnly || mode == SpecMode::Cascade;
         bool       want_mtp    = mode == SpecMode::Mtp || mode == SpecMode::Cascade;
         const bool want_dflash = mode == SpecMode::DFlash2;
         if (const char* sg = std::getenv("MAGNETO_Q4_SPEC_GATE"); sg != nullptr && sg[0] == '0' && sg[1] == '\0') {
             spec_gate_enabled_ = false;
+        }
+        if (const char* hs = std::getenv("MAGNETO_Q4_HYBRID_SUFFIX"); hs != nullptr && hs[0] == '0' && hs[1] == '\0') {
+            hybrid_suffix_enabled_ = false;
         }
 
         // DFlash2: the drafter `.fitq` header is parsed BEFORE the graph exists (tap layers / count). Works for FITQ
@@ -272,6 +274,8 @@ public:
             Q4E_TRY(parse_fitq_dflash_config(df_path, &df_cfg));
             if (df_cfg.num_taps == 0u || df_cfg.block_size < 2u) return bad("dflash drafter has no taps / block_size < 2");
         }
+        const bool want_suffix = mode == SpecMode::SuffixOnly || mode == SpecMode::Cascade ||
+                                 (hybrid_suffix_enabled_ && (want_mtp || want_dflash));
         if (mode == SpecMode::Off) {
             spec_k_ = 0u;
         } else if (want_dflash) {
@@ -279,16 +283,17 @@ public:
             const uint32_t req = cfg_.spec.max_draft_k == 0u ? 7u : cfg_.spec.max_draft_k;
             spec_k_            = std::clamp<uint32_t>(std::min(req, cap), 1u, cap);
         } else if (want_mtp) {
-            spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MtpMaxK);  // mtp / cascade: verify window <= 4 rows
+            spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MtpMaxK);  // mtp / cascade: neural window <= 4 rows
         } else {
             spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MaxSpecRows);
         }
 
-        // ---- graph options (from_engine only sizes spec rows for Mtp; suffix / cascade / dflash need them too) ----
-        Qwen4GraphOptions qopts = Qwen4GraphOptions::from_engine(cfg_);
-        qopts.model_dir         = probe.root;
-        qopts.spec_rows         = spec_k_;
-        qopts.logits_rows       = std::max<uint32_t>(64u, qopts.max_seqs_per_step * (1u + qopts.spec_rows));
+        // ---- graph options (from_engine only sizes spec rows for Mtp; suffix / cascade / dflash / hybrid need them too) ----
+        const bool        use_hybrid = hybrid_suffix_enabled_ && (want_mtp || want_dflash);
+        Qwen4GraphOptions qopts      = Qwen4GraphOptions::from_engine(cfg_);
+        qopts.model_dir              = probe.root;
+        qopts.spec_rows              = use_hybrid ? kQ4MaxSpecRows : spec_k_;
+        qopts.logits_rows            = std::max<uint32_t>(64u, std::max<uint32_t>(qopts.max_seqs_per_step, 1u + qopts.spec_rows));
         if (want_mtp) {
             // Single-pass 2048-row MTP ingest allocates ~32 MiB of hbuf/ebuf scratch after graph creation:
             // reserve headroom before KV auto-sizing.
@@ -341,11 +346,11 @@ public:
             df_path_ = df_path;
         }
         if (want_suffix) {
+            const uint32_t suf_k = use_hybrid ? kQ4MaxSpecRows : std::min<uint32_t>(cfg_.spec.suffix_max_k, spec_k_);
             suffix_.resize(num_slots);
             for (auto& s : suffix_) {
                 s = create_suffix_automaton_with_stop(cfg_.spec.suffix_min_ngram, cfg_.spec.suffix_confident_match,
-                                                      std::min<uint32_t>(cfg_.spec.suffix_max_k, spec_k_),
-                                                      cfg_.spec.suffix_cooldown_steps,
+                                                      suf_k, cfg_.spec.suffix_cooldown_steps,
                                                       std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()));
             }
         }
@@ -372,6 +377,11 @@ public:
         seqs_.resize(num_slots);
         items_.reserve(num_slots);
         inputs_.reserve(num_slots);
+        prefill_cands_.reserve(num_slots);
+        prefill_plan_.reserve(num_slots);
+        prefill_pos0_.reserve(num_slots);
+        prefill_last_.reserve(num_slots);
+        prefill_first_.reserve(num_slots);
         rowspec_.reserve(std::max<size_t>(64u, size_t(num_slots) * (1u + spec_k_)));
         sampled_.reserve(rowspec_.capacity());
         slot_view_.resize(num_slots);
@@ -412,7 +422,7 @@ public:
         if (cfg_.enable_prefix_cache && cfg_.enable_ring_snapshots &&
             (cfg_.ram_cache_max_bytes > 0u || !cfg_.ssd_cache_dir.empty())) {
             cache::Blake3Hasher bh;
-            static constexpr char kSalt[] = "Q4PC_V1";
+            static constexpr char kSalt[] = "Q4PC_V2";
             bh.update(kSalt, sizeof(kSalt) - 1u);
             bh.update(probe.root.data(), probe.root.size());
             bh.update(server_info_.weight_tier.data(), server_info_.weight_tier.size());
@@ -601,6 +611,7 @@ private:
         Seq*                                       s = nullptr;
         std::array<int32_t, kQ4MaxVerifyRows>      tok{};   // [anchor, d_0 .. d_{m-1}]
         uint32_t                                   m = 0;   // drafts
+        uint32_t                                   hybrid_cap = 0;
         bool                                       from_suffix = false;
         uint32_t                                   L = 0;   // anchor position (== seq_len before the step)
         uint32_t                                   tok_off = 0;  // first token row inside the forward
@@ -993,72 +1004,122 @@ private:
 
     // ---------------------------------------------------------------- prefill
     void run_prefill_chunk() {
-        Seq* s = nullptr;
-        for (Seq& c : seqs_) {
-            if (c.active && c.phase == Seq::Phase::Prefill && (s == nullptr || c.order < s->order)) s = &c;
+        prefill_cands_.clear();
+        for (uint32_t i = 0; i < uint32_t(seqs_.size()); ++i) {
+            const Seq& c = seqs_[i];
+            if (!c.active || c.phase != Seq::Phase::Prefill) continue;
+            const uint32_t P = uint32_t(c.req.prompt_tokens.size());
+            if (c.prefill_pos < P) {
+                prefill_cands_.push_back(Qwen4PackedPrefillCand{i, c.order, P - c.prefill_pos});
+            }
         }
-        if (s == nullptr) return;
+        qwen4_plan_packed_prefill(prefill_cands_, prefill_chunk(), graph_->options().max_seqs_per_step, &prefill_plan_);
+        if (prefill_plan_.empty()) return;
 
-        const uint32_t P     = uint32_t(s->req.prompt_tokens.size());
-        const uint32_t pos   = s->prefill_pos;
-        const uint32_t n     = std::min<uint32_t>(prefill_chunk(), P - pos);
-        const bool     last  = pos + n == P;
-        const std::span<const int32_t> toks(s->req.prompt_tokens.data() + pos, n);
+        inputs_.clear();
+        prefill_pos0_.clear();
+        prefill_last_.clear();
+        bool any_mtp         = false;
+        bool any_last        = false;
+        bool all_last_greedy = true;
+        for (const Qwen4PackedPrefillItem& pi : prefill_plan_) {
+            const Seq&     s    = seqs_[pi.seq_idx];
+            const uint32_t P    = uint32_t(s.req.prompt_tokens.size());
+            const uint32_t pos  = s.prefill_pos;
+            const bool     last = (pos + pi.count == P);
+            Qwen4SeqInput  si;
+            si.slot        = s.slot;
+            si.tokens      = std::span<const int32_t>(s.req.prompt_tokens.data() + pos, pi.count);
+            si.pos0        = pos;
+            si.want_logits = last;
+            inputs_.push_back(si);
+            prefill_pos0_.push_back(pos);
+            prefill_last_.push_back(last ? 1u : 0u);
+            any_mtp = any_mtp || s.use_mtp;
+            if (last) {
+                any_last = true;
+                std::optional<SamplingParams> eff_pre;
+                effective_params(s, &eff_pre);
+                all_last_greedy = all_last_greedy && is_plain_greedy(eff_pre ? *eff_pre : s.req.sampling);
+            }
+        }
 
-        Qwen4SeqInput si;
-        si.slot        = s->slot;
-        si.tokens      = toks;
-        si.pos0        = pos;
-        si.want_logits = last;
         Qwen4ForwardRequest fr;
-        fr.seqs           = std::span<const Qwen4SeqInput>(&si, 1);
-        fr.want_hc_states = s->use_mtp;
-        if (last) {  // the single logits row only feeds sample_all(): plain greedy can use the exact HeadScreen
-            std::optional<SamplingParams> eff_pre;
-            effective_params(*s, &eff_pre);
-            fr.greedy_only = is_plain_greedy(eff_pre ? *eff_pre : s->req.sampling);
-        }
+        fr.seqs           = std::span<const Qwen4SeqInput>(inputs_.data(), inputs_.size());
+        fr.want_hc_states = any_mtp;
+        fr.greedy_only    = any_last && all_last_greedy;
         Qwen4ForwardResult res;
         const auto         t0 = Clock::now();
         Status             st = graph_->forward_tokens(fr, &res);
         record_step(t0);
         if (!st.ok()) {
-            fail_seq(*s, st);
+            for (const Qwen4PackedPrefillItem& pi : prefill_plan_) {
+                Seq& s = seqs_[pi.seq_idx];
+                if (s.active) fail_seq(s, st);
+            }
             return;
         }
-        s->prefill_pos = pos + n;
-        // DFlash2: the rank-0 tap buffer holds this forward's rows (one chunk <= max_tokens == exactly one sub-batch);
-        // ingest them before ANY other forward overwrites it.
-        if (s->use_dflash) {
-            if (res.sub_batches != 1u || !dflash_->ingest_rows(s->slot, pos, n, 0u).ok()) dflash_failed(*s);
+        for (size_t i = 0; i < prefill_plan_.size(); ++i) {
+            const Qwen4PackedPrefillItem& pi  = prefill_plan_[i];
+            Seq&                          s   = seqs_[pi.seq_idx];
+            const uint32_t                pos = prefill_pos0_[i];
+            s.prefill_pos = pos + pi.count;
+            // DFlash2: the rank-0 tap buffer holds this forward's rows (packed <= max_tokens == 1 sub-batch);
+            // ingest each segment from its tap offset before any other forward overwrites it.
+            if (s.use_dflash) {
+                if (res.sub_batches != 1u || !dflash_->ingest_rows(s.slot, pos, pi.count, pi.tok_off).ok()) {
+                    dflash_failed(s);
+                }
+            }
         }
 
-        int32_t first = 0;
-        if (last) {
-            std::optional<SamplingParams> eff;
-            effective_params(*s, &eff);
-            rowspec_.assign(1, RowSpec{eff ? &*eff : &s->req.sampling, &s->rng});
+        prefill_first_.assign(prefill_plan_.size(), 0);
+        if (res.num_logit_rows > 0u) {
+            items_.resize(prefill_plan_.size());
+            rowspec_.clear();
+            for (uint32_t r = 0; r < res.num_logit_rows; ++r) {
+                const uint32_t pi = res.rows[r].seq;
+                Seq&           s  = seqs_[prefill_plan_[pi].seq_idx];
+                effective_params(s, &items_[pi].eff);
+                rowspec_.push_back(RowSpec{items_[pi].eff ? &*items_[pi].eff : &s.req.sampling, &s.rng});
+            }
             st = sample_all();
             if (!st.ok()) {
-                fail_seq(*s, st);
+                for (const Qwen4PackedPrefillItem& pi : prefill_plan_) {
+                    Seq& s = seqs_[pi.seq_idx];
+                    if (s.active) fail_seq(s, st);
+                }
                 return;
             }
-            first = sampled_[0];
+            for (uint32_t r = 0; r < res.num_logit_rows; ++r) {
+                prefill_first_[res.rows[r].seq] = sampled_[r];
+            }
         }
-        if (s->use_mtp) {
-            if (!mtp_->ingest_rows(s->slot, toks, pos, n, hc_taps(), 0u).ok()) mtp_failed(*s);
-        }
-        if (!last) return;
-        s->phase = Seq::Phase::Decode;
-        const bool finished = deliver(*s, &first, 1u);
-        if (!finished && prefix_cache_ && P >= kMinPrefixCaptureTokens && low_load_for_capture()) {
-            const auto& pool = graph_->state_pool();
-            if (pool.seq_len(s->slot) == P && !prefix_cache_->contains(s->req.prompt_tokens)) {
-                const Status cst = prefix_cache_->capture(s->slot, s->req.prompt_tokens, pool,
-                                                          s->use_mtp ? mtp_.get() : nullptr,
-                                                          s->use_dflash ? dflash_.get() : nullptr);
-                if (!cst.ok()) {
-                    std::fprintf(stderr, "[qwen4_prefix_cache] prefill capture failed: %s\n", cst.message.c_str());
+
+        const auto taps = hc_taps();
+        for (size_t i = 0; i < prefill_plan_.size(); ++i) {
+            const Qwen4PackedPrefillItem& pi   = prefill_plan_[i];
+            Seq&                          s    = seqs_[pi.seq_idx];
+            const uint32_t                pos  = prefill_pos0_[i];
+            const std::span<const int32_t> toks(s.req.prompt_tokens.data() + pos, pi.count);
+            if (s.use_mtp) {
+                if (res.sub_batches != 1u || !mtp_->ingest_rows(s.slot, toks, pos, pi.count, taps, pi.tok_off).ok()) {
+                    mtp_failed(s);
+                }
+            }
+            if (!prefill_last_[i]) continue;
+            const uint32_t P        = uint32_t(s.req.prompt_tokens.size());
+            s.phase                 = Seq::Phase::Decode;
+            const bool     finished = deliver(s, &prefill_first_[i], 1u);
+            if (!finished && prefix_cache_ && P >= kMinPrefixCaptureTokens && low_load_for_capture()) {
+                const auto& pool = graph_->state_pool();
+                if (pool.seq_len(s.slot) == P && !prefix_cache_->contains(s.req.prompt_tokens)) {
+                    const Status cst = prefix_cache_->capture(s.slot, s.req.prompt_tokens, pool,
+                                                              s.use_mtp ? mtp_.get() : nullptr,
+                                                              s.use_dflash ? dflash_.get() : nullptr);
+                    if (!cst.ok()) {
+                        std::fprintf(stderr, "[qwen4_prefix_cache] prefill capture failed: %s\n", cst.message.c_str());
+                    }
                 }
             }
         }
@@ -1073,52 +1134,79 @@ private:
         if (!sp.ignore_eos && s.completion + 1u < sp.min_tokens) return;  // stop-token masking active
         const uint32_t remaining = sp.max_tokens > s.completion ? sp.max_tokens - s.completion : 0u;
         const uint32_t room      = cfg_.max_model_len > it.L + 1u ? cfg_.max_model_len - it.L - 1u : 0u;
-        const uint32_t m_cap     = std::min({spec_k_, remaining > 0u ? remaining - 1u : 0u, room});
-        if (m_cap == 0u) return;
+        const uint32_t max_rem   = std::min<uint32_t>(remaining > 0u ? remaining - 1u : 0u, room);
+        const uint32_t m_cap     = std::min(spec_k_, max_rem);
+        const uint32_t h_cap     = std::min<uint32_t>(hybrid_suffix_enabled_ ? kQ4MaxSpecRows : spec_k_, max_rem);
+        if (h_cap == 0u) return;
+        it.hybrid_cap = h_cap;
 
         std::array<int32_t, kMaxDraftTokens> buf{};
+        std::array<int32_t, kMaxDraftTokens> sbuf{};
         uint32_t                             n = 0;
         bool                                 suffix = false;
         if (s.use_dflash) {
             // Synchronous per-slot block proposal (greedy; requests with T > 0 never get use_dflash). Needs every
             // position < L ingested (no hole), which dflash_failed() guarantees by dropping the request otherwise.
             const uint32_t k = std::min(m_cap, mtp_m_sel_);
-            if (k == 0u) return;
             if (dflash_->kv_len(s.slot) < it.L) {
                 dflash_failed(s);
                 return;
             }
-            float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
-            if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
-            Qwen4DFlashDraft d;
-            uint64_t         rng = s.rng;  // unused at T == 0; a copy so the request's sampling stream is never touched
-            if (Status ps = dflash_->propose_tokens(s.slot, s.anchor, it.L, k, 0.0f, &rng, cut, &d, sp.ignore_eos);
-                !ps.ok()) {
-                dflash_failed(s);
+            if (k > 0u) {
+                float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
+                if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
+                Qwen4DFlashDraft d;
+                uint64_t         rng = s.rng;  // unused at T == 0; a copy so the request's sampling stream is never touched
+                if (Status ps = dflash_->propose_tokens(s.slot, s.anchor, it.L, k, 0.0f, &rng, cut, &d, sp.ignore_eos);
+                    !ps.ok()) {
+                    dflash_failed(s);
+                    return;
+                }
+                n = std::min<uint32_t>(d.num_draft, k);
+                for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
+            }
+            if (hybrid_suffix_enabled_ && s.use_suffix) {
+                const uint32_t ns = suffix_[s.slot]->propose(sbuf.data(), h_cap);
+                const auto     mr = qwen4_hybrid_merge_drafts(buf.data(), n, sbuf.data(), ns, h_cap);
+                set_draft(it, mr.ids.data(), mr.count, h_cap, mr.from_suffix);
+            } else if (k > 0u) {
+                set_draft(it, buf.data(), n, k, false);
+            }
+            return;
+        }
+        if (s.use_mtp && it.L >= 1u && mtp_m_sel_ > 0u && mtp_->has_pending(s.slot)) {
+            if (!hybrid_suffix_enabled_ && s.use_suffix) {
+                // Legacy Cascade priority: suffix first, MTP only on suffix miss.
+                n      = suffix_[s.slot]->propose(buf.data(), m_cap);
+                suffix = n > 0u;
+                if (suffix) {
+                    set_draft(it, buf.data(), n, m_cap, true);
+                    return;
+                }
+            }
+            if (m_cap > 0u) {
+                // Greedy MTP proposal: deferred so every slot of the group drafts in lockstep (finish_mtp_drafts).
+                float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
+                if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
+                Qwen4MtpBatchItem bi;
+                bi.slot           = s.slot;
+                bi.anchor         = s.anchor;
+                bi.anchor_pos     = it.L;
+                bi.k              = std::min(m_cap, mtp_m_sel_);
+                bi.confidence_cut = cut;
+                mtp_req_.push_back(bi);
+                mtp_req_item_.push_back(uint32_t(&it - items_.data()));
                 return;
             }
-            n = std::min<uint32_t>(d.num_draft, k);
-            for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
-            set_draft(it, buf.data(), n, k, false);
-            return;
         }
         if (s.use_suffix) {
-            n      = suffix_[s.slot]->propose(buf.data(), m_cap);
+            n = suffix_[s.slot]->propose(buf.data(), h_cap);
+            if (hybrid_suffix_enabled_ && (s.use_mtp || s.use_dflash)) {
+                const auto mr = qwen4_hybrid_merge_drafts(nullptr, 0u, buf.data(), n, h_cap);
+                set_draft(it, mr.ids.data(), mr.count, h_cap, mr.from_suffix);
+                return;
+            }
             suffix = n > 0u;
-        }
-        if (n == 0u && s.use_mtp && it.L >= 1u && mtp_m_sel_ > 0u && mtp_->has_pending(s.slot)) {
-            // Greedy MTP proposal: deferred so every slot of the group drafts in lockstep (finish_mtp_drafts).
-            float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
-            if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
-            Qwen4MtpBatchItem bi;
-            bi.slot           = s.slot;
-            bi.anchor         = s.anchor;
-            bi.anchor_pos     = it.L;
-            bi.k              = std::min(m_cap, mtp_m_sel_);
-            bi.confidence_cut = cut;
-            mtp_req_.push_back(bi);
-            mtp_req_item_.push_back(uint32_t(&it - items_.data()));
-            return;
         }
         set_draft(it, buf.data(), n, m_cap, suffix);
     }
@@ -1138,7 +1226,8 @@ private:
         for (uint32_t i = 0; i < n; ++i) it.tok[1u + i] = buf[i];
     }
 
-    // Runs the deferred greedy MTP proposals of the group as ONE batched draft (<= 8 rows per lockstep step).
+    // Runs the deferred greedy MTP proposals of the group as ONE batched draft (<= 8 rows per lockstep step),
+    // then merges with online suffix prompt-lookup when hybrid drafting is active.
     void finish_mtp_drafts() {
         if (mtp_req_.empty()) return;
         mtp_out_.assign(mtp_req_.size(), Qwen4MtpDraft{});
@@ -1146,6 +1235,7 @@ private:
         for (size_t i = 0; i < mtp_req_.size(); ++i) {
             Item& it = items_[mtp_req_item_[i]];
             std::array<int32_t, kMaxDraftTokens> buf{};
+            std::array<int32_t, kMaxDraftTokens> sbuf{};
             uint32_t                             n = 0;
             if (!st.ok() || mtp_out_[i].invalid) {
                 mtp_failed(*it.s);  // drop MTP for this request (same as a failed propose_tokens)
@@ -1153,7 +1243,13 @@ private:
                 n = std::min<uint32_t>(mtp_out_[i].num_draft, mtp_req_[i].k);
                 for (uint32_t j = 0; j < n; ++j) buf[j] = mtp_out_[i].ids[j];
             }
-            set_draft(it, buf.data(), n, mtp_req_[i].k, false);
+            if (hybrid_suffix_enabled_ && it.s->use_suffix && it.hybrid_cap > 0u) {
+                const uint32_t ns = suffix_[it.s->slot]->propose(sbuf.data(), it.hybrid_cap);
+                const auto     mr = qwen4_hybrid_merge_drafts(buf.data(), n, sbuf.data(), ns, it.hybrid_cap);
+                set_draft(it, mr.ids.data(), mr.count, it.hybrid_cap, mr.from_suffix);
+            } else {
+                set_draft(it, buf.data(), n, mtp_req_[i].k, false);
+            }
         }
         mtp_req_.clear();
         mtp_req_item_.clear();
@@ -1298,7 +1394,11 @@ private:
         const auto     t0      = Clock::now();
         GroupOutcome   oc;
         run_decode_group_impl(grp, spec_batch, &oc);
-        if (gated && oc.valid && oc.seqs == B && B > 0u) gate_record(B, m_sel, ms_since(t0), double(oc.commits) / double(B));
+        bool hybrid_ext = false;
+        for (const Item& it : items_) hybrid_ext = hybrid_ext || (it.from_suffix && it.m > m_sel);
+        if (gated && !hybrid_ext && oc.valid && oc.seqs == B && B > 0u) {
+            gate_record(B, m_sel, ms_since(t0), double(oc.commits) / double(B));
+        }
     }
 
     void run_decode_group_impl(std::span<Seq* const> grp, bool spec_batch, GroupOutcome* oc) {
@@ -1334,21 +1434,20 @@ private:
         }
         if (items_.empty()) return;
         {
-            // Verify budget of ONE forward: at most max_verify_slots() windows with >= 2 rows (each takes a shared GDN
-            // lane; begin_verify -> Busy would poison the graph) and sum(1 + m) <= min(max_tokens, kQ4GraphMaxRows).
-            // Surplus items fall back to the plain 1-row decode (m = 0, literally the spec-off path).
-            const uint32_t cap_rows = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
-            uint32_t       budget   = cap_rows > items_.size() ? cap_rows - uint32_t(items_.size()) : 0u;
-            uint32_t       lanes    = graph_->max_verify_slots();
+            // Verify budget of ONE forward: at most `free_scratch_records()` draft tokens across all items
+            // (so `begin_verify` never returns Busy and poisons the graph) and `sum(1 + m) <= min(max_tokens, kQ4GraphMaxRows)`.
+            // Surplus drafts truncate/fall back cleanly to smaller or 1-row plain decode.
+            const uint32_t cap_rows     = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
+            uint32_t       budget       = cap_rows > items_.size() ? cap_rows - uint32_t(items_.size()) : 0u;
+            uint32_t       scratch_left = graph_->state_pool().free_scratch_records();
             for (Item& it : items_) {
                 if (it.m == 0u) continue;
-                it.m = std::min(it.m, budget);
-                if (lanes == 0u || it.m == 0u) {
-                    it.m           = 0u;
+                it.m = std::min({it.m, budget, scratch_left});
+                if (it.m == 0u) {
                     it.from_suffix = false;
                     continue;
                 }
-                --lanes;
+                scratch_left -= it.m;
                 budget -= it.m;
             }
         }
@@ -1555,15 +1654,21 @@ private:
     std::string                                   df_path_;
     std::vector<std::unique_ptr<SuffixAutomaton>> suffix_;   // per slot (empty when no suffix drafting)
 
-    uint32_t spec_k_            = 0;
-    bool     spec_possible_     = false;
-    bool     spec_gate_enabled_ = true;
+    uint32_t spec_k_               = 0;
+    bool     spec_possible_        = false;
+    bool     spec_gate_enabled_    = true;
+    bool     hybrid_suffix_enabled_ = true;
     ServerInfo server_info_;
 
     // worker-owned state
-    std::vector<Seq>          seqs_;
-    std::vector<Item>         items_;
-    std::vector<Qwen4SeqInput> inputs_;
+    std::vector<Seq>                    seqs_;
+    std::vector<Item>                   items_;
+    std::vector<Qwen4SeqInput>          inputs_;
+    std::vector<Qwen4PackedPrefillCand> prefill_cands_;
+    std::vector<Qwen4PackedPrefillItem> prefill_plan_;
+    std::vector<uint32_t>               prefill_pos0_;
+    std::vector<uint8_t>                prefill_last_;
+    std::vector<int32_t>                prefill_first_;
     std::vector<RowSpec>      rowspec_;
     std::vector<int32_t>      sampled_;
     uint64_t                  next_order_ = 1;

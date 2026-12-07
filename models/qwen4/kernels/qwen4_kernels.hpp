@@ -424,8 +424,8 @@ struct QsaDims {
 };
 
 // Per-slot QSA buffers (record index = tok_slot[t]):
-//   ik_pending : BF16 [8, 128] normalized ik ring (kQ4QsaPendingSlots entries, 2048 B), ring index pos & 7
-//                (an 8-row verify window wraps the ring: row L + 7 reuses the entry of row L - 1, hence the repair
+//   ik_pending : BF16 [16, 128] normalized ik ring (kQ4QsaPendingSlots entries, 4096 B), ring index pos & 15
+//                (a 16-row verify window wraps the ring cleanly without self-aliasing, hence the repair
 //                of the committed entries after a partial commit).
 //   ik_groups  : BF16 [max_groups, 128] compressed keys: bf16(RoPE_64(bf16(mean of the group's 4
 //                normalized ik), position 4g)).

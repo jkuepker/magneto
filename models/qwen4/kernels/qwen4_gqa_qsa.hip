@@ -48,9 +48,9 @@ constexpr uint32_t kQsaHd    = kQ4QsaHeadDim;  // 128
 constexpr uint32_t kQsaNh    = kQ4QsaHeads;    // 4
 constexpr uint32_t kQsaRow   = (kQsaNh + 1u) * kQsaHd;  // 640
 constexpr uint32_t kCmp      = kQ4QsaCompress; // 4
-// Pending ring: 8 entries indexed pos & 7 (== qwen4_state.hpp kQ4QsaPendingSlots; keep in sync). A verify window
-// of <= 8 rows then never aliases two of its own rows, so rolling back needs only the committed entries.
-constexpr uint32_t kRing     = 2u * kQ4QsaCompress; // 8
+// Pending ring: 16 entries indexed pos & 15 (== qwen4_state.hpp kQ4QsaPendingSlots; keep in sync). A verify window
+// of <= 16 rows then never aliases two of its own rows, so rolling back needs only the committed entries.
+constexpr uint32_t kRing     = 4u * kQ4QsaCompress; // 16
 static_assert((kRing & (kRing - 1u)) == 0u && kRing % kCmp == 0u, "ring must be a power-of-two multiple of kCmp");
 constexpr uint32_t kSelCap   = kQ4QsaMaxSelected;  // 2051
 constexpr uint32_t kSelWaves = 8u;
