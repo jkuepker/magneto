@@ -148,8 +148,6 @@ struct alignas(256) HsArgmaxWorkspace {
 __device__ __forceinline__ void hs_wave_lds_fence() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     asm volatile("s_wait_dscnt 0" ::: "memory");
-#else
-    __syncthreads();
 #endif
 }
 
@@ -531,9 +529,13 @@ void k_fitq_plain8_hs_screen(const HsScreenArgs args) {
     // Per-token-row register state (compile-time indexed only).
     float gsr[MT][NI];
     float anl[MT];
+    float scm[MT], sum_m[MT], slp[MT]; // hoisted per-row scalars (the `u_buf` float store could otherwise alias them)
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         const bool act = static_cast<uint32_t>(m) < Mact;
+        scm[m]   = act ? args.m_scal[m] : 0.0f;
+        sum_m[m] = act ? args.m_scal[16 + m] : 0.0f;
+        slp[m]   = act ? args.m_scal[32 + m] : 0.0f;
         #pragma unroll
         for (int i = 0; i < NI; ++i) {
             const uint32_t g = lane + 32u * static_cast<uint32_t>(i);
@@ -598,9 +600,9 @@ void k_fitq_plain8_hs_screen(const HsScreenArgs args) {
                     acc += __shfl_xor(acc, off);
                     pb  += __shfl_xor(pb, off);
                 }
-                const float scale_a = args.m_scal[m];
-                const float suma_f  = args.m_scal[16 + m];
-                const float slop_a  = args.m_scal[32 + m];
+                const float scale_a = scm[m];
+                const float suma_f  = sum_m[m];
+                const float slop_a  = slp[m];
                 const float D       = acc - 128.0f * suma_f;
                 const float c       = scale_a * cur.sr;
                 const float val     = c * D;
