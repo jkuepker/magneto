@@ -177,6 +177,20 @@ void k_fitq_dense_a8_wmma(const int8_t* __restrict__ a_i8,
     if constexpr (IS_PLAIN8) {
         load_b_p8_half(0u, 0u, b_cur);
     }
+    // Packed: FITQ tile 0 (K bytes [0, 16)) is fetched here and every later tile is prefetched one WMMA K-step
+    // ahead (including across the 64-wide chunk boundary and its X store + barrier), so `w_cur` carries over chunks.
+    // `K % 16 == 0` => tile 0 always exists (K > 0 is checked by the launcher).
+    [[maybe_unused]] uint2 w_cur[N_TILES];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < N_TILES; ++ns) w_cur[ns] = make_uint2(0u, 0u);
+    if constexpr (!IS_PLAIN8) {
+        #pragma unroll
+        for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
+            if (row_w_arr[ns] < N) {
+                w_cur[ns] = fetch_tile_16x16_regs<CT>(w_row_ptr[ns], lane);
+            }
+        }
+    }
     store_x_regs(0u, x_regs);
     lds_barrier();
 
@@ -237,25 +251,22 @@ void k_fitq_dense_a8_wmma(const int8_t* __restrict__ a_i8,
         } else {
             const uint32_t sub_lim = min(4u, (K - k_base) >> 4);
 
-            // Software-pipeline FITQ tile fetches across `ks = 0..sub_lim-1`
-            uint2 w_cur[N_TILES];
+            // Software-pipeline FITQ tile fetches across `ks = 0..sub_lim-1` AND across chunks: tiles are numbered
+            // contiguously along K, and `has_next` implies this chunk is full (`sub_lim == 4`), so the tile after the
+            // last K-step of a full chunk is the first tile of chunk `kc + 1` (`tj0 + ks + 1`).
             const uint32_t tj0 = k_base >> 4;
-            #pragma unroll
-            for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
-                w_cur[ns] = (row_w_arr[ns] < N && sub_lim > 0u)
-                    ? fetch_tile_16x16_regs<CT>(w_row_ptr[ns] + static_cast<uint64_t>(tj0) * FitqTraits<CT>::kW, lane)
-                    : make_uint2(0u, 0u);
-            }
 
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 if (ks >= sub_lim) break;
                 const uint32_t k_sub_off = ks * 16u + (k_half << 3);
 
-                // Issue global weight fetch for `ks + 1` before unpacking & executing WMMAs for `ks`
+                // Issue global weight fetch for tile `tj0 + ks + 1` before unpacking & executing WMMAs for `ks`
                 uint2 w_nxt[N_TILES];
-                if (ks + 1u < sub_lim) {
-                    const uint32_t tj_n = (k_base >> 4) + ks + 1u;
+                #pragma unroll
+                for (uint32_t ns = 0u; ns < N_TILES; ++ns) w_nxt[ns] = make_uint2(0u, 0u);
+                if (ks + 1u < sub_lim || has_next) {
+                    const uint32_t tj_n = tj0 + ks + 1u;
                     #pragma unroll
                     for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
                         w_nxt[ns] = (row_w_arr[ns] < N)
@@ -3004,6 +3015,369 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w2(uint32_t ct,
     }
 }
 
+// ----------------------------------------------------------------------------
+// 4e'. Low-row direct-register SIMT fast path for `bm16_tiled` (`rows <= kFitqSimtMaxRows`)
+// ----------------------------------------------------------------------------
+// At decode-batch `c = 16` (128 pairs over 256 experts) ~95% of the active (expert, tile) blocks own only 1..3
+// rows, yet the `BM = 16` WMMA path zero-pads 13..15 rows and round-trips a `16 x 128` fp32 LDS epilogue.
+// This path (block-uniform: depends only on kernel args + the tile descriptor) instead
+//   * stages ONLY the `rows` activation rows once into LDS (single barrier, no per-chunk barriers),
+//   * keeps the FITQ weight tile decode in registers exactly like the WMMA path (same `fetch/unpack` helpers, so
+//     lane (n = lane & 15, k_half = lane >> 4) owns the 8 u8 weights of output row `row_w + n`, K bytes
+//     `[tile*16 + k_half*8, +8)`), runs `v_dot4_i32_iu8` (signed A x UNSIGNED B => `fitq_sudot4`, NOT sdot4) per row,
+//   * pipelines `D` weight tiles ahead (no per-chunk barrier => a deeper global-latency ring than the WMMA loop),
+//   * sums the two `k_half` int32 partials with one `__shfl_xor(.., 16)` (wrapping int32 => bit-identical to WMMA),
+//   * writes only `rows x 128` fp32 to LDS for the shared-structure Hadamard / SiTU / BF16 epilogue.
+// The float epilogue expressions are copied verbatim from the WMMA path.
+inline constexpr uint32_t kFitqSimtMaxRows = 4u;
+inline constexpr uint32_t kFitqSimtKCapW13 = 2304u; // max hidden size H (K of w13)  => 4 x 2304 B = 9 KiB
+inline constexpr uint32_t kFitqSimtKCapW2  = 1536u; // max inter size I  (K of w2)   => 4 x 1536 B = 6 KiB
+
+struct FitqSimtLdsW13 {
+    alignas(16) int8_t a[kFitqSimtMaxRows][kFitqSimtKCapW13];
+    float g[kFitqSimtMaxRows][128];
+    float u[kFitqSimtMaxRows][128];
+};
+
+struct FitqSimtLdsW2 {
+    alignas(16) int8_t a[kFitqSimtMaxRows][kFitqSimtKCapW2];
+    float y[kFitqSimtMaxRows][128];
+};
+
+// Cooperative stage of `rows (<= 4)` activation rows (`K % 16 == 0`) into LDS `sh_a[r * stride + c]`.
+// Block-uniform entry; the lane-dependent trip count contains NO barrier.
+__device__ __forceinline__ void fitq_simt_stage_a(int8_t* __restrict__ sh_a,
+                                                  uint32_t stride,
+                                                  const int8_t* __restrict__ src,
+                                                  uint32_t p0,
+                                                  uint32_t rows,
+                                                  uint32_t K,
+                                                  uint32_t tid) {
+    const uint32_t vpr = K >> 4; // 16-byte vectors per row
+    const uint32_t nv  = rows * vpr;
+    for (uint32_t v = tid; v < nv; v += 256u) {
+        const uint32_t r = v / vpr;
+        const uint32_t c = (v - r * vpr) << 4;
+        *reinterpret_cast<uint4*>(sh_a + static_cast<uint64_t>(r) * stride + c) =
+            *reinterpret_cast<const uint4*>(src + static_cast<uint64_t>(p0 + r) * K + c);
+    }
+}
+
+// `w13` K-loop: gate + up weight tiles of 16 output rows, `D`-deep register ring over the 16-wide K tiles.
+// `H % 128 == 0` (=> `nt_k % 8 == 0 >= 8 >= D`) is guaranteed by the caller, so the `ks` unroll (and thus the ring
+// slot `ks % D`) is compile-time and no K-bound checks are needed. `g[4]` / `u[4]` are only indexed by constants.
+template <int CT, uint32_t D>
+__device__ __forceinline__ void fitq_simt_w13_kloop(const int8_t* __restrict__ sh_a,
+                                                    const uint32_t* __restrict__ exp_st,
+                                                    uint32_t H,
+                                                    uint32_t I,
+                                                    uint32_t row_w,
+                                                    uint32_t lane,
+                                                    uint32_t k_half,
+                                                    uint32_t rows,
+                                                    int32_t (&g)[4],
+                                                    int32_t (&u)[4]) {
+    constexpr uint64_t kW = FitqTraits<CT>::kW;
+    const uint32_t nt_k   = H >> 4;
+    const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
+    const uint32_t* wg_ptr = exp_st + static_cast<uint64_t>(row_w >> 4) * nt_k * kW;
+    const uint32_t* wu_ptr = exp_st + static_cast<uint64_t>((I + row_w) >> 4) * nt_k * kW;
+
+    uint2 rg[D];
+    uint2 ru[D];
+    #pragma unroll
+    for (uint32_t s = 0u; s < D; ++s) {
+        rg[s] = fetch_tile_16x16_regs<CT>(wg_ptr + static_cast<uint64_t>(s) * kW, lane);
+        ru[s] = fetch_tile_16x16_regs<CT>(wu_ptr + static_cast<uint64_t>(s) * kW, lane);
+    }
+
+    const uint32_t num_kc = nt_k >> 3;
+    for (uint32_t kc = 0u; kc < num_kc; ++kc) {
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint32_t s  = ks % D;
+            const uint32_t t  = kc * 8u + ks;
+            const uint32_t tn = t + D;
+            const uint2 bg = unpack_tile_16x16_regs<CT>(rg[s], lmap);
+            const uint2 bu = unpack_tile_16x16_regs<CT>(ru[s], lmap);
+            if (tn < nt_k) {
+                rg[s] = fetch_tile_16x16_regs<CT>(wg_ptr + static_cast<uint64_t>(tn) * kW, lane);
+                ru[s] = fetch_tile_16x16_regs<CT>(wu_ptr + static_cast<uint64_t>(tn) * kW, lane);
+            }
+            const uint32_t koff = t * 16u + (k_half << 3);
+            #pragma unroll
+            for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+                if (r < rows) {
+                    const uint2 a = *reinterpret_cast<const uint2*>(sh_a + r * kFitqSimtKCapW13 + koff);
+                    g[r] = fitq_sudot4(a.y, bg.y, fitq_sudot4(a.x, bg.x, g[r]));
+                    u[r] = fitq_sudot4(a.y, bu.y, fitq_sudot4(a.x, bu.x, u[r]));
+                }
+            }
+        }
+    }
+}
+
+// `w2` K-loop: one weight tile of 16 output rows (`row_w .. row_w + 15`), `D`-deep register ring over K = I.
+template <int CT, uint32_t D>
+__device__ __forceinline__ void fitq_simt_w2_kloop(const int8_t* __restrict__ sh_a,
+                                                   const uint32_t* __restrict__ exp_st,
+                                                   uint32_t I,
+                                                   uint32_t row_w,
+                                                   uint32_t lane,
+                                                   uint32_t k_half,
+                                                   uint32_t rows,
+                                                   int32_t (&acc)[4]) {
+    constexpr uint64_t kW = FitqTraits<CT>::kW;
+    const uint32_t nt_k   = I >> 4;
+    const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
+    const uint32_t* w_ptr = exp_st + static_cast<uint64_t>(row_w >> 4) * nt_k * kW;
+
+    uint2 rw[D];
+    #pragma unroll
+    for (uint32_t s = 0u; s < D; ++s) {
+        rw[s] = fetch_tile_16x16_regs<CT>(w_ptr + static_cast<uint64_t>(s) * kW, lane);
+    }
+
+    const uint32_t num_kc = nt_k >> 3;
+    for (uint32_t kc = 0u; kc < num_kc; ++kc) {
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint32_t s  = ks % D;
+            const uint32_t t  = kc * 8u + ks;
+            const uint32_t tn = t + D;
+            const uint2 b = unpack_tile_16x16_regs<CT>(rw[s], lmap);
+            if (tn < nt_k) {
+                rw[s] = fetch_tile_16x16_regs<CT>(w_ptr + static_cast<uint64_t>(tn) * kW, lane);
+            }
+            const uint32_t koff = t * 16u + (k_half << 3);
+            #pragma unroll
+            for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+                if (r < rows) {
+                    const uint2 a = *reinterpret_cast<const uint2*>(sh_a + r * kFitqSimtKCapW2 + koff);
+                    acc[r] = fitq_sudot4(a.y, b.y, fitq_sudot4(a.x, b.x, acc[r]));
+                }
+            }
+        }
+    }
+}
+
+// Whole-tile SIMT `w13` path (`1 <= rows <= 4`, `H % 128 == 0 && I % 128 == 0`, `128 <= H <= kFitqSimtKCapW13`).
+// MUST be entered block-uniformly: it contains exactly 2 `lds_barrier()`s, both outside any divergent branch.
+__device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict__ a_sorted_i8,
+                                                        const float* __restrict__ amax_sorted_f32,
+                                                        const int32_t* __restrict__ suma_sorted_i32,
+                                                        const float* __restrict__ wts_sorted_f32,
+                                                        const uint32_t* __restrict__ exp_st,
+                                                        const uint16_t* __restrict__ w13_srow_f16,
+                                                        const uint32_t* __restrict__ w13_osigns_u32,
+                                                        uint16_t* __restrict__ mid_bf16_out,
+                                                        FitqSimtLdsW13& sh,
+                                                        uint32_t e,
+                                                        uint32_t ct,
+                                                        float unit,
+                                                        uint32_t p0,
+                                                        uint32_t rows,
+                                                        uint32_t H,
+                                                        uint32_t I,
+                                                        uint32_t n0,
+                                                        uint32_t rot_out,
+                                                        float gate_cap,
+                                                        float up_cap,
+                                                        uint32_t act) {
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t row_w  = n0 + wave * 16u;
+    const uint32_t N2     = I * 2u;
+
+    fitq_simt_stage_a(&sh.a[0][0], kFitqSimtKCapW13, a_sorted_i8, p0, rows, H, tid);
+    lds_barrier();
+
+    int32_t g[4] = {0, 0, 0, 0};
+    int32_t u[4] = {0, 0, 0, 0};
+    const int8_t* sh_a = &sh.a[0][0];
+    switch (ct) {
+        case 0u: fitq_simt_w13_kloop<0, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 1u: fitq_simt_w13_kloop<1, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 2u: fitq_simt_w13_kloop<2, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 3u: fitq_simt_w13_kloop<3, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 4u: fitq_simt_w13_kloop<4, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 5u: fitq_simt_w13_kloop<5, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 6u: fitq_simt_w13_kloop<6, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        default: break;
+    }
+
+    // Combine the two K halves (lane l and l + 16): wrapping int32 add == the WMMA's exact int32 accumulation.
+    #pragma unroll
+    for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+        g[r] += __shfl_xor(g[r], 16);
+        u[r] += __shfl_xor(u[r], 16);
+    }
+
+    const int32_t kC256 = kFitqWmmaC256Table[ct];
+    const uint16_t* sr_e = w13_srow_f16 + static_cast<uint64_t>(e) * N2;
+    const uint32_t col_g = row_w + l_idx;
+    const float sg_val = __half2float(__ushort_as_half(sr_e[col_g]));
+    const float su_val = __half2float(__ushort_as_half(sr_e[I + col_g]));
+
+    if (k_half == 0u) {
+        const uint32_t c_loc = wave * 16u + l_idx;
+        #pragma unroll
+        for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+            if (r < rows) {
+                const float ts = (amax_sorted_f32[p0 + r] / 127.0f) * unit * (1.0f / 256.0f);
+                const float tb = static_cast<float>(kC256) * static_cast<float>(suma_sorted_i32[p0 + r]);
+                sh.g[r][c_loc] = (256.0f * static_cast<float>(g[r]) - tb) * ts * sg_val;
+                sh.u[r][c_loc] = (256.0f * static_cast<float>(u[r]) - tb) * ts * su_val;
+            }
+        }
+    }
+    lds_barrier();
+
+    // `rows <= 4` => only waves 0..3 own a row (wave-uniform condition, no barrier inside).
+    if (wave < rows) {
+        const uint32_t r_sub = wave;
+        const uint32_t os_stride = (N2 + 31u) >> 5;
+        const uint32_t* os_e = (rot_out > 1u) ? (w13_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+        const bool vec_store = ((reinterpret_cast<uintptr_t>(mid_bf16_out) & 7u) == 0u);
+
+        wave32_hadamard_lds_128_strict(sh.g[r_sub], lane, rot_out);
+        wave32_hadamard_lds_128_strict(sh.u[r_sub], lane, rot_out);
+        const float wt = wts_sorted_f32[p0 + r_sub];
+        const uint32_t col4 = lane * 4u;
+        uint16_t* dst = mid_bf16_out + static_cast<uint64_t>(p0 + r_sub) * I + n0 + col4;
+        if (vec_store) {
+            uint32_t o[4];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = n0 + col4 + i;
+                float vg = sh.g[r_sub][col4 + i];
+                float vu = sh.u[r_sub][col4 + i];
+                if (rot_out > 1u) {
+                    vg *= fitq_sign_at(os_e, g_col);
+                    vu *= fitq_sign_at(os_e, I + g_col);
+                }
+                o[i] = static_cast<uint32_t>(fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act));
+            }
+            *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = n0 + col4 + i;
+                if (g_col < I) {
+                    float vg = sh.g[r_sub][col4 + i];
+                    float vu = sh.u[r_sub][col4 + i];
+                    if (rot_out > 1u) {
+                        vg *= fitq_sign_at(os_e, g_col);
+                        vu *= fitq_sign_at(os_e, I + g_col);
+                    }
+                    dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
+                }
+            }
+        }
+    }
+}
+
+// Whole-tile SIMT `w2` path (`1 <= rows <= 4`, `H % 128 == 0 && I % 128 == 0`, `128 <= I <= kFitqSimtKCapW2`).
+// Contains exactly 2 `lds_barrier()`s, both outside any divergent branch.
+__device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict__ mid_a8,
+                                                       const float* __restrict__ mid_amax,
+                                                       const int32_t* __restrict__ mid_suma,
+                                                       const uint32_t* __restrict__ exp_st,
+                                                       const uint16_t* __restrict__ w2_srow_f16,
+                                                       const uint32_t* __restrict__ w2_osigns_u32,
+                                                       uint16_t* __restrict__ y_pair_bf16_out,
+                                                       FitqSimtLdsW2& sh,
+                                                       uint32_t e,
+                                                       uint32_t ct,
+                                                       float unit,
+                                                       uint32_t p0,
+                                                       uint32_t rows,
+                                                       uint32_t H,
+                                                       uint32_t I,
+                                                       uint32_t n0,
+                                                       uint32_t rot_out) {
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t row_w  = n0 + wave * 16u;
+
+    fitq_simt_stage_a(&sh.a[0][0], kFitqSimtKCapW2, mid_a8, p0, rows, I, tid);
+    lds_barrier();
+
+    int32_t acc[4] = {0, 0, 0, 0};
+    const int8_t* sh_a = &sh.a[0][0];
+    switch (ct) {
+        case 0u: fitq_simt_w2_kloop<0, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 1u: fitq_simt_w2_kloop<1, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 2u: fitq_simt_w2_kloop<2, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 3u: fitq_simt_w2_kloop<3, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 4u: fitq_simt_w2_kloop<4, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 5u: fitq_simt_w2_kloop<5, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 6u: fitq_simt_w2_kloop<6, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        default: break;
+    }
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+        acc[r] += __shfl_xor(acc[r], 16);
+    }
+
+    const int32_t kC256 = kFitqWmmaC256Table[ct];
+    const uint16_t* sr_e = w2_srow_f16 + static_cast<uint64_t>(e) * H;
+    const uint32_t col_g = row_w + l_idx;
+    const float sr_val = __half2float(__ushort_as_half(sr_e[col_g]));
+
+    if (k_half == 0u) {
+        const uint32_t c_loc = wave * 16u + l_idx;
+        #pragma unroll
+        for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+            if (r < rows) {
+                const float ts = (mid_amax[p0 + r] / 127.0f) * unit * (1.0f / 256.0f);
+                const float tb = static_cast<float>(kC256) * static_cast<float>(mid_suma[p0 + r]);
+                const float centered = 256.0f * static_cast<float>(acc[r]) - tb;
+                sh.y[r][c_loc] = centered * ts * sr_val;
+            }
+        }
+    }
+    lds_barrier();
+
+    if (wave < rows) {
+        const uint32_t r_sub = wave;
+        const uint32_t os_stride = (H + 31u) >> 5;
+        const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+        const bool vec_store = ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
+
+        wave32_hadamard_lds_128_strict(sh.y[r_sub], lane, rot_out);
+        const uint32_t col4 = lane * 4u;
+        uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
+        if (vec_store) {
+            uint32_t o[4];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                float v = sh.y[r_sub][col4 + i];
+                if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
+                o[i] = static_cast<uint32_t>(f2bf_rne(v));
+            }
+            *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t g_col = n0 + col4 + i;
+                if (g_col < H) {
+                    float v = sh.y[r_sub][col4 + i];
+                    if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                    dst[i] = f2bf_rne(v);
+                }
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
@@ -3022,7 +3396,8 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
                                            uint32_t rot_out,
                                            float gate_cap,
                                            float up_cap,
-                                           uint32_t act) {
+                                           uint32_t act,
+                                           uint32_t simt_max_rows) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -3059,11 +3434,23 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
             float g[16][128];
             float u[16][128];
         } epi;
+        FitqSimtLdsW13 simt; // aliases `x` / `epi`: the SIMT and WMMA paths are mutually exclusive per block
     };
+    static_assert(sizeof(SharedMem) == 2u * 16u * 128u * sizeof(float), "SIMT LDS must not grow the w13 union");
     __shared__ SharedMem sh;
     __shared__ float s_tok_scale[BM];
     __shared__ float s_tok_bias[BM];
     __shared__ float s_wt[BM];
+
+    // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
+    if (simt_max_rows != 0u && (((H | I) & 127u) == 0u) && H >= 128u && H <= kFitqSimtKCapW13 &&
+        rows <= min(simt_max_rows, kFitqSimtMaxRows)) {
+        fitq_bm16_w13_simt_tile(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
+                                w13_slab + desc.payload_offset_u32, w13_srow_f16, w13_osigns_u32,
+                                mid_bf16_out, sh.simt, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
+                                gate_cap, up_cap, act);
+        return;
+    }
 
     const int32_t kC256 = kFitqWmmaC256Table[ct];
     if (tid < BM) {
@@ -3177,7 +3564,8 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                           const uint32_t* __restrict__ tile_desc_u32,
                                           uint32_t H,
                                           uint32_t I,
-                                          uint32_t rot_out) {
+                                          uint32_t rot_out,
+                                          uint32_t simt_max_rows) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -3210,10 +3598,21 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
     union SharedMem {
         alignas(16) int8_t x[2][16][144];
         float  epi[16][128];
+        FitqSimtLdsW2 simt; // aliases `x` / `epi`: the SIMT and WMMA paths are mutually exclusive per block
     };
+    static_assert(sizeof(SharedMem) == 16u * 128u * sizeof(float), "SIMT LDS must not grow the w2 union");
     __shared__ SharedMem sh;
     __shared__ float s_tok_scale[BM];
     __shared__ float s_tok_bias[BM];
+
+    // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
+    if (simt_max_rows != 0u && (((H | I) & 127u) == 0u) && I >= 128u && I <= kFitqSimtKCapW2 &&
+        rows <= min(simt_max_rows, kFitqSimtMaxRows)) {
+        fitq_bm16_w2_simt_tile(mid_a8, mid_amax, mid_suma, w2_slab + desc.payload_offset_u32,
+                               w2_srow_f16, w2_osigns_u32, y_pair_bf16_out, sh.simt, e, ct, desc.unit,
+                               p0, rows, H, I, n0, rot_out);
+        return;
+    }
 
     const int32_t kC256 = kFitqWmmaC256Table[ct];
     if (tid < BM) {
@@ -4308,6 +4707,21 @@ bool fitq_prefill_single_launch_enabled() noexcept {
     return enabled;
 }
 
+// Max rows per BM=16 MoE tile for which the direct-register SIMT fast path replaces the WMMA tile.
+// `MAGNETO_FITQ_BM16_SIMT_MAXROWS` (default 4, clamped to [0, 4]; 0 disables). Read once on the host and passed
+// as a plain kernel argument => HipGraph-capture safe (the value is baked into the captured kernel node).
+uint32_t fitq_bm16_simt_max_rows() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_FITQ_BM16_SIMT_MAXROWS");
+        if (s == nullptr || s[0] == '\0') return kFitqSimtMaxRows;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return kFitqSimtMaxRows;
+        return static_cast<uint32_t>(std::min<unsigned long>(x, kFitqSimtMaxRows));
+    }();
+    return v;
+}
+
 } // namespace
 
 // ============================================================================
@@ -4791,7 +5205,8 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(num_tiles_u32),
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
+                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation),
+                           fitq_bm16_simt_max_rows());
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
@@ -4860,7 +5275,7 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            static_cast<uint16_t*>(y_pair_bf16_out),
                            static_cast<const uint32_t*>(num_tiles_u32),
                            static_cast<const uint32_t*>(tile_desc_u32),
-                           p.hidden_size, p.inter_size, p.rot_out);
+                           p.hidden_size, p.inter_size, p.rot_out, fitq_bm16_simt_max_rows());
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
