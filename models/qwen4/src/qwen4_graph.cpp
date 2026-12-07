@@ -670,7 +670,66 @@ Status Qwen4Graph::resolve_views(uint32_t r) {
             }
         }
     }
-    return Status::Ok();
+    return build_hc_i8(r);
+}
+
+Status Qwen4Graph::build_hc_i8(uint32_t r) {
+    const char* env = std::getenv("MAGNETO_Q4_HC_I8");
+    if (env != nullptr && std::string_view(env) == "0") return Status::Ok();
+    if ((lowrank_ & 7u) != 0u || (C_ & 7u) != 0u) return Status::Ok();
+    if (r >= devices_.size() || r >= views_.size()) return bad("build_hc_i8: rank out of range");
+
+    std::vector<HcWeights*> list;
+    list.reserve(2u + views_[r].layers.size() * 2u + views_[r].mtp_layers.size() * 2u);
+    list.push_back(&views_[r].final_hc);
+    for (auto& L : views_[r].layers) {
+        list.push_back(&L.attn_hc);
+        list.push_back(&L.mlp_hc);
+    }
+    if (cfg_.mtp_num_hidden_layers > 0u && has_mtp_) {
+        list.push_back(&views_[r].mtp_final_hc);
+        for (auto& ML : views_[r].mtp_layers) {
+            list.push_back(&ML.attn_hc);
+            list.push_back(&ML.mlp_hc);
+        }
+    }
+
+    const uint64_t R = lowrank_, C = C_;
+    const uint64_t wd_i8_b = q4_align256(R * C);
+    const uint64_t wd_s_b  = q4_align256(R * sizeof(float));
+    const uint64_t wu_i8_b = q4_align256(C * R);
+    const uint64_t wu_s_b  = q4_align256(C * sizeof(float));
+    const uint64_t per_hc  = wd_i8_b + wd_s_b + wu_i8_b + wu_s_b;
+    const uint64_t total   = uint64_t(list.size()) * per_hc;
+    if (total == 0u) return Status::Ok();
+
+    HipDevice& dev = *devices_[r];
+    if (Status s = dev.set_current(); !s.ok()) return s;
+    if (hc_i8_slabs_.size() < devices_.size()) hc_i8_slabs_.resize(devices_.size());
+    if (Status s = dev.alloc_device(total, &hc_i8_slabs_[r]); !s.ok()) return s;
+
+    const DeviceView slab = hc_i8_slabs_[r].view();
+    HipStream&       st   = dev.compute_stream();
+    uint64_t         off  = 0u;
+    for (HcWeights* hw : list) {
+        hw->w_down_i8 = slab.slice(off, R * C);
+        off += wd_i8_b;
+        hw->w_down_s  = slab.slice(off, R * sizeof(float));
+        off += wd_s_b;
+        hw->w_up_i8   = slab.slice(off, C * R);
+        off += wu_i8_b;
+        hw->w_up_s    = slab.slice(off, C * sizeof(float));
+        off += wu_s_b;
+        if (Status s = launch_hc_quantize_i8(st, hw->w_down, hw->w_down_i8, hw->w_down_s, uint32_t(R), uint32_t(C));
+            !s.ok()) {
+            return s;
+        }
+        if (Status s = launch_hc_quantize_i8(st, hw->w_up, hw->w_up_i8, hw->w_up_s, uint32_t(C), uint32_t(R));
+            !s.ok()) {
+            return s;
+        }
+    }
+    return st.synchronize();
 }
 
 Status Qwen4Graph::resolve_layer(uint32_t r, const std::string& p, uint32_t layer, bool full, bool mtp,

@@ -533,6 +533,7 @@ private:
     Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
                      bool greedy_hs, bool hc_rows_exact);
     Status build_head_screen(uint32_t r);
+    Status build_hc_i8(uint32_t r);
     Status mark_poisoned(Status s);
 
     // ---- members (declaration order == reverse destruction order: devices outlive everything) ----
@@ -543,6 +544,7 @@ private:
     std::vector<Qwen4DeviceWeights>         weights_;     // safetensors checkpoints
     std::vector<Qwen4FitqDeviceWeights>     fitq_;        // FITQ checkpoints (owns the slabs every FITQ view points into)
     std::vector<std::vector<DeviceBuffer>>  converted_;   // per rank: F32 -> BF16 converted small tensors
+    std::vector<DeviceBuffer>               hc_i8_slabs_; // per rank: INT8 shadow weights + scales for mHC Class X
     std::vector<Qwen4RankViews>             views_;
     // One per PLE layer; FITQ tables come from the process-wide cache so DP=2 replicas share ONE host allocation.
     std::vector<std::shared_ptr<const PleHostTables>> ple_tables_;

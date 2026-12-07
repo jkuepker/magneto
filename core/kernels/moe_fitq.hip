@@ -4027,11 +4027,11 @@ void launch_fitq_dense_a8_simt(void* stream,
                            c256_p8, unit_p8, p.out_is_f32);
         return;
     }
-    // Packed (t2..t6) Split-K (scratch <= 4*16*2048*4 B = 2*16*4096*4 B = 512 KiB <= 2 MiB).
+    // Packed (t2..t6) Split-K (scratch <= max(4*8*8192, 2*16*8192)*4 B = 1.0 MiB <= 2 MiB).
     if (p.kind == FitqStorageKind::Packed &&
         splitk_f32_scratch != nullptr &&
-        p.M <= 16u && p.N <= 4096u && p.K >= 1024u && (p.K % 64u) == 0u) {
-        const uint32_t kSplits = (p.N <= 2048u) ? 4u : 2u;
+        p.M <= 16u && p.N <= 8192u && p.K >= 1024u && (p.K % 64u) == 0u) {
+        const uint32_t kSplits = (p.N <= 2048u) ? 4u : ((p.N <= 4096u) ? 2u : ((p.M <= 8u) ? 4u : 2u));
         const uint32_t gx_p1   = avoid_2048_wave_stall(nb, kSplits, 256u);
         const uint32_t gx_p2   = avoid_2048_wave_stall(nb, p.M, 128u);
         auto run_sk = [&]<int CT>() {

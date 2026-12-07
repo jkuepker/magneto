@@ -163,6 +163,72 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix(const float* __restrict_
     if (lane == 0u) x_out[uint64_t(t) * hidden + d] = f2bf_rne(acc / float(hc));
 }
 
+// 8 INT8 (uint2) . 8 F32 (two float4), fixed ascending fmaf chain into `a`.
+__device__ __forceinline__ float dot8_i8(uint2 wv, float4 x0, float4 x1, float a) {
+    const int32_t w0 = static_cast<int32_t>(wv.x);
+    const int32_t w1 = static_cast<int32_t>(wv.y);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w0)),        x0.x, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w0 >> 8)),   x0.y, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w0 >> 16)),  x0.z, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w0 >> 24)),  x0.w, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w1)),        x1.x, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 8)),   x1.y, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 16)),  x1.z, a);
+    a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 24)),  x1.w, a);
+    return a;
+}
+
+__device__ __forceinline__ int32_t quant_i8_sym(float v) {
+    int32_t q = __float2int_rn(v);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return q;
+}
+
+// Per-row symmetric INT8 quantizer: 1 wave per row (`cols` multiple of 8).
+__global__ __launch_bounds__(kThreads) void k_hc_quantize_i8(const uint16_t* __restrict__ w_bf16,
+                                                             int8_t* __restrict__ w_i8,
+                                                             float* __restrict__ w_scale,
+                                                             uint32_t rows, uint32_t cols) {
+    const uint32_t r = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    if (r >= rows) return;  // wave-uniform; no barriers
+    const uint32_t  lane = threadIdx.x & 31u;
+    const uint16_t* wrow = w_bf16 + uint64_t(r) * cols;
+    int8_t*         orow = w_i8 + uint64_t(r) * cols;
+
+    float amax = 0.0f;
+    for (uint32_t c = lane * 8u; c < cols; c += 256u) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + c);
+        amax = fmaxf(amax, fabsf(bf_lo(wv.x)));
+        amax = fmaxf(amax, fabsf(bf_hi(wv.x)));
+        amax = fmaxf(amax, fabsf(bf_lo(wv.y)));
+        amax = fmaxf(amax, fabsf(bf_hi(wv.y)));
+        amax = fmaxf(amax, fabsf(bf_lo(wv.z)));
+        amax = fmaxf(amax, fabsf(bf_hi(wv.z)));
+        amax = fmaxf(amax, fabsf(bf_lo(wv.w)));
+        amax = fmaxf(amax, fabsf(bf_hi(wv.w)));
+    }
+#pragma unroll
+    for (uint32_t off = 16u; off >= 1u; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+
+    const float scale = amax / 127.0f;
+    const float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0u) w_scale[r] = scale;
+
+    for (uint32_t c = lane * 8u; c < cols; c += 256u) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + c);
+        const uint32_t q0 = (uint32_t(quant_i8_sym(bf_lo(wv.x) * inv) & 0xFF)) |
+                            (uint32_t(quant_i8_sym(bf_hi(wv.x) * inv) & 0xFF) << 8) |
+                            (uint32_t(quant_i8_sym(bf_lo(wv.y) * inv) & 0xFF) << 16) |
+                            (uint32_t(quant_i8_sym(bf_hi(wv.y) * inv) & 0xFF) << 24);
+        const uint32_t q1 = (uint32_t(quant_i8_sym(bf_lo(wv.z) * inv) & 0xFF)) |
+                            (uint32_t(quant_i8_sym(bf_hi(wv.z) * inv) & 0xFF) << 8) |
+                            (uint32_t(quant_i8_sym(bf_lo(wv.w) * inv) & 0xFF) << 16) |
+                            (uint32_t(quant_i8_sym(bf_hi(wv.w) * inv) & 0xFF) << 24);
+        *reinterpret_cast<uint2*>(orow + c) = make_uint2(q0, q1);
+    }
+}
+
 // 8 BF16 (uint4) . 8 F32 (two float4), fixed ascending fmaf chain into `a`.
 __device__ __forceinline__ float dot8(uint4 wv, float4 x0, float4 x1, float a) {
     a = fmaf(bf_lo(wv.x), x0.x, a);
@@ -298,6 +364,137 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x_t1(const float* __restri
     }
 }
 
+// INT8 shadow Class X down (+ exact BF16 inj): rows < lowrank read INT8 `w_down_i8` (half bandwidth), rows >= lowrank
+// read exact BF16 `w_inj`; scales `w_down_s[r]` are applied once after wave32 + wave-ascending reduction -> rows_exact!
+template <uint32_t NIT, bool kFullK>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8(const float* __restrict__ hn,
+                                                           const int8_t* __restrict__ w_down_i8,
+                                                           const float* __restrict__ w_down_s,
+                                                           const uint16_t* __restrict__ w_inj,
+                                                           float* __restrict__ dws, float* __restrict__ inj,
+                                                           uint32_t num_tokens, uint32_t K, uint32_t hc,
+                                                           uint32_t lowrank, uint32_t rows) {
+    __shared__ float s_part[kXTokens * kXDownRows * kWaves];
+    const uint32_t r0 = blockIdx.x * kXDownRows;
+    if (r0 >= rows) return;
+    const bool     has_r1 = (r0 + 1u) < rows;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t t0     = blockIdx.y * kXTokens;
+    const uint32_t nt     = (num_tokens - t0) < kXTokens ? (num_tokens - t0) : kXTokens;
+    const uint32_t r1     = has_r1 ? (r0 + 1u) : r0;
+    const bool     i8_0   = r0 < lowrank;
+    const bool     i8_1   = r1 < lowrank;
+    const void*    w0     = i8_0 ? static_cast<const void*>(w_down_i8 + uint64_t(r0) * K)
+                                 : static_cast<const void*>(w_inj + uint64_t(r0 - lowrank) * K);
+    const void*    w1     = i8_1 ? static_cast<const void*>(w_down_i8 + uint64_t(r1) * K)
+                                 : static_cast<const void*>(w_inj + uint64_t(r1 - lowrank) * K);
+
+    uint4 wv0[NIT];
+    uint4 wv1[NIT];
+#pragma unroll
+    for (uint32_t j = 0; j < NIT; ++j) {
+        const uint32_t c = (j * 256u + tid) * 8u;
+        wv0[j] = make_uint4(0u, 0u, 0u, 0u);
+        wv1[j] = make_uint4(0u, 0u, 0u, 0u);
+        if (kFullK || c < K) {
+            if (i8_0) {
+                const uint2 qv = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(w0) + c);
+                wv0[j].x = qv.x; wv0[j].y = qv.y;
+            } else {
+                wv0[j] = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w0) + c);
+            }
+            if (has_r1) {
+                if (i8_1) {
+                    const uint2 qv = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(w1) + c);
+                    wv1[j].x = qv.x; wv1[j].y = qv.y;
+                } else {
+                    wv1[j] = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w1) + c);
+                }
+            }
+        }
+    }
+    for (uint32_t t = 0; t < nt; ++t) {
+        const float* x  = hn + uint64_t(t0 + t) * K;
+        float        a0 = 0.0f;
+        float        a1 = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < NIT; ++j) {
+            const uint32_t c = (j * 256u + tid) * 8u;
+            if (kFullK || c < K) {
+                const float4 x0 = *reinterpret_cast<const float4*>(x + c);
+                const float4 x1 = *reinterpret_cast<const float4*>(x + c + 4u);
+                a0 = i8_0 ? dot8_i8(make_uint2(wv0[j].x, wv0[j].y), x0, x1, a0) : dot8(wv0[j], x0, x1, a0);
+                a1 = i8_1 ? dot8_i8(make_uint2(wv1[j].x, wv1[j].y), x0, x1, a1) : dot8(wv1[j], x0, x1, a1);
+            }
+        }
+        a0 = wave32_sum(a0);
+        a1 = wave32_sum(a1);
+        if (lane == 0u) {
+            s_part[(t * kXDownRows + 0u) * kWaves + wave] = a0;
+            s_part[(t * kXDownRows + 1u) * kWaves + wave] = a1;
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kXTokens * kXDownRows) {
+        const uint32_t q  = tid / kXTokens;
+        const uint32_t tt = tid % kXTokens;
+        if (tt < nt && (q == 0u || has_r1)) {
+            const float* sp  = &s_part[(tt * kXDownRows + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1; w < kWaves; ++w) sum += sp[w];
+            const uint32_t t = t0 + tt;
+            const uint32_t r = r0 + q;
+            if (r < lowrank) dws[uint64_t(t) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            else             inj[uint64_t(t) * hc + (r - lowrank)] = 2.0f * sigmoid_f32(sum / float(hc));
+        }
+    }
+}
+
+template <uint32_t NIT, bool kFullK>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_t1(const float* __restrict__ hn,
+                                                              const int8_t* __restrict__ w_down_i8,
+                                                              const float* __restrict__ w_down_s,
+                                                              const uint16_t* __restrict__ w_inj,
+                                                              float* __restrict__ dws, float* __restrict__ inj,
+                                                              uint32_t K, uint32_t hc, uint32_t lowrank, uint32_t rows) {
+    __shared__ float s_red[kWaves];
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wave  = tid >> 5;
+    const bool     is_i8 = r < lowrank;
+    const int8_t*  wi8   = w_down_i8 + uint64_t(r) * K;
+    const uint16_t* wbf  = w_inj + uint64_t(r - lowrank) * K;
+    float          a     = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < NIT; ++j) {
+        const uint32_t c = (j * 256u + tid) * 8u;
+        if (kFullK || c < K) {
+            const float4 x0 = *reinterpret_cast<const float4*>(hn + c);
+            const float4 x1 = *reinterpret_cast<const float4*>(hn + c + 4u);
+            if (is_i8) {
+                a = dot8_i8(*reinterpret_cast<const uint2*>(wi8 + c), x0, x1, a);
+            } else {
+                a = dot8(*reinterpret_cast<const uint4*>(wbf + c), x0, x1, a);
+            }
+        }
+    }
+    a = wave32_sum(a);
+    if (lane == 0u) s_red[wave] = a;
+    q4_lds_barrier();
+    if (tid == 0u) {
+        float sum = s_red[0];
+#pragma unroll
+        for (uint32_t w = 1; w < kWaves; ++w) sum += s_red[w];
+        if (is_i8) dws[r] = silu_f32((sum * w_down_s[r]) / float(hc));
+        else       inj[r - lowrank] = 2.0f * sigmoid_f32(sum / float(hc));
+    }
+}
+
 constexpr uint32_t kXUpCols = 2u;
 
 // Low-VGPR streaming Class X up+mix for T == 1: keeps only 2 streams of W_up in flight (cur + nxt prefetch)
@@ -412,6 +609,121 @@ __global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x(const float* __restr
     }
 }
 
+template <uint32_t NS>
+__global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x_i8_t1(const float* __restrict__ hn,
+                                                                  const float* __restrict__ dws,
+                                                                  const int8_t* __restrict__ w_up_i8,
+                                                                  const float* __restrict__ w_up_s,
+                                                                  uint16_t* __restrict__ x_out,
+                                                                  uint32_t hidden, uint32_t lowrank) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t d0   = (blockIdx.x * kUpWaves + (threadIdx.x >> 5)) * kXUpCols;
+    if (d0 >= hidden) return;
+    const bool     has_d1 = (d0 + 1u) < hidden;
+    const uint32_t c      = lane * 8u;
+    const bool     active = c < lowrank;
+    float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), x1 = x0;
+    if (active) {
+        x0 = *reinterpret_cast<const float4*>(dws + c);
+        x1 = *reinterpret_cast<const float4*>(dws + c + 4u);
+    }
+    const int8_t*  base_row = w_up_i8 + uint64_t(d0) * lowrank + c;
+    const uint64_t s_stride = uint64_t(hidden) * lowrank;
+    uint2 wa_cur = active ? *reinterpret_cast<const uint2*>(base_row) : make_uint2(0u, 0u);
+    uint2 wb_cur = (active && has_d1) ? *reinterpret_cast<const uint2*>(base_row + lowrank) : make_uint2(0u, 0u);
+    const float* hnr = hn + d0;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < NS; ++s) {
+        uint2 wa_nxt = make_uint2(0u, 0u);
+        uint2 wb_nxt = make_uint2(0u, 0u);
+        if (s + 1u < NS && active) {
+            const int8_t* nrow = base_row + uint64_t(s + 1u) * s_stride;
+            wa_nxt = *reinterpret_cast<const uint2*>(nrow);
+            if (has_d1) wb_nxt = *reinterpret_cast<const uint2*>(nrow + lowrank);
+        }
+        const float da = wave32_sum(dot8_i8(wa_cur, x0, x1, 0.0f));
+        const float db = wave32_sum(dot8_i8(wb_cur, x0, x1, 0.0f));
+        if (lane == 0u) {
+            const float sa = w_up_s[uint64_t(s) * hidden + d0];
+            const float sb = has_d1 ? w_up_s[uint64_t(s) * hidden + d0 + 1u] : 0.0f;
+            acc0 = fmaf(sigmoid_f32(da * sa), hnr[uint64_t(s) * hidden], acc0);
+            if (has_d1) acc1 = fmaf(sigmoid_f32(db * sb), hnr[uint64_t(s) * hidden + 1u], acc1);
+        }
+        wa_cur = wa_nxt;
+        wb_cur = wb_nxt;
+    }
+    if (lane == 0u) {
+        uint16_t* xo = x_out + d0;
+        xo[0] = f2bf_rne(acc0 / float(NS));
+        if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
+    }
+}
+
+template <uint32_t NS>
+__global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x_i8(const float* __restrict__ hn,
+                                                               const float* __restrict__ dws,
+                                                               const int8_t* __restrict__ w_up_i8,
+                                                               const float* __restrict__ w_up_s,
+                                                               uint16_t* __restrict__ x_out, uint32_t num_tokens,
+                                                               uint32_t hidden, uint32_t lowrank) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t d0   = (blockIdx.x * kUpWaves + (threadIdx.x >> 5)) * kXUpCols;
+    if (d0 >= hidden) return;
+    const bool     has_d1 = (d0 + 1u) < hidden;
+    const uint32_t t0 = blockIdx.y * kXTokens;
+    const uint32_t nt = (num_tokens - t0) < kXTokens ? (num_tokens - t0) : kXTokens;
+    const uint32_t c  = lane * 8u;
+    const bool     active = c < lowrank;
+    uint2 wa[NS];
+    uint2 wb[NS];
+    float sa[NS];
+    float sb[NS];
+#pragma unroll
+    for (uint32_t s = 0; s < NS; ++s) {
+        wa[s] = make_uint2(0u, 0u);
+        wb[s] = make_uint2(0u, 0u);
+        sa[s] = 0.0f;
+        sb[s] = 0.0f;
+        if (active) {
+            const int8_t* row = w_up_i8 + uint64_t(s * hidden + d0) * lowrank + c;
+            wa[s] = *reinterpret_cast<const uint2*>(row);
+            if (has_d1) wb[s] = *reinterpret_cast<const uint2*>(row + lowrank);
+        }
+        sa[s] = w_up_s[uint64_t(s) * hidden + d0];
+        if (has_d1) sb[s] = w_up_s[uint64_t(s) * hidden + d0 + 1u];
+    }
+    for (uint32_t t = 0; t < nt; ++t) {
+        const float* dr = dws + uint64_t(t0 + t) * lowrank;
+        float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), x1 = x0;
+        if (active) {
+            x0 = *reinterpret_cast<const float4*>(dr + c);
+            x1 = *reinterpret_cast<const float4*>(dr + c + 4u);
+        }
+        float da[NS];
+        float db[NS];
+#pragma unroll
+        for (uint32_t s = 0; s < NS; ++s) {
+            da[s] = wave32_sum(dot8_i8(wa[s], x0, x1, 0.0f)) * sa[s];
+            db[s] = wave32_sum(dot8_i8(wb[s], x0, x1, 0.0f)) * sb[s];
+        }
+        if (lane == 0u) {
+            const float* hnr  = hn + uint64_t(t0 + t) * NS * hidden;
+            float        acc0 = 0.0f;
+            float        acc1 = 0.0f;
+#pragma unroll
+            for (uint32_t s = 0; s < NS; ++s) {
+                acc0 = fmaf(sigmoid_f32(da[s]), hnr[s * hidden + d0], acc0);
+                if (has_d1) acc1 = fmaf(sigmoid_f32(db[s]), hnr[s * hidden + d0 + 1u], acc1);
+            }
+            uint16_t* xo = x_out + uint64_t(t0 + t) * hidden + d0;
+            xo[0] = f2bf_rne(acc0 / float(NS));
+            if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
+        }
+    }
+}
+
 // write: thread -> one element of h (in place).
 template <bool kYBf16>
 __global__ __launch_bounds__(256) void k_hc_write(uint16_t* __restrict__ h, const void* __restrict__ y,
@@ -430,6 +742,47 @@ __global__ __launch_bounds__(256) void k_hc_write(uint16_t* __restrict__ h, cons
     }
 }
 
+// Vectorized 8-element coalesced write across all hc=4 streams: loads y[t, d..d+7] and inj[t, 0..3] ONCE per
+// thread and updates all 4 streams via 16 B uint4 loads/stores (bit-identical to k_hc_write, zero integer divides).
+template <bool kYBf16>
+__global__ __launch_bounds__(256) void k_hc_write_vec8(uint16_t* __restrict__ h, const void* __restrict__ y,
+                                                       const float* __restrict__ inj, uint32_t num_tokens,
+                                                       uint32_t hidden) {
+    const uint32_t t = blockIdx.y;
+    if (t >= num_tokens) return;
+    const uint32_t d = (blockIdx.x * 256u + threadIdx.x) * 8u;
+    if (d >= hidden) return;
+
+    float yv[8];
+    if constexpr (kYBf16) {
+        const uint4 yu = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y) + uint64_t(t) * hidden + d);
+        yv[0] = bf_lo(yu.x); yv[1] = bf_hi(yu.x);
+        yv[2] = bf_lo(yu.y); yv[3] = bf_hi(yu.y);
+        yv[4] = bf_lo(yu.z); yv[5] = bf_hi(yu.z);
+        yv[6] = bf_lo(yu.w); yv[7] = bf_hi(yu.w);
+    } else {
+        const float* yp = static_cast<const float*>(y) + uint64_t(t) * hidden + d;
+        const float4 y0 = *reinterpret_cast<const float4*>(yp);
+        const float4 y1 = *reinterpret_cast<const float4*>(yp + 4u);
+        yv[0] = y0.x; yv[1] = y0.y; yv[2] = y0.z; yv[3] = y0.w;
+        yv[4] = y1.x; yv[5] = y1.y; yv[6] = y1.z; yv[7] = y1.w;
+    }
+    const float4 inj4  = *reinterpret_cast<const float4*>(inj + uint64_t(t) * 4u);
+    const float  w[4]  = {inj4.x, inj4.y, inj4.z, inj4.w};
+    const uint64_t base = uint64_t(t) * 4u * hidden + d;
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        uint4* const hp = reinterpret_cast<uint4*>(h + base + uint64_t(s) * hidden);
+        const uint4  hv = *hp;
+        const float  ws = w[s];
+        const uint32_t p0 = bf_pack2(bf_lo(hv.x) + ws * yv[0], bf_hi(hv.x) + ws * yv[1]);
+        const uint32_t p1 = bf_pack2(bf_lo(hv.y) + ws * yv[2], bf_hi(hv.y) + ws * yv[3]);
+        const uint32_t p2 = bf_pack2(bf_lo(hv.z) + ws * yv[4], bf_hi(hv.z) + ws * yv[5]);
+        const uint32_t p3 = bf_pack2(bf_lo(hv.w) + ws * yv[6], bf_hi(hv.w) + ws * yv[7]);
+        *hp = make_uint4(p0, p1, p2, p3);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------------------
@@ -443,6 +796,8 @@ Status hip_err(hipError_t err, const char* op) {
 Status bad(const char* what) { return Status::Err(ErrorCode::InvalidArgument, std::string("qwen4_mhc: ") + what); }
 
 bool fits(const DeviceView& v, uint64_t bytes) { return v.dev_ptr != nullptr && v.size >= bytes; }
+
+bool aligned8(const DeviceView& v) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & 7u) == 0u; }
 
 bool aligned16(const DeviceView& v) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & 15u) == 0u; }
 
@@ -497,6 +852,50 @@ void launch_up_mix_x(hipStream_t st, const float* hn, const float* dws, const Hc
                        static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, T, w.hidden, w.lowrank);
 }
 
+template <uint32_t NIT>
+void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
+                      uint32_t T, uint32_t K, uint32_t rows) {
+    const auto* wdi = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
+    const auto* wds = static_cast<const float*>(w.w_down_s.dev_ptr);
+    if (T == 1u) {
+        const uint32_t g1 = detail::moe_grid_avoid_stall(1u, rows, kWaves);
+        if (K == NIT * 2048u) {
+            hipLaunchKernelGGL((k_hc_down_x_i8_t1<NIT, true>), dim3(g1), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
+                               inj, K, w.hc, w.lowrank, rows);
+        } else {
+            hipLaunchKernelGGL((k_hc_down_x_i8_t1<NIT, false>), dim3(g1), dim3(kThreads), 0, st, hn, wdi, wds, wi,
+                               dws, inj, K, w.hc, w.lowrank, rows);
+        }
+        return;
+    }
+    const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
+    const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
+    if (K == NIT * 2048u) {
+        hipLaunchKernelGGL((k_hc_down_x_i8<NIT, true>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
+                           inj, T, K, w.hc, w.lowrank, rows);
+    } else {
+        hipLaunchKernelGGL((k_hc_down_x_i8<NIT, false>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
+                           inj, T, K, w.hc, w.lowrank, rows);
+    }
+}
+
+template <uint32_t NS>
+void launch_up_mix_x_i8(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out,
+                        uint32_t T) {
+    const uint32_t tg  = (T + kXTokens - 1u) / kXTokens;
+    const uint32_t per = kUpWaves * kXUpCols;
+    const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kUpWaves);
+    const auto*    wui = static_cast<const int8_t*>(w.w_up_i8.dev_ptr);
+    const auto*    wus = static_cast<const float*>(w.w_up_s.dev_ptr);
+    if (T == 1u) {
+        hipLaunchKernelGGL((k_hc_up_mix_x_i8_t1<NS>), dim3(gx), dim3(kUpThreads), 0, st, hn, dws, wui, wus, x_out,
+                           w.hidden, w.lowrank);
+        return;
+    }
+    hipLaunchKernelGGL((k_hc_up_mix_x_i8<NS>), dim3(gx, tg), dim3(kUpThreads), 0, st, hn, dws, wui, wus, x_out, T,
+                       w.hidden, w.lowrank);
+}
+
 // Shared body of launch_hc_read (with_inj) and launch_hc_mixer.
 Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                    const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps) {
@@ -533,6 +932,12 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const float*   hnp  = hnw;
     uint16_t*      xo   = static_cast<uint16_t*>(x_out.dev_ptr);
 
+    const bool use_down_i8 = w.w_down_i8.dev_ptr != nullptr && w.w_down_s.dev_ptr != nullptr &&
+                             fits(w.w_down_i8, uint64_t(R) * K) && fits(w.w_down_s, uint64_t(R) * 4u) &&
+                             aligned8(w.w_down_i8);
+    const bool use_up_i8   = w.w_up_i8.dev_ptr != nullptr && w.w_up_s.dev_ptr != nullptr &&
+                             fits(w.w_up_i8, K * R) && fits(w.w_up_s, K * 4u) && aligned8(w.w_up_i8);
+
     Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
                                             num_tokens * S, H, eps, /*weight_groups=*/S);
     if (!s.ok()) return s;
@@ -541,7 +946,11 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const uint32_t nit       = static_cast<uint32_t>((K + 2047u) / 2048u);
     const bool     down_fast = nit <= 8u;
     const uint32_t Ku        = static_cast<uint32_t>(K);
-    if (down_fast) {
+    if (nit <= 4u && use_down_i8) {
+        if (nit <= 1u)      launch_down_x_i8<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
+        else if (nit <= 2u) launch_down_x_i8<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
+        else                launch_down_x_i8<4>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
+    } else if (down_fast) {
         if (nit <= 1u)      launch_down_x<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
         else if (nit <= 2u) launch_down_x<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
         else if (nit <= 4u) launch_down_x<4>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
@@ -553,7 +962,14 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const bool up_fast = R <= 256u && (S == 1u || S == 2u || S == 4u || S == 8u);
     s = hip_err(hipGetLastError(), "hc_collapse(down)");
     if (!s.ok()) return s;
-    if (up_fast) {
+    if (up_fast && use_up_i8) {
+        switch (S) {
+            case 1u: launch_up_mix_x_i8<1>(st, hnp, dws, w, xo, num_tokens); break;
+            case 2u: launch_up_mix_x_i8<2>(st, hnp, dws, w, xo, num_tokens); break;
+            case 4u: launch_up_mix_x_i8<4>(st, hnp, dws, w, xo, num_tokens); break;
+            default: launch_up_mix_x_i8<8>(st, hnp, dws, w, xo, num_tokens); break;
+        }
+    } else if (up_fast) {
         switch (S) {
             case 1u: launch_up_mix_x<1>(st, hnp, dws, w, xo, num_tokens); break;
             case 2u: launch_up_mix_x<2>(st, hnp, dws, w, xo, num_tokens); break;
@@ -1470,6 +1886,24 @@ Status launch_hc_mixer_f(HipStream& stream, HipBlasLtContext& blt, const HcWeigh
     return hc_collapse_f(stream, blt, w, h, x_out, nullptr, workspace, num_tokens, eps);
 }
 
+Status launch_hc_quantize_i8(HipStream& stream, const DeviceView& w_bf16, const DeviceView& w_i8,
+                             const DeviceView& w_scale_f32, uint32_t rows, uint32_t cols) {
+    if (rows == 0u || cols == 0u) return Status::Ok();
+    if ((cols & 7u) != 0u) return bad("hc_quantize_i8: cols must be multiple of 8");
+    const uint64_t n = uint64_t(rows) * cols;
+    if (!fits(w_bf16, n * 2u) || !aligned16(w_bf16)) return bad("hc_quantize_i8: w_bf16 too small / unaligned");
+    if (!fits(w_i8, n) || !aligned8(w_i8)) return bad("hc_quantize_i8: w_i8 too small / unaligned");
+    if (!fits(w_scale_f32, uint64_t(rows) * 4u)) return bad("hc_quantize_i8: w_scale too small");
+    const auto     st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t gx = detail::moe_grid_avoid_stall(1u, (rows + kWaves - 1u) / kWaves, kWaves);
+    hipLaunchKernelGGL(k_hc_quantize_i8, dim3(gx), dim3(kThreads), 0, st,
+                       static_cast<const uint16_t*>(w_bf16.dev_ptr),
+                       static_cast<int8_t*>(w_i8.dev_ptr),
+                       static_cast<float*>(w_scale_f32.dev_ptr),
+                       rows, cols);
+    return hip_err(hipGetLastError(), "launch_hc_quantize_i8");
+}
+
 Status launch_hc_write(HipStream& stream, const DeviceView& h, const DeviceView& y, Q4DType y_dtype,
                        const DeviceView& inj, uint32_t num_tokens, uint32_t hidden, uint32_t hc) {
     const uint64_t n = uint64_t(num_tokens) * hc * hidden;
@@ -1478,6 +1912,20 @@ Status launch_hc_write(HipStream& stream, const DeviceView& h, const DeviceView&
     if (!fits(y, uint64_t(num_tokens) * hidden * q4_dtype_bytes(y_dtype))) return bad("write y too small");
     if (!fits(inj, uint64_t(num_tokens) * hc * 4u)) return bad("write inj too small");
     const auto st = static_cast<hipStream_t>(stream.native_handle());
+    if (hc == 4u && (hidden & 7u) == 0u && num_tokens <= 65535u && aligned16(h) && aligned16(y) && aligned16(inj)) {
+        const uint32_t gx = (hidden / 8u + 255u) / 256u;
+        const uint32_t gy = detail::moe_grid_avoid_stall(gx, num_tokens, 8u);
+        if (y_dtype == Q4DType::BF16) {
+            hipLaunchKernelGGL((k_hc_write_vec8<true>), dim3(gx, gy), dim3(256), 0, st,
+                               static_cast<uint16_t*>(h.dev_ptr), static_cast<const void*>(y.dev_ptr),
+                               static_cast<const float*>(inj.dev_ptr), num_tokens, hidden);
+        } else {
+            hipLaunchKernelGGL((k_hc_write_vec8<false>), dim3(gx, gy), dim3(256), 0, st,
+                               static_cast<uint16_t*>(h.dev_ptr), static_cast<const void*>(y.dev_ptr),
+                               static_cast<const float*>(inj.dev_ptr), num_tokens, hidden);
+        }
+        return hip_err(hipGetLastError(), "launch_hc_write");
+    }
     if (y_dtype == Q4DType::BF16) {
         hipLaunchKernelGGL((k_hc_write<true>), dim3(elementwise_blocks(n)), dim3(256), 0, st,
                            static_cast<uint16_t*>(h.dev_ptr), static_cast<const void*>(y.dev_ptr),

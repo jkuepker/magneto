@@ -735,6 +735,124 @@ void test_mhc() {
     }
 }
 
+void test_mhc_i8() {
+    std::printf("[2b] mHC INT8 shadow quantize + Class X rows_exact + hc_write_vec8 parity\n");
+    Rng r(202);
+    const size_t H = 2048, HC = 4, LR = 256, N = HC * H;
+    const auto nw_b = rand_bf16(r, N, 0.5), wd_b = rand_bf16(r, LR * N, 0.3), wu_b = rand_bf16(r, N * LR, 0.3),
+               wi_b = rand_bf16(r, HC * N, 0.3);
+    auto dnw = dup(nw_b), dwd = dup(wd_b), dwu = dup(wu_b), dwi = dup(wi_b);
+    auto dwd_i8 = dalloc(LR * N), dwd_s = dalloc(LR * 4), dwu_i8 = dalloc(N * LR), dwu_s = dalloc(N * 4);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), uint32_t(LR), uint32_t(N)));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), uint32_t(N), uint32_t(LR)));
+    sync();
+
+    HcWeights hw{dnw.view(), dwd.view(), dwu.view(), dwi.view(),
+                 dwd_i8.view(), dwd_s.view(), dwu_i8.view(), dwu_s.view(),
+                 uint32_t(H), uint32_t(HC), uint32_t(LR)};
+    const auto nwd = dec(nw_b);
+    std::vector<float> wdf(wd_b.size()), wuf(wu_b.size()), wif(wi_b.size());
+    for (size_t i = 0; i < wd_b.size(); ++i) wdf[i] = b2f(wd_b[i]);
+    for (size_t i = 0; i < wu_b.size(); ++i) wuf[i] = b2f(wu_b[i]);
+    for (size_t i = 0; i < wi_b.size(); ++i) wif[i] = b2f(wi_b[i]);
+    auto quant_dequant_rows = [](const std::vector<float>& src, size_t rows, size_t cols) {
+        std::vector<float> out(rows * cols, 0.0f);
+        for (size_t row = 0; row < rows; ++row) {
+            float amax = 0.0f;
+            for (size_t c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[row * cols + c]));
+            const float scale = amax / 127.0f;
+            const float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (size_t c = 0; c < cols; ++c) {
+                int q = static_cast<int>(std::nearbyint(src[row * cols + c] * inv));
+                q     = std::max(-127, std::min(127, q));
+                out[row * cols + c] = static_cast<float>(q) * scale;
+            }
+        }
+        return out;
+    };
+    const auto wdf_q = quant_dequant_rows(wdf, LR, N);
+    const auto wuf_q = quant_dequant_rows(wuf, HC * H, LR);
+
+    for (const size_t R : {size_t(1), size_t(4), size_t(16), size_t(17)}) {
+        const auto hR = rand_bf16(r, R * N, 1.5);
+        auto dhR = dup(hR);
+        auto dxR = dalloc(R * H * 2), dinjR = dalloc(R * HC * 4), dxmR = dalloc(R * H * 2);
+        auto wsR = dalloc(hc_workspace_bytes(uint32_t(R), uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        CHECK_OK(launch_hc_read(*gpu.st, hw, dhR.view(), dxR.view(), dinjR.view(), wsR.view(), uint32_t(R)));
+        CHECK_OK(launch_hc_mixer(*gpu.st, hw, dhR.view(), dxmR.view(), wsR.view(), uint32_t(R)));
+        sync();
+        const auto xR = dl<uint16_t>(dxR.view(), R * H), xmR = dl<uint16_t>(dxmR.view(), R * H);
+        const auto injR = dl<float>(dinjR.view(), R * HC);
+        std::vector<double> xrR, injrR, xrQ, injrQ;
+        hc_reference(R, H, HC, LR, hR, nwd, wdf, wuf, wif, xrR, injrR);
+        hc_reference(R, H, HC, LR, hR, nwd, wdf_q, wuf_q, wif, xrQ, injrQ);
+        const std::string rtag = " [i8 R=" + std::to_string(R) + "]";
+        Acc ax(("hc_i8 x vs i8-deq" + rtag).c_str()), ai(("hc_i8 inj" + rtag).c_str());
+        for (size_t i = 0; i < R * H; ++i) ax.bf(xR[i], xrQ[i], i, 1.5e-2);
+        for (size_t i = 0; i < R * HC; ++i) ai.f32(injR[i], injrQ[i], i, 1e-4, 1e-6);
+        ax.finish();
+        ai.finish();
+        double num2 = 0.0, den2 = 0.0;
+        for (size_t i = 0; i < R * H; ++i) {
+            const double d = static_cast<double>(b2f(xR[i])) - xrR[i];
+            num2 += d * d;
+            den2 += xrR[i] * xrR[i];
+        }
+        const double rel_l2 = std::sqrt(num2 / std::max(den2, 1e-12));
+        CHECK(rel_l2 <= 0.05);
+        std::printf("  ok   %-48s rel_l2=%.5f\n", ("hc_i8 x vs bf16" + rtag).c_str(), rel_l2);
+
+        if (R > 1) {
+            auto ws1 = dalloc(hc_workspace_bytes(1, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+            for (size_t t = 0; t < R; ++t) {
+                auto dh1 = dalloc(N * 2, false);
+                upload_bytes(dh1.view(), &hR[t * N], N * 2);
+                auto dx1 = dalloc(H * 2), dinj1 = dalloc(HC * 4), dxm1 = dalloc(H * 2);
+                CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx1.view(), dinj1.view(), ws1.view(), 1));
+                CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm1.view(), ws1.view(), 1));
+                sync();
+                const auto x1 = dl<uint16_t>(dx1.view(), H), xm1 = dl<uint16_t>(dxm1.view(), H);
+                const auto inj1 = dl<float>(dinj1.view(), HC);
+                const std::string tag = rtag + " row " + std::to_string(t);
+                check_bits(("hc_i8 rows_exact x" + tag).c_str(), x1.data(), &xR[t * H], H * 2);
+                check_bits(("hc_i8 rows_exact inj" + tag).c_str(), inj1.data(), &injR[t * HC], HC * 4);
+                check_bits(("hc_i8 mixer rows_exact x" + tag).c_str(), xm1.data(), &xmR[t * H], H * 2);
+            }
+        }
+    }
+
+    // hc_write_vec8 vs scalar k_hc_write (shifted by +2 bytes to exercise scalar fallback cleanly) -> 0-bit-diff
+    {
+        const size_t Tw = 17;
+        const auto h0 = rand_bf16(r, Tw * N + 2, 1.5), yb = rand_bf16(r, Tw * H + 2, 1.0);
+        std::vector<float> yf(Tw * H + 1), inj(Tw * HC);
+        for (auto& v : yf) v = static_cast<float>(r.gauss());
+        for (auto& v : inj) v = static_cast<float>(r.sym(1.5));
+        auto dinj = dup(inj), dyb = dup(yb), dyf = dup(yf);
+        auto dh_v = dalloc(Tw * N * 2), dh_s = dalloc(Tw * N * 2 + 4);
+        auto dh_vf = dalloc(Tw * N * 2), dh_sf = dalloc(Tw * N * 2 + 4);
+        upload_bytes(dh_v.view(), h0.data(), Tw * N * 2);
+        upload_bytes(dh_s.view(2, Tw * N * 2), h0.data(), Tw * N * 2);
+        upload_bytes(dh_vf.view(), h0.data(), Tw * N * 2);
+        upload_bytes(dh_sf.view(2, Tw * N * 2), h0.data(), Tw * N * 2);
+        CHECK_OK(launch_hc_write(*gpu.st, dh_v.view(), dyb.view(0, Tw * H * 2), Q4DType::BF16, dinj.view(),
+                                 uint32_t(Tw), uint32_t(H), uint32_t(HC)));
+        CHECK_OK(launch_hc_write(*gpu.st, dh_s.view(2, Tw * N * 2), dyb.view(0, Tw * H * 2), Q4DType::BF16,
+                                 dinj.view(), uint32_t(Tw), uint32_t(H), uint32_t(HC)));
+        CHECK_OK(launch_hc_write(*gpu.st, dh_vf.view(), dyf.view(0, Tw * H * 4), Q4DType::F32, dinj.view(),
+                                 uint32_t(Tw), uint32_t(H), uint32_t(HC)));
+        CHECK_OK(launch_hc_write(*gpu.st, dh_sf.view(2, Tw * N * 2), dyf.view(0, Tw * H * 4), Q4DType::F32,
+                                 dinj.view(), uint32_t(Tw), uint32_t(H), uint32_t(HC)));
+        sync();
+        const auto rv  = dl<uint16_t>(dh_v.view(), Tw * N);
+        const auto rs  = dl<uint16_t>(dh_s.view(2, Tw * N * 2), Tw * N);
+        const auto rvf = dl<uint16_t>(dh_vf.view(), Tw * N);
+        const auto rsf = dl<uint16_t>(dh_sf.view(2, Tw * N * 2), Tw * N);
+        check_bits("hc_write_vec8 vs scalar BF16", rv.data(), rs.data(), Tw * N * 2);
+        check_bits("hc_write_vec8 vs scalar F32", rvf.data(), rsf.data(), Tw * N * 2);
+    }
+}
+
 // ============================================================================
 // 3. PLE
 // ============================================================================
@@ -1057,7 +1175,7 @@ void test_gdn_recurrent() {
     const GdnDims d{};
     const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD;
     const uint64_t rec = static_cast<uint64_t>(SZ) * 4;
-    auto dstate = dalloc(32 * rec);
+    auto dstate = dalloc(34 * rec);
     const SlotStateView sv{dstate.view(), rec};
 
     // --- 96 decode steps (T=1, in == out == slot 0) vs FP64 ---
@@ -1124,6 +1242,25 @@ void test_gdn_recurrent() {
             check_bits("gdn rows_exact R=4 (4 seqs) vs 4x R=1: o", hm.data(), hc.data(), hm.size() * 2);
             const auto sm = dl<float>(dstate.view(20 * rec, 4 * rec), 4 * SZ), sc = dl<float>(dstate.view(24 * rec, 4 * rec), 4 * SZ);
             check_bits("gdn rows_exact R=4 (4 seqs) vs 4x R=1: S", sm.data(), sc.data(), sm.size() * 4);
+        }
+        // (c) one 16-token sequence (k=15 verify window) == 16 chained single-row launches
+        {
+            const GdnIn in = gdn_gen(r, 16, d);
+            const GdnDev dv = gdn_upload(in);
+            auto om = dalloc(16 * nv * HD * 2), oc = dalloc(16 * nv * HD * 2);
+            std::vector<int32_t> tout_m(16), tout_c(16);
+            for (int j = 0; j < 16; ++j) { tout_m[static_cast<size_t>(j)] = 1 + j; }
+            auto bm = make_batch({0, 16}, {0}, tout_m, iota_i(16), std::vector<int32_t>(16, 0));
+            CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bm, d, dv, 0, 16, sv, om, 0));
+            for (int j = 0; j < 16; ++j) {
+                auto bj = make_batch({0, 1}, {j == 0 ? 0 : 16 + j}, {17 + j}, {0}, {0});
+                CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bj, d, dv, static_cast<size_t>(j), 1, sv, oc, static_cast<size_t>(j)));
+            }
+            sync();
+            const auto hm = dl<uint16_t>(om.view(), 16 * nv * HD), hc = dl<uint16_t>(oc.view(), 16 * nv * HD);
+            check_bits("gdn rows_exact R=16 (one seq) vs 16x R=1: o", hm.data(), hc.data(), hm.size() * 2);
+            const auto sm = dl<float>(dstate.view(1 * rec, 16 * rec), 16 * SZ), sc = dl<float>(dstate.view(17 * rec, 16 * rec), 16 * SZ);
+            check_bits("gdn rows_exact R=16 (one seq) vs 16x R=1: S per row", sm.data(), sc.data(), sm.size() * 4);
         }
     }
 }
@@ -3946,6 +4083,39 @@ void test_fitq_dense_splitk_bitwise() {
             }
         }
     }
+
+    // 3. Packed T6 wide projection (N=8192, K=2048, M=1,4,16 -> Qwen4 in_proj_qkv / q_proj)
+    {
+        const uint32_t Nw = 8192u, Kw = 2048u;
+        const auto* spec = fitq_code_spec(FitqCodeType::T6);
+        std::vector<uint32_t> pay(size_t(Nw / 16u) * (Kw / 16u) * spec->W);
+        for (auto& v : pay) v = rand_u32(r);
+        std::vector<uint16_t> sr_w(Nw);
+        for (auto& v : sr_w) v = f2h_pos(0.05f + 0.25f * static_cast<float>(r.uni()));
+        std::vector<uint32_t> sin_w(Kw / 32u), os_w(Nw / 32u);
+        for (auto& v : sin_w) v = rand_u32(r);
+        for (auto& v : os_w) v = rand_u32(r);
+        auto d_pay = dup(pay), d_srw = dup(sr_w), d_sinw = dup(sin_w), d_osw = dup(os_w);
+        for (const uint32_t M : {1u, 4u, 16u}) {
+            const auto x = rand_bf16(r, size_t(M) * Kw, 1.0);
+            auto d_x = dup(x), d_a = dalloc(size_t(M) * Kw), d_amax = dalloc(M * 4u), d_suma = dalloc(M * 4u);
+            auto d_ref = dalloc(size_t(M) * Nw * 2u), d_got = dalloc(size_t(M) * Nw * 2u);
+            fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sinw.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                            d_suma.dev_ptr(), M, Kw, Kw);
+            fk::FitqDenseParams dp{};
+            dp.M = M; dp.N = Nw; dp.K = Kw; dp.rot_in = Kw; dp.rot_out = 128u; dp.unit = 0.05f;
+            dp.kind = FitqStorageKind::Packed; dp.code = FitqCodeType::T6; dp.out_is_f32 = false;
+            fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_pay.dev_ptr(),
+                                          d_srw.dev_ptr(), d_osw.dev_ptr(), d_ref.dev_ptr(), dp, nullptr);
+            fk::launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_pay.dev_ptr(),
+                                          d_srw.dev_ptr(), d_osw.dev_ptr(), d_got.dev_ptr(), dp, d_scr.dev_ptr());
+            sync();
+            const auto y_ref = dl<uint16_t>(d_ref.view(), size_t(M) * Nw);
+            const auto y_got = dl<uint16_t>(d_got.view(), size_t(M) * Nw);
+            check_bits(("fitq packed splitk T6 N=8192 M=" + std::to_string(M)).c_str(),
+                       y_ref.data(), y_got.data(), size_t(M) * Nw * 2u);
+        }
+    }
 }
 
 void test_qwen4_prefix_cache_gpu() {
@@ -4460,6 +4630,7 @@ int main() {
 
     test_rmsnorm();
     test_mhc();
+    test_mhc_i8();
     test_ple_fp8();
     test_ple_gate();
     test_ple_conv();

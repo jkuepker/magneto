@@ -276,64 +276,128 @@ __global__ __launch_bounds__(256) void k_gdn_qk_norm(const uint16_t* __restrict_
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Exact recurrent step. grid (nv * 4, num_seqs), block 32 (one wave): (head h, v tile vt) of sequence s.
+// Exact recurrent step. grid (nv [+ pad], num_seqs), block 256 (8 waves): (head h) of sequence s.
+// Lane owns 4 contiguous v columns (v4 = 4 * lane, 16 B float4 coalesced state + v + 8 B uint2 o).
+// Wave w owns 16 k rows (k0 = 16 * w .. +15) in register-resident float4 s[16] (0 state LDS, 9 KB LDS total).
 // ---------------------------------------------------------------------------------------------------------
-__global__ __launch_bounds__(32) void k_gdn_recurrent(const float* __restrict__ q, const float* __restrict__ k,
+__global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__ q, const float* __restrict__ k,
                                                       const float* __restrict__ v, const float* __restrict__ beta,
                                                       const float* __restrict__ g, float* state, uint64_t rec_f32,
                                                       const int32_t* __restrict__ cu_seqlens,
                                                       const int32_t* __restrict__ seq_in,
                                                       const int32_t* __restrict__ tok_out,
                                                       uint16_t* __restrict__ o, uint32_t nv) {
-    __shared__ float Ss[kD * kVTile];
     __shared__ float qs[kD];
     __shared__ float ks[kD];
-    const uint32_t lane = threadIdx.x;
-    const uint32_t h    = blockIdx.x / (kD / kVTile);
-    const uint32_t vcol = (blockIdx.x % (kD / kVTile)) * kVTile + lane;
-    const uint32_t s    = blockIdx.y;
-    const int32_t  t0   = cu_seqlens[s];
-    const int32_t  t1   = cu_seqlens[s + 1u];
-    const int32_t  rin  = seq_in[s];
+    __shared__ float red_k[8u][kD];
+    __shared__ float red_o[8u][kD];
+
+    const uint32_t h = blockIdx.x;
+    if (h >= nv) return;  // block-uniform (stall-avoidance padding), before any barrier
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k0   = wave * 16u;
+    const uint32_t v4   = lane * 4u;
+    const uint32_t s_id = blockIdx.y;
+    const int32_t  t0   = cu_seqlens[s_id];
+    const int32_t  t1   = cu_seqlens[s_id + 1u];
+    const int32_t  rin  = seq_in[s_id];
     const uint64_t hoff = uint64_t(h) * kD * kD;
 
+    float4 s[16];
     if (rin >= 0) {
-        const float* sp = state + uint64_t(rin) * rec_f32 + hoff;
-        for (uint32_t kk = 0u; kk < kD; ++kk) Ss[kk * kVTile + lane] = sp[kk * kD + vcol];
+        const float* sp = state + uint64_t(rin) * rec_f32 + hoff + v4;
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s[i] = *reinterpret_cast<const float4*>(sp + uint64_t(k0 + i) * kD);
+        }
     } else {
-        for (uint32_t kk = 0u; kk < kD; ++kk) Ss[kk * kVTile + lane] = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) s[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     for (int32_t t = t0; t < t1; ++t) {
         const uint64_t th = uint64_t(t) * nv + h;
         const uint64_t hb = th * kD;
-        q4_lds_barrier();  // previous step's readers of qs/ks are done
-        *reinterpret_cast<float4*>(qs + lane * 4u) = *reinterpret_cast<const float4*>(q + hb + lane * 4u);
-        *reinterpret_cast<float4*>(ks + lane * 4u) = *reinterpret_cast<const float4*>(k + hb + lane * 4u);
-        q4_lds_barrier();
-        const float eg = expf(g[th]);
-        const float bt = beta[th];
-        const float vt = v[hb + vcol];
+        if (tid < kD) {
+            qs[tid] = q[hb + tid];
+            ks[tid] = k[hb + tid];
+        }
+        q4_lds_barrier();  // qs / ks visible (and wave 0 finished reading previous step's red_o)
 
-        float kvm = 0.0f;
-        for (uint32_t kk = 0u; kk < kD; ++kk) {
-            const float sv = Ss[kk * kVTile + lane] * eg;
-            Ss[kk * kVTile + lane] = sv;
-            kvm = fmaf(sv, ks[kk], kvm);
+        const float  eg = expf(g[th]);
+        const float  bt = beta[th];
+        const float4 vt = *reinterpret_cast<const float4*>(v + hb + v4);
+
+        float4 kvm_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s[i].x *= eg;
+            s[i].y *= eg;
+            s[i].z *= eg;
+            s[i].w *= eg;
+            const float kv = ks[k0 + i];
+            kvm_w.x = fmaf(s[i].x, kv, kvm_w.x);
+            kvm_w.y = fmaf(s[i].y, kv, kvm_w.y);
+            kvm_w.z = fmaf(s[i].z, kv, kvm_w.z);
+            kvm_w.w = fmaf(s[i].w, kv, kvm_w.w);
         }
-        const float delta = (vt - kvm) * bt;
-        float oacc = 0.0f;
-        for (uint32_t kk = 0u; kk < kD; ++kk) {
-            const float sv = fmaf(ks[kk], delta, Ss[kk * kVTile + lane]);
-            Ss[kk * kVTile + lane] = sv;
-            oacc = fmaf(sv, qs[kk], oacc);
+        *reinterpret_cast<float4*>(&red_k[wave][v4]) = kvm_w;
+        q4_lds_barrier();  // all 8 wave kvm partials in red_k
+
+        float4 kvm = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const float4 r4 = *reinterpret_cast<const float4*>(&red_k[w][v4]);
+            kvm.x += r4.x;
+            kvm.y += r4.y;
+            kvm.z += r4.z;
+            kvm.w += r4.w;
         }
-        o[hb + vcol] = f2bf_rne(oacc);
+        const float4 delta = make_float4((vt.x - kvm.x) * bt, (vt.y - kvm.y) * bt,
+                                         (vt.z - kvm.z) * bt, (vt.w - kvm.w) * bt);
+
+        float4 oacc_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const float kv = ks[k0 + i];
+            const float qv = qs[k0 + i];
+            s[i].x = fmaf(kv, delta.x, s[i].x);
+            s[i].y = fmaf(kv, delta.y, s[i].y);
+            s[i].z = fmaf(kv, delta.z, s[i].z);
+            s[i].w = fmaf(kv, delta.w, s[i].w);
+            oacc_w.x = fmaf(s[i].x, qv, oacc_w.x);
+            oacc_w.y = fmaf(s[i].y, qv, oacc_w.y);
+            oacc_w.z = fmaf(s[i].z, qv, oacc_w.z);
+            oacc_w.w = fmaf(s[i].w, qv, oacc_w.w);
+        }
 
         const int32_t ro = tok_out[t];
         if (ro >= 0) {
-            float* dp = state + uint64_t(ro) * rec_f32 + hoff;
-            for (uint32_t kk = 0u; kk < kD; ++kk) dp[kk * kD + vcol] = Ss[kk * kVTile + lane];
+            float* dp = state + uint64_t(ro) * rec_f32 + hoff + v4;
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                *reinterpret_cast<float4*>(dp + uint64_t(k0 + i) * kD) = s[i];
+            }
+        }
+
+        *reinterpret_cast<float4*>(&red_o[wave][v4]) = oacc_w;
+        q4_lds_barrier();  // all 8 wave oacc partials in red_o; qs/ks dead until next iteration
+
+        if (wave == 0u) {
+            float4 oacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const float4 r4 = *reinterpret_cast<const float4*>(&red_o[w][v4]);
+                oacc.x += r4.x;
+                oacc.y += r4.y;
+                oacc.z += r4.z;
+                oacc.w += r4.w;
+            }
+            const uint32_t p0 = f2bf_rne(oacc.x) | (f2bf_rne(oacc.y) << 16);
+            const uint32_t p1 = f2bf_rne(oacc.z) | (f2bf_rne(oacc.w) << 16);
+            *reinterpret_cast<uint2*>(o + hb + v4) = make_uint2(p0, p1);
         }
     }
 }
@@ -582,8 +646,9 @@ Status launch_gdn_recurrent_step(HipStream& stream, const Q4Batch& batch, const 
     s = check_state(state, uint64_t(nv) * kD * kD * 4u);
     if (!s.ok()) return s;
     if (!fits(o_out, uint64_t(batch.num_tokens) * dims.v_dim() * 2u)) return bad("o_out too small");
-    const auto st = static_cast<hipStream_t>(stream.native_handle());
-    hipLaunchKernelGGL(k_gdn_recurrent, dim3(nv * (kD / kVTile), batch.num_seqs), dim3(32), 0, st,
+    const auto     st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t gx = detail::moe_grid_avoid_stall(batch.num_seqs, nv, 8u);
+    hipLaunchKernelGGL(k_gdn_recurrent, dim3(gx, batch.num_seqs), dim3(256), 0, st,
                        static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
                        static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
                        static_cast<const float*>(g.dev_ptr), static_cast<float*>(state.base.dev_ptr),

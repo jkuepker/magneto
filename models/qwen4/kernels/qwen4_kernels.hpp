@@ -147,14 +147,23 @@ Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const
 // 2. mHC 4-stream hyper-connections (`qwen4_mhc.hip`, §3.3)
 // ============================================================================
 struct HcWeights {
-    DeviceView norm_w;   // BF16 [hc * H]           hc_norm (zero-centered; stream s reads w[s*H + c], weight_groups = hc)
-    DeviceView w_down;   // BF16 [lowrank, hc * H]
-    DeviceView w_up;     // BF16 [hc * H, lowrank]
-    DeviceView w_inj;    // BF16 [hc, hc * H]       (ignored by launch_hc_mixer)
+    DeviceView norm_w;     // BF16 [hc * H]           hc_norm (zero-centered; stream s reads w[s*H + c], weight_groups = hc)
+    DeviceView w_down;     // BF16 [lowrank, hc * H]
+    DeviceView w_up;       // BF16 [hc * H, lowrank]
+    DeviceView w_inj;      // BF16 [hc, hc * H]       (ignored by launch_hc_mixer)
+    // Optional per-row symmetric INT8 shadows for Class X (decode/verify); Class F (prefill) uses BF16 above.
+    DeviceView w_down_i8;  // I8   [lowrank, hc * H]
+    DeviceView w_down_s;   // F32  [lowrank]
+    DeviceView w_up_i8;    // I8   [hc * H, lowrank]
+    DeviceView w_up_s;     // F32  [hc * H]
     uint32_t   hidden  = kQ4Hidden;
     uint32_t   hc      = kQ4HcCount;
     uint32_t   lowrank = kQ4HcLowrank;
 };
+
+// Startup per-row symmetric INT8 quantization (`rows x cols` BF16 -> `rows x cols` I8 + `rows` F32 scales).
+Status launch_hc_quantize_i8(HipStream& stream, const DeviceView& w_bf16, const DeviceView& w_i8,
+                             const DeviceView& w_scale_f32, uint32_t rows, uint32_t cols);
 
 // Scratch for the Class X launch_hc_read / launch_hc_mixer: hn F32 [T, hc*H] + d F32 [T, lowrank + hc].
 constexpr uint64_t hc_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,

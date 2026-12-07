@@ -88,9 +88,10 @@ void launch_fitq_rotate_quant_a8(void* stream,
 //    Supports `p.out_is_f32` (raw F32 logits for `lm_head`). With a non-null `splitk_f32_scratch` (int32 partials,
 //    stream-ordered, must not alias any input / output) decode shapes take an exact int32 Split-K path that is
 //    0-bit-diff vs the single-pass kernel (BF16 and F32 outputs, any `rot_out`):
-//      - Plain8: `M <= 8, N <= 9216, K >= 1024, K % 16 == 0` (1..4 splits, <= 288 KiB scratch);
+//      - Plain8: `M <= 16, N <= 9216, K >= 1024, K % 16 == 0` (1..4 splits, <= 576 KiB scratch);
 //        `out_is_f32 && rot_out == 1` keeps the coalesced lm_head GEMV fast path first.
-//      - Packed (t2..t6): `M <= 8, N <= 4096, K >= 1024, K % 64 == 0` (4 splits if N <= 2048 else 2, <= 256 KiB).
+//      - Packed (t2..t6): `M <= 16, N <= 8192, K >= 1024, K % 64 == 0` (4 splits if N <= 2048 else 2,
+//        or 4 for N <= 8192 & M <= 8 else 2; <= 1.0 MiB <= `kFitqDenseSplitkScratchBytes`).
 //    `kFitqDenseSplitkScratchBytes` (>= every Split-K requirement) is the recommended scratch size.
 inline constexpr uint64_t kFitqDenseSplitkScratchBytes = 2ULL << 20;
 void launch_fitq_dense_a8_simt(void* stream,
