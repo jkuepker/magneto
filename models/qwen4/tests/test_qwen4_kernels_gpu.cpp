@@ -5131,6 +5131,244 @@ void test_gqa_qsa_4group_property() {
     check_close("gqa qsa 4-group wmma T=34 multi-seq vs ref", w_out, r_out, 5e-3, -1);
 }
 
+void test_gqa_split_and_radix_select_6g_property() {
+    std::printf("[6g-1] GQA split union+offset rows_exact & QSA 4-pass radix selection property\n");
+    Rng r(0x6701ULL);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 16u;
+    const auto kinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    KvDev kv = make_kv(2, max_pages, &kinit, &vinit);
+
+    // Compare T=4 rows_exact split path (with sparse + dense + empty sel rows) against T=1 per-row calls (0-bit-diff)
+    // and against exact ref at L > 2051.
+    const size_t T = 4u;
+    const std::vector<int32_t> cu = {0, 1, 2, 3, 4};
+    std::vector<int32_t> pos = {2405, 199, 2055, 17};
+    std::vector<int32_t> slot = {0, 1, 0, -1};
+    std::vector<int32_t> cnt = {129, 200, 0, 0};
+    std::vector<int32_t> sel(T * kSelStride, 0);
+    for (int32_t i = 0; i < 129; ++i) sel[i] = i * 16;
+    for (int32_t i = 0; i < 200; ++i) sel[kSelStride + i] = i;
+
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    auto b = make_batch(cu, {-1, -1, -1, -1}, {-1, -1, -1, -1}, pos, slot);
+    auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref = dalloc(T * nq * HD * 2u), dout4 = dalloc(T * nq * HD * 2u), dout1 = dalloc(nq * HD * 2u);
+    auto dws4 = dalloc(gqa_attn_workspace_bytes(uint32_t(T), gd));
+    auto dws1 = dalloc(gqa_attn_workspace_bytes(1u, gd));
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            uint32_t(kSelStride), dref.view()));
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), dout4.view(), dws4.view(), true));
+    sync();
+    const auto g4 = dl<uint16_t>(dout4.view(), T * nq * HD);
+    const auto rf = dl<uint16_t>(dref.view(), T * nq * HD);
+    std::vector<uint16_t> g1_all(T * nq * HD);
+    for (size_t t = 0; t < T; ++t) {
+        auto b1 = make_batch({0, 1}, {-1}, {-1}, {pos[t]}, {slot[t]});
+        CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b1.b, gd, dq.view(t * nq * HD * 2u, nq * HD * 2u),
+                                            dg.view(t * nq * HD * 2u, nq * HD * 2u), kv.view,
+                                            dsel.view(t * kSelStride * 4u, kSelStride * 4u),
+                                            dcnt.view(t * 4u, 4u), uint32_t(kSelStride), dout1.view(), dws1.view(), true));
+        sync();
+        const auto r1 = dl<uint16_t>(dout1.view(), nq * HD);
+        std::memcpy(&g1_all[t * nq * HD], r1.data(), nq * HD * 2u);
+    }
+    check_bits("gqa split union+off T=4 vs 4x T=1 (0-bit-diff)", g4.data(), g1_all.data(), T * nq * HD * 2u);
+    check_close("gqa split union+off T=4 vs ref", g4, rf, 2e-3, -1);
+
+    // Verify 4-pass radix k_qsa_select bit-exact vs host stable_sort at large group counts (n_c = 1024, forced & ties).
+    const QsaDims qd{};
+    const size_t TQ = 16u, maxg = 1024u;
+    auto iqk = rand_bf16(r, TQ * 640u, 1.2);
+    for (size_t t = 0; t < TQ; ++t) {
+        if ((t & 3u) == 0u) {
+            for (size_t d = 0; d < 128u; ++d) iqk[t * 640u + 512u + d] = 0u;  // all-tie case
+        } else if ((t & 3u) == 1u) {
+            for (size_t d = 0; d < 128u; ++d) iqk[t * 640u + 512u + d] = 0x8000u;  // -0.0f tie edge
+        }
+    }
+    const auto qlw = uni_bf16(r, 128u, -0.5, 0.5), klw = uni_bf16(r, 128u, -0.5, 0.5);
+    // Populate maxg=1024 groups cleanly by advancing slot 0 across 4096 positions, then score TQ positions in [2052..4095].
+    auto dpend = dalloc(kQ4QsaPendingSlots * 256u), dgroups = dalloc(maxg * 256u);
+    QsaBuffers bufs;
+    bufs.ik_pending = SlotStateView{dpend.view(), kQ4QsaPendingSlots * 256u};
+    bufs.ik_groups = SlotStateView{dgroups.view(), maxg * 256u};
+    bufs.max_groups = uint32_t(maxg);
+    const size_t FillT = 4096u;
+    auto dfill_iqk = dup(rand_bf16(r, FillT * 640u, 1.2));
+    auto dqlw = dup(qlw), dklw = dup(klw);
+    auto df_iq = dalloc(FillT * 4u * 128u * 2u), df_ik = dalloc(FillT * 128u * 2u),
+         df_sc = dalloc(FillT * maxg * 4u), df_sel = dalloc(FillT * kSelStride * 4u), df_cnt = dalloc(FillT * 4u);
+    auto bfill = make_batch({0, int32_t(FillT)}, {-1}, std::vector<int32_t>(FillT, -1), iota_i(FillT),
+                            std::vector<int32_t>(FillT, 0));
+    CHECK_OK(launch_qsa_index_and_select(*gpu.st, bfill.b, qd, dfill_iqk.view(), dqlw.view(), dklw.view(), bufs,
+                                         df_iq.view(), df_ik.view(), df_sc.view(), df_sel.view(), df_cnt.view()));
+    sync();
+    const auto sc_all = dl<float>(df_sc.view(), FillT * maxg);
+    const auto sel_all = dl<int32_t>(df_sel.view(), FillT * kSelStride);
+    const auto cnt_all = dl<int32_t>(df_cnt.view(), FillT);
+    size_t bad = 0;
+    for (const size_t p : {size_t(2051), size_t(2052), size_t(3071), size_t(3500), size_t(4094), size_t(4095)}) {
+        const size_t n_c = (p + 1u) / 4u;
+        const bool forced = (p % 4u == 3u);
+        const size_t tail = forced ? 0u : (p % 4u + 1u);
+        if (cnt_all[p] != int32_t(2048u + tail)) { ++bad; continue; }
+        const float* sr = &sc_all[p * maxg];
+        std::vector<uint32_t> cand;
+        for (size_t g = 0; g < n_c; ++g)
+            if (!(forced && g == n_c - 1u)) cand.push_back(uint32_t(g));
+        std::stable_sort(cand.begin(), cand.end(), [&](uint32_t a, uint32_t c) { return sr[a] > sr[c]; });
+        cand.resize(kQ4QsaTopkGroups - (forced ? 1u : 0u));
+        if (forced) cand.push_back(uint32_t(n_c - 1u));
+        std::sort(cand.begin(), cand.end());
+        std::vector<int32_t> want;
+        for (uint32_t g : cand)
+            for (uint32_t i = 0; i < 4u; ++i) want.push_back(int32_t(4u * g + i));
+        for (size_t tkn = 4u * n_c; tkn <= p; ++tkn) want.push_back(int32_t(tkn));
+        const int32_t* sl = &sel_all[p * kSelStride];
+        for (size_t j = 0; j < want.size(); ++j)
+            if (sl[j] != want[j]) { ++bad; break; }
+    }
+    CHECK(bad == 0);
+    std::printf("  ok   qsa radix selection at L<=4096 (%zu bad)\n", bad);
+}
+
+void test_rmsnorm_and_gdn_conv_vec_6g_property() {
+    std::printf("[6g-2] RMSNorm vec8/vec4 alignment-invariant rows_exact & GDN conv vec8 property\n");
+    Rng r(0x6702ULL);
+    // 1. RMSNorm gs=2048 & gs=128: R=16 vs 16x R=1, aligned vs +2B unaligned sub-view, and x==y aliasing (0-bit-diff).
+    for (const uint32_t gs : {2048u, 128u}) {
+        const uint32_t R = 16u;
+        const size_t n = size_t(R) * gs;
+        auto x = rand_bf16(r, n + 4u, 1.5), w = uni_bf16(r, gs + 4u, -0.7, 1.7), z = rand_bf16(r, n + 4u, 1.5);
+        auto dx = dup(x), dw = dup(w), dz = dup(z);
+        auto y_al = dalloc((n + 4u) * 2u), y_un = dalloc((n + 4u) * 2u), y_r1 = dalloc(gs * 2u);
+        auto dx_ip = dup(x);
+        CHECK_OK(launch_zero_centered_rmsnorm_bf16(*gpu.st, dx.view(0, n * 2u), dw.view(0, gs * 2u),
+                                                   y_al.view(0, n * 2u), R, gs));
+        CHECK_OK(launch_zero_centered_rmsnorm_bf16(*gpu.st, dx.view(2u, n * 2u), dw.view(0, gs * 2u),
+                                                   y_un.view(2u, n * 2u), R, gs));
+        CHECK_OK(launch_zero_centered_rmsnorm_bf16(*gpu.st, dx_ip.view(0, n * 2u), dw.view(0, gs * 2u),
+                                                   dx_ip.view(0, n * 2u), R, gs));
+        sync();
+        // Also compare R=16 aligned output against R=1 unaligned rows from shifted dx.
+        const auto hal = dl<uint16_t>(y_al.view(0, n * 2u), n);
+        const auto hip = dl<uint16_t>(dx_ip.view(0, n * 2u), n);
+        check_bits(("rmsnorm bf16 in-place x==y gs=" + std::to_string(gs)).c_str(), hip.data(), hal.data(), n * 2u);
+
+        std::vector<uint16_t> h1_al(n);
+        for (uint32_t g = 0u; g < R; ++g) {
+            CHECK_OK(launch_zero_centered_rmsnorm_bf16(*gpu.st, dx.view(size_t(g) * gs * 2u, gs * 2u),
+                                                       dw.view(0, gs * 2u), y_r1.view(), 1u, gs));
+            sync();
+            const auto row = dl<uint16_t>(y_r1.view(), gs);
+            std::memcpy(&h1_al[size_t(g) * gs], row.data(), gs * 2u);
+        }
+        check_bits(("rmsnorm bf16 R=16 vs 16x R=1 gs=" + std::to_string(gs)).c_str(), hal.data(), h1_al.data(), n * 2u);
+
+        // Unaligned sub-view shifted by +1 element (2 B) matches aligned output on the same shifted input.
+        auto dx_s = dup(std::vector<uint16_t>(x.begin() + 1, x.begin() + 1 + n));
+        auto y_ref_s = dalloc(n * 2u);
+        CHECK_OK(launch_zero_centered_rmsnorm_bf16(*gpu.st, dx_s.view(), dw.view(0, gs * 2u), y_ref_s.view(), R, gs));
+        sync();
+        const auto hun = dl<uint16_t>(y_un.view(2u, n * 2u), n);
+        const auto href_s = dl<uint16_t>(y_ref_s.view(), n);
+        check_bits(("rmsnorm bf16 unaligned +2B vs aligned gs=" + std::to_string(gs)).c_str(), hun.data(),
+                   href_s.data(), n * 2u);
+    }
+
+    // 2. GDN conv vec8 (aligned) vs unaligned fallback (+2B) 0-bit-diff at T=1 and T=16.
+    {
+        const GdnDims d{};
+        const size_t C = d.conv_channels(), nv = d.num_v_heads, HD = d.head_dim;
+        const size_t T = 16u;
+        const auto cw = uni_bf16(r, C * 4u, -0.5, 0.5), Alog = uni_bf16(r, nv, -1.0, 1.0),
+                   dtb = uni_bf16(r, nv, -1.0, 1.0), raw = rand_bf16(r, T * C, 1.0),
+                   araw = rand_bf16(r, T * nv, 1.5), braw = rand_bf16(r, T * nv, 1.5);
+        std::vector<uint16_t> raw_pad(T * C + 1u, 0u);
+        std::copy(raw.begin(), raw.end(), raw_pad.begin() + 1);
+        auto dcw = dup(cw), dA = dup(Alog), ddt = dup(dtb), draw0 = dup(raw), draw1 = dup(raw_pad);
+        auto da = dup(araw), db = dup(braw);
+        const uint64_t stride = uint64_t(kQ4GdnConvHistory) * C * 2u;
+        auto dst0 = dalloc(stride), dst1 = dalloc(stride);
+        CHECK_OK(gpu.st->memset_async(dst0.view(), 0, stride));
+        CHECK_OK(gpu.st->memset_async(dst1.view(), 0, stride));
+        const SlotStateView sv0{dst0.view(), stride}, sv1{dst1.view(), stride};
+        auto dq0 = dalloc(T * nv * HD * 4u), dk0 = dalloc(T * nv * HD * 4u), dv0 = dalloc(T * nv * HD * 4u),
+             db0 = dalloc(T * nv * 4u), dg0 = dalloc(T * nv * 4u);
+        auto dq1 = dalloc(T * nv * HD * 4u), dk1 = dalloc(T * nv * HD * 4u), dv1 = dalloc(T * nv * HD * 4u),
+             db1 = dalloc(T * nv * 4u), dg1 = dalloc(T * nv * 4u);
+        auto ws = dalloc(gdn_conv_workspace_bytes(uint32_t(T), d));
+        auto batch = one_seq_batch(int32_t(T), 0, 0);
+        CHECK_OK(launch_gdn_conv_qk_beta_g(*gpu.st, batch.b, d, draw0.view(), da.view(), db.view(), dcw.view(),
+                                           dA.view(), ddt.view(), sv0, dq0.view(), dk0.view(), dv0.view(), db0.view(),
+                                           dg0.view(), ws.view()));
+        CHECK_OK(launch_gdn_conv_qk_beta_g(*gpu.st, batch.b, d, draw1.view(2u, T * C * 2u), da.view(), db.view(),
+                                           dcw.view(), dA.view(), ddt.view(), sv1, dq1.view(), dk1.view(), dv1.view(),
+                                           db1.view(), dg1.view(), ws.view()));
+        sync();
+        const auto q0 = dl<float>(dq0.view(), T * nv * HD), q1 = dl<float>(dq1.view(), T * nv * HD);
+        const auto st0 = dl<uint16_t>(dst0.view(), size_t(kQ4GdnConvHistory) * C);
+        const auto st1 = dl<uint16_t>(dst1.view(), size_t(kQ4GdnConvHistory) * C);
+        check_bits("gdn conv_vec8 T=16 q 0-bit-diff vs scalar", q0.data(), q1.data(), q0.size() * 4u);
+        check_bits("gdn conv_vec8 T=16 state 0-bit-diff vs scalar", st0.data(), st1.data(), st0.size() * 2u);
+    }
+}
+
+void test_moe_fp8_6g_exact_property() {
+    std::printf("[6g-3] MoE FP8 2-col gate_up / 4-col combine / 4-tok down 0-bit-diff vs T=1 (T=7,9,16, I=256,512)\n");
+    Rng r(0x6703ULL);
+    const uint32_t E = 16u, H = kQ4Hidden, K = kQ4MoeTopk;
+    for (const uint32_t I : {256u, 512u}) {
+        const auto gw = gen_fp8(r, size_t(E) * I * H), uw = gen_fp8(r, size_t(E) * I * H),
+                   dw = gen_fp8(r, size_t(E) * H * I);
+        const auto gs = gen_scales(r, size_t(E) * (I / 128u) * (H / 128u)),
+                   us = gen_scales(r, size_t(E) * (I / 128u) * (H / 128u)),
+                   ds = gen_scales(r, size_t(E) * (H / 128u) * (I / 128u));
+        auto dgw = dup(gw), duw = dup(uw), ddw = dup(dw), dgs = dup(gs), dus = dup(us), dds = dup(ds);
+        MoeFp8Experts ex{};
+        ex.gate_w = dgw.view(); ex.gate_s = dgs.view();
+        ex.up_w = duw.view();   ex.up_s = dus.view();
+        ex.down_w = ddw.view(); ex.down_s = dds.view();
+        ex.num_experts = E;     ex.hidden = H;     ex.inter = I;
+
+        for (const uint32_t T : {7u, 9u, 16u}) {
+            const auto x = rand_bf16(r, size_t(T) * H, 1.0);
+            std::vector<int32_t> ids(size_t(T) * K);
+            std::vector<float> wt(size_t(T) * K);
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    ids[size_t(t) * K + k] = int32_t((k + (t & 1u)) % E);  // force multi-token collisions for m+=4/m+=2/1
+                    wt[size_t(t) * K + k] = float(0.05 + r.uni());
+                }
+            }
+            auto dx = dup(x), dids = dup(ids), dwt = dup(wt);
+            auto wsT = dalloc(moe_routed_workspace_bytes(T, K, I, H));
+            auto ws1 = dalloc(moe_routed_workspace_bytes(1u, K, I, H));
+            auto oT = dalloc(size_t(T) * H * 4u), o1 = dalloc(size_t(H) * 4u);
+            CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(), dids.view(), dwt.view(), ex, oT.view(), wsT.view(), T,
+                                           K, true, false));
+            sync();
+            const auto got = dl<float>(oT.view(), size_t(T) * H);
+            std::vector<float> ref(size_t(T) * H);
+            for (uint32_t t = 0u; t < T; ++t) {
+                CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(size_t(t) * H * 2u, size_t(H) * 2u),
+                                               dids.view(size_t(t) * K * 4u, size_t(K) * 4u),
+                                               dwt.view(size_t(t) * K * 4u, size_t(K) * 4u), ex, o1.view(), ws1.view(),
+                                               1u, K, true, false));
+                sync();
+                const auto row = dl<float>(o1.view(), H);
+                std::memcpy(&ref[size_t(t) * H], row.data(), size_t(H) * sizeof(float));
+            }
+            const std::string lbl = "moe_fp8_6g T=" + std::to_string(T) + " vs T=1 I=" + std::to_string(I);
+            check_bits(lbl.c_str(), got.data(), ref.data(), size_t(T) * H * sizeof(float));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5203,6 +5441,9 @@ int main() {
     test_moe_shared_wmma_bm16_property();
     test_q4_linear_bf16_wmma_bm16_property();
     test_gqa_qsa_4group_property();
+    test_gqa_split_and_radix_select_6g_property();
+    test_rmsnorm_and_gdn_conv_vec_6g_property();
+    test_moe_fp8_6g_exact_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

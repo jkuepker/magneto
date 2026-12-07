@@ -38,6 +38,7 @@ namespace {
 using kernels::bf2f;
 using kernels::bf_hi;
 using kernels::bf_lo;
+using kernels::bf_pack2;
 using kernels::f2bf_rne;
 using kernels::wave32_sum;
 
@@ -123,6 +124,74 @@ __global__ __launch_bounds__(256) void k_gdn_conv(const uint16_t* __restrict__ q
             op[c]          = h0;
             op[C + c]      = h1;
             op[2u * C + c] = h2;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t conv2_step(uint32_t h0w, uint32_t h1w, uint32_t h2w, uint32_t xrw,
+                                               uint32_t w01_a, uint32_t w23_a, uint32_t w01_b, uint32_t w23_b) {
+    float a0 = bf_lo(w01_a) * bf_lo(h0w);
+    a0 = fmaf(bf_hi(w01_a), bf_lo(h1w), a0);
+    a0 = fmaf(bf_lo(w23_a), bf_lo(h2w), a0);
+    a0 = fmaf(bf_hi(w23_a), bf_lo(xrw), a0);
+
+    float a1 = bf_lo(w01_b) * bf_hi(h0w);
+    a1 = fmaf(bf_hi(w01_b), bf_hi(h1w), a1);
+    a1 = fmaf(bf_lo(w23_b), bf_hi(h2w), a1);
+    a1 = fmaf(bf_hi(w23_b), bf_hi(xrw), a1);
+
+    return bf_pack2(silu_f32(a0), silu_f32(a1));
+}
+
+// Vectorized 8-channel/thread k_gdn_conv fast path ((C & 7) == 0 and all pointers/state-stride 16 B aligned).
+// Bit-identical to k_gdn_conv (exact per-channel scalar FMA + SiLU + BF16 RNE order).
+__global__ __launch_bounds__(64) void k_gdn_conv_vec8(const uint16_t* __restrict__ qkv_raw,
+                                                      const uint16_t* __restrict__ conv_w,
+                                                      uint16_t* state, uint64_t rec_elems,
+                                                      const int32_t* __restrict__ cu_seqlens,
+                                                      const int32_t* __restrict__ seq_in,
+                                                      const int32_t* __restrict__ tok_out,
+                                                      uint16_t* __restrict__ conv_out, uint32_t C) {
+    const uint32_t c = (blockIdx.x * 64u + threadIdx.x) * 8u;
+    const uint32_t s = blockIdx.y;
+    if (c >= C) return;
+    const int32_t t0 = cu_seqlens[s];
+    const int32_t t1 = cu_seqlens[s + 1u];
+    if (t0 >= t1) return;
+    const int32_t rin = seq_in[s];
+
+    uint4 h0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 h1 = h0;
+    uint4 h2 = h0;
+    if (rin >= 0) {
+        const uint16_t* sp = state + uint64_t(rin) * rec_elems + c;
+        h0 = *reinterpret_cast<const uint4*>(sp);
+        h1 = *reinterpret_cast<const uint4*>(sp + C);
+        h2 = *reinterpret_cast<const uint4*>(sp + 2u * C);
+    }
+    const uint16_t* wp  = conv_w + uint64_t(c) * 4u;
+    const uint4     cw0 = *reinterpret_cast<const uint4*>(wp);
+    const uint4     cw1 = *reinterpret_cast<const uint4*>(wp + 8u);
+    const uint4     cw2 = *reinterpret_cast<const uint4*>(wp + 16u);
+    const uint4     cw3 = *reinterpret_cast<const uint4*>(wp + 24u);
+
+    for (int32_t t = t0; t < t1; ++t) {
+        const uint4 xr  = *reinterpret_cast<const uint4*>(qkv_raw + uint64_t(t) * C + c);
+        const uint4 out = make_uint4(
+            conv2_step(h0.x, h1.x, h2.x, xr.x, cw0.x, cw0.y, cw0.z, cw0.w),
+            conv2_step(h0.y, h1.y, h2.y, xr.y, cw1.x, cw1.y, cw1.z, cw1.w),
+            conv2_step(h0.z, h1.z, h2.z, xr.z, cw2.x, cw2.y, cw2.z, cw2.w),
+            conv2_step(h0.w, h1.w, h2.w, xr.w, cw3.x, cw3.y, cw3.z, cw3.w));
+        *reinterpret_cast<uint4*>(conv_out + uint64_t(t) * C + c) = out;
+        h0 = h1;
+        h1 = h2;
+        h2 = xr;
+        const int32_t ro = tok_out[t];
+        if (ro >= 0) {
+            uint16_t* op = state + uint64_t(ro) * rec_elems + c;
+            *reinterpret_cast<uint4*>(op)          = h0;
+            *reinterpret_cast<uint4*>(op + C)      = h1;
+            *reinterpret_cast<uint4*>(op + 2u * C) = h2;
         }
     }
 }
@@ -287,10 +356,10 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
                                                       const int32_t* __restrict__ seq_in,
                                                       const int32_t* __restrict__ tok_out,
                                                       uint16_t* __restrict__ o, uint32_t nv) {
-    __shared__ float qs[kD];
-    __shared__ float ks[kD];
-    __shared__ float red_k[8u][kD];
-    __shared__ float red_o[8u][kD];
+    alignas(16) __shared__ float qs[kD];
+    alignas(16) __shared__ float ks[kD];
+    alignas(16) __shared__ float red_k[8u][kD];
+    alignas(16) __shared__ float red_o[8u][kD];
 
     const uint32_t h = blockIdx.x;
     if (h >= nv) return;  // block-uniform (stall-avoidance padding), before any barrier
@@ -302,6 +371,7 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
     const uint32_t s_id = blockIdx.y;
     const int32_t  t0   = cu_seqlens[s_id];
     const int32_t  t1   = cu_seqlens[s_id + 1u];
+    if (t0 >= t1) return;  // block-uniform, before any barrier
     const int32_t  rin  = seq_in[s_id];
     const uint64_t hoff = uint64_t(h) * kD * kD;
 
@@ -320,15 +390,17 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
     for (int32_t t = t0; t < t1; ++t) {
         const uint64_t th = uint64_t(t) * nv + h;
         const uint64_t hb = th * kD;
-        if (tid < kD) {
-            qs[tid] = q[hb + tid];
-            ks[tid] = k[hb + tid];
+        // Overlap q/k coalesced float4 LDS staging + ro/g/beta/v loads + expf(g) with state loads / barrier.
+        if (wave == 0u) {
+            *reinterpret_cast<float4*>(&qs[v4]) = *reinterpret_cast<const float4*>(q + hb + v4);
+        } else if (wave == 1u) {
+            *reinterpret_cast<float4*>(&ks[v4]) = *reinterpret_cast<const float4*>(k + hb + v4);
         }
+        const int32_t ro = tok_out[t];
+        const float   eg = expf(g[th]);
+        const float   bt = beta[th];
+        const float4  vt = *reinterpret_cast<const float4*>(v + hb + v4);
         q4_lds_barrier();  // qs / ks visible (and wave 0 finished reading previous step's red_o)
-
-        const float  eg = expf(g[th]);
-        const float  bt = beta[th];
-        const float4 vt = *reinterpret_cast<const float4*>(v + hb + v4);
 
         float4 kvm_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
@@ -373,7 +445,8 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
             oacc_w.w = fmaf(s[i].w, qv, oacc_w.w);
         }
 
-        const int32_t ro = tok_out[t];
+        // Stage red_o before global state stores so stores overlap with the LDS barrier + wave-0 reduction.
+        *reinterpret_cast<float4*>(&red_o[wave][v4]) = oacc_w;
         if (ro >= 0) {
             float* dp = state + uint64_t(ro) * rec_f32 + hoff + v4;
 #pragma unroll
@@ -381,8 +454,6 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
                 *reinterpret_cast<float4*>(dp + uint64_t(k0 + i) * kD) = s[i];
             }
         }
-
-        *reinterpret_cast<float4*>(&red_o[wave][v4]) = oacc_w;
         q4_lds_barrier();  // all 8 wave oacc partials in red_o; qs/ks dead until next iteration
 
         if (wave == 0u) {
@@ -612,12 +683,26 @@ Status launch_gdn_conv_qk_beta_g(HipStream& stream, const Q4Batch& batch, const 
                            static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), C);
         s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv_state)");
     } else {
-        hipLaunchKernelGGL(k_gdn_conv, dim3((C + 255u) / 256u, batch.num_seqs), dim3(256), 0, st,
-                           static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
-                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
-                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
-                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
-                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), conv_out, C);
+        const bool conv_vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) &&
+                               aligned16(conv_state.base) && (conv_state.stride_bytes & 15u) == 0u;
+        if (conv_vec8) {
+            const uint32_t gx = detail::moe_grid_avoid_stall(batch.num_seqs, (C / 8u + 63u) / 64u, 2u);
+            hipLaunchKernelGGL(k_gdn_conv_vec8, dim3(gx, batch.num_seqs), dim3(64), 0, st,
+                               static_cast<const uint16_t*>(qkv_raw.dev_ptr),
+                               static_cast<const uint16_t*>(conv_w.dev_ptr),
+                               static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                               static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                               static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                               static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), conv_out, C);
+        } else {
+            hipLaunchKernelGGL(k_gdn_conv, dim3((C + 255u) / 256u, batch.num_seqs), dim3(256), 0, st,
+                               static_cast<const uint16_t*>(qkv_raw.dev_ptr),
+                               static_cast<const uint16_t*>(conv_w.dev_ptr),
+                               static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                               static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                               static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                               static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), conv_out, C);
+        }
         s = hip_err(hipGetLastError(), "launch_gdn_conv_qk_beta_g(conv)");
     }
     if (!s.ok()) return s;

@@ -13,7 +13,7 @@
 //   k_qsa_compress     : groups completed by this batch -> bf16(RoPE-64(bf16(mean of 4 ik), 4g)).
 //   k_qsa_pending      : stash ik of each sequence's trailing incomplete group (ring pos & 7, 8 entries).
 //   k_qsa_score        : score[g] = sum_h relu(iq_h . key_g) / sqrt(128) for complete groups (L > 2051 only).
-//   k_qsa_select       : deterministic top-k by (score desc, group asc) via bitwise threshold search +
+//   k_qsa_select       : deterministic top-k by (score desc, group asc) via a 4-pass 8-bit radix threshold select +
 //                        index-bound tie search + ordered block-scan compaction (all LDS-only).
 //
 // Lane layouts: the norm/RoPE kernels give lane l the dims {l + 32 m} so each RoPE pair (i, i + 32) is
@@ -81,13 +81,19 @@ __device__ __forceinline__ void rope_pair(float& lo, float& hi, uint32_t i, uint
     hi = b * cs + a * sn;
 }
 
+// Byte offset of the (slot, pos, kvh) KV row inside a paged cache (identical layout for K and V).
+__device__ __forceinline__ uint64_t kv_off(const int32_t* page_table, uint32_t max_pages, int32_t slot, int32_t pos,
+                                           uint32_t page_tokens, uint64_t page_stride, uint32_t nkv, uint32_t kvh) {
+    const int32_t  page = page_table[uint64_t(slot) * max_pages + uint32_t(pos) / page_tokens];
+    const uint32_t row  = uint32_t(pos) % page_tokens;
+    return uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * (kGqaHd * 2u);
+}
+
 __device__ __forceinline__ const uint16_t* kv_row(const uint8_t* base, const int32_t* page_table, uint32_t max_pages,
                                                   int32_t slot, int32_t pos, uint32_t page_tokens,
                                                   uint64_t page_stride, uint32_t nkv, uint32_t kvh) {
-    const int32_t  page = page_table[uint64_t(slot) * max_pages + uint32_t(pos) / page_tokens];
-    const uint32_t row  = uint32_t(pos) % page_tokens;
-    return reinterpret_cast<const uint16_t*>(base + uint64_t(page) * page_stride) +
-           (uint64_t(row) * nkv + kvh) * kGqaHd;
+    return reinterpret_cast<const uint16_t*>(
+        base + kv_off(page_table, max_pages, slot, pos, page_tokens, page_stride, nkv, kvh));
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -237,7 +243,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict
 // Split-K attention (Class X). A row's list of `count` positions is cut into n_split <= 9 row-local splits
 // (a pure function of `count`, never of T / R / the host). Split kernel: grid (T, nkv, 9), block (nq / nkv) * 32;
 // the Q heads of one KV head share every 32-position K/V tile staged in LDS (one global read per KV head instead
-// of per Q head). Within a tile lane r of wave w computes s_r = q_w . K[r] (fixed 4-chain FMA order, no cross-lane
+// of per Q head). K and V time-share one LDS tile buffer (K -> scores -> barrier -> V -> PV; ~25.3 KB LDS total)
+// and the tile's 32 KV row offsets are resolved once (one page-table lookup per position) into s_kv_off.
+// Within a tile lane r of wave w computes s_r = q_w . K[r] (fixed 4-chain FMA order, no cross-lane
 // reduction), the tile softmax update is one wave32 max / sum, and P V walks the tile in ascending position with
 // the lane owning dims [8 lane, 8 lane + 8). Combine kernel: grid (T, nq), block 32, merges splits in ascending order.
 // ---------------------------------------------------------------------------------------------------------
@@ -273,9 +281,10 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
                                                          const int32_t* __restrict__ sel_count, uint32_t sel_stride,
                                                          float* __restrict__ part, uint32_t T, uint32_t nq,
                                                          uint32_t nkv) {
-    __shared__ __attribute__((aligned(16))) uint16_t s_k[kGqaTile * kGqaRowLds];
-    __shared__ __attribute__((aligned(16))) uint16_t s_v[kGqaTile * kGqaRowLds];
-    __shared__ float s_q[kGqaMaxR * kGqaHd];
+    // K/V union: the tile's K rows live here until every wave has its scores, then the V rows overwrite them.
+    __shared__ __attribute__((aligned(16))) uint16_t s_kv[kGqaTile * kGqaRowLds];
+    __shared__ float    s_q[kGqaMaxR * kGqaHd];
+    __shared__ uint64_t s_kv_off[kGqaTile];  // per-tile KV row byte offsets (shared by the K and V caches)
 
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
@@ -324,26 +333,26 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
 
     for (uint32_t i0 = start; i0 < end; i0 += kGqaTile) {
         const uint32_t n_tile = min(kGqaTile, end - i0);
-        // ---- stage K and V rows of this tile (coalesced 16 B loads; lane = 16 B chunk of a 512 B row) ----
+        // ---- one page-table lookup per tile position (blockDim >= 32 >= n_tile). The barrier also retires every
+        //      wave's PV reads of the previous tile's V rows before s_kv / s_kv_off are overwritten. ----
+        if (tid < n_tile) {
+            const int32_t j = dense_pfx ? int32_t(i0 + tid) : selt[i0 + tid];
+            s_kv_off[tid]   = kv_off(page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
+        }
+        q4_lds_barrier();
+        // ---- stage K rows of this tile (coalesced 16 B loads; lane = 16 B chunk of a 512 B row) ----
         for (uint32_t idx = tid; idx < kGqaTile * 32u; idx += blockDim.x) {
             const uint32_t r = idx >> 5, c = idx & 31u;
-            uint4 ku = make_uint4(0u, 0u, 0u, 0u), vu = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n_tile) {
-                const int32_t j = dense_pfx ? int32_t(i0 + r) : selt[i0 + r];
-                const uint16_t* kr = kv_row(k_cache, page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
-                const uint16_t* vr = kv_row(v_cache, page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
-                ku = *reinterpret_cast<const uint4*>(kr + c * 8u);
-                vu = *reinterpret_cast<const uint4*>(vr + c * 8u);
-            }
-            *reinterpret_cast<uint4*>(&s_k[r * kGqaRowLds + c * 8u]) = ku;
-            *reinterpret_cast<uint4*>(&s_v[r * kGqaRowLds + c * 8u]) = vu;
+            uint4 ku = make_uint4(0u, 0u, 0u, 0u);
+            if (r < n_tile) ku = *(reinterpret_cast<const uint4*>(k_cache + s_kv_off[r]) + c);
+            *reinterpret_cast<uint4*>(&s_kv[r * kGqaRowLds + c * 8u]) = ku;
         }
         q4_lds_barrier();
 
         // ---- scores: lane r <-> position i0 + r ----
         float s = __uint_as_float(0xFF800000u);
         if (lane < n_tile) {
-            const uint4* kp = reinterpret_cast<const uint4*>(&s_k[lane * kGqaRowLds]);
+            const uint4* kp = reinterpret_cast<const uint4*>(&s_kv[lane * kGqaRowLds]);
             float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 #pragma unroll
             for (uint32_t c = 0u; c < 32u; ++c) {
@@ -367,9 +376,18 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
         mx = m_new;
 #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) acc[m] *= corr;
+        // ---- every wave is done with the K rows: stage V into the same LDS buffer (same s_kv_off) ----
+        q4_lds_barrier();
+        for (uint32_t idx = tid; idx < kGqaTile * 32u; idx += blockDim.x) {
+            const uint32_t r = idx >> 5, c = idx & 31u;
+            uint4 vu = make_uint4(0u, 0u, 0u, 0u);
+            if (r < n_tile) vu = *(reinterpret_cast<const uint4*>(v_cache + s_kv_off[r]) + c);
+            *reinterpret_cast<uint4*>(&s_kv[r * kGqaRowLds + c * 8u]) = vu;
+        }
+        q4_lds_barrier();
         for (uint32_t j = 0u; j < n_tile; ++j) {
             const float  ej = __shfl(e, int(j), 32);
-            const uint4  vu = *reinterpret_cast<const uint4*>(&s_v[j * kGqaRowLds + lane * 8u]);
+            const uint4  vu = *reinterpret_cast<const uint4*>(&s_kv[j * kGqaRowLds + lane * 8u]);
             acc[0] = fmaf(ej, bf_lo(vu.x), acc[0]);
             acc[1] = fmaf(ej, bf_hi(vu.x), acc[1]);
             acc[2] = fmaf(ej, bf_lo(vu.y), acc[2]);
@@ -379,7 +397,7 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
             acc[6] = fmaf(ej, bf_lo(vu.w), acc[6]);
             acc[7] = fmaf(ej, bf_hi(vu.w), acc[7]);
         }
-        q4_lds_barrier();
+        // No trailing barrier: the next tile's s_kv_off barrier orders these V reads before any LDS overwrite.
     }
 
 #pragma unroll
@@ -551,23 +569,40 @@ __global__ __launch_bounds__(256) void k_qsa_score(const int32_t* __restrict__ t
     if (slot < 0 || pos < 0) return;
     const uint32_t L = uint32_t(pos) + 1u;
     if (L <= kSelCap) return;
-    const uint32_t n_c   = L / kCmp;
-    const uint32_t limit = (n_c < max_groups) ? n_c : max_groups;
-    for (uint32_t g = blockIdx.x * 8u + (threadIdx.x >> 5); g < limit; g += gridDim.x * 8u) {
-        const auto* key = reinterpret_cast<const uint16_t*>(groups + uint64_t(slot) * groups_stride) + uint64_t(g) * kQsaHd;
-        const uint2 ku  = *reinterpret_cast<const uint2*>(key + lane * 4u);
+    const uint32_t n_c    = L / kCmp;
+    const uint32_t limit  = (n_c < max_groups) ? n_c : max_groups;
+    const uint32_t stride = gridDim.x * 8u;
+    uint32_t       g      = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (g >= limit) return;  // wave-uniform
+    // iq[t, 0..kQsaNh-1, 4 lane .. 4 lane + 3] is loop-invariant: hold it in 2 * kQsaNh VGPRs (8 for kQsaNh == 4).
+    static_assert(kQsaNh <= 8u, "k_qsa_score iq register hoist (2 * kQsaNh VGPRs) sized for <= 8 indexer heads");
+    uint2 qu[kQsaNh];
+#pragma unroll
+    for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
+        qu[hh] = *reinterpret_cast<const uint2*>(iq_out + (uint64_t(t) * kQsaNh + hh) * kQsaHd + lane * 4u);
+    }
+    const auto* keys = reinterpret_cast<const uint16_t*>(groups + uint64_t(slot) * groups_stride) + lane * 4u;
+    uint2 ku = *reinterpret_cast<const uint2*>(keys + uint64_t(g) * kQsaHd);
+    for (;;) {
+        // Software prefetch of the next group's key slice (wave-uniform guard) while scoring the current one.
+        const uint32_t g_nxt  = g + stride;
+        uint2          ku_nxt = make_uint2(0u, 0u);
+        if (g_nxt < limit) ku_nxt = *reinterpret_cast<const uint2*>(keys + uint64_t(g_nxt) * kQsaHd);
         const float k0 = bf_lo(ku.x), k1 = bf_hi(ku.x), k2 = bf_lo(ku.y), k3 = bf_hi(ku.y);
         float sc = 0.0f;
+#pragma unroll
         for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
-            const uint2 qu = *reinterpret_cast<const uint2*>(iq_out + (uint64_t(t) * kQsaNh + hh) * kQsaHd + lane * 4u);
-            float p = bf_lo(qu.x) * k0;
-            p = fmaf(bf_hi(qu.x), k1, p);
-            p = fmaf(bf_lo(qu.y), k2, p);
-            p = fmaf(bf_hi(qu.y), k3, p);
+            float p = bf_lo(qu[hh].x) * k0;
+            p = fmaf(bf_hi(qu[hh].x), k1, p);
+            p = fmaf(bf_lo(qu[hh].y), k2, p);
+            p = fmaf(bf_hi(qu[hh].y), k3, p);
             const float d = wave32_sum(p);
             sc += (d > 0.0f) ? d : 0.0f;
         }
         if (lane == 0u) scores[uint64_t(t) * max_groups + g] = sc / sqrtf(float(kQsaHd));
+        if (g_nxt >= limit) break;  // wave-uniform
+        g  = g_nxt;
+        ku = ku_nxt;
     }
 }
 
@@ -590,8 +625,11 @@ __global__ __launch_bounds__(kSelThreads) void k_qsa_select(const int32_t* __res
                                                             const int32_t* __restrict__ tok_slot,
                                                             const float* __restrict__ scores, uint32_t max_groups,
                                                             int32_t* __restrict__ sel, int32_t* __restrict__ sel_count) {
+    static_assert(kSelThreads == 256u, "radix select: one histogram bin per thread");
     __shared__ uint32_t red[kSelWaves];
     __shared__ uint32_t wtot[kSelWaves];
+    __shared__ uint32_t s_hist[256];   // 1 KB 8-bit radix histogram
+    __shared__ uint32_t s_rsel[2];     // {selected digit, remaining rank}
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wid  = tid >> 5;
@@ -615,13 +653,54 @@ __global__ __launch_bounds__(kSelThreads) void k_qsa_select(const int32_t* __res
     const uint32_t K       = kQ4QsaTopkGroups - ((forced != 0xFFFFFFFFu) ? 1u : 0u);
     const float*   sc      = scores + uint64_t(t) * max_groups;
 
-    // (1) thr = K-th largest key among candidates (bitwise descent).
+    // (1) thr = K-th largest key among candidates (g < n_c, g != forced), via a 4-pass MSB-first 8-bit radix
+    //     select (bytes 24, 16, 8, 0). Bit-identical to the 31-bit greedy descent "max v in [0, 2^31) with
+    //     #{key >= v} >= K": keys are <= 0x7F800000 (bit 31 never set), so that maximum is the K-th largest key
+    //     when C >= K >= 1, 0 when C < K (no candidate bit ever accepted), and 0x7FFFFFFF when K == 0 (every
+    //     candidate bit accepted).
     uint32_t thr = 0u;
-    for (int32_t b = 30; b >= 0; --b) {
-        const uint32_t cand = thr | (1u << uint32_t(b));
-        uint32_t c = 0u;
-        for (uint32_t g = tid; g < n_c; g += kSelThreads) c += (g != forced && score_key(sc[g]) >= cand) ? 1u : 0u;
-        if (block_count(c, red) >= K) thr = cand;
+    if (K == 0u) {
+        thr = 0x7FFFFFFFu;
+    } else {
+        uint32_t prefix = 0u;  // selected high bytes of thr
+        uint32_t mask   = 0u;  // bytes of prefix fixed so far
+        uint32_t k_rem  = K;   // rank of thr among keys matching prefix (1-based, from the top)
+        for (uint32_t pass = 0u; pass < 4u; ++pass) {
+            const uint32_t shift = 24u - 8u * pass;
+            s_hist[tid] = 0u;
+            q4_lds_barrier();
+            for (uint32_t g = tid; g < n_c; g += kSelThreads) {
+                if (g == forced) continue;
+                const uint32_t k = score_key(sc[g]);
+                if ((k & mask) == prefix) atomicAdd(&s_hist[(k >> shift) & 0xFFu], 1u);
+            }
+            q4_lds_barrier();
+            // Thread tid owns digit 255 - tid: an inclusive scan over tid counts keys with digit >= 255 - tid.
+            const uint32_t digit = 255u - tid;
+            const uint32_t h     = s_hist[digit];
+            const uint32_t excl  = wave32_excl_scan_u32(h, lane);
+            if (lane == 31u) wtot[wid] = excl + h;
+            q4_lds_barrier();
+            uint32_t before = 0u;
+            uint32_t total  = 0u;
+#pragma unroll
+            for (uint32_t i = 0u; i < kSelWaves; ++i) {
+                before += (i < wid) ? wtot[i] : 0u;
+                total  += wtot[i];
+            }
+            const uint32_t cum_excl = before + excl;  // keys (matching prefix) with digit > this digit
+            // Exactly one non-empty digit brackets k_rem whenever total >= k_rem.
+            if (cum_excl < k_rem && k_rem <= cum_excl + h) {
+                s_rsel[0] = digit;
+                s_rsel[1] = k_rem - cum_excl;
+            }
+            q4_lds_barrier();
+            if (total < k_rem) break;  // block-uniform; only possible in pass 0 (C < K) -> thr = 0
+            prefix |= s_rsel[0] << shift;
+            mask   |= 0xFFu << shift;
+            k_rem   = s_rsel[1];
+            if (pass == 3u) thr = prefix;
+        }
     }
     // (2) ties at thr: keep the m lowest group indices -> bound I.
     uint32_t cgt = 0u;

@@ -369,7 +369,13 @@ void k_fitq_dense_a8_wmma_bm16(const int8_t* __restrict__ a_i8,
                                uint32_t out_stride) {
     constexpr uint32_t BM      = 16u;
     constexpr uint32_t BN      = 128u;
-    constexpr uint32_t BK      = 64u;
+    // Plain8: BK = 128 (B fragments streamed straight from global into registers, NO weight LDS,
+    // 1 barrier per 128-wide K chunk). Packed: BK = 64 (weights decoded from registers, unchanged).
+    constexpr uint32_t BK      = IS_PLAIN8 ? 128u : 64u;
+    constexpr uint32_t KS      = BK / 16u;           // WMMA K-steps per chunk (8 or 4)
+    constexpr uint32_t kXPerRow = BK / 16u;          // 16-byte X vectors per token row (8 or 4)
+    constexpr uint32_t kXVecs  = BM * kXPerRow;      // 128 or 64 X vectors per chunk
+    constexpr uint32_t kXShift = IS_PLAIN8 ? 3u : 2u; // log2(kXPerRow)
     constexpr int32_t  kC256   = IS_PLAIN8 ? (128 * 256) : FitqTraits<CT>::kC256;
 
     const uint32_t m0 = blockIdx.y * BM;
@@ -383,16 +389,10 @@ void k_fitq_dense_a8_wmma_bm16(const int8_t* __restrict__ a_i8,
     const uint32_t l_idx  = lane & 15u;
     const uint32_t k_half = lane >> 4;
 
-    constexpr uint32_t BK_STRIDE = BK + 16u; // 80 B/row -> conflict-free LDS banks
-    struct MainLdsPlain8 {
-        int8_t  x[2][BM][BK_STRIDE]; // 2.5 KiB
-        uint8_t w[BN][BK_STRIDE];    // 10 KiB coalesced Plain8 tile
+    constexpr uint32_t BK_STRIDE = BK + 16u; // 144 B (Plain8) / 80 B (Packed) per row -> conflict-free LDS banks
+    struct MainLds {
+        alignas(16) int8_t x[2][BM][BK_STRIDE]; // 4.5 KiB (Plain8) / 2.5 KiB (Packed); uint4-accessed
     };
-    struct MainLdsPacked {
-        int8_t  x[2][BM][BK_STRIDE]; // 2.5 KiB
-        uint8_t w[1][1];
-    };
-    using MainLds = typename std::conditional<IS_PLAIN8, MainLdsPlain8, MainLdsPacked>::type;
     union SharedMem {
         MainLds m;
         float   epi[BM][BN]; // 8 KiB
@@ -425,9 +425,9 @@ void k_fitq_dense_a8_wmma_bm16(const int8_t* __restrict__ a_i8,
 
     auto prefetch_x_reg = [&](uint32_t k_off) -> uint4 {
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < kXVecs) {
+            const uint32_t r_loc = tid >> kXShift;
+            const uint32_t c_loc = (tid & (kXPerRow - 1u)) << 4;
             if (r_loc < rows && (k_off + c_loc) < K) {
                 val = *reinterpret_cast<const uint4*>(
                     a_i8 + static_cast<uint64_t>(m0 + r_loc) * K + k_off + c_loc);
@@ -436,106 +436,103 @@ void k_fitq_dense_a8_wmma_bm16(const int8_t* __restrict__ a_i8,
         return val;
     };
     auto store_x_reg = [&](uint32_t buf_idx, uint4 in_reg) {
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < kXVecs) {
+            const uint32_t r_loc = tid >> kXShift;
+            const uint32_t c_loc = (tid & (kXPerRow - 1u)) << 4;
             *reinterpret_cast<uint4*>(&sh.m.x[buf_idx][r_loc][c_loc]) = in_reg;
         }
     };
-    auto prefetch_w_p8_regs = [&](uint32_t k_off, uint4 out_regs[2]) {
+    // Plain8 only: each lane owns output row `row_w + l_idx` and loads 64 contiguous K bytes
+    // (`k_off + k_half * 64 .. +64`, 4 x uint4) straight into registers (no weight LDS, no extra barrier).
+    // Out-of-range rows / partial 16-byte K groups are zero-filled (exact: they add 0 to the int32 acc).
+    [[maybe_unused]] auto load_b_p8 = [&](uint32_t k_off, uint4 (&r)[4]) {
+        const uint32_t row_g = row_w + l_idx;
+        const uint32_t kk0   = k_off + (k_half << 6);
+        const uint8_t* src   = p8_u8 + static_cast<uint64_t>(row_g) * K + kk0;
         #pragma unroll
-        for (uint32_t i = 0u; i < 2u; ++i) {
-            const uint32_t v     = tid + i * 256u;
-            const uint32_t r_loc = v >> 2;
-            const uint32_t c_loc = (v & 3u) << 4;
+        for (uint32_t q = 0u; q < 4u; ++q) {
             uint4 val = make_uint4(0u, 0u, 0u, 0u);
-            if ((n0 + r_loc) < N && (k_off + c_loc) < K) {
-                val = *reinterpret_cast<const uint4*>(
-                    p8_u8 + static_cast<uint64_t>(n0 + r_loc) * K + k_off + c_loc);
+            if (row_g < N && (kk0 + q * 16u + 16u) <= K) {
+                val = *reinterpret_cast<const uint4*>(src + q * 16u);
             }
-            out_regs[i] = val;
-        }
-    };
-    auto store_w_p8_regs = [&](const uint4 in_regs[2]) {
-        if constexpr (IS_PLAIN8) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-                const uint32_t v     = tid + i * 256u;
-                const uint32_t r_loc = v >> 2;
-                const uint32_t c_loc = (v & 3u) << 4;
-                *reinterpret_cast<uint4*>(&sh.m.w[r_loc][c_loc]) = in_regs[i];
-            }
+            r[q] = val;
         }
     };
 
     uint32_t buf = 0u;
-    uint4 x_reg = prefetch_x_reg(0u);
-    uint4 w_p8_regs[2];
+    [[maybe_unused]] uint4 b_cur[4];
+    #pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) b_cur[q] = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (IS_PLAIN8) {
-        prefetch_w_p8_regs(0u, w_p8_regs);
+        load_b_p8(0u, b_cur);
     }
-    store_x_reg(0u, x_reg);
-    store_w_p8_regs(w_p8_regs);
+    store_x_reg(0u, prefetch_x_reg(0u));
     lds_barrier();
 
     const uint32_t num_k_chunks = (K + BK - 1u) / BK;
     for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
-        const uint32_t k_base   = kc * BK;
+        [[maybe_unused]] const uint32_t k_base = kc * BK;
         const uint32_t next_buf = buf ^ 1u;
-        const uint32_t sub_lim  = min(4u, (K - k_base) >> 4);
         const bool     has_next = (kc + 1u < num_k_chunks);
 
         uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
-        uint4 w_p8_next[2];
+        [[maybe_unused]] uint4 b_next[4];
+        #pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) b_next[q] = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             x_next = prefetch_x_reg((kc + 1u) * BK);
             if constexpr (IS_PLAIN8) {
-                prefetch_w_p8_regs((kc + 1u) * BK, w_p8_next);
+                load_b_p8((kc + 1u) * BK, b_next);
             }
         }
 
-        uint2 w_cur = make_uint2(0u, 0u);
-        if constexpr (!IS_PLAIN8) {
+        if constexpr (IS_PLAIN8) {
+            // The `ks`-th WMMA consumes K bytes `[k_half*64 + ks*8, +8)` for BOTH A (LDS) and B (regs): the
+            // 16-wide WMMA K-dim is permuted identically on A and B => bit-exact (wrapping int32, clamp=false).
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < KS; ++ks) {
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.m.x[buf][l_idx][(k_half << 6) + ks * 8u]);
+                const uint4 bq     = b_cur[ks >> 1];
+                const uint2 b_frag = (ks & 1u) ? make_uint2(bq.z, bq.w) : make_uint2(bq.x, bq.y);
+                acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
+            }
+        } else {
+            const uint32_t sub_lim = min(KS, (K - k_base) >> 4);
+            uint2 w_cur = make_uint2(0u, 0u);
             if (row_w < N && sub_lim > 0u) {
                 w_cur = fetch_tile_16x16_regs<CT>(
                     w_row_ptr + static_cast<uint64_t>(k_base >> 4) * FitqTraits<CT>::kW, lane);
             }
-        }
 
-        #pragma unroll
-        for (uint32_t ks = 0u; ks < 4u; ++ks) {
-            if (ks >= sub_lim) break;
-            const uint32_t k_sub_off = ks * 16u + (k_half << 3);
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < KS; ++ks) {
+                if (ks >= sub_lim) break;
+                const uint32_t k_sub_off = ks * 16u + (k_half << 3);
 
-            uint2 w_nxt = make_uint2(0u, 0u);
-            if constexpr (!IS_PLAIN8) {
+                uint2 w_nxt = make_uint2(0u, 0u);
                 if (ks + 1u < sub_lim && row_w < N) {
                     w_nxt = fetch_tile_16x16_regs<CT>(
                         w_row_ptr + static_cast<uint64_t>((k_base >> 4) + ks + 1u) * FitqTraits<CT>::kW, lane);
                 }
-            }
 
-            const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.m.x[buf][l_idx][k_sub_off]);
-            uint2 b_frag = make_uint2(0u, 0u);
-            if (row_w < N) {
-                if constexpr (IS_PLAIN8) {
-                    b_frag = *reinterpret_cast<const uint2*>(&sh.m.w[wave * 16u + l_idx][k_sub_off]);
-                } else {
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.m.x[buf][l_idx][k_sub_off]);
+                uint2 b_frag = make_uint2(0u, 0u);
+                if (row_w < N) {
                     b_frag = unpack_tile_16x16_regs<CT>(w_cur, lmap);
                     w_cur = w_nxt;
                 }
+                acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
             }
-            acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
         }
 
         if (has_next) {
-            if constexpr (IS_PLAIN8) {
-                lds_barrier();
-                store_w_p8_regs(w_p8_next);
-            }
             store_x_reg(next_buf, x_next);
             lds_barrier();
             buf = next_buf;
+            if constexpr (IS_PLAIN8) {
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) b_cur[q] = b_next[q];
+            }
         }
     }
 
@@ -1541,7 +1538,11 @@ inline uint32_t fitq_avoid_2048_stall_gz(uint32_t gx, uint32_t gy, uint32_t gz, 
     return g;
 }
 
-template <int CT>
+// `kAligned == true` (host-selected iff `H % 128 == 0 && I % 128 == 0`): every N tile (`row_w < I`) and every
+// 128-wide K chunk is full, so all `row_w` / `sub_lim` / K-bound checks vanish and the 8 K-steps fully unroll
+// with the NEXT chunk's first weight tile fetched during the last K-step (no chunk-boundary load bubble).
+// The integer WMMA accumulation order is unchanged => bit-identical to `kAligned == false`.
+template <int CT, bool kAligned>
 __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restrict__ a_sorted_i8,
                                                          const uint32_t* __restrict__ exp_st,
                                                          int8_t (&sh_x)[2][16][144],
@@ -1567,7 +1568,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
         if (tid < 128u) {
             const uint32_t r_loc = tid >> 3;
             const uint32_t c_loc = (tid & 7u) << 4;
-            if (r_loc < rows && (k_off + c_loc) < H) {
+            if (r_loc < rows && (kAligned || (k_off + c_loc) < H)) {
                 val = *reinterpret_cast<const uint4*>(
                     a_sorted_i8 + static_cast<uint64_t>(p0 + r_loc) * H + k_off + c_loc);
             }
@@ -1587,6 +1588,46 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
     lds_barrier();
 
     const uint32_t num_k_chunks = (H + BK - 1u) / BK;
+    if constexpr (kAligned) {
+        // `row_w < I` holds for every wave (`n0 < I`, `I % 128 == 0`); `H % 128 == 0` => 8 full K-steps / chunk.
+        const uint64_t kW = FitqTraits<CT>::kW;
+        uint2 wg_cur = fetch_tile_16x16_regs<CT>(wg_row_ptr, lane);
+        uint2 wu_cur = fetch_tile_16x16_regs<CT>(wu_row_ptr, lane);
+        for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
+            const uint32_t next_buf = buf ^ 1u;
+            const bool     has_next = (kc + 1u < num_k_chunks);
+
+            uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint2 wg_nxt = make_uint2(0u, 0u);
+                uint2 wu_nxt = make_uint2(0u, 0u);
+                if (ks + 1u < 8u || has_next) {
+                    const uint64_t toff_n = static_cast<uint64_t>(kc * 8u + ks + 1u) * kW;
+                    wg_nxt = fetch_tile_16x16_regs<CT>(wg_row_ptr + toff_n, lane);
+                    wu_nxt = fetch_tile_16x16_regs<CT>(wu_row_ptr + toff_n, lane);
+                }
+
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh_x[buf][l_idx][ks * 16u + (k_half << 3)]);
+                const uint2 bg = unpack_tile_16x16_regs<CT>(wg_cur, lmap);
+                const uint2 bu = unpack_tile_16x16_regs<CT>(wu_cur, lmap);
+                wg_cur = wg_nxt;
+                wu_cur = wu_nxt;
+                acc_g = fitq_wmma_i32_iu8(a_frag, bg, acc_g);
+                acc_u = fitq_wmma_i32_iu8(a_frag, bu, acc_u);
+            }
+
+            if (has_next) {
+                store_x(next_buf, x_next);
+                lds_barrier();
+                buf = next_buf;
+            }
+        }
+        return;
+    }
+
     for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
         const uint32_t k_base   = kc * BK;
         const uint32_t next_buf = buf ^ 1u;
@@ -1636,7 +1677,9 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
     }
 }
 
-template <int CT>
+// See `fitq_wmma_bm16_w13_kloop`: `kAligned` <=> `H % 128 == 0 && I % 128 == 0` (here `row_w < H` and
+// full 128-wide K chunks over `I`).
+template <int CT, bool kAligned>
 __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict__ mid_a8,
                                                         const uint32_t* __restrict__ exp_st,
                                                         int8_t (&sh_x)[2][16][144],
@@ -1660,7 +1703,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
         if (tid < 128u) {
             const uint32_t r_loc = tid >> 3;
             const uint32_t c_loc = (tid & 7u) << 4;
-            if (r_loc < rows && (k_off + c_loc) < I) {
+            if (r_loc < rows && (kAligned || (k_off + c_loc) < I)) {
                 val = *reinterpret_cast<const uint4*>(
                     mid_a8 + static_cast<uint64_t>(p0 + r_loc) * I + k_off + c_loc);
             }
@@ -1680,6 +1723,39 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
     lds_barrier();
 
     const uint32_t num_k_chunks = (I + BK - 1u) / BK;
+    if constexpr (kAligned) {
+        const uint64_t kW = FitqTraits<CT>::kW;
+        uint2 w_cur = fetch_tile_16x16_regs<CT>(w_row_ptr, lane);
+        for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
+            const uint32_t next_buf = buf ^ 1u;
+            const bool     has_next = (kc + 1u < num_k_chunks);
+
+            uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                uint2 w_nxt = make_uint2(0u, 0u);
+                if (ks + 1u < 8u || has_next) {
+                    const uint64_t toff_n = static_cast<uint64_t>(kc * 8u + ks + 1u) * kW;
+                    w_nxt = fetch_tile_16x16_regs<CT>(w_row_ptr + toff_n, lane);
+                }
+
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh_x[buf][l_idx][ks * 16u + (k_half << 3)]);
+                const uint2 b_frag = unpack_tile_16x16_regs<CT>(w_cur, lmap);
+                w_cur = w_nxt;
+                acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
+            }
+
+            if (has_next) {
+                store_x(next_buf, x_next);
+                lds_barrier();
+                buf = next_buf;
+            }
+        }
+        return;
+    }
+
     for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
         const uint32_t k_base   = kc * BK;
         const uint32_t next_buf = buf ^ 1u;
@@ -1797,24 +1873,51 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
     const uint32_t* exp_st = w13_slab + desc.payload_offset_u32;
     const uint32_t  row_w  = n0 + wave * 16u;
 
-    switch (ct) {
-        case 0u: fitq_wmma_bm16_w13_kloop<0>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 1u: fitq_wmma_bm16_w13_kloop<1>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 2u: fitq_wmma_bm16_w13_kloop<2>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 3u: fitq_wmma_bm16_w13_kloop<3>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 4u: fitq_wmma_bm16_w13_kloop<4>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 5u: fitq_wmma_bm16_w13_kloop<5>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 6u: fitq_wmma_bm16_w13_kloop<6>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        default: break;
+    // Aligned fast path: every N tile / K chunk is full (no `row_w < I`, `sub_lim`, K-bound or `g_col < I` checks).
+    const bool aligned = (((H | I) & 127u) == 0u);
+    if (aligned) {
+        switch (ct) {
+            case 0u: fitq_wmma_bm16_w13_kloop<0, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 1u: fitq_wmma_bm16_w13_kloop<1, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 2u: fitq_wmma_bm16_w13_kloop<2, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 3u: fitq_wmma_bm16_w13_kloop<3, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 4u: fitq_wmma_bm16_w13_kloop<4, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 5u: fitq_wmma_bm16_w13_kloop<5, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 6u: fitq_wmma_bm16_w13_kloop<6, true>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            default: break;
+        }
+    } else {
+        switch (ct) {
+            case 0u: fitq_wmma_bm16_w13_kloop<0, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 1u: fitq_wmma_bm16_w13_kloop<1, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 2u: fitq_wmma_bm16_w13_kloop<2, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 3u: fitq_wmma_bm16_w13_kloop<3, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 4u: fitq_wmma_bm16_w13_kloop<4, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 5u: fitq_wmma_bm16_w13_kloop<5, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            case 6u: fitq_wmma_bm16_w13_kloop<6, false>(a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+            default: break;
+        }
     }
 
     const uint16_t* sr_e = w13_srow_f16 + static_cast<uint64_t>(e) * N2;
     const uint32_t col_g = row_w + l_idx;
-    const float sg_val = (col_g < I) ? __half2float(__ushort_as_half(sr_e[col_g])) : 0.0f;
-    const float su_val = (col_g < I) ? __half2float(__ushort_as_half(sr_e[I + col_g])) : 0.0f;
+    const float sg_val = (aligned || col_g < I) ? __half2float(__ushort_as_half(sr_e[col_g])) : 0.0f;
+    const float su_val = (aligned || col_g < I) ? __half2float(__ushort_as_half(sr_e[I + col_g])) : 0.0f;
 
     const uint32_t os_stride = (N2 + 31u) >> 5;
     const uint32_t* os_e = (rot_out > 1u) ? (w13_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+
+    // 8-byte (4 x BF16) vector stores need `I % 4 == 0` (implied by `aligned`) and an 8-byte aligned base.
+    const bool vec_store = aligned && ((reinterpret_cast<uintptr_t>(mid_bf16_out) & 7u) == 0u);
+
+    // Hoist this lane's 8 token scales / biases (rows `k_half*8 + j`) into registers once (written before the K loop).
+    float ts_r[8];
+    float tb_r[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ts_r[j] = s_tok_scale[k_half * 8u + j];
+        tb_r[j] = s_tok_bias[k_half * 8u + j];
+    }
 
     lds_barrier();
     {
@@ -1822,10 +1925,8 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             const uint32_t r_sub = k_half * 8u + j;
-            const float ts = s_tok_scale[r_sub];
-            const float tb = s_tok_bias[r_sub];
-            sh.epi.g[r_sub][c_loc] = (256.0f * static_cast<float>(acc_g[j]) - tb) * ts * sg_val;
-            sh.epi.u[r_sub][c_loc] = (256.0f * static_cast<float>(acc_u[j]) - tb) * ts * su_val;
+            sh.epi.g[r_sub][c_loc] = (256.0f * static_cast<float>(acc_g[j]) - tb_r[j]) * ts_r[j] * sg_val;
+            sh.epi.u[r_sub][c_loc] = (256.0f * static_cast<float>(acc_u[j]) - tb_r[j]) * ts_r[j] * su_val;
         }
     }
     lds_barrier();
@@ -1838,17 +1939,33 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
             const float wt = s_wt[r_sub];
             const uint32_t col4 = lane * 4u;
             uint16_t* dst = mid_bf16_out + static_cast<uint64_t>(p0 + r_sub) * I + n0 + col4;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t g_col = n0 + col4 + i;
-                if (g_col < I) {
+            if (vec_store) {
+                uint32_t o[4];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = n0 + col4 + i;
                     float vg = sh.epi.g[r_sub][col4 + i];
                     float vu = sh.epi.u[r_sub][col4 + i];
                     if (rot_out > 1u) {
                         vg *= fitq_sign_at(os_e, g_col);
                         vu *= fitq_sign_at(os_e, I + g_col);
                     }
-                    dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
+                    o[i] = static_cast<uint32_t>(fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act));
+                }
+                *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = n0 + col4 + i;
+                    if (g_col < I) {
+                        float vg = sh.epi.g[r_sub][col4 + i];
+                        float vu = sh.epi.u[r_sub][col4 + i];
+                        if (rot_out > 1u) {
+                            vg *= fitq_sign_at(os_e, g_col);
+                            vu *= fitq_sign_at(os_e, I + g_col);
+                        }
+                        dst[i] = fitq_moe_act_bf16(vg, vu, wt, gate_cap, up_cap, act);
+                    }
                 }
             }
         }
@@ -1918,23 +2035,50 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_all(const int8_t* __restrict__ mid_a8,
     const uint32_t* exp_st = w2_slab + desc.payload_offset_u32;
     const uint32_t  row_w  = n0 + wave * 16u;
 
-    switch (ct) {
-        case 0u: fitq_wmma_bm16_w2_kloop<0>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 1u: fitq_wmma_bm16_w2_kloop<1>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 2u: fitq_wmma_bm16_w2_kloop<2>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 3u: fitq_wmma_bm16_w2_kloop<3>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 4u: fitq_wmma_bm16_w2_kloop<4>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 5u: fitq_wmma_bm16_w2_kloop<5>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 6u: fitq_wmma_bm16_w2_kloop<6>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        default: break;
+    // Aligned fast path: every N tile / K chunk is full (no `row_w < H`, `sub_lim`, K-bound or `g_col < H` checks).
+    const bool aligned = (((H | I) & 127u) == 0u);
+    if (aligned) {
+        switch (ct) {
+            case 0u: fitq_wmma_bm16_w2_kloop<0, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 1u: fitq_wmma_bm16_w2_kloop<1, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 2u: fitq_wmma_bm16_w2_kloop<2, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 3u: fitq_wmma_bm16_w2_kloop<3, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 4u: fitq_wmma_bm16_w2_kloop<4, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 5u: fitq_wmma_bm16_w2_kloop<5, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 6u: fitq_wmma_bm16_w2_kloop<6, true>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            default: break;
+        }
+    } else {
+        switch (ct) {
+            case 0u: fitq_wmma_bm16_w2_kloop<0, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 1u: fitq_wmma_bm16_w2_kloop<1, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 2u: fitq_wmma_bm16_w2_kloop<2, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 3u: fitq_wmma_bm16_w2_kloop<3, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 4u: fitq_wmma_bm16_w2_kloop<4, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 5u: fitq_wmma_bm16_w2_kloop<5, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            case 6u: fitq_wmma_bm16_w2_kloop<6, false>(mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+            default: break;
+        }
     }
 
     const uint16_t* sr_e = w2_srow_f16 + static_cast<uint64_t>(e) * H;
     const uint32_t col_g = row_w + l_idx;
-    const float sr_val = (col_g < H) ? __half2float(__ushort_as_half(sr_e[col_g])) : 0.0f;
+    const float sr_val = (aligned || col_g < H) ? __half2float(__ushort_as_half(sr_e[col_g])) : 0.0f;
 
     const uint32_t os_stride = (H + 31u) >> 5;
     const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+
+    // 8-byte (4 x BF16) vector stores need `H % 4 == 0` (implied by `aligned`) and an 8-byte aligned base.
+    const bool vec_store = aligned && ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
+
+    // Hoist this lane's 8 token scales / biases (rows `k_half*8 + j`) into registers once.
+    float ts_r[8];
+    float tb_r[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ts_r[j] = s_tok_scale[k_half * 8u + j];
+        tb_r[j] = s_tok_bias[k_half * 8u + j];
+    }
 
     lds_barrier();
     {
@@ -1942,8 +2086,8 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_all(const int8_t* __restrict__ mid_a8,
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             const uint32_t r_sub = k_half * 8u + j;
-            const float centered = 256.0f * static_cast<float>(acc[j]) - s_tok_bias[r_sub];
-            sh.epi[r_sub][c_loc] = centered * s_tok_scale[r_sub] * sr_val;
+            const float centered = 256.0f * static_cast<float>(acc[j]) - tb_r[j];
+            sh.epi[r_sub][c_loc] = centered * ts_r[j] * sr_val;
         }
     }
     lds_barrier();
@@ -1954,13 +2098,24 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_all(const int8_t* __restrict__ mid_a8,
             wave32_hadamard_lds_128_strict(sh.epi[r_sub], lane, rot_out);
             const uint32_t col4 = lane * 4u;
             uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t g_col = n0 + col4 + i;
-                if (g_col < H) {
+            if (vec_store) {
+                uint32_t o[4];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
                     float v = sh.epi[r_sub][col4 + i];
-                    if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
-                    dst[i] = f2bf_rne(v);
+                    if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
+                    o[i] = static_cast<uint32_t>(f2bf_rne(v));
+                }
+                *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = n0 + col4 + i;
+                    if (g_col < H) {
+                        float v = sh.epi[r_sub][col4 + i];
+                        if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                        dst[i] = f2bf_rne(v);
+                    }
                 }
             }
         }
@@ -2785,8 +2940,14 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
                                          uint32_t num_splits) {
     constexpr uint32_t BM        = 16u;
     constexpr uint32_t BN        = 128u;
-    constexpr uint32_t BK        = 64u;
-    constexpr uint32_t BK_STRIDE = BK + 16u;
+    // Plain8: BK = 128, B fragments straight from global into registers (NO weight LDS, 1 barrier/chunk,
+    // 4.5 KiB LDS). Packed: BK = 64 (weights decoded from registers, unchanged).
+    constexpr uint32_t BK        = IS_PLAIN8 ? 128u : 64u;
+    constexpr uint32_t KS        = BK / 16u;            // WMMA K-steps per chunk (8 or 4)
+    constexpr uint32_t kXPerRow  = BK / 16u;            // 16-byte X vectors per token row (8 or 4)
+    constexpr uint32_t kXVecs    = BM * kXPerRow;       // 128 or 64 X vectors per chunk
+    constexpr uint32_t kXShift   = IS_PLAIN8 ? 3u : 2u; // log2(kXPerRow)
+    constexpr uint32_t BK_STRIDE = BK + 16u;            // 144 B / 80 B per row
 
     const uint32_t n0    = blockIdx.x * BN;
     const uint32_t split = blockIdx.z;
@@ -2799,17 +2960,14 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
     const uint32_t k_half = lane >> 4;
     const uint32_t rows   = min(BM, M);
 
-    struct LdsPlain8 {
-        int8_t  x[2][BM][BK_STRIDE];
-        uint8_t w[BN][BK_STRIDE];
+    struct LdsT {
+        alignas(16) int8_t x[2][BM][BK_STRIDE]; // uint4-accessed
     };
-    struct LdsPacked {
-        int8_t  x[2][BM][BK_STRIDE];
-        uint8_t w[1][1];
-    };
-    using LdsT = typename std::conditional<IS_PLAIN8, LdsPlain8, LdsPacked>::type;
     __shared__ LdsT sh;
 
+    // Split-K slices are whole BK chunks (`BK = 128` Plain8 / `64` Packed); the last chunk of the last
+    // non-empty split may be partial (K % BK != 0) and is zero-masked per 16-byte K group.
+    // Empty splits (`kc_beg >= kc_end`) still write exact int32 zeros below.
     const uint32_t total_kc = (K + BK - 1u) / BK;
     const uint32_t kc_chunk = (total_kc + num_splits - 1u) / num_splits;
     const uint32_t kc_beg   = split * kc_chunk;
@@ -2826,9 +2984,9 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
         const uint32_t* w_row_ptr = streams + static_cast<uint64_t>(row_w >> 4) * nt_k * FitqTraits<CT>::kW;
 
         auto prefetch_x = [&](uint32_t k_off) -> uint4 {
-            if (tid < 64u) {
-                const uint32_t r_loc = tid >> 2;
-                const uint32_t c_loc = (tid & 3u) << 4;
+            if (tid < kXVecs) {
+                const uint32_t r_loc = tid >> kXShift;
+                const uint32_t c_loc = (tid & (kXPerRow - 1u)) << 4;
                 if (r_loc < rows && (k_off + c_loc) < K) {
                     return *reinterpret_cast<const uint4*>(
                         a_i8 + static_cast<uint64_t>(r_loc) * K + k_off + c_loc);
@@ -2837,98 +2995,98 @@ void k_fitq_dense_a8_wmma_bm16_splitk_p1(const int8_t* __restrict__ a_i8,
             return make_uint4(0u, 0u, 0u, 0u);
         };
         auto store_x = [&](uint32_t buf_idx, uint4 v) {
-            if (tid < 64u) {
-                const uint32_t r_loc = tid >> 2;
-                const uint32_t c_loc = (tid & 3u) << 4;
+            if (tid < kXVecs) {
+                const uint32_t r_loc = tid >> kXShift;
+                const uint32_t c_loc = (tid & (kXPerRow - 1u)) << 4;
                 *reinterpret_cast<uint4*>(&sh.x[buf_idx][r_loc][c_loc]) = v;
             }
         };
-        auto prefetch_w_p8 = [&](uint32_t k_off, uint4 out_regs[2]) {
+        // Plain8 only: each lane owns output row `row_w + l_idx` and loads 64 contiguous K bytes
+        // (`k_off + k_half * 64 .. +64`, 4 x uint4) straight into registers. Out-of-range rows / partial
+        // 16-byte K groups are zero-filled (exact: they add 0 to the wrapping int32 accumulator).
+        [[maybe_unused]] auto load_b_p8 = [&](uint32_t k_off, uint4 (&r)[4]) {
+            const uint32_t row_g = row_w + l_idx;
+            const uint32_t kk0   = k_off + (k_half << 6);
+            const uint8_t* src   = p8_u8 + static_cast<uint64_t>(row_g) * K + kk0;
             #pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-                const uint32_t v     = tid + i * 256u;
-                const uint32_t r_loc = v >> 2;
-                const uint32_t c_loc = (v & 3u) << 4;
+            for (uint32_t q = 0u; q < 4u; ++q) {
                 uint4 val = make_uint4(0u, 0u, 0u, 0u);
-                if ((n0 + r_loc) < N && (k_off + c_loc) < K) {
-                    val = *reinterpret_cast<const uint4*>(
-                        p8_u8 + static_cast<uint64_t>(n0 + r_loc) * K + k_off + c_loc);
+                if (row_g < N && (kk0 + q * 16u + 16u) <= K) {
+                    val = *reinterpret_cast<const uint4*>(src + q * 16u);
                 }
-                out_regs[i] = val;
-            }
-        };
-        auto store_w_p8 = [&](const uint4 in_regs[2]) {
-            if constexpr (IS_PLAIN8) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 2u; ++i) {
-                    const uint32_t v     = tid + i * 256u;
-                    const uint32_t r_loc = v >> 2;
-                    const uint32_t c_loc = (v & 3u) << 4;
-                    *reinterpret_cast<uint4*>(&sh.w[r_loc][c_loc]) = in_regs[i];
-                }
+                r[q] = val;
             }
         };
 
         uint32_t buf = 0u;
-        uint4 w_p8_regs[2];
-        if constexpr (IS_PLAIN8) prefetch_w_p8(kc_beg * BK, w_p8_regs);
+        [[maybe_unused]] uint4 b_cur[4];
+        #pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) b_cur[q] = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (IS_PLAIN8) {
+            load_b_p8(kc_beg * BK, b_cur);
+        }
         store_x(0u, prefetch_x(kc_beg * BK));
-        store_w_p8(w_p8_regs);
         lds_barrier();
 
         for (uint32_t kc = kc_beg; kc < kc_end; ++kc) {
-            const uint32_t k_base   = kc * BK;
+            [[maybe_unused]] const uint32_t k_base = kc * BK;
             const uint32_t next_buf = buf ^ 1u;
-            const uint32_t sub_lim  = min(4u, (K - k_base) >> 4);
             const bool     has_next = (kc + 1u < kc_end);
 
             uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
-            uint4 w_p8_next[2];
+            [[maybe_unused]] uint4 b_next[4];
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) b_next[q] = make_uint4(0u, 0u, 0u, 0u);
             if (has_next) {
                 x_next = prefetch_x((kc + 1u) * BK);
-                if constexpr (IS_PLAIN8) prefetch_w_p8((kc + 1u) * BK, w_p8_next);
+                if constexpr (IS_PLAIN8) load_b_p8((kc + 1u) * BK, b_next);
             }
 
-            uint2 w_cur = make_uint2(0u, 0u);
-            if constexpr (!IS_PLAIN8) {
+            if constexpr (IS_PLAIN8) {
+                // The `ks`-th WMMA consumes K bytes `[k_half*64 + ks*8, +8)` for BOTH A (LDS) and B (regs):
+                // the 16-wide WMMA K-dim is permuted identically on A and B => bit-exact (wrapping int32).
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < KS; ++ks) {
+                    const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.x[buf][l_idx][(k_half << 6) + ks * 8u]);
+                    const uint4 bq     = b_cur[ks >> 1];
+                    const uint2 b_frag = (ks & 1u) ? make_uint2(bq.z, bq.w) : make_uint2(bq.x, bq.y);
+                    acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
+                }
+            } else {
+                const uint32_t sub_lim = min(KS, (K - k_base) >> 4);
+                uint2 w_cur = make_uint2(0u, 0u);
                 if (row_w < N && sub_lim > 0u) {
                     w_cur = fetch_tile_16x16_regs<CT>(
                         w_row_ptr + static_cast<uint64_t>(k_base >> 4) * FitqTraits<CT>::kW, lane);
                 }
-            }
 
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 4u; ++ks) {
-                if (ks >= sub_lim) break;
-                const uint32_t k_sub_off = ks * 16u + (k_half << 3);
-                uint2 w_nxt = make_uint2(0u, 0u);
-                if constexpr (!IS_PLAIN8) {
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < KS; ++ks) {
+                    if (ks >= sub_lim) break;
+                    const uint32_t k_sub_off = ks * 16u + (k_half << 3);
+                    uint2 w_nxt = make_uint2(0u, 0u);
                     if (ks + 1u < sub_lim && row_w < N) {
                         w_nxt = fetch_tile_16x16_regs<CT>(
                             w_row_ptr + static_cast<uint64_t>((k_base >> 4) + ks + 1u) * FitqTraits<CT>::kW, lane);
                     }
-                }
-                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.x[buf][l_idx][k_sub_off]);
-                uint2 b_frag = make_uint2(0u, 0u);
-                if (row_w < N) {
-                    if constexpr (IS_PLAIN8) {
-                        b_frag = *reinterpret_cast<const uint2*>(&sh.w[wave * 16u + l_idx][k_sub_off]);
-                    } else {
+                    const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.x[buf][l_idx][k_sub_off]);
+                    uint2 b_frag = make_uint2(0u, 0u);
+                    if (row_w < N) {
                         b_frag = unpack_tile_16x16_regs<CT>(w_cur, lmap);
                         w_cur = w_nxt;
                     }
+                    acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
                 }
-                acc = fitq_wmma_i32_iu8(a_frag, b_frag, acc);
             }
 
             if (has_next) {
-                if constexpr (IS_PLAIN8) {
-                    lds_barrier();
-                    store_w_p8(w_p8_next);
-                }
                 store_x(next_buf, x_next);
                 lds_barrier();
                 buf = next_buf;
+                if constexpr (IS_PLAIN8) {
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) b_cur[q] = b_next[q];
+                }
             }
         }
     }
