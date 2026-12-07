@@ -1331,7 +1331,6 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
         // count only change which tiles a block owns), so a row is bit-identical for any m -- the same
         // decode / verify / MTP parity as the SIMT kernel, at WMMA weight-streaming throughput.
         // The SIMT kernel remains the path for K % 64 != 0 and for the lm_head (HeadScreen parity).
-        (void)allow_wmma;  // WMMA twin no longer dispatched; SIMT is the single rows-exact path.
         kernels::launch_dense_gemv_bf16(stream(r).native_handle(), w.dev_ptr, x.dev_ptr, nullptr, y.dev_ptr, f32_out, gp);
         return Status::Ok();
     }
@@ -1339,7 +1338,7 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
         const char* v = std::getenv("MAGNETO_Q4_DENSE_BM16_WMMA");
         return !(v != nullptr && v[0] == '0');
     }();
-    if (!rows_exact && kDenseBm16Wmma && m >= 9u && m <= 16u && n <= 4096u && (k & 127u) == 0u &&
+    if (!rows_exact && allow_wmma && kDenseBm16Wmma && m == 16u && n <= 4096u && (k & 127u) == 0u &&
         ((reinterpret_cast<uintptr_t>(x.dev_ptr) | reinterpret_cast<uintptr_t>(w.dev_ptr) |
           reinterpret_cast<uintptr_t>(y.dev_ptr)) &
          15u) == 0u &&
@@ -1683,7 +1682,7 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
 
     const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
     Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
-    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact));
+    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact, /*allow_wmma=*/false));
     Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
 
     // ---- routed FITQ experts -> rt (F32 [T, H]) ----
@@ -1807,7 +1806,7 @@ Status Qwen4Graph::phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
     const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
     Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
     // Replicated router (F32 logits): identical inputs on both ranks => identical top-k.
-    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact));
+    Q4_TRY(linear_bf16(r, x, L.router_w, lg, T, E, H_, true, d_exact, /*allow_wmma=*/false));
     const DeviceView rws = w.m_routed_ws.slice(0, moe_routed_workspace_bytes(T, K, moe_inter_local_, H_));
     // Small batches (decode / verify): router + bucketing in ONE launch; the routed launcher then skips its bucket.
     const bool fused_route = T <= kQ4MoeNSplitMaxTokens && K <= 8u && E <= kQ4MoeMaxExperts && (E % 32u) == 0u;

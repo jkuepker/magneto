@@ -27,9 +27,15 @@ struct MoeClassFArgs {
     const uint8_t*  down_w = nullptr;
     const float*    down_s = nullptr;
     uint16_t*       mid    = nullptr;     // BF16 [pairs, I]
-    float*          part   = nullptr;     // F32 [pairs, H] unweighted down output
+    float*          part   = nullptr;     // F32 [pairs, H] unweighted down output (BF16 [pairs, H] if part_bf16)
     uint32_t        tokens = 0, topk = 0, hidden = 0, inter = 0, num_experts = 0;
+    bool            part_bf16 = false;    // down WMMA stores `part` as BF16 (same storage reinterpreted); needs
+                                          // moe_class_f_part_bf16_supported(tokens) and k_moe_combine_bf16_vec8
 };
+
+// True iff moe_class_f_run(tokens) takes the default BF16 BM=32 WMMA path (tokens > 16, no FP8-WMMA opt-in), the
+// only path that can emit BF16 `part`.
+bool moe_class_f_part_bf16_supported(uint32_t tokens);
 
 // Runs gate/up WMMA -> down WMMA (exact BF16 activations). Enqueue-only, capturable (fixed upper-bound grids
 // with a 1-instruction early exit on the device tile count).

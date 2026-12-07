@@ -5,8 +5,9 @@
 //   1. k_moe_gate_up_wmma: D[n][m] = W[e][n][:] . x[m][:]  (A = weights, B = activations), per 128-K block the
 //      8 WMMA steps (`v_wmma_f32_16x16x16_bf16`) accumulate into a fresh FP32 accumulator, which is then scaled by
 //      weight_scale_inv[n/128, kb] and added to the running FP32 sum. mid = bf16(silu(g) * u).
-//   2. k_moe_down_wmma  : same mainloop over mid; unweighted FP32 partials part[pair, n] (combined in ascending k
-//      by the IEEE-strict TU, zero float atomics).
+//   2. k_moe_down_wmma  : same mainloop over mid; unweighted partials part[pair, n] (combined in ascending k
+//      by the IEEE-strict TU, zero float atomics): FP32, or BF16 (half the bytes) for tokens > 16 when the launcher
+//      pairs it with k_moe_combine_bf16_vec8.
 // E4M3FN -> BF16 is exact (<= 4 mantissa bits vs 7), so only the BF16 rounding of x / mid remains.
 //
 // K permutation: WMMA sums over K, so any K ordering shared by A and B is exact. A lane (row l & 15, half
@@ -309,7 +310,16 @@ __device__ __forceinline__ void store_part8(float* dst, v8f32 a) {
     *reinterpret_cast<float4*>(dst + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
-template <uint32_t kNSubs>
+// BF16 variant: 8 accumulators -> one 16 B store of 8 RNE-rounded BF16 (`dst` is 16 B aligned: ncol % 8 == 0 and
+// H % 8 == 0). Consumed by k_moe_combine_bf16_vec8 (unpack -> FP32 fmaf, k ascending).
+__device__ __forceinline__ void store_part8_bf16(uint16_t* dst, v8f32 a) {
+    *reinterpret_cast<uint4*>(dst) =
+        make_uint4(kernels::bf_pack2(a[0], a[1]), kernels::bf_pack2(a[2], a[3]), kernels::bf_pack2(a[4], a[5]),
+                   kernels::bf_pack2(a[6], a[7]));
+}
+
+// kPartBf16 == false: `part` is F32 [pairs, H]; true: `part` storage is reinterpreted as BF16 [pairs, H].
+template <uint32_t kNSubs, bool kPartBf16>
 __global__ __launch_bounds__(256) void k_moe_down_wmma(
     const uint16_t* __restrict__ mid, const uint32_t* __restrict__ cnt,
     const uint32_t* __restrict__ offs, const uint32_t* __restrict__ sorted, const uint2* __restrict__ tiles,
@@ -450,8 +460,14 @@ __global__ __launch_bounds__(256) void k_moe_down_wmma(
 #pragma unroll
     for (uint32_t s = 0u; s < kNSubs; ++s) {
         const uint32_t ncol = n0 + s * kBN + wave * 16u + h * 8u;
-        if (ok0) store_part8(part + uint64_t(s_pair[l16]) * hidden + ncol, a0[s]);
-        if (ok1) store_part8(part + uint64_t(s_pair[16u + l16]) * hidden + ncol, a1[s]);
+        if constexpr (kPartBf16) {
+            uint16_t* const pb = reinterpret_cast<uint16_t*>(part);
+            if (ok0) store_part8_bf16(pb + uint64_t(s_pair[l16]) * hidden + ncol, a0[s]);
+            if (ok1) store_part8_bf16(pb + uint64_t(s_pair[16u + l16]) * hidden + ncol, a1[s]);
+        } else {
+            if (ok0) store_part8(part + uint64_t(s_pair[l16]) * hidden + ncol, a0[s]);
+            if (ok1) store_part8(part + uint64_t(s_pair[16u + l16]) * hidden + ncol, a1[s]);
+        }
     }
 }
 
@@ -1087,11 +1103,23 @@ __global__ __launch_bounds__(256) void k_shared_down_combine_wmma(
 
 namespace detail {
 
-Status moe_class_f_run(const MoeClassFArgs& a) {
+static bool moe_use_fp8_wmma() {
     static const bool kUseFp8Wmma = []() {
         const char* v = std::getenv("MAGNETO_Q4_MOE_FP8_WMMA");
         return v != nullptr && v[0] == '1';
     }();
+    return kUseFp8Wmma;
+}
+
+// Only the default BF16 BM=32 WMMA path (tokens > 16) can emit BF16 `part`.
+bool moe_class_f_part_bf16_supported(uint32_t tokens) { return !moe_use_fp8_wmma() && tokens > 16u; }
+
+Status moe_class_f_run(const MoeClassFArgs& a) {
+    const bool kUseFp8Wmma = moe_use_fp8_wmma();
+    if (a.part_bf16 && !moe_class_f_part_bf16_supported(a.tokens)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "qwen4_moe_fp8_wmma: BF16 part requires the BF16 BM=32 WMMA path (tokens > 16)");
+    }
     const auto st = static_cast<hipStream_t>(a.stream);
     const uint64_t pairs = uint64_t(a.tokens) * a.topk;
     if (pairs == 0u) return Status::Ok();
@@ -1131,19 +1159,22 @@ Status moe_class_f_run(const MoeClassFArgs& a) {
                                static_cast<const uint2*>(a.tiles), a.scal, a.gate_w, a.gate_s, a.up_w, a.up_s, a.mid, H, I,
                                a.topk);
         }
+#define Q4_MOE_DOWN_WMMA(NS, PB)                                                                                    \
+    hipLaunchKernelGGL((k_moe_down_wmma<NS, PB>), dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid), \
+                       a.cnt, a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s,       \
+                       a.part, H, I)
         if ((H % (2u * kBN)) == 0u) {
             const uint32_t gx = H / (2u * kBN);
             const uint32_t gy = moe_grid_avoid_stall(gx, max_tiles, kWpb);
-            hipLaunchKernelGGL((k_moe_down_wmma<2u>), dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid),
-                               a.cnt, a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s,
-                               a.part, H, I);
+            if (a.part_bf16) Q4_MOE_DOWN_WMMA(2u, true);
+            else             Q4_MOE_DOWN_WMMA(2u, false);
         } else {
             const uint32_t gx = H / kBN;
             const uint32_t gy = moe_grid_avoid_stall(gx, max_tiles, kWpb);
-            hipLaunchKernelGGL((k_moe_down_wmma<1u>), dim3(gx, gy), dim3(256), 0, st, static_cast<const uint16_t*>(a.mid),
-                               a.cnt, a.offs, a.sorted, static_cast<const uint2*>(a.tiles), a.scal, a.down_w, a.down_s,
-                               a.part, H, I);
+            if (a.part_bf16) Q4_MOE_DOWN_WMMA(1u, true);
+            else             Q4_MOE_DOWN_WMMA(1u, false);
         }
+#undef Q4_MOE_DOWN_WMMA
         return hip_err(hipGetLastError(), "moe_class_f_run(bf16)");
     }
 

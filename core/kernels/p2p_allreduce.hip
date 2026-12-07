@@ -128,6 +128,45 @@ __device__ __forceinline__ void release_system_then_lds_barrier() {
 #endif
 }
 
+struct BlockSlice {
+    uint64_t beg;
+    uint64_t end;
+};
+
+// Block-contiguous range [beg, end) over `n_elems`; identical on both ranks so flag[parity][b]
+// guarantees peer's slice `b` has landed and enables block-level overlap of Step 1 and Step 5.
+__device__ __forceinline__ BlockSlice block_contiguous_slice(uint64_t n_elems, uint32_t b, uint32_t n_blocks) {
+    const uint64_t chunk = (n_elems + n_blocks - 1u) / n_blocks;
+    const uint64_t off   = static_cast<uint64_t>(b) * chunk;
+    const uint64_t beg   = (off < n_elems) ? off : n_elems;
+    const uint64_t rem   = n_elems - beg;
+    const uint64_t end   = beg + ((chunk < rem) ? chunk : rem);
+    return {beg, end};
+}
+
+__device__ __forceinline__ uint2 hc_update_bf16x4(uint2 hu, float w, float y0, float y1, float y2, float y3) {
+    const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y0) |
+                        (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y1) << 16);
+    const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y2) |
+                        (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y3) << 16);
+    return make_uint2(p0, p1);
+}
+
+__device__ __forceinline__ uint4 hc_update_bf16x8(uint4 hu, float w, float y0, float y1, float y2, float y3, float y4,
+                                                  float y5, float y6, float y7) {
+    const uint2 lo = hc_update_bf16x4(make_uint2(hu.x, hu.y), w, y0, y1, y2, y3);
+    const uint2 hi = hc_update_bf16x4(make_uint2(hu.z, hu.w), w, y4, y5, y6, y7);
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ uint4 pack_f32x8_to_bf16(uint4 u0, uint4 u1) {
+    return make_uint4(
+        f32_to_bf16_bits_rne(__uint_as_float(u0.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.y)) << 16),
+        f32_to_bf16_bits_rne(__uint_as_float(u0.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.w)) << 16),
+        f32_to_bf16_bits_rne(__uint_as_float(u1.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.y)) << 16),
+        f32_to_bf16_bits_rne(__uint_as_float(u1.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.w)) << 16));
+}
+
 struct P2PKernelParams {
     const uint8_t* in;           // local partial
     uint8_t*       out;
@@ -150,20 +189,19 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_2rank(P2PKer
     constexpr uint32_t kInBytes = kInBf16 ? 2u : 4u;
     constexpr uint32_t kVec     = static_cast<uint32_t>(kP2PVecBytes) / kInBytes;  // 8 (BF16) | 4 (F32)
 
-    const uint32_t b        = blockIdx.x;
-    const uint64_t epoch    = p.seq[b] + 1u;                 // uniform across the block
-    const uint64_t parity   = epoch & 1u;
-    const uint64_t n_vec    = p.n_elems / kVec;
-    const uint64_t tail_beg = n_vec * kVec;
-    const uint32_t n_tail   = static_cast<uint32_t>(p.n_elems - tail_beg);  // < kVec, owned by block 0
-    const uint64_t stride   = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint64_t gtid     = static_cast<uint64_t>(b) * blockDim.x + threadIdx.x;
+    const uint32_t   b        = blockIdx.x;
+    const uint64_t   epoch    = p.seq[b] + 1u;                 // uniform across the block
+    const uint64_t   parity   = epoch & 1u;
+    const uint64_t   n_vec    = p.n_elems / kVec;
+    const uint64_t   tail_beg = n_vec * kVec;
+    const uint32_t   n_tail   = static_cast<uint32_t>(p.n_elems - tail_beg);  // < kVec, owned by block 0
+    const BlockSlice slice    = block_contiguous_slice(n_vec, b, gridDim.x);
 
     // ---- 1. push local partial -> peer.recv[parity] (16 B coalesced posted writes) ----------------
     {
         const uint4* src = reinterpret_cast<const uint4*>(p.in);
         uint4*       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
-        for (uint64_t v = gtid; v < n_vec; v += stride) {
+        for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
             dst[v] = src[v];
         }
         if (b == 0u && threadIdx.x < n_tail) {
@@ -206,7 +244,7 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_2rank(P2PKer
     // ---- 5. fixed-order FP32 reduction: out = (x_rank0 + x_rank1) [+ residual] ---------------------
     const bool     r0   = (p.rank == 0u);
     const uint8_t* recv = p.local_recv + parity * p.slot_bytes;
-    for (uint64_t v = gtid; v < n_vec; v += stride) {
+    for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
         float xl[kVec];
         float xp[kVec];
         load_f32<kInBf16, kVec>(p.in, v, xl);
@@ -334,17 +372,16 @@ struct P2PHcWriteParams {
 
 template <bool kRoundBf16, bool kHc4, bool kHidden2048>
 __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write(P2PHcWriteParams p) {
-    const uint32_t b      = blockIdx.x;
-    const uint64_t epoch  = p.seq[b] + 1u;
-    const uint64_t parity = epoch & 1u;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint64_t gtid   = static_cast<uint64_t>(b) * blockDim.x + threadIdx.x;
+    const uint32_t   b      = blockIdx.x;
+    const uint64_t   epoch  = p.seq[b] + 1u;
+    const uint64_t   parity = epoch & 1u;
+    const BlockSlice slice  = block_contiguous_slice(p.n_vec, b, gridDim.x);
 
     // ---- 1. push local F32 partial -> peer.recv[parity] ----
     {
         const uint4* src = reinterpret_cast<const uint4*>(p.in);
         uint4*       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
-        for (uint64_t v = gtid; v < p.n_vec; v += stride) {
+        for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
             dst[v] = src[v];
         }
     }
@@ -381,7 +418,7 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write(P2P
     const uint32_t H     = kHidden2048 ? 2048u : p.hidden;
     const uint32_t HC    = kHc4 ? 4u : p.hc;
 
-    for (uint64_t v = gtid; v < p.n_vec; v += stride) {
+    for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
         const uint4 ul = inl[v];
         const uint4 up = recvl[v];
         const float l0 = __uint_as_float(ul.x), l1 = __uint_as_float(ul.y), l2 = __uint_as_float(ul.z), l3 = __uint_as_float(ul.w);
@@ -401,35 +438,30 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write(P2P
         const uint64_t d = kHidden2048 ? ((v & 511u) << 2) : ((v * 4u) - t * H);
 
         if constexpr (kHc4) {
-            const float4   inj4  = *reinterpret_cast<const float4*>(p.inj + t * 4u);
-            const float    iv[4] = {inj4.x, inj4.y, inj4.z, inj4.w};
-            const uint64_t base  = t * 4u * H + d;
-#pragma unroll
-            for (uint32_t st = 0u; st < 4u; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint2    hu = *reinterpret_cast<const uint2*>(hp);
-                const float    w  = iv[st];
-                const float    o0 = bf16_bits_to_f32(hu.x) + w * y0;
-                const float    o1 = bf16_bits_to_f32(hu.x >> 16) + w * y1;
-                const float    o2 = bf16_bits_to_f32(hu.y) + w * y2;
-                const float    o3 = bf16_bits_to_f32(hu.y >> 16) + w * y3;
-                const uint32_t p0 = f32_to_bf16_bits_rne(o0) | (f32_to_bf16_bits_rne(o1) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(o2) | (f32_to_bf16_bits_rne(o3) << 16);
-                *reinterpret_cast<uint2*>(hp) = make_uint2(p0, p1);
-            }
+            const float4    inj4 = *reinterpret_cast<const float4*>(p.inj + t * 4u);
+            const uint64_t  base = t * 4u * H + d;
+            uint16_t* const hp0  = p.h + base;
+            uint16_t* const hp1  = p.h + base + uint64_t(1u) * H;
+            uint16_t* const hp2  = p.h + base + uint64_t(2u) * H;
+            uint16_t* const hp3  = p.h + base + uint64_t(3u) * H;
+            const uint2     hu0  = *reinterpret_cast<const uint2*>(hp0);
+            const uint2     hu1  = *reinterpret_cast<const uint2*>(hp1);
+            const uint2     hu2  = *reinterpret_cast<const uint2*>(hp2);
+            const uint2     hu3  = *reinterpret_cast<const uint2*>(hp3);
+            const uint2     o0   = hc_update_bf16x4(hu0, inj4.x, y0, y1, y2, y3);
+            const uint2     o1   = hc_update_bf16x4(hu1, inj4.y, y0, y1, y2, y3);
+            const uint2     o2   = hc_update_bf16x4(hu2, inj4.z, y0, y1, y2, y3);
+            const uint2     o3   = hc_update_bf16x4(hu3, inj4.w, y0, y1, y2, y3);
+            *reinterpret_cast<uint2*>(hp0) = o0;
+            *reinterpret_cast<uint2*>(hp1) = o1;
+            *reinterpret_cast<uint2*>(hp2) = o2;
+            *reinterpret_cast<uint2*>(hp3) = o3;
         } else {
             const uint64_t base = t * HC * H + d;
             for (uint32_t st = 0u; st < HC; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint2    hu = *reinterpret_cast<const uint2*>(hp);
-                const float    w  = p.inj[t * HC + st];
-                const float    o0 = bf16_bits_to_f32(hu.x) + w * y0;
-                const float    o1 = bf16_bits_to_f32(hu.x >> 16) + w * y1;
-                const float    o2 = bf16_bits_to_f32(hu.y) + w * y2;
-                const float    o3 = bf16_bits_to_f32(hu.y >> 16) + w * y3;
-                const uint32_t p0 = f32_to_bf16_bits_rne(o0) | (f32_to_bf16_bits_rne(o1) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(o2) | (f32_to_bf16_bits_rne(o3) << 16);
-                *reinterpret_cast<uint2*>(hp) = make_uint2(p0, p1);
+                uint16_t*   hp = p.h + base + uint64_t(st) * H;
+                const uint2 hu = *reinterpret_cast<const uint2*>(hp);
+                *reinterpret_cast<uint2*>(hp) = hc_update_bf16x4(hu, p.inj[t * HC + st], y0, y1, y2, y3);
             }
         }
     }
@@ -437,18 +469,20 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write(P2P
 
 template <bool kRoundBf16, bool kHc4, bool kHidden2048>
 __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_vec8(P2PHcWriteParams p) {
-    const uint32_t b      = blockIdx.x;
-    const uint64_t epoch  = p.seq[b] + 1u;
-    const uint64_t parity = epoch & 1u;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint64_t gtid   = static_cast<uint64_t>(b) * blockDim.x + threadIdx.x;
+    const uint32_t   b      = blockIdx.x;
+    const uint64_t   epoch  = p.seq[b] + 1u;
+    const uint64_t   parity = epoch & 1u;
+    const uint64_t   n_vec2 = p.n_vec >> 1;
+    const BlockSlice slice  = block_contiguous_slice(n_vec2, b, gridDim.x);
 
-    // ---- 1. push local F32 partial -> peer.recv[parity] ----
+    // ---- 1. push local F32 partial -> peer.recv[parity] (matching [2*beg, 2*end) so flag[b] covers Step 5) ----
     {
-        const uint4* src = reinterpret_cast<const uint4*>(p.in);
-        uint4*       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
-        for (uint64_t v = gtid; v < p.n_vec; v += stride) {
-            dst[v] = src[v];
+        const uint4*   src   = reinterpret_cast<const uint4*>(p.in);
+        uint4*         dst   = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
+        const uint64_t u_beg = slice.beg * 2u;
+        const uint64_t u_end = slice.end * 2u;
+        for (uint64_t u = u_beg + threadIdx.x; u < u_end; u += blockDim.x) {
+            dst[u] = src[u];
         }
     }
 
@@ -478,14 +512,13 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_vec
     }
 
     // ---- 5. fixed-order FP32 reduction + 16 B uint4 RMW into h (0-bit-diff vs k_p2p_allreduce_hc_write) ----
-    const bool     r0     = (p.rank == 0u);
-    const uint4*   inl    = reinterpret_cast<const uint4*>(p.in);
-    const uint4*   recvl  = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes);
-    const uint32_t H      = kHidden2048 ? 2048u : p.hidden;
-    const uint32_t HC     = kHc4 ? 4u : p.hc;
-    const uint64_t n_vec2 = p.n_vec >> 1;
+    const bool     r0    = (p.rank == 0u);
+    const uint4*   inl   = reinterpret_cast<const uint4*>(p.in);
+    const uint4*   recvl = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes);
+    const uint32_t H     = kHidden2048 ? 2048u : p.hidden;
+    const uint32_t HC    = kHc4 ? 4u : p.hc;
 
-    for (uint64_t v = gtid; v < n_vec2; v += stride) {
+    for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
         const uint4 ul0 = inl[2u * v];
         const uint4 ul1 = inl[2u * v + 1u];
         const uint4 up0 = recvl[2u * v];
@@ -513,39 +546,31 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_vec
         const uint64_t d = kHidden2048 ? ((v & 255u) << 3) : ((v * 8u) - t * H);
 
         if constexpr (kHc4) {
-            const float4   inj4  = *reinterpret_cast<const float4*>(p.inj + t * 4u);
-            const float    iv[4] = {inj4.x, inj4.y, inj4.z, inj4.w};
-            const uint64_t base  = t * 4u * H + d;
-#pragma unroll
-            for (uint32_t st = 0u; st < 4u; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
-                const float    w  = iv[st];
-                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y0[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y0[1]) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y0[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y0[3]) << 16);
-                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y1[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y1[1]) << 16);
-                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y1[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y1[3]) << 16);
-                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
-            }
+            const float4    inj4 = *reinterpret_cast<const float4*>(p.inj + t * 4u);
+            const uint64_t  base = t * 4u * H + d;
+            uint16_t* const hp0  = p.h + base;
+            uint16_t* const hp1  = p.h + base + uint64_t(1u) * H;
+            uint16_t* const hp2  = p.h + base + uint64_t(2u) * H;
+            uint16_t* const hp3  = p.h + base + uint64_t(3u) * H;
+            const uint4     hu0  = *reinterpret_cast<const uint4*>(hp0);
+            const uint4     hu1  = *reinterpret_cast<const uint4*>(hp1);
+            const uint4     hu2  = *reinterpret_cast<const uint4*>(hp2);
+            const uint4     hu3  = *reinterpret_cast<const uint4*>(hp3);
+            const uint4     o0   = hc_update_bf16x8(hu0, inj4.x, y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]);
+            const uint4     o1   = hc_update_bf16x8(hu1, inj4.y, y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]);
+            const uint4     o2   = hc_update_bf16x8(hu2, inj4.z, y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]);
+            const uint4     o3   = hc_update_bf16x8(hu3, inj4.w, y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]);
+            *reinterpret_cast<uint4*>(hp0) = o0;
+            *reinterpret_cast<uint4*>(hp1) = o1;
+            *reinterpret_cast<uint4*>(hp2) = o2;
+            *reinterpret_cast<uint4*>(hp3) = o3;
         } else {
             const uint64_t base = t * HC * H + d;
             for (uint32_t st = 0u; st < HC; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
-                const float    w  = p.inj[t * HC + st];
-                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y0[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y0[1]) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y0[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y0[3]) << 16);
-                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y1[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y1[1]) << 16);
-                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y1[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y1[3]) << 16);
-                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
+                uint16_t*   hp = p.h + base + uint64_t(st) * H;
+                const uint4 hu = *reinterpret_cast<const uint4*>(hp);
+                *reinterpret_cast<uint4*>(hp) =
+                    hc_update_bf16x8(hu, p.inj[t * HC + st], y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]);
             }
         }
     }
@@ -553,26 +578,20 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_vec
 
 template <bool kRoundBf16, bool kHc4, bool kHidden2048>
 __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_wbf16(P2PHcWriteParams p) {
-    const uint32_t b      = blockIdx.x;
-    const uint64_t epoch  = p.seq[b] + 1u;
-    const uint64_t parity = epoch & 1u;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint64_t gtid   = static_cast<uint64_t>(b) * blockDim.x + threadIdx.x;
-    const uint64_t n_vec2 = p.n_vec >> 1;  // 8 elements (16 B BF16) per step
+    const uint32_t   b      = blockIdx.x;
+    const uint64_t   epoch  = p.seq[b] + 1u;
+    const uint64_t   parity = epoch & 1u;
+    const uint64_t   n_vec2 = p.n_vec >> 1;  // 8 elements (16 B BF16) per step
+    const BlockSlice slice  = block_contiguous_slice(n_vec2, b, gridDim.x);
 
     // ---- 1. pack local F32 -> BF16 (uint4 = 8 BF16s) -> peer.recv[parity] ----
     {
         const uint4* inl = reinterpret_cast<const uint4*>(p.in);
         uint4*       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
-        for (uint64_t v = gtid; v < n_vec2; v += stride) {
+        for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
             const uint4 u0 = inl[2u * v];
             const uint4 u1 = inl[2u * v + 1u];
-            uint4 pk;
-            pk.x = f32_to_bf16_bits_rne(__uint_as_float(u0.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.y)) << 16);
-            pk.y = f32_to_bf16_bits_rne(__uint_as_float(u0.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.w)) << 16);
-            pk.z = f32_to_bf16_bits_rne(__uint_as_float(u1.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.y)) << 16);
-            pk.w = f32_to_bf16_bits_rne(__uint_as_float(u1.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.w)) << 16);
-            dst[v] = pk;
+            dst[v]         = pack_f32x8_to_bf16(u0, u1);
         }
     }
 
@@ -608,14 +627,11 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_wbf
     const uint32_t H     = kHidden2048 ? 2048u : p.hidden;
     const uint32_t HC    = kHc4 ? 4u : p.hc;
 
-    for (uint64_t v = gtid; v < n_vec2; v += stride) {
+    for (uint64_t v = slice.beg + threadIdx.x; v < slice.end; v += blockDim.x) {
         const uint4 u0 = inl[2u * v];
         const uint4 u1 = inl[2u * v + 1u];
         const uint4 up = recvl[v];
-        const uint32_t lx0 = f32_to_bf16_bits_rne(__uint_as_float(u0.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.y)) << 16);
-        const uint32_t lx1 = f32_to_bf16_bits_rne(__uint_as_float(u0.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u0.w)) << 16);
-        const uint32_t lx2 = f32_to_bf16_bits_rne(__uint_as_float(u1.x)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.y)) << 16);
-        const uint32_t lx3 = f32_to_bf16_bits_rne(__uint_as_float(u1.z)) | (f32_to_bf16_bits_rne(__uint_as_float(u1.w)) << 16);
+        const uint4 lx = pack_f32x8_to_bf16(u0, u1);
 
         auto add2 = [&](uint32_t lw, uint32_t pw, float& o0, float& o1) {
             const float la = bf16_bits_to_f32(lw), lb = bf16_bits_to_f32(lw >> 16);
@@ -628,48 +644,40 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_wbf
             }
         };
         float y[8];
-        add2(lx0, up.x, y[0], y[1]);
-        add2(lx1, up.y, y[2], y[3]);
-        add2(lx2, up.z, y[4], y[5]);
-        add2(lx3, up.w, y[6], y[7]);
+        add2(lx.x, up.x, y[0], y[1]);
+        add2(lx.y, up.y, y[2], y[3]);
+        add2(lx.z, up.z, y[4], y[5]);
+        add2(lx.w, up.w, y[6], y[7]);
 
         const uint64_t t = kHidden2048 ? (v >> 8) : ((v * 8u) / H);
         const uint64_t d = kHidden2048 ? ((v & 255u) << 3) : ((v * 8u) - t * H);
 
         if constexpr (kHc4) {
-            const float4   inj4  = *reinterpret_cast<const float4*>(p.inj + t * 4u);
-            const float    iv[4] = {inj4.x, inj4.y, inj4.z, inj4.w};
-            const uint64_t base  = t * 4u * H + d;
-#pragma unroll
-            for (uint32_t st = 0u; st < 4u; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
-                const float    w  = iv[st];
-                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y[1]) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y[3]) << 16);
-                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y[4]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y[5]) << 16);
-                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y[6]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y[7]) << 16);
-                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
-            }
+            const float4    inj4 = *reinterpret_cast<const float4*>(p.inj + t * 4u);
+            const uint64_t  base = t * 4u * H + d;
+            uint16_t* const hp0  = p.h + base;
+            uint16_t* const hp1  = p.h + base + uint64_t(1u) * H;
+            uint16_t* const hp2  = p.h + base + uint64_t(2u) * H;
+            uint16_t* const hp3  = p.h + base + uint64_t(3u) * H;
+            const uint4     hu0  = *reinterpret_cast<const uint4*>(hp0);
+            const uint4     hu1  = *reinterpret_cast<const uint4*>(hp1);
+            const uint4     hu2  = *reinterpret_cast<const uint4*>(hp2);
+            const uint4     hu3  = *reinterpret_cast<const uint4*>(hp3);
+            const uint4     o0   = hc_update_bf16x8(hu0, inj4.x, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+            const uint4     o1   = hc_update_bf16x8(hu1, inj4.y, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+            const uint4     o2   = hc_update_bf16x8(hu2, inj4.z, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+            const uint4     o3   = hc_update_bf16x8(hu3, inj4.w, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+            *reinterpret_cast<uint4*>(hp0) = o0;
+            *reinterpret_cast<uint4*>(hp1) = o1;
+            *reinterpret_cast<uint4*>(hp2) = o2;
+            *reinterpret_cast<uint4*>(hp3) = o3;
         } else {
             const uint64_t base = t * HC * H + d;
             for (uint32_t st = 0u; st < HC; ++st) {
-                uint16_t*      hp = p.h + base + uint64_t(st) * H;
-                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
-                const float    w  = p.inj[t * HC + st];
-                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y[0]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y[1]) << 16);
-                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y[2]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y[3]) << 16);
-                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y[4]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y[5]) << 16);
-                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y[6]) |
-                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y[7]) << 16);
-                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
+                uint16_t*   hp = p.h + base + uint64_t(st) * H;
+                const uint4 hu = *reinterpret_cast<const uint4*>(hp);
+                *reinterpret_cast<uint4*>(hp) =
+                    hc_update_bf16x8(hu, p.inj[t * HC + st], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
             }
         }
     }

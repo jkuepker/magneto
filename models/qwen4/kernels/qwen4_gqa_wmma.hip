@@ -13,7 +13,9 @@
 // Operand layout (gfx12 wave32 16x16x16): A lane l = row l & 15, K elements 8 (l >> 4) .. +8; B lane l = column
 // l & 15, same K elements; accumulator lane l = column l & 15, rows 8 (l >> 4) .. +8.
 //
-// Fast-math TU: no infinities are used (finite sentinel for masked scores). Static LDS 36.9 KB.
+// Fast-math TU: no infinities are used (finite sentinel for masked scores). The K tile and the V^T tile share one
+// LDS union (K is consumed by S^T before V^T is staged): static LDS k_gqa_attn_wmma 20,992 B (was 37,376 B),
+// k_gqa_sparse_wmma_grouped 23,364 B (was 37,764 B) -> >= 2 workgroups per CU.
 
 #include "qwen4_gqa_internal.hpp"
 
@@ -37,6 +39,8 @@ constexpr uint32_t kBQ      = detail::kGqaWmmaRows;  // 16 query rows
 constexpr uint32_t kBK      = 32u;            // keys per tile (2 WMMA K-steps for P V)
 constexpr uint32_t kKStride = kHd + 8u;       // bf16 elements per K row in LDS (528 B: conflict-free b128)
 constexpr uint32_t kVStride = kBK + 8u;       // bf16 elements per V^T row in LDS (80 B)
+constexpr uint32_t kSelWin  = 32u;            // per-query LDS window of sel entries (grouped QSA merge)
+static_assert(kSelWin % 4u == 0u && kBQ * (kSelWin / 4u) <= 256u, "one 16 B refill quad per thread");
 constexpr float    kNeg     = -1.0e30f;       // finite "minus infinity"
 constexpr float    kNegHalf = -1.0e29f;
 
@@ -62,12 +66,61 @@ __device__ __forceinline__ v8f32 wmma_bf16(v8bf16 a, v8bf16 b, v8f32 c) {
 #endif
 }
 
+// Byte offset of the (pos, kvh) row inside the paged K (and, identically, V) cache: one page_table lookup and one
+// / % per key, shared by the K and V row pointers.
+__device__ __forceinline__ uint64_t kv_off_f(const int32_t* page_table, uint32_t max_pages, int32_t slot, uint32_t pos,
+                                             uint32_t page_tokens, uint64_t page_stride, uint32_t nkv, uint32_t kvh) {
+    const int32_t  page = page_table[uint64_t(uint32_t(slot)) * max_pages + pos / page_tokens];
+    const uint32_t row  = pos % page_tokens;
+    return uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * (kHd * 2u);
+}
+
 __device__ __forceinline__ const uint16_t* kv_row_f(const uint8_t* base, const int32_t* page_table, uint32_t max_pages,
                                                     int32_t slot, uint32_t pos, uint32_t page_tokens,
                                                     uint64_t page_stride, uint32_t nkv, uint32_t kvh) {
-    const int32_t  page = page_table[uint64_t(uint32_t(slot)) * max_pages + pos / page_tokens];
-    const uint32_t row  = pos % page_tokens;
-    return reinterpret_cast<const uint16_t*>(base + uint64_t(page) * page_stride) + (uint64_t(row) * nkv + kvh) * kHd;
+    return reinterpret_cast<const uint16_t*>(
+        base + kv_off_f(page_table, max_pages, slot, pos, page_tokens, page_stride, nkv, kvh));
+}
+
+// K tile [32][kKStride] and V^T tile [256][kVStride] share one LDS buffer: 20,480 B instead of 16,896 + 20,480 B.
+union alignas(16) KVTile {
+    uint16_t k[kBK * kKStride];
+    uint16_t vt[kHd * kVStride];
+};
+static_assert(sizeof(KVTile) == kHd * kVStride * 2u, "KVTile = max(K tile, V^T tile)");
+
+// Per-key row tables hold BYTE OFFSETS into the cache (kNoRow: zero row), not pointers: the row address is formed at
+// the load from the kernel-argument base, so it stays a global (not flat) access and can be scheduled past the
+// ds_store of the previous row.
+constexpr uint64_t kNoRow = ~0ull;
+
+// Stage K rows [32][256] from the per-key row offsets (kNoRow -> zero row; coalesced 16 B columns).
+__device__ __forceinline__ void stage_k(uint16_t* s_k, const uint8_t* __restrict__ k_cache, const uint64_t* s_kptr,
+                                        uint32_t tid, uint32_t nthr) {
+    for (uint32_t idx = tid; idx < kBK * 32u; idx += nthr) {
+        const uint32_t r   = idx >> 5, c = idx & 31u;
+        const uint64_t off = s_kptr[r];
+        uint4          u   = make_uint4(0u, 0u, 0u, 0u);
+        if (off != kNoRow) u = *reinterpret_cast<const uint4*>(k_cache + off + c * 16u);
+        *reinterpret_cast<uint4*>(&s_k[r * kKStride + c * 8u]) = u;
+    }
+}
+
+// Stage V^T [256][32] (lane = key) from the per-key row offsets (kNoRow -> zero column).
+__device__ __forceinline__ void stage_vt(uint16_t* s_vt, const uint8_t* __restrict__ v_cache, const uint64_t* s_vptr,
+                                         uint32_t tid, uint32_t nthr) {
+#pragma unroll 1
+    for (uint32_t idx = tid; idx < kBK * 32u; idx += nthr) {
+        const uint32_t r   = idx & 31u, c = idx >> 5;
+        const uint64_t off = s_vptr[r];
+        uint4          u   = make_uint4(0u, 0u, 0u, 0u);
+        if (off != kNoRow) u = *reinterpret_cast<const uint4*>(v_cache + off + c * 16u);
+        const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            s_vt[(c * 8u + e) * kVStride + r] = static_cast<uint16_t>((wd[e >> 1] >> ((e & 1u) * 16u)) & 0xFFFFu);
+        }
+    }
 }
 
 // grid (chunk slots, nkv), block (nq / nkv) * 32. Chunk slot c -> (sequence, first token) via cu_seqlens; slots
@@ -81,8 +134,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_wmma(const uint16_t* __restric
                                                        const int32_t* __restrict__ tok_slot,
                                                        const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
                                                        uint16_t* __restrict__ out, uint32_t nq, uint32_t nkv) {
-    __shared__ __attribute__((aligned(16))) uint16_t s_k[kBK * kKStride];
-    __shared__ __attribute__((aligned(16))) uint16_t s_vt[kHd * kVStride];
+    __shared__ KVTile   s_kv;         // s_kv.k (K tile) and s_kv.vt (V^T tile) are never live at the same time
+    __shared__ uint64_t s_kptr[kBK];  // K / V row byte offsets of the current tile (kNoRow: zero row); live
+    __shared__ uint64_t s_vptr[kBK];  // across both stagings, so NOT part of the union
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -90,6 +144,8 @@ __global__ __launch_bounds__(256) void k_gqa_attn_wmma(const uint16_t* __restric
     const uint32_t kvh  = blockIdx.y;
     const uint32_t ratio = nq / nkv;
     const uint32_t hq   = kvh * ratio + w;
+    uint16_t* const s_k  = s_kv.k;
+    uint16_t* const s_vt = s_kv.vt;
 
     // ---- chunk slot -> (t0, nrows) ----
     uint32_t t0 = 0u, nrows = 0u, first = 0u;
@@ -138,35 +194,31 @@ __global__ __launch_bounds__(256) void k_gqa_attn_wmma(const uint16_t* __restric
     float m_run  = kNeg;
     float l_part = 0.0f;
 
-    for (int32_t k0 = 0; k0 <= kmax; k0 += int32_t(kBK)) {
-        const uint32_t n_keys = min(kBK, uint32_t(kmax + 1 - k0));
+    // Per-tile K / V row pointers: page_table lookup + / % once per key (was once per key per 16 B column, 32x).
+    auto key_ptrs = [&](int32_t kb) {
+        if (tid < kBK) {
+            const int32_t key = kb + int32_t(tid);
+            const uint64_t off =
+                (key <= kmax)
+                    ? kv_off_f(page_table, max_pages, slot, uint32_t(key), page_tokens, page_stride, nkv, kvh)
+                    : kNoRow;
+            s_kptr[tid] = off;  // K and V caches share the paged layout: same offset
+            s_vptr[tid] = off;
+        }
+    };
 
-        // ---- stage K [32][256] (coalesced rows) and V^T [256][32] (lane = key) ----
-        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
-            const uint32_t r = idx >> 5, c = idx & 31u;
-            uint4 u = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n_keys) {
-                const uint16_t* kr = kv_row_f(k_cache, page_table, max_pages, slot, uint32_t(k0) + r, page_tokens,
-                                              page_stride, nkv, kvh);
-                u = *reinterpret_cast<const uint4*>(kr + c * 8u);
-            }
-            *reinterpret_cast<uint4*>(&s_k[r * kKStride + c * 8u]) = u;
-        }
-        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
-            const uint32_t r = idx & 31u, c = idx >> 5;
-            uint4 u = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n_keys) {
-                const uint16_t* vr = kv_row_f(v_cache, page_table, max_pages, slot, uint32_t(k0) + r, page_tokens,
-                                              page_stride, nkv, kvh);
-                u = *reinterpret_cast<const uint4*>(vr + c * 8u);
-            }
-            const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
-                s_vt[(c * 8u + e) * kVStride + r] = static_cast<uint16_t>((wd[e >> 1] >> ((e & 1u) * 16u)) & 0xFFFFu);
-            }
-        }
-        q4_lds_barrier();
+    // Barrier schedule per 32-key tile (union s_kv.k / s_kv.vt, pointer tables s_kptr / s_vptr):
+    //   [stage K: read s_kptr, write k] B1 [S^T: read k] B2 [stage V^T: read s_vptr, write vt] B3
+    //   [O^T: read vt; write s_kptr / s_vptr of the next tile] B4
+    //   k write (t+1) vs vt read (t): B4(t).  vt write (t) vs k read (t): B2(t).  k read (t) vs k write (t+1): B2(t).
+    //   s_kptr / s_vptr write (t+1, after B3(t)) vs reads (t, before B1(t) / B3(t)) and vs reads (t+1): B4(t).
+    if (kmax >= 0) key_ptrs(0);
+    q4_lds_barrier();
+
+    for (int32_t k0 = 0; k0 <= kmax; k0 += int32_t(kBK)) {
+        // ---- stage K [32][256] (coalesced rows; keys > kmax are zero rows) ----
+        stage_k(s_k, k_cache, s_kptr, tid, blockDim.x);
+        q4_lds_barrier();  // B1
 
         // ---- S^T = K Q^T for two 16-key sub-tiles ----
         v8f32 s0, s1;
@@ -212,17 +264,23 @@ __global__ __launch_bounds__(256) void k_gqa_attn_wmma(const uint16_t* __restric
         }
         const uint4 pb0 = make_uint4(bf_pack2(p[0], p[1]), bf_pack2(p[2], p[3]), bf_pack2(p[4], p[5]), bf_pack2(p[6], p[7]));
         const uint4 pb1 = make_uint4(bf_pack2(p[8], p[9]), bf_pack2(p[10], p[11]), bf_pack2(p[12], p[13]), bf_pack2(p[14], p[15]));
+        q4_lds_barrier();  // B2: every wave is done reading s_kv.k
+
+        // ---- stage V^T [256][32] (lane = key) into the same LDS ----
+        stage_vt(s_vt, v_cache, s_vptr, tid, blockDim.x);
+        q4_lds_barrier();  // B3
 
         // ---- O^T += V^T P^T ----
 #pragma unroll
         for (uint32_t dt = 0u; dt < 16u; ++dt) {
-            const uint32_t d  = dt * 16u + qr;
-            const uint4    va = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + hh * 8u]);
-            const uint4    vb = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + 16u + hh * 8u]);
+            const uint32_t d = dt * 16u + qr;
+            const uint4 va = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + hh * 8u]);
             o_acc[dt] = wmma_bf16(u4_to_v8bf16(va), u4_to_v8bf16(pb0), o_acc[dt]);
+            const uint4 vb = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + 16u + hh * 8u]);
             o_acc[dt] = wmma_bf16(u4_to_v8bf16(vb), u4_to_v8bf16(pb1), o_acc[dt]);
         }
-        q4_lds_barrier();
+        if (k0 + int32_t(kBK) <= kmax) key_ptrs(k0 + int32_t(kBK));  // tables of the next tile (all readers past B3)
+        q4_lds_barrier();  // B4: vt reads done before the next K stage; next tables visible
     }
 
     // ---- epilogue: out[t, hq, d] = O / l * sigmoid(gate) (rows without any key write 0) ----
@@ -427,6 +485,9 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma(const uint16_t* __restr
 // Grouped sparse QSA prefill: 1 block (256T = 8 wave32s) per 16-query chunk of ONE sequence x KV head;
 // waves 0..7 are all 8 Q heads (cols 0..15 hold query rows t0..t0+nrows-1), so K/V tiles are formed by a 16-way
 // wave-0 union-merge over sorted `sel` lists and shared across up to 16 queries x 8 Q heads (up to 16x KV bandwidth cut).
+// The merge reads the lists from a per-query 32-entry LDS window refilled cooperatively (coalesced 16 B loads) once
+// per tile, emits aligned 4-key QSA groups in one step when provably identical to the 1-key path, and publishes
+// per-slot K / V row pointers (one page lookup per key). LDS 23,364 B (was 37,764 B).
 __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, const uint8_t* __restrict__ k_cache,
     const uint8_t* __restrict__ v_cache, const int32_t* __restrict__ page_table, uint32_t max_pages,
@@ -434,14 +495,18 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
     const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ sel,
     const int32_t* __restrict__ sel_count, uint32_t num_seqs, uint32_t sel_stride, uint16_t* __restrict__ out,
     uint32_t nq, uint32_t nkv) {
-    __shared__ __attribute__((aligned(16))) uint16_t s_k[kBK * kKStride];
-    __shared__ __attribute__((aligned(16))) uint16_t s_vt[kHd * kVStride];
-    __shared__ int32_t  s_kpos[kBK];
+    __shared__ KVTile   s_kv;                     // s_kv.k / s_kv.vt: never live at the same time
+    __shared__ uint64_t s_kptr[kBK];              // K / V row byte offset of tile slot r (kNoRow: zero row)
+    __shared__ __attribute__((aligned(16))) int32_t s_sel_buf[kBQ * kSelWin];  // sel[q, base_q .. base_q + 32)
     __shared__ uint16_t s_mask[kBK];
-    __shared__ int32_t  s_idx[kBQ];
+    __shared__ int32_t  s_idx[kBQ];    // cursor: first sel index not yet consumed (deferred-scan form)
+    __shared__ int32_t  s_last[kBQ];   // last key emitted for the query (-1: none)
     __shared__ int32_t  s_cnt[kBQ];
-    __shared__ int32_t  s_next[kBQ];
+    __shared__ int32_t  s_qpos[kBQ];   // causal limit (tok_pos) of the query, -1 if inactive
     __shared__ uint32_t s_nkeys;
+    __shared__ uint32_t s_t0;
+    __shared__ uint32_t s_nrows;
+    __shared__ int32_t  s_slot;
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t lane  = tid & 31u;
@@ -449,6 +514,8 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
     const uint32_t kvh   = blockIdx.y;
     const uint32_t ratio = nq / nkv;
     const uint32_t hq    = kvh * ratio + w;
+    uint16_t* const s_k  = s_kv.k;
+    uint16_t* const s_vt = s_kv.vt;
 
     // ---- chunk slot -> (t0, nrows) ----
     uint32_t t0 = 0u, nrows = 0u, first = 0u;
@@ -474,30 +541,56 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
         if (slot < 0 && sl >= 0 && tok_pos[t0 + r] >= 0) slot = sl;
     }
 
+    if (tid == 0u) {
+        s_t0    = t0;
+        s_nrows = nrows;
+        s_slot  = slot;
+    }
+
+    // Per-query merge state. The cursor scan is deferred: the next key of a query is "the first valid sel entry
+    // (> last, < 0x7FFFFFFF) at index >= idx", recomputed at the start of every merge from (idx, last), which is
+    // exactly the key the original eager scan (threshold = the query's last emitted key, -1 initially) found.
     if (tid < kBQ) {
         const bool ok_q = (tid < nrows) && (slot >= 0) && (tok_slot[t0 + tid] == slot) && (tok_pos[t0 + tid] >= 0);
-        const int32_t  cnt  = ok_q ? max(0, sel_count[t0 + tid]) : 0;
-        const int32_t* tsel = sel + uint64_t(t0 + tid) * sel_stride;
-        int32_t        idx  = 0;
-        int32_t        nk   = 0x7FFFFFFF;
-        while (idx < cnt) {
-            const int32_t v = tsel[idx];
-            if (v >= 0 && v < 0x7FFFFFFF) {
-                nk = v;
-                break;
-            }
-            ++idx;
-        }
-        s_cnt[tid]  = cnt;
-        s_idx[tid]  = idx;
-        s_next[tid] = nk;
+        s_cnt[tid]  = ok_q ? max(0, sel_count[t0 + tid]) : 0;
+        s_qpos[tid] = ok_q ? tok_pos[t0 + tid] : -1;
+        s_idx[tid]  = 0;
+        s_last[tid] = -1;
     }
-    q4_lds_barrier();
 
-    const uint32_t qr   = lane & 15u;
-    const uint32_t hh   = lane >> 4;
-    const bool     q_in = qr < nrows;
-    const uint16_t* qrow = q + (uint64_t(t0 + (q_in ? qr : 0u)) * nq + hq) * kHd;
+    // Cooperative sel window refill: 128 threads (query qq = tid >> 3, 16 B quad j = tid & 7) load
+    // sel[qq, base .. base + 32), base = s_idx[qq] & ~3, with one coalesced 16 B load each (scalar if sel / sel_stride
+    // are not 16 B aligned); entries >= cnt are 0x7FFFFFFF (never read: the merge only reads indices < cnt, and falls
+    // back to global sel for indices outside the window). Reads only sel / s_cnt / s_idx; called by ALL threads
+    // between two block barriers (never inside the wave-0 merge).
+    auto refill = [&]() {
+        if (tid < kBQ * (kSelWin / 4u)) {
+            const bool     sel_vec = ((reinterpret_cast<uintptr_t>(sel) & 15u) == 0u) && ((sel_stride & 3u) == 0u);
+            const uint32_t qq      = tid >> 3;
+            const uint32_t j       = tid & 7u;
+            const uint32_t ucnt    = uint32_t(s_cnt[qq]);
+            const uint32_t e0      = (uint32_t(s_idx[qq]) & ~3u) + 4u * j;
+            int4           val     = make_int4(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
+            if (e0 < ucnt) {
+                const int32_t* row = sel + uint64_t(s_t0 + qq) * sel_stride;
+                if (sel_vec && e0 + 4u <= ucnt) {
+                    val = *reinterpret_cast<const int4*>(row + e0);
+                } else {
+                    val.x = row[e0];
+                    if (e0 + 1u < ucnt) val.y = row[e0 + 1u];
+                    if (e0 + 2u < ucnt) val.z = row[e0 + 2u];
+                    if (e0 + 3u < ucnt) val.w = row[e0 + 3u];
+                }
+            }
+            *reinterpret_cast<int4*>(&s_sel_buf[qq * kSelWin + 4u * j]) = val;
+        }
+    };
+    q4_lds_barrier();  // s_cnt / s_idx / s_last / s_qpos visible
+    refill();
+    q4_lds_barrier();  // first window visible to the merge
+
+    const uint32_t qr = lane & 15u;
+    const uint32_t hh = lane >> 4;
 
     v8f32 o_acc[16];
 #pragma unroll
@@ -508,91 +601,110 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
     float m_run  = kNeg;
     float l_part = 0.0f;
 
+    // Barrier schedule per tile (B0 .. B3 are full-block; the merge is wave 0 only and contains NO barrier):
+    //   [merge (w0): read s_sel_buf / s_idx / s_last / s_cnt / s_qpos; write s_kptr / s_vptr / s_mask / s_idx /
+    //    s_last / s_nkeys] B0 [n_keys = s_nkeys (break if 0); stage K: read s_kptr, write k; refill: read s_idx /
+    //    s_cnt, write s_sel_buf] B1 [S^T: read k; softmax: read s_mask] B2 [stage V^T: read s_vptr, write vt] B3
+    //   [O^T: read vt] -> next merge.
+    //   k write (t+1) vs vt read (t): B0(t+1) (every wave finishes O^T(t) before arriving). vt write vs k read: B2.
+    //   merge(t+1) runs only after wave 0 passed B3(t), i.e. after every wave's last read of s_kptr / s_vptr /
+    //   s_mask / s_nkeys / s_idx (t) and after every refill(t) write of s_sel_buf (before B1(t)).
     while (true) {
         if (w == 0u) {
-            const bool     q_act = (lane < nrows);
-            const int32_t  cnt   = q_act ? s_cnt[lane] : 0;
-            const int32_t* tselq = q_act ? (sel + uint64_t(t0 + lane) * sel_stride) : nullptr;
-            int32_t        idx   = q_act ? s_idx[lane] : 0;
-            int32_t        nk    = q_act ? s_next[lane] : 0x7FFFFFFF;
-            uint32_t       nk_tile = kBK;
-            for (uint32_t r = 0u; r < kBK; ++r) {
+            // 16-way union merge over the sorted per-query lists; lane = query (lanes >= nrows / >= 16 inactive,
+            // their next key is 0x7FFFFFFF). kmin is reduced over the FULL wave, so it and every branch on it are
+            // wave-uniform: all __shfl_xor / __ballot below run on the converged wave.
+            const bool     q_act = (lane < s_nrows);
+            const uint32_t ucnt  = q_act ? uint32_t(s_cnt[lane]) : 0u;
+            const int32_t  qlim  = q_act ? s_qpos[lane] : -1;
+            uint32_t       idx   = q_act ? uint32_t(s_idx[lane]) : 0u;
+            int32_t        last  = q_act ? s_last[lane] : -1;
+            const uint32_t wbase = idx & ~3u;  // == the refill's window base (same s_idx)
+            const int32_t* wbuf  = &s_sel_buf[(lane & 15u) * kSelWin];
+            const int32_t* tselq = sel + uint64_t(s_t0 + (q_act ? lane : 0u)) * sel_stride;
+            auto sel_at = [&](uint32_t i) -> int32_t {  // i < ucnt
+                const uint32_t o = i - wbase;
+                return (o < kSelWin) ? wbuf[o] : tselq[i];
+            };
+            auto scan = [&]() -> int32_t {  // next valid key > last at index >= idx (idx is left on it)
+                while (idx < ucnt) {
+                    const int32_t v = sel_at(idx);
+                    if (v > last && v < 0x7FFFFFFF) return v;
+                    ++idx;
+                }
+                return 0x7FFFFFFF;
+            };
+            int32_t  nk      = scan();
+            int32_t  my_key  = -1;  // key of tile slot r == lane
+            uint32_t my_mask = 0u;
+            uint32_t r       = 0u;
+            while (r < kBK) {
                 int32_t kmin = nk;
                 kmin = min(kmin, __shfl_xor(kmin, 1, 32));
                 kmin = min(kmin, __shfl_xor(kmin, 2, 32));
                 kmin = min(kmin, __shfl_xor(kmin, 4, 32));
                 kmin = min(kmin, __shfl_xor(kmin, 8, 32));
-                if (kmin == 0x7FFFFFFF) {
-                    nk_tile = r;
-                    break;
-                }
-                const bool     hit  = q_act && (nk == kmin);
+                kmin = min(kmin, __shfl_xor(kmin, 16, 32));
+                if (kmin == 0x7FFFFFFF) break;  // wave-uniform
+                const bool     hit  = (nk == kmin);  // implies q_act (inactive lanes hold 0x7FFFFFFF > kmin)
                 const uint32_t mask = static_cast<uint32_t>(__ballot(hit)) & 0xFFFFu;
-                if (lane == 0u) {
-                    s_kpos[r] = kmin;
-                    s_mask[r] = static_cast<uint16_t>(mask);
-                }
-                if (hit) {
-                    ++idx;
-                    nk = 0x7FFFFFFF;
-                    while (idx < cnt) {
-                        const int32_t v = tselq[idx];
-                        if (v > kmin && v < 0x7FFFFFFF) {
-                            nk = v;
-                            break;
-                        }
-                        ++idx;
+                // 4-token aligned QSA group fast path: emit kmin .. kmin + 3 with the same mask in one step iff the
+                // 1-key path would provably do the same 4 times: every hitting lane's next 3 raw entries are exactly
+                // kmin + 1, + 2, + 3 (each is then the first valid entry > the previous key, so the eager scan stops
+                // on it), all within cnt and within the query's causal limit; every other lane's next key is
+                // >= kmin + 4 (so it hits none of them); and the 4 slots fit in this tile (tile boundaries unchanged).
+                uint32_t step = 1u;
+                if ((kmin & 3) == 0 && r + 4u <= kBK && kmin < 0x7FFFFFFC) {  // wave-uniform; kmin + 3 < 0x7FFFFFFF
+                    bool ok;
+                    if (hit) {
+                        ok = (idx + 3u < ucnt) && (kmin + 3 <= qlim) && (sel_at(idx + 1u) == kmin + 1) &&
+                             (sel_at(idx + 2u) == kmin + 2) && (sel_at(idx + 3u) == kmin + 3);
+                    } else {
+                        ok = (uint32_t(nk) - uint32_t(kmin)) >= 4u;  // nk > kmin here
                     }
+                    if (static_cast<uint32_t>(__ballot(!ok)) == 0u) step = 4u;
+                }
+                if (lane - r < step) {  // slots r .. r + step - 1 -> lanes r .. r + step - 1
+                    my_key  = kmin + int32_t(lane - r);
+                    my_mask = mask;
+                }
+                r += step;
+                if (hit) {
+                    last = kmin + int32_t(step) - 1;
+                    idx += step;
+                    // Tile full: defer the scan to the next merge (same (idx, last) -> same key).
+                    nk = (r < kBK) ? scan() : 0x7FFFFFFF;
                 }
             }
+            // Slot r == lane: row pointers (page lookup once per key) + query mask; slots >= n_keys are zero rows.
+            uint64_t off = kNoRow;
+            if (lane < r && my_key >= 0 && uint32_t(my_key) / page_tokens < max_pages) {
+                off = kv_off_f(page_table, max_pages, s_slot, uint32_t(my_key), page_tokens, page_stride, nkv, kvh);
+            }
+            s_kptr[lane] = off;  // K and V caches share the paged layout: same offset
+            s_mask[lane] = static_cast<uint16_t>(lane < r ? my_mask : 0u);
             if (q_act) {
-                s_idx[lane]  = idx;
-                s_next[lane] = nk;
+                s_idx[lane]  = int32_t(idx);
+                s_last[lane] = last;
             }
-            if (lane == 0u) s_nkeys = nk_tile;
+            if (lane == 0u) s_nkeys = r;
         }
-        q4_lds_barrier();
+        q4_lds_barrier();  // B0
         const uint32_t n_keys = s_nkeys;
-        if (n_keys == 0u) break;
+        if (n_keys == 0u) break;  // block-uniform
 
-        // ---- stage union K [n_keys][256] and V^T [256][n_keys] ----
-        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
-            const uint32_t r = idx >> 5, c = idx & 31u;
-            uint4 u = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n_keys) {
-                const int32_t kpos = s_kpos[r];
-                if (kpos >= 0 && uint32_t(kpos) / page_tokens < max_pages) {
-                    const uint16_t* kr = kv_row_f(k_cache, page_table, max_pages, slot, uint32_t(kpos), page_tokens,
-                                                  page_stride, nkv, kvh);
-                    u = *reinterpret_cast<const uint4*>(kr + c * 8u);
-                }
-            }
-            *reinterpret_cast<uint4*>(&s_k[r * kKStride + c * 8u]) = u;
-        }
-        for (uint32_t idx = tid; idx < kBK * 32u; idx += blockDim.x) {
-            const uint32_t r = idx & 31u, c = idx >> 5;
-            uint4 u = make_uint4(0u, 0u, 0u, 0u);
-            if (r < n_keys) {
-                const int32_t kpos = s_kpos[r];
-                if (kpos >= 0 && uint32_t(kpos) / page_tokens < max_pages) {
-                    const uint16_t* vr = kv_row_f(v_cache, page_table, max_pages, slot, uint32_t(kpos), page_tokens,
-                                                  page_stride, nkv, kvh);
-                    u = *reinterpret_cast<const uint4*>(vr + c * 8u);
-                }
-            }
-            const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
-                s_vt[(c * 8u + e) * kVStride + r] = static_cast<uint16_t>((wd[e >> 1] >> ((e & 1u) * 16u)) & 0xFFFFu);
-            }
-        }
-        q4_lds_barrier();
+        // ---- stage union K [n_keys][256] (+ refill of the sel windows for the next merge) ----
+        stage_k(s_k, k_cache, s_kptr, tid, blockDim.x);
+        refill();
+        q4_lds_barrier();  // B1
 
         // ---- S^T = K Q^T for two 16-key sub-tiles ----
-        v8f32 s0, s1;
+        const bool      q_in = qr < s_nrows;
+        const uint16_t* qrow = q + (uint64_t(s_t0 + (q_in ? qr : 0u)) * nq + hq) * kHd;
+        v8f32           s0, s1;
 #pragma unroll
         for (uint32_t v = 0u; v < 8u; ++v) { s0[v] = 0.0f; s1[v] = 0.0f; }
-#pragma unroll
+#pragma unroll 4
         for (uint32_t ks = 0u; ks < 16u; ++ks) {
             const uint4 qu = q_in ? *reinterpret_cast<const uint4*>(qrow + ks * 16u + hh * 8u)
                                   : make_uint4(0u, 0u, 0u, 0u);
@@ -602,29 +714,27 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
             s1 = wmma_bf16(u4_to_v8bf16(kb), u4_to_v8bf16(qu), s1);
         }
 
-        // ---- per-query masked online softmax ----
-        float sv[16];
+        // ---- per-query masked online softmax (in-place on s0/s1 to save VGPRs) ----
+        float mt = kNeg;
 #pragma unroll
         for (uint32_t v = 0u; v < 8u; ++v) {
             const uint32_t r0 = hh * 8u + v;
             const uint32_t r1 = 16u + r0;
             const bool     v0 = q_in && (r0 < n_keys) && (((s_mask[r0] >> qr) & 1u) != 0u);
             const bool     v1 = q_in && (r1 < n_keys) && (((s_mask[r1] >> qr) & 1u) != 0u);
-            sv[v]      = v0 ? s0[v] * 0.0625f : kNeg;
-            sv[8u + v] = v1 ? s1[v] * 0.0625f : kNeg;
+            s0[v] = v0 ? s0[v] * 0.0625f : kNeg;
+            s1[v] = v1 ? s1[v] * 0.0625f : kNeg;
+            mt    = fmaxf(mt, fmaxf(s0[v], s1[v]));
         }
-        float mt = sv[0];
-#pragma unroll
-        for (uint32_t i = 1u; i < 16u; ++i) mt = fmaxf(mt, sv[i]);
         mt = fmaxf(mt, __shfl_xor(mt, 16, 32));
         const float m_new = fmaxf(m_run, mt);
         const float corr  = expf(m_run - m_new);
-        float       p[16];
-        float       psum = 0.0f;
+        float       psum  = 0.0f;
 #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            p[i] = (sv[i] > kNegHalf) ? expf(sv[i] - m_new) : 0.0f;
-            psum += p[i];
+        for (uint32_t v = 0u; v < 8u; ++v) {
+            s0[v] = (s0[v] > kNegHalf) ? expf(s0[v] - m_new) : 0.0f;
+            s1[v] = (s1[v] > kNegHalf) ? expf(s1[v] - m_new) : 0.0f;
+            psum += s0[v] + s1[v];
         }
         l_part = l_part * corr + psum;
         m_run  = m_new;
@@ -633,25 +743,33 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
 #pragma unroll
             for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt][v] *= corr;
         }
-        const uint4 pb0 = make_uint4(bf_pack2(p[0], p[1]), bf_pack2(p[2], p[3]), bf_pack2(p[4], p[5]), bf_pack2(p[6], p[7]));
-        const uint4 pb1 = make_uint4(bf_pack2(p[8], p[9]), bf_pack2(p[10], p[11]), bf_pack2(p[12], p[13]), bf_pack2(p[14], p[15]));
+        const uint4 pb0 = make_uint4(bf_pack2(s0[0], s0[1]), bf_pack2(s0[2], s0[3]),
+                                     bf_pack2(s0[4], s0[5]), bf_pack2(s0[6], s0[7]));
+        const uint4 pb1 = make_uint4(bf_pack2(s1[0], s1[1]), bf_pack2(s1[2], s1[3]),
+                                     bf_pack2(s1[4], s1[5]), bf_pack2(s1[6], s1[7]));
+        q4_lds_barrier();  // B2: every wave is done reading s_kv.k (and s_mask)
+
+        // ---- stage union V^T [256][n_keys] into the same LDS ----
+        stage_vt(s_vt, v_cache, s_kptr, tid, blockDim.x);
+        q4_lds_barrier();  // B3
 
         // ---- O^T += V^T P^T ----
 #pragma unroll
         for (uint32_t dt = 0u; dt < 16u; ++dt) {
-            const uint32_t d  = dt * 16u + qr;
-            const uint4    va = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + hh * 8u]);
-            const uint4    vb = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + 16u + hh * 8u]);
+            const uint32_t d = dt * 16u + qr;
+            const uint4 va = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + hh * 8u]);
             o_acc[dt] = wmma_bf16(u4_to_v8bf16(va), u4_to_v8bf16(pb0), o_acc[dt]);
+            const uint4 vb = *reinterpret_cast<const uint4*>(&s_vt[d * kVStride + 16u + hh * 8u]);
             o_acc[dt] = wmma_bf16(u4_to_v8bf16(vb), u4_to_v8bf16(pb1), o_acc[dt]);
         }
-        q4_lds_barrier();
+        // No trailing barrier: the next merge (wave 0) touches no union LDS, and B0 of the next tile separates these
+        // vt reads from the next K stage.
     }
 
-    if (!q_in) return;
+    if (qr >= s_nrows) return;
     const float    l    = l_part + __shfl_xor(l_part, 16, 32);
     const float    inv  = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    const uint64_t base = (uint64_t(t0 + qr) * nq + hq) * kHd;
+    const uint64_t base = (uint64_t(s_t0 + qr) * nq + hq) * kHd;
 #pragma unroll
     for (uint32_t dt = 0u; dt < 16u; ++dt) {
         const uint32_t d0 = dt * 16u + hh * 8u;

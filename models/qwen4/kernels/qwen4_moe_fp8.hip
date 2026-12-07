@@ -79,10 +79,55 @@ __device__ __forceinline__ float fp8x16_dot_bf16x16(uint4 w, uint4 x0, uint4 x1)
     return p;
 }
 
+// Hoisted-decode variants: decode the FP8 weights to FP32 ONCE (same hardware / bit construction as
+// fp8x4_fma_bf16x4), then dot against several activation rows. The fmaf chains below are operand-for-operand and
+// order-for-order identical to fp8x16_dot_bf16x16 / fp8x8_dot_bf16x8 (chain starts from 0.0f, ascending element
+// order, fmaf(w, x, p)), so every result is bit-identical. `f` is only ever indexed with compile-time constants after
+// inlining (register arrays, no scratch).
+__device__ __forceinline__ void fp8x4_decode_f32(uint32_t w, float* f) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    const v2f32 w01 = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
+    const v2f32 w23 = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
+    f[0] = w01[0];
+    f[1] = w01[1];
+    f[2] = w23[0];
+    f[3] = w23[1];
+#else
+    f[0] = fp8_e4m3fn_to_f32(w & 0xFFu);
+    f[1] = fp8_e4m3fn_to_f32((w >> 8) & 0xFFu);
+    f[2] = fp8_e4m3fn_to_f32((w >> 16) & 0xFFu);
+    f[3] = fp8_e4m3fn_to_f32(w >> 24);
+#endif
+}
+
+__device__ __forceinline__ float f32x4_fma_bf16x4(const float* f, uint32_t xa, uint32_t xb, float p) {
+    p = fmaf(f[0], bf_lo(xa), p);
+    p = fmaf(f[1], bf_hi(xa), p);
+    p = fmaf(f[2], bf_lo(xb), p);
+    p = fmaf(f[3], bf_hi(xb), p);
+    return p;
+}
+
+// f[0..15] . 16 BF16 (two 16 B chunks) == fp8x16_dot_bf16x16 on the pre-decoded weights.
+__device__ __forceinline__ float f32x16_dot_bf16x16(const float* f, uint4 x0, uint4 x1) {
+    float p = f32x4_fma_bf16x4(f, x0.x, x0.y, 0.0f);
+    p = f32x4_fma_bf16x4(f + 4, x0.z, x0.w, p);
+    p = f32x4_fma_bf16x4(f + 8, x1.x, x1.y, p);
+    p = f32x4_fma_bf16x4(f + 12, x1.z, x1.w, p);
+    return p;
+}
+
 // 8 FP8 (one 8 B chunk) . 8 BF16 (one 16 B chunk), fixed ascending chain from 0.
 __device__ __forceinline__ float fp8x8_dot_bf16x8(uint2 w, uint4 m) {
     float p = fp8x4_fma_bf16x4(w.x, m.x, m.y, 0.0f);
     p = fp8x4_fma_bf16x4(w.y, m.z, m.w, p);
+    return p;
+}
+
+// f[0..7] (pre-decoded, see fp8x4_decode_f32) . 8 BF16 == fp8x8_dot_bf16x8.
+__device__ __forceinline__ float f32x8_dot_bf16x8(const float* f, uint4 m) {
+    float p = f32x4_fma_bf16x4(f, m.x, m.y, 0.0f);
+    p = f32x4_fma_bf16x4(f + 4, m.z, m.w, p);
     return p;
 }
 
@@ -388,13 +433,31 @@ __global__ __launch_bounds__(kThreads) void k_moe_gate_up_x(const uint16_t* __re
             }
             const uint32_t ci = j * 32u + lane;
             if (kFull || ci < nch) {
+                if (mc == 1u) {  // wave-uniform; one token: nothing to hoist, no extra live FP32 weights
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(xr[0] + ci * 16u);
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(xr[0] + ci * 16u + 8u);
+                    ag[0] = fmaf(fp8x16_dot_bf16x16(wg_cur, x0, x1), sg_cur, ag[0]);
+                    au[0] = fmaf(fp8x16_dot_bf16x16(wu_cur, x0, x1), su_cur, au[0]);
+                } else {
+                    // Decode the 16 gate + 16 up FP8 weights ONCE for all 2..4 tokens of this step.
+                    float gf[16];
+                    float uf[16];
+                    fp8x4_decode_f32(wg_cur.x, gf);
+                    fp8x4_decode_f32(wg_cur.y, gf + 4);
+                    fp8x4_decode_f32(wg_cur.z, gf + 8);
+                    fp8x4_decode_f32(wg_cur.w, gf + 12);
+                    fp8x4_decode_f32(wu_cur.x, uf);
+                    fp8x4_decode_f32(wu_cur.y, uf + 4);
+                    fp8x4_decode_f32(wu_cur.z, uf + 8);
+                    fp8x4_decode_f32(wu_cur.w, uf + 12);
 #pragma unroll
-                for (uint32_t m = 0u; m < 4u; ++m) {
-                    if (m < mc) {
-                        const uint4 x0 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u);
-                        const uint4 x1 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u + 8u);
-                        ag[m] = fmaf(fp8x16_dot_bf16x16(wg_cur, x0, x1), sg_cur, ag[m]);
-                        au[m] = fmaf(fp8x16_dot_bf16x16(wu_cur, x0, x1), su_cur, au[m]);
+                    for (uint32_t m = 0u; m < 4u; ++m) {
+                        if (m < mc) {
+                            const uint4 x0 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u);
+                            const uint4 x1 = *reinterpret_cast<const uint4*>(xr[m] + ci * 16u + 8u);
+                            ag[m] = fmaf(f32x16_dot_bf16x16(gf, x0, x1), sg_cur, ag[m]);
+                            au[m] = fmaf(f32x16_dot_bf16x16(uf, x0, x1), su_cur, au[m]);
+                        }
                     }
                 }
             }
@@ -695,34 +758,84 @@ __global__ __launch_bounds__(kThreads) void k_moe_down_x_8col(const uint16_t* __
     }
     const uint32_t c = cnt[e];
     if (c == 0u) return;
-    const uint32_t o    = offs[e];
-    uint32_t       pair = sorted[o];
-    uint4          mv   = make_uint4(0u, 0u, 0u, 0u);
+    const uint32_t o        = offs[e];
+    const uint32_t eff_nch  = kFull ? 32u : nch;
+    const bool     lane_act = lane < eff_nch;  // == the `j * 32 + lane < nch` test of down_lane_partial<1u>
+    // Tokens are processed in consecutive pairs (m, m + 1): each FP8 weight row is decoded ONCE and dotted against
+    // both mid rows. Per (token, column) the arithmetic is exactly down_lane_partial<1u> + wave32_sum, so the bits
+    // equal the one-token-at-a-time path (rows_exact). A trailing odd token takes the original single-token path.
+    // Two-step (pair) software prefetch: slot 0 = token m, slot 1 = token m + 1.
+    uint32_t pair0 = sorted[o];
+    uint32_t pair1 = 0u;
+    uint4    mv0   = make_uint4(0u, 0u, 0u, 0u);
+    uint4    mv1   = make_uint4(0u, 0u, 0u, 0u);
     if (kFull || lane < nch) {
-        mv = *reinterpret_cast<const uint4*>(mid + uint64_t(pair) * inter + lane * 8u);
+        mv0 = *reinterpret_cast<const uint4*>(mid + uint64_t(pair0) * inter + lane * 8u);
     }
-    const uint32_t eff_nch = kFull ? 32u : nch;
-    for (uint32_t m = 0u; m < c; ++m) {
-        uint32_t pair_nxt = 0u;
-        uint4    mv_nxt   = make_uint4(0u, 0u, 0u, 0u);
-        if (m + 1u < c) {
-            pair_nxt = sorted[o + m + 1u];
+    if (c > 1u) {
+        pair1 = sorted[o + 1u];
+        if (kFull || lane < nch) {
+            mv1 = *reinterpret_cast<const uint4*>(mid + uint64_t(pair1) * inter + lane * 8u);
+        }
+    }
+    uint32_t m = 0u;
+    for (; m + 1u < c; m += 2u) {
+        uint32_t pair0_n = 0u;
+        uint32_t pair1_n = 0u;
+        uint4    mv0_n   = make_uint4(0u, 0u, 0u, 0u);
+        uint4    mv1_n   = make_uint4(0u, 0u, 0u, 0u);
+        if (m + 2u < c) {
+            pair0_n = sorted[o + m + 2u];
             if (kFull || lane < nch) {
-                mv_nxt = *reinterpret_cast<const uint4*>(mid + uint64_t(pair_nxt) * inter + lane * 8u);
+                mv0_n = *reinterpret_cast<const uint4*>(mid + uint64_t(pair0_n) * inter + lane * 8u);
             }
         }
+        if (m + 3u < c) {
+            pair1_n = sorted[o + m + 3u];
+            if (kFull || lane < nch) {
+                mv1_n = *reinterpret_cast<const uint4*>(mid + uint64_t(pair1_n) * inter + lane * 8u);
+            }
+        }
+        float a0[8];
+        float a1[8];
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            float f[8];  // one column's weights at a time: 8 live FP32, not 64
+            fp8x4_decode_f32(w[k].x, f);
+            fp8x4_decode_f32(w[k].y, f + 4);
+            float t0 = 0.0f;
+            float t1 = 0.0f;
+            if (lane_act) {
+                t0 = fmaf(f32x8_dot_bf16x8(f, mv0), sd, t0);
+                t1 = fmaf(f32x8_dot_bf16x8(f, mv1), sd, t1);
+            }
+            a0[k] = wave32_sum(t0);
+            a1[k] = wave32_sum(t1);
+        }
+        if (lane == 0u) {
+            float* dst0 = part + uint64_t(pair0) * hidden + n0;
+            float* dst1 = part + uint64_t(pair1) * hidden + n0;
+            *reinterpret_cast<float4*>(dst0)      = make_float4(a0[0], a0[1], a0[2], a0[3]);
+            *reinterpret_cast<float4*>(dst0 + 4u) = make_float4(a0[4], a0[5], a0[6], a0[7]);
+            *reinterpret_cast<float4*>(dst1)      = make_float4(a1[0], a1[1], a1[2], a1[3]);
+            *reinterpret_cast<float4*>(dst1 + 4u) = make_float4(a1[4], a1[5], a1[6], a1[7]);
+        }
+        pair0 = pair0_n;
+        pair1 = pair1_n;
+        mv0   = mv0_n;
+        mv1   = mv1_n;
+    }
+    if (m < c) {  // trailing odd token (slot 0 holds token m == c - 1)
         float a[8];
 #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
-            a[k] = wave32_sum(down_lane_partial<1u>(&w[k], &sd, &mv, lane, eff_nch));
+            a[k] = wave32_sum(down_lane_partial<1u>(&w[k], &sd, &mv0, lane, eff_nch));
         }
         if (lane == 0u) {
-            float* dst = part + uint64_t(pair) * hidden + n0;
+            float* dst = part + uint64_t(pair0) * hidden + n0;
             *reinterpret_cast<float4*>(dst)      = make_float4(a[0], a[1], a[2], a[3]);
             *reinterpret_cast<float4*>(dst + 4u) = make_float4(a[4], a[5], a[6], a[7]);
         }
-        pair = pair_nxt;
-        mv   = mv_nxt;
     }
 }
 
@@ -837,6 +950,39 @@ __global__ __launch_bounds__(256) void k_moe_combine_vec4(const float* __restric
         a3 = skip ? a3 : fmaf(w, pv.w, a3);
     }
     *reinterpret_cast<float4*>(out + uint64_t(t) * hidden + n0) = make_float4(a0, a1, a2, a3);
+}
+
+// Class F BF16-`part` combine (topk == 8, H % 8 == 0, 16B-aligned part & out): 8 output floats per thread. `part` is
+// BF16 [pairs, H] (written by k_moe_down_wmma<., true>); each pair row slice is one 16 B load, unpacked to FP32 (exact)
+// and accumulated with the same k-ascending fmaf chain from 0.0f / invalid-id skip as k_moe_combine_vec4.
+__global__ __launch_bounds__(256) void k_moe_combine_bf16_vec8(const uint16_t* __restrict__ part,
+                                                               const int32_t* __restrict__ ids,
+                                                               const float* __restrict__ wts, float* __restrict__ out,
+                                                               uint32_t tokens, uint32_t hidden,
+                                                               uint32_t num_experts) {
+    const uint32_t t  = blockIdx.y;
+    const uint32_t n0 = (blockIdx.x * 256u + threadIdx.x) * 8u;
+    if (t >= tokens || n0 >= hidden) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+#pragma unroll 8
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t pair  = t * 8u + k;
+        const int32_t  e_raw = ids[pair];
+        const float    w     = wts[pair];
+        const uint4    pv    = *reinterpret_cast<const uint4*>(part + uint64_t(pair) * hidden + n0);
+        const bool     skip  = e_raw < 0 || static_cast<uint32_t>(e_raw) >= num_experts;
+        a0 = skip ? a0 : fmaf(w, bf_lo(pv.x), a0);
+        a1 = skip ? a1 : fmaf(w, bf_hi(pv.x), a1);
+        a2 = skip ? a2 : fmaf(w, bf_lo(pv.y), a2);
+        a3 = skip ? a3 : fmaf(w, bf_hi(pv.y), a3);
+        a4 = skip ? a4 : fmaf(w, bf_lo(pv.z), a4);
+        a5 = skip ? a5 : fmaf(w, bf_hi(pv.z), a5);
+        a6 = skip ? a6 : fmaf(w, bf_lo(pv.w), a6);
+        a7 = skip ? a7 : fmaf(w, bf_hi(pv.w), a7);
+    }
+    float* dst = out + uint64_t(t) * hidden + n0;
+    *reinterpret_cast<float4*>(dst)      = make_float4(a0, a1, a2, a3);
+    *reinterpret_cast<float4*>(dst + 4u) = make_float4(a4, a5, a6, a7);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1208,6 +1354,12 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
         const float*    wc   = wts + uint64_t(t0) * topk;
         float*          outc = out + uint64_t(t0) * H;
 
+        // Class F prefill (tc > 16, default BF16 WMMA, topk == 8, 16B-aligned part / out): the down WMMA stores `part`
+        // as BF16 (half the bytes) and k_moe_combine_bf16_vec8 reads it. NEVER set for rows_exact (Class X keeps F32).
+        const bool part_bf16 = !rows_exact && topk == 8u && (H & 7u) == 0u &&
+                               ((reinterpret_cast<uintptr_t>(part) | reinterpret_cast<uintptr_t>(outc)) & 15u) == 0u &&
+                               detail::moe_class_f_part_bf16_supported(tc);
+
         Status s = Status::Ok();
         if (!prebucketed) {
             hipLaunchKernelGGL(k_moe_bucket, dim3(1), dim3(256), 0, st, idc, cnt, offs, act, scal, tiles, pair_pos,
@@ -1356,12 +1508,18 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
             fa.hidden      = H;
             fa.inter       = I;
             fa.num_experts = E;
+            fa.part_bf16   = part_bf16;
             s = detail::moe_class_f_run(fa);
             if (!s.ok()) return s;
         }
 
         if (fuse_down) continue;  // k_moe_down_combine_x8 already wrote outc
-        if (topk == 8u && (H & 3u) == 0u && ((reinterpret_cast<uintptr_t>(part) | reinterpret_cast<uintptr_t>(outc)) & 15u) == 0u) {
+        if (part_bf16) {
+            const uint32_t gx3 = ceil_div(H / 8u, 256u);
+            const uint32_t gy3 = detail::moe_grid_avoid_stall(gx3, tc, kWaves);
+            hipLaunchKernelGGL(k_moe_combine_bf16_vec8, dim3(gx3, gy3), dim3(256), 0, st,
+                               static_cast<const uint16_t*>(static_cast<const void*>(part)), idc, wc, outc, tc, H, E);
+        } else if (topk == 8u && (H & 3u) == 0u && ((reinterpret_cast<uintptr_t>(part) | reinterpret_cast<uintptr_t>(outc)) & 15u) == 0u) {
             const uint32_t gx3 = ceil_div(H / 4u, 256u);
             const uint32_t gy3 = detail::moe_grid_avoid_stall(gx3, tc, kWaves);
             hipLaunchKernelGGL(k_moe_combine_vec4, dim3(gx3, gy3), dim3(256), 0, st, static_cast<const float*>(part),

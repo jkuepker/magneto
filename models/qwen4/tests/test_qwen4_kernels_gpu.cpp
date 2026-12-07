@@ -564,7 +564,7 @@ void test_mhc() {
     HipBlasLtContext& blt = gpu.dev->blaslt();
     CHECK(!hc_class_f_supported(15, kQ4Hidden, HC, LR));  // below one WMMA-sized tile: prefill glue stays on Class X
     CHECK(hc_class_f_supported(16, kQ4Hidden, HC, LR));
-    for (const size_t Tf : {size_t(16), size_t(32), size_t(64), size_t(256), size_t(257)}) {
+    for (const size_t Tf : {size_t(16), size_t(32), size_t(64), size_t(256), size_t(257), size_t(300)}) {
         const auto hF = rand_bf16(r, Tf * N, 1.5);
         auto dhF = dup(hF);
         auto dxF = dalloc(Tf * H * 2), dinjF = dalloc(Tf * HC * 4), dxmF = dalloc(Tf * H * 2);
@@ -2679,7 +2679,10 @@ void test_moe_class_f() {
         const auto L = moe_routed_ws_layout(static_cast<uint32_t>(T), static_cast<uint32_t>(K), static_cast<uint32_t>(I),
                                             static_cast<uint32_t>(H));
         const uint16_t* mid = reinterpret_cast<const uint16_t*>(o.raw.data() + L.mid);
-        const float* part = reinterpret_cast<const float*>(o.raw.data() + L.part);
+        const char* env_fp8 = std::getenv("MAGNETO_Q4_MOE_FP8_WMMA");
+        const bool part_is_bf16 = !(env_fp8 && env_fp8[0] == '1' && env_fp8[1] == '\0');
+        const uint16_t* part_bf = reinterpret_cast<const uint16_t*>(o.raw.data() + L.part);
+        const float* part_f32 = reinterpret_cast<const float*>(o.raw.data() + L.part);
 
         // gate/up from the raw BF16 x
         double worst_mid = 0, worst_part = 0;
@@ -2719,15 +2722,15 @@ void test_moe_class_f() {
                         acc += bsum * static_cast<double>(W.ds[(e * HB + h / 128) * IB + ib]);
                     }
                     pref[h] = acc;
-                    pgpu[h] = part[p * H + h];
+                    pgpu[h] = part_is_bf16 ? b2f(part_bf[p * H + h]) : part_f32[p * H + h];
                 }
                 worst_part = std::max(worst_part, rel_l2(pgpu.data(), pref.data(), H));
             }
         }
-        std::printf("       class F intermediates: %zu valid pairs, worst mid rel L2 %.3g, worst down-part rel L2 %.3g\n", n_valid,
-                    worst_mid, worst_part);
+        std::printf("       class F intermediates: %zu valid pairs, worst mid rel L2 %.3g, worst down-part (%s) rel L2 %.3g\n",
+                    n_valid, worst_mid, part_is_bf16 ? "BF16" : "F32", worst_part);
         CHECK(worst_mid <= 6e-3);
-        CHECK(worst_part <= 1e-4);
+        CHECK(worst_part <= (part_is_bf16 ? 6e-3 : 1e-4));
     }
 
     // ---- end-to-end vs FP64 + determinism ----
@@ -5024,6 +5027,108 @@ void test_q4_linear_bf16_wmma_bm16_property() {
             }
         }
     }
+    {
+        const uint32_t K_small = 256u;
+        const uint32_t N_ple   = 2048u;
+        const auto     w       = rand_bf16(r, size_t(N_ple) * K_small, 0.05);
+        auto           dw      = dup(w);
+        for (const uint32_t M : {9u, 14u, 16u}) {
+            const auto x  = rand_bf16(r, size_t(M) * K_small, 1.0);
+            auto       dx = dup(x);
+            for (const bool f32_out : {false, true}) {
+                const size_t ob    = f32_out ? 4u : 2u;
+                auto         y_ref = dalloc(size_t(M) * N_ple * ob);
+                auto         y_wm  = dalloc(size_t(M) * N_ple * ob);
+                kernels::DenseGemvParams gp{};
+                gp.num_rows = M;
+                gp.out_rows = N_ple;
+                gp.in_cols  = K_small;
+                gp.flags    = 2u | 4u;
+                kernels::launch_dense_gemv_bf16(gpu.st->native_handle(), dw.view().dev_ptr, dx.view().dev_ptr, nullptr,
+                                                y_ref.view().dev_ptr, f32_out, gp);
+                CHECK_OK(launch_q4_linear_bf16_wmma_bm16(*gpu.st, dx.view(), dw.view(), y_wm.view(), ws.view(), M,
+                                                         N_ple, K_small, f32_out));
+                sync();
+                double rel = 0.0;
+                if (f32_out) {
+                    const auto a = dl<float>(y_ref.view(), size_t(M) * N_ple);
+                    const auto b = dl<float>(y_wm.view(), size_t(M) * N_ple);
+                    for (float v : b) CHECK(std::isfinite(v));
+                    rel = rel_l2_f32(b.data(), a.data(), b.size());
+                } else {
+                    const auto af = dec(dl<uint16_t>(y_ref.view(), size_t(M) * N_ple));
+                    const auto bf = dec(dl<uint16_t>(y_wm.view(), size_t(M) * N_ple));
+                    for (double v : bf) CHECK(std::isfinite(v));
+                    rel = rel_l2(bf.data(), af.data(), bf.size());
+                }
+                std::printf("  ok   linear_bm16 M=%-2u N=%-4u K=256 dt=%s rel_l2=%.3g\n", M, N_ple,
+                            f32_out ? "F32" : "BF16", rel);
+                CHECK(rel < 5e-4);
+            }
+        }
+    }
+}
+
+void test_gqa_qsa_4group_property() {
+    std::printf("[6f-1] GQA QSA 4-key aligned group fast-path + trailing partial group property\n");
+    Rng r(6601);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 12u;
+    const auto kinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    KvDev kv = make_kv(2, max_pages, &kinit, &vinit);
+
+    // 2 sequences (19 + 15 tokens = 34): mix full aligned 4-key groups ([g*4..g*4+3]), partial trailing keys (<=2),
+    // causal cutoffs inside groups (pos in middle of 4-group), short lists (<4), and empty queries (cnt==0).
+    const std::vector<int32_t> cu = {0, 19, 34};
+    const size_t T = 34;
+    std::vector<int32_t> pos(T), slot(T), cnt(T, 0);
+    std::vector<int32_t> sel(T * kSelStride, 0);
+    for (size_t t = 0; t < T; ++t) {
+        const bool s1 = (t >= 19);
+        const int32_t loc = static_cast<int32_t>(s1 ? (t - 19) : t);
+        const int32_t pcur = 2400 + loc;
+        pos[t] = pcur;
+        slot[t] = s1 ? 1 : 0;
+        std::vector<int32_t> lst;
+        if (t == 7 || t == 25) {
+            // empty sel
+        } else if (t == 18) {
+            // < 4 keys
+            lst.push_back(0);
+            lst.push_back(1);
+            lst.push_back(pcur);
+        } else {
+            // aligned 4-token blocks matching top-k QSA compressed groups + trailing local window
+            for (int32_t g = 0; g * 4 + 3 <= pcur && g < 200; g += (t & 1) ? 3 : 5) {
+                if (lst.size() + 8 >= kSelStride) break;
+                lst.push_back(g * 4 + 0);
+                lst.push_back(g * 4 + 1);
+                lst.push_back(g * 4 + 2);
+                lst.push_back(g * 4 + 3);
+            }
+            for (int32_t p = std::max(0, pcur - 2); p <= pcur && lst.size() < kSelStride; ++p) {
+                if (lst.empty() || lst.back() < p) lst.push_back(p);
+            }
+        }
+        cnt[t] = static_cast<int32_t>(lst.size());
+        std::copy(lst.begin(), lst.end(), sel.begin() + static_cast<long>(t * kSelStride));
+    }
+
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    auto b = make_batch(cu, {-1, -1}, std::vector<int32_t>(T, -1), pos, slot);
+    auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref = dalloc(T * nq * HD * 2u), dout = dalloc(T * nq * HD * 2u);
+    auto dws = dalloc(gqa_attn_workspace_bytes(static_cast<uint32_t>(T), gd));
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            static_cast<uint32_t>(kSelStride), dref.view()));
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        static_cast<uint32_t>(kSelStride), dout.view(), dws.view(), false));
+    sync();
+    const auto r_out = dl<uint16_t>(dref.view(), T * nq * HD);
+    const auto w_out = dl<uint16_t>(dout.view(), T * nq * HD);
+    check_close("gqa qsa 4-group wmma T=34 multi-seq vs ref", w_out, r_out, 5e-3, -1);
 }
 
 } // namespace
@@ -5097,6 +5202,7 @@ int main() {
     test_moe_fp8_down8col_exact_property();
     test_moe_shared_wmma_bm16_property();
     test_q4_linear_bf16_wmma_bm16_property();
+    test_gqa_qsa_4group_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
