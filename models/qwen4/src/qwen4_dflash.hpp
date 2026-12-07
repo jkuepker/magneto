@@ -17,11 +17,17 @@
 //   propose     : block [anchor, mask x (B - 1)] at positions anchor_pos.. -> 5 layers (the block's own KV is written
 //                 into the ring at [anchor_pos, anchor_pos + B) and attended non-causally together with the
 //                 window [anchor_pos - 2047, anchor_pos)) -> final norm -> target lm_head (all TP ranks) -> per-rank
-//                 top-16 -> host merge -> candidate_selector. Synchronous. The rank-0 block body (embed .. final norm,
-//                 `run_block`) replays as ONE single-device HipGraph on rank 0's stream keyed by (slot, attn splits,
-//                 pack_k); the per-step scalars (anchor_pos, block ids) live in a fixed-address device
+//                 top-16 -> host merge -> candidate_selector. Synchronous (ONE `download_sync` of the packed
+//                 `[nk | ids | probs]` output block). `run_block` replays as a single-device HipGraph on rank 0's
+//                 stream; the per-step scalars (anchor_pos, block ids) live in a fixed-address device
 //                 `DFlashStepParamsDev` + ids block refreshed by ONE async H2D before the launch (eager uses the very
-//                 same device params, so graph == eager bit for bit). lm_head / top-16 / selector stay eager.
+//                 same device params, so graph == eager bit for bit).
+//                   * TP == 1, output_multiplier == 1, T == 0 (greedy): the ENTIRE proposal (block body + selector
+//                     projection + lm_head + top-16 + candidate_selector) is ONE HipGraph keyed by (slot, attn splits,
+//                     pack_k, ignore_eos, quantized confidence cut, full = 1): every baked kernel argument is invariant
+//                     across replays (anchor_pos / rng key are unused by the greedy selector).
+//                   * TP == 2 / T > 0: only the block body (embed .. final norm) is graphed (full = 0); lm_head /
+//                     top-16 / selector stay eager.
 //
 // KV ring: `kKvRingCap = 2112 = 2048 + 64` slots per (slot, layer, k|v), position p lives at ring slot p % 2112.
 // A plain 2048 ring would be corrupted by the block's own speculative writes (position anchor_pos + j would overwrite
@@ -95,7 +101,7 @@ struct Qwen4DFlashStats {
     uint64_t accepted_tokens = 0;   // via on_verify / note_verify
     uint64_t ingests        = 0;
     uint64_t ingested_rows  = 0;
-    uint64_t block_graph_launches         = 0;  // run_block replays (incl. the launch right after a capture)
+    uint64_t block_graph_launches         = 0;  // run_block replays: block-only or full-proposal (incl. the launch right after a capture)
     uint64_t block_graph_captures         = 0;
     uint64_t block_graph_capture_failures = 0;  // that key then stays eager
     uint64_t block_eager_runs             = 0;
@@ -187,8 +193,10 @@ private:
         DeviceBuffer s1_ids, s1_vals, cand_ids, cand_vals;
     };
     // run_block HipGraph cache (rank 0 only). Everything else the body bakes in is fixed per drafter.
+    // `full` == 0: block body only (ignore_eos / cut_q are 0); `full` == 1: whole greedy proposal incl. the selector
+    // (ignore_eos and the quantized confidence cut `cut_q` in 0.05 steps are baked into the selector launch).
     struct BlockGraphKey {
-        uint32_t slot = 0, splits = 0, pack_k = 0;
+        uint32_t slot = 0, splits = 0, pack_k = 0, ignore_eos = 0, cut_q = 0, full = 0;
         bool operator==(const BlockGraphKey&) const noexcept = default;
     };
     struct BlockGraphEntry {
@@ -209,12 +217,20 @@ private:
     // launch is skipped and its quantized activations are reused (bit-identical); otherwise the full path runs.
     Status lin(const FLin& w, const void* x, void* out, uint32_t M, bool out_f32, uint32_t out_stride,
                uint32_t col_off, const FLin* prev_same_x = nullptr);
-    // Uploads the block ids + step params (one H2D), runs the 5 drafter layers on rank 0 (HipGraph replay when
-    // enabled); the final-norm output rows 1..pack_k_ land packed in `h_final_[0..pack_k_)`.
-    Status run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k);
+    // Uploads the block ids + step params (one H2D), then runs either the 5 drafter layers (`full == false`; the
+    // final-norm rows 1..pack_k_ land packed in `h_final_[0..pack_k_)`) or the ENTIRE greedy proposal
+    // (`full == true`, TP == 1: block body + selector projection + lm_head + top-16 + candidate_selector, results in
+    // `d_out_pack_`) on rank 0 (HipGraph replay when enabled). `cut_q` = confidence cut in 0.05 steps (full only).
+    Status run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, bool full, bool ignore_eos, uint32_t cut_q);
     // The graph-capturable rank-0 body of run_block (reads anchor_pos / ids from `d_step_`; launches only).
     Status block_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits);
+    // Graph-capturable greedy full proposal on rank 0 (TP == 1, output_multiplier == 1): block_body + selector
+    // projection + head_and_top16 + candidate_selector launch.
+    Status proposal_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits, bool ignore_eos, uint32_t cut_q);
     Status head_and_top16(uint32_t k);
+    // Launches the candidate selector on rank 0's stream, writing the packed `d_out_pack_` block.
+    void launch_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
+                       bool ignore_eos);
 
     Qwen4Graph&         g_;
     Qwen4DFlashOptions  opts_;
@@ -240,7 +256,9 @@ private:
     DeviceBuffer        sel_proj_f32_;                   // [block, selector_rank] F32
     // Fixed-address step block: [0, 64) DFlashStepParamsDev | [64, 128) I32 block ids [anchor, mask x (B - 1)].
     DeviceBuffer        d_step_;
-    DeviceBuffer        d_out_ids_, d_out_probs_, d_out_k_;
+    // Selector output, ONE contiguous block (single download_sync):
+    // [uint32 nk | int32 ids[kMaxDraftTokens] | float probs[kMaxDraftTokens]].
+    DeviceBuffer        d_out_pack_;
     DeviceBuffer        cand_ids_dev_, cand_base_dev_;    // [block, 16] I32 / F32 on rank 0 (selector inputs)
     std::vector<RankScratch> rs_;                        // per rank
     PinnedBuffer        pin_;                            // 4 KiB staging (step-block ring, merged candidates)

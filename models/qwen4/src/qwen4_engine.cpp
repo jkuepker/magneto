@@ -613,7 +613,9 @@ private:
         uint32_t                                   m = 0;   // drafts
         uint32_t                                   hybrid_cap = 0;
         bool                                       from_suffix = false;
-        uint32_t                                   L = 0;   // anchor position (== seq_len before the step)
+        uint32_t                                   dflash_m = 0;   // drafts DFlash2 itself proposed (<= m)
+        uint32_t                                   dflash_ok = 0;  // leading drafts identical to DFlash2's own draft
+        uint32_t                                   L = 0;  // anchor position (== seq_len before the step)
         uint32_t                                   tok_off = 0;  // first token row inside the forward
         uint32_t                                   row0 = std::numeric_limits<uint32_t>::max();
         std::optional<SamplingParams>              eff;     // min_tokens stop-token mask
@@ -1153,7 +1155,12 @@ private:
                 return;
             }
             if (k > 0u) {
-                float cut = cfg_.spec.adaptive_cut ? 0.0f : cfg_.spec.fixed_cut;
+                float cut = cfg_.spec.fixed_cut;
+                if (cfg_.spec.adaptive_cut) {
+                    // 0.05-step rounding keeps the DFlash2 full-proposal graph keys bounded ({0.00, 0.25, 0.50}).
+                    cut = qwen4_dflash_adaptive_cut(k, dflash_acc_ema_);
+                    cut = float(std::lround(std::clamp(cut, 0.0f, 1.0f) * 20.0f)) * 0.05f;
+                }
                 if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
                 Qwen4DFlashDraft d;
                 uint64_t         rng = s.rng;  // unused at T == 0; a copy so the request's sampling stream is never touched
@@ -1172,6 +1179,12 @@ private:
             } else if (k > 0u) {
                 set_draft(it, buf.data(), n, k, false);
             }
+            // Attribute the verify outcome to DFlash2 exactly even when a hybrid suffix draft replaced / extended it:
+            // `dflash_m` = tokens DFlash2 proposed (kept in the item), `dflash_ok` = length of the prefix of the final
+            // draft that equals DFlash2's own draft (the suffix may diverge from it after token 0).
+            it.dflash_m  = std::min<uint32_t>(n, it.m);
+            it.dflash_ok = 0u;
+            while (it.dflash_ok < it.dflash_m && buf[it.dflash_ok] == it.tok[1u + it.dflash_ok]) ++it.dflash_ok;
             return;
         }
         if (s.use_mtp && it.L >= 1u && mtp_m_sel_ > 0u && mtp_->has_pending(s.slot)) {
@@ -1280,13 +1293,24 @@ private:
         return std::min<uint32_t>(spec_k_, per > 1u ? per - 1u : 0u);
     }
 
+    // DFlash2 candidate depths {min(3, m_max), min(7, m_max), m_max}, deduplicated, ascending (m_max >= 1). Returns the count.
+    static uint32_t gate_dflash_cands(uint32_t m_max, std::array<uint32_t, 3>* cand) noexcept {
+        const std::array<uint32_t, 3> raw = {std::min<uint32_t>(3u, m_max), std::min<uint32_t>(7u, m_max), m_max};
+        uint32_t                      nc  = 0;
+        for (uint32_t m : raw) {
+            if (nc == 0u || m > (*cand)[nc - 1u]) (*cand)[nc++] = m;
+        }
+        return nc;
+    }
+
     uint32_t gate_best_m(const GateBucket& g, uint32_t m_max) const noexcept {
         if (dflash_ != nullptr) {
-            const uint32_t m_lo    = std::min<uint32_t>(3u, m_max);
-            uint32_t       best    = m_lo;
-            double         rate    = -1.0;
-            const uint32_t cand[2] = {m_lo, m_max};
-            for (uint32_t m : cand) {
+            std::array<uint32_t, 3> cand{};
+            const uint32_t          nc   = gate_dflash_cands(m_max, &cand);
+            uint32_t                best = cand[0];
+            double                  rate = -1.0;
+            for (uint32_t ci = 0; ci < nc; ++ci) {
+                const uint32_t  m = cand[ci];
                 const GateCell& c = g.cell[m];
                 if (c.n == 0u || c.ms <= 0.0) continue;
                 if (const double r = c.acc / c.ms; r > rate) {
@@ -1312,10 +1336,13 @@ private:
             --g.probe_left;
             return gate_best_m(g, m_max);
         }
-        // DFlash2 runs the full block_size drafter pass regardless of m; compare m_lo vs m_max vs 0.
-        const uint32_t m_lo = std::min<uint32_t>(3u, m_max);
-        if (g.cell[m_lo].n < 6u) return m_lo;
-        if (m_max > m_lo && g.cell[m_max].n < 4u) return m_max;
+        // DFlash2 runs the full block_size drafter pass regardless of m; compare {3, 7, m_max} vs plain decode (0).
+        std::array<uint32_t, 3> cand{};
+        const uint32_t          nc = gate_dflash_cands(m_max, &cand);
+        if (g.cell[cand[0]].n < 6u) return cand[0];
+        for (uint32_t ci = 1; ci < nc; ++ci) {
+            if (g.cell[cand[ci]].n < 4u) return cand[ci];
+        }
         if (g.cell[0].n < 2u) return 0u;
         const uint32_t  best        = gate_best_m(g, m_max);
         const GateCell& c           = g.cell[best];
@@ -1378,6 +1405,7 @@ private:
     void run_decode_group(std::span<Seq* const> grp, bool spec_batch) {
         if (gate_reset_pending_.exchange(false, std::memory_order_acquire)) {
             for (GateBucket& gb : gate_) gb = GateBucket{};
+            dflash_acc_ema_ = 0.50;
         }
         bool any_spec = false;
         for (const Seq* sp : grp) {
@@ -1546,7 +1574,16 @@ private:
                     suffix_[s.slot]->record_outcome(it.m, a);
                 }
                 if (mtp_ && s.use_mtp) mtp_->note_verify(s.slot, it.m, a);
-                if (dflash_ && s.use_dflash) dflash_->note_verify(s.slot, it.m, a);
+                if (dflash_ && s.use_dflash) {
+                    dflash_->note_verify(s.slot, it.m, a);
+                    // Adaptive-cut EMA: acceptance rate of the DFlash2-proposed portion only (suffix tokens excluded).
+                    const uint32_t df_prop = std::min(it.dflash_m, it.m);
+                    if (df_prop > 0u) {
+                        const uint32_t df_acc = std::min({a, it.dflash_ok, df_prop});
+                        const double   rate   = double(df_acc) / double(df_prop);
+                        dflash_acc_ema_ = std::clamp(dflash_acc_ema_ + kQ4GateAlpha * (rate - dflash_acc_ema_), 0.0, 1.0);
+                    }
+                }
             } else {
                 out[n_out++] = sampled_[it.row0];
             }
@@ -1684,6 +1721,7 @@ private:
     // (B, m) profit gate state (types declared above gate_best_m).
     GateBucket gate_[kQ4GraphMaxRows + 1];
     uint32_t   mtp_m_sel_ = 0;  // draft cap chosen for the current group (0 = MTP / DFlash2 drafting gated off)
+    double     dflash_acc_ema_ = 0.50;  // EMA of DFlash2 accepted / proposed (worker-owned; drives the adaptive cut)
     uint32_t   admit_demand_ = 0;  // active + queued requests seen by the current admit() round
 
     // shared state

@@ -169,8 +169,15 @@ inline uint32_t qwen4_gate_choose(Qwen4GateBucket& g, uint32_t m_max) noexcept {
     return 0u;
 }
 
+// DFlash2 adaptive cumulative-probability cutoff for draft depth `k` from the EMA of its per-proposal acceptance rate
+// (accepted / proposed, in [0, 1]). Shallow drafts (k <= 3) never cut; deep drafts cut harder as acceptance drops.
+inline float qwen4_dflash_adaptive_cut(uint32_t k, double ema_acc_rate) noexcept {
+    if (k <= 3u) return 0.0f;
+    return ema_acc_rate >= 0.70 ? 0.0f : (ema_acc_rate >= 0.45 ? 0.25f : 0.50f);
+}
+
 struct Qwen4MtpOptions {
-    uint32_t max_k        = 1;     // drafts per proposal, 1..min(kQ4MaxSpecRows, graph spec_rows, kMaxDraftTokens)
+    uint32_t max_k        = 1;    // drafts per proposal, 1..min(kQ4MaxSpecRows, graph spec_rows, kMaxDraftTokens)
     uint32_t scratch_rows = 64;    // rows per MTP sub-batch (ingest catch-up chunk); <= graph max_tokens
     bool     catchup      = true;  // false: ingest only stores the pending hidden (MTP KV holes; tests only)
 };

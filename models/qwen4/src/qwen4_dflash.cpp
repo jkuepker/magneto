@@ -49,6 +49,13 @@ constexpr uint64_t kPinBytes     = 4096;
 // fixed-address device step block `d_step_` (one 128 B H2D per proposal)
 constexpr uint64_t kStepIdsOff = sizeof(k_dflash::DFlashStepParamsDev);  // 64: I32 block ids follow the params
 constexpr uint64_t kStepBytes  = 128;
+// packed selector output `d_out_pack_`: [uint32 nk | int32 ids[kMaxDraftTokens] | float probs[kMaxDraftTokens]]
+constexpr uint64_t kOutIdsOff   = 4;
+constexpr uint64_t kOutProbsOff = kOutIdsOff + uint64_t(kMaxDraftTokens) * 4u;
+constexpr uint64_t kOutPackBytes = kOutProbsOff + uint64_t(kMaxDraftTokens) * 4u;
+// confidence cut quantum on the full-proposal path (bounded, exact graph keys): cut_q * 0.05
+constexpr float    kCutStep = 0.05f;
+constexpr float    kCutQuantsPerUnit = 20.0f;
 static_assert(kStepIdsOff == 64u, "DFlashStepParamsDev is one 64 B cacheline");
 static_assert(kStepIdsOff + uint64_t(Qwen4DFlashDrafter::kMaxBlock) * 4u <= kStepBytes, "block ids fit the step block");
 static_assert(kPinStep >= kPinCandV + 1024u, "step ring after the candidate staging");
@@ -452,9 +459,7 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
         {&h_final_, uint64_t(B) * H * 2u},
         {&sel_proj_f32_, uint64_t(B) * cfg_.selector_rank * 4u},
         {&d_step_, kStepBytes},
-        {&d_out_ids_, uint64_t(kMaxDraftTokens) * 4u},
-        {&d_out_probs_, uint64_t(kMaxDraftTokens) * 4u},
-        {&d_out_k_, 4u},
+        {&d_out_pack_, kOutPackBytes},
         {&cand_ids_dev_, uint64_t(B) * kTopK * 4u},
         {&cand_base_dev_, uint64_t(B) * kTopK * 4u},
     };
@@ -586,7 +591,8 @@ Status Qwen4DFlashDrafter::ingest(HipStream& /*stream*/, const DrafterIngest& in
 // propose
 // ============================================================================
 
-Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t /*k*/) {
+Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, bool full, bool ignore_eos,
+                                     uint32_t cut_q) {
     const uint32_t B = cfg_.block_size;
     HipStream& s0 = g_.stream(0);
 
@@ -614,16 +620,21 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
     const uint32_t splits = k_dflash::dflash_choose_attn_splits(
         tot_k, B, cfg_.num_kv_heads * ((cfg_.num_q_heads / cfg_.num_kv_heads + 3u) >> 2u));
 
+    // `full`: the whole greedy proposal (TP == 1); otherwise only the 5 drafter layers.
+    auto body = [&]() -> Status {
+        return full ? proposal_body(slot, anchor_pos, splits, ignore_eos, cut_q) : block_body(slot, anchor_pos, splits);
+    };
     auto eager = [&]() -> Status {
-        Status es = block_body(slot, anchor_pos, splits);
+        Status es = body();
         if (es.ok()) ++stats_.block_eager_runs;
         return es;
     };
     if (!use_block_graphs_ || s0.is_capturing()) return eager();
 
     // Single-device graph on rank 0 (run_block never touches rank 1). Key: everything the body bakes in by value that
-    // can change between proposals — slot (KV ring addresses), attention splits (grid) and pack_k (final-norm rows).
-    const BlockGraphKey key{slot, splits, pack_k_};
+    // can change between proposals — slot (KV ring addresses), attention splits (grid), pack_k (final-norm rows /
+    // selector depth) and, for the full proposal, the selector's ignore_eos flag and quantized confidence cut.
+    const BlockGraphKey key{slot, splits, pack_k_, full && ignore_eos ? 1u : 0u, full ? cut_q : 0u, full ? 1u : 0u};
     BlockGraphEntry* ent = nullptr;
     for (BlockGraphEntry& e : block_graphs_) {
         if (e.key == key) { ent = &e; break; }
@@ -650,7 +661,7 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
     std::unique_ptr<HipGraphExec> exec;
     Status cs = s0.begin_capture();
     if (cs.ok()) {
-        const Status bs = block_body(slot, anchor_pos, splits);
+        const Status bs = body();
         const Status es = s0.end_capture(&exec);  // always end a begun capture, even if the body failed
         cs = !bs.ok() ? bs : es;
         if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
@@ -736,6 +747,54 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
     return Status::Ok();
 }
 
+// Greedy full proposal on rank 0 (TP == 1, output_multiplier == 1): zero host syncs, launches only (graph-capturable).
+// The selector reads anchor_pos / rng key only when sampling, so with T == 0 every baked argument is a function of the
+// graph key (pack_k_, ignore_eos, cut_q) and the replay is exact for any anchor_pos.
+Status Qwen4DFlashDrafter::proposal_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits, bool ignore_eos,
+                                         uint32_t cut_q) {
+    const uint32_t k = pack_k_;
+    Status st = block_body(slot, anchor_pos, splits);
+    if (!st.ok()) return st;
+    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
+    if (!(st = head_and_top16(k)).ok()) return st;
+    launch_select(k, anchor_pos, 0.0f, 0u, static_cast<float>(cut_q) * kCutStep, ignore_eos);
+    return Status::Ok();
+}
+
+void Qwen4DFlashDrafter::launch_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
+                                       bool ignore_eos) {
+    uint8_t* const out = static_cast<uint8_t*>(d_out_pack_.dev_ptr());
+    k_dflash::DFlashSelectorLaunchArgs sa{};
+    sa.cand_ids        = cand_ids_dev_.dev_ptr();
+    sa.cand_base       = cand_base_dev_.dev_ptr();
+    sa.hidden_proj     = sel_proj_f32_.dev_ptr();
+    sa.pred_cb         = pred_cb_.dev_ptr();
+    sa.succ_cb         = succ_cb_.dev_ptr();
+    sa.anchor_ids      = static_cast<const uint8_t*>(d_step_.dev_ptr()) + kStepIdsOff;  // block id 0 == anchor
+    sa.out_ids         = out + kOutIdsOff;
+    sa.out_probs       = out + kOutProbsOff;
+    sa.out_k           = out;
+    sa.out_cand_probs  = nullptr;
+    sa.K_draft         = k;
+    sa.top_k           = cfg_.selector_top_k;
+    sa.rank            = cfg_.selector_rank;
+    sa.batch_count     = 1u;
+    sa.out_stride      = k;
+    sa.eos_token_id    = eos_token_;
+    sa.ignore_eos_mask = ignore_eos ? 1u : 0u;
+    sa.min_draft_k     = 1u;
+    sa.vocab_cb        = cfg_.vocab_size;
+    sa.softcap         = cfg_.softcap > 0.0f ? cfg_.softcap : 0.0f;
+    sa.step_tau        = opts_.step_tau;
+    sa.cum_cut         = cum_cut;
+    sa.anchor_pos[0]   = anchor_pos;
+    sa.stream_temp[0]  = temperature;
+    sa.seed_lo[0]      = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+    sa.seed_hi[0]      = static_cast<uint32_t>(seed >> 32);
+    sa.d_step_params   = nullptr;
+    k_dflash::hip_launch_dflash_cand_select(g_.stream(0).native_handle(), sa);
+}
+
 // Target lm_head on every rank -> per-rank top-16 -> (host merge when tp > 1 / output_multiplier != 1) ->
 // `cand_ids_dev_` / `cand_base_dev_` [k, 16] on rank 0 (global ids, raw pre-softcap logits).
 Status Qwen4DFlashDrafter::head_and_top16(uint32_t k) {
@@ -800,60 +859,43 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     if (anchor < 0 || static_cast<uint32_t>(anchor) >= cfg_.vocab_size) return bad("propose: anchor token out of vocab");
     if (slots_[slot].kv_len < anchor_pos) return bad("propose: draft KV does not cover [0, anchor_pos) (missing ingest)");
 
+    if (k > g_.logits_rows_capacity()) return bad("k exceeds the graph logits rows");
+
     Status st = g_.device(0).set_current();
     if (!st.ok()) return st;
     pack_k_ = k;
-    if (!(st = run_block(slot, anchor, anchor_pos, k)).ok()) return st;
 
-    // selector hidden projection of the packed final-normed rows (F32 [k, rank])
-    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
-    if (!(st = head_and_top16(k)).ok()) return st;
-    if (!(st = g_.device(0).set_current()).ok()) return st;
+    const bool     sampled = temperature > 0.0f;
+    const float    cut_pos = confidence_cut > 0.0f ? confidence_cut : 0.0f;
+    // TP == 1, no output multiplier, greedy: the whole proposal (block .. selector) is ONE rank-0 launch chain / graph.
+    const bool     full    = (tp_ == 1u && cfg_.output_multiplier == 1.0f && !sampled);
+    // Quantized cut (0.05 steps) keeps the graph keys bounded and makes eager == graph bit for bit on this path.
+    const uint32_t cut_q   = full ? static_cast<uint32_t>(std::lround(std::clamp(cut_pos, 0.0f, 1.0f) * kCutQuantsPerUnit)) : 0u;
+    if (!(st = run_block(slot, anchor, anchor_pos, full, ignore_eos, cut_q)).ok()) return st;
 
-    uint64_t seed = 0;
-    if (temperature > 0.0f && rng_state != nullptr) seed = splitmix64(rng_state);
-    k_dflash::DFlashSelectorLaunchArgs sa{};
-    sa.cand_ids        = cand_ids_dev_.dev_ptr();
-    sa.cand_base       = cand_base_dev_.dev_ptr();
-    sa.hidden_proj     = sel_proj_f32_.dev_ptr();
-    sa.pred_cb         = pred_cb_.dev_ptr();
-    sa.succ_cb         = succ_cb_.dev_ptr();
-    sa.anchor_ids      = static_cast<const uint8_t*>(d_step_.dev_ptr()) + kStepIdsOff;  // block id 0 == anchor
-    sa.out_ids         = d_out_ids_.dev_ptr();
-    sa.out_probs       = d_out_probs_.dev_ptr();
-    sa.out_k           = d_out_k_.dev_ptr();
-    sa.out_cand_probs  = nullptr;
-    sa.K_draft         = k;
-    sa.top_k           = cfg_.selector_top_k;
-    sa.rank            = cfg_.selector_rank;
-    sa.batch_count     = 1u;
-    sa.out_stride      = k;
-    sa.eos_token_id    = eos_token_;
-    sa.ignore_eos_mask = ignore_eos ? 1u : 0u;
-    sa.min_draft_k     = 1u;
-    sa.vocab_cb        = cfg_.vocab_size;
-    sa.softcap         = cfg_.softcap > 0.0f ? cfg_.softcap : 0.0f;
-    sa.step_tau        = opts_.step_tau;
-    sa.cum_cut         = confidence_cut > 0.0f ? confidence_cut : 0.0f;
-    sa.anchor_pos[0]   = anchor_pos;
-    sa.stream_temp[0]  = temperature;
-    sa.seed_lo[0]      = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
-    sa.seed_hi[0]      = static_cast<uint32_t>(seed >> 32);
-    sa.d_step_params   = nullptr;
-    k_dflash::hip_launch_dflash_cand_select(g_.stream(0).native_handle(), sa);
+    if (!full) {
+        // selector hidden projection of the packed final-normed rows (F32 [k, rank]), TP merge, selector
+        if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
+        if (!(st = head_and_top16(k)).ok()) return st;
+        if (!(st = g_.device(0).set_current()).ok()) return st;
+        uint64_t seed = 0;
+        if (sampled && rng_state != nullptr) seed = splitmix64(rng_state);
+        launch_select(k, anchor_pos, temperature, seed, cut_pos, ignore_eos);
+    }
 
-    uint32_t nk = 0;
-    int32_t  ids[kMaxDraftTokens]{};
-    float    probs[kMaxDraftTokens]{};
+    // ONE download of the packed `[nk | ids | probs]` block: greedy skips probs (q == 1), sampled spans ids + probs[0..k).
+    alignas(4) uint8_t raw[kOutPackBytes]{};
+    const uint64_t dl_bytes = sampled ? kOutProbsOff + uint64_t(k) * 4u : kOutIdsOff + uint64_t(k) * 4u;
     HipStream& s0 = g_.stream(0);
-    if (!(st = s0.download_sync(d_out_k_.view(0, 4u), &nk, 4u)).ok()) return st;
-    if (!(st = s0.download_sync(d_out_ids_.view(0, uint64_t(k) * 4u), ids, uint64_t(k) * 4u)).ok()) return st;
-    if (!(st = s0.download_sync(d_out_probs_.view(0, uint64_t(k) * 4u), probs, uint64_t(k) * 4u)).ok()) return st;
+    if (!(st = s0.download_sync(d_out_pack_.view(0, dl_bytes), raw, dl_bytes)).ok()) return st;
+    uint32_t nk = 0;
+    std::memcpy(&nk, raw, sizeof(nk));
     nk = std::min<uint32_t>(nk, k);
     out->num_draft = nk;
     for (uint32_t i = 0; i < nk; ++i) {
-        out->ids[i]   = ids[i];
-        out->probs[i] = temperature > 0.0f ? probs[i] : 1.0f;
+        std::memcpy(&out->ids[i], raw + kOutIdsOff + uint64_t(i) * 4u, sizeof(int32_t));
+        if (sampled) std::memcpy(&out->probs[i], raw + kOutProbsOff + uint64_t(i) * 4u, sizeof(float));
+        else out->probs[i] = 1.0f;
     }
     // The block's speculative KV sits at >= anchor_pos; those entries are rewritten by the next ingest.
     slots_[slot].kv_len = std::min<uint32_t>(slots_[slot].kv_len, anchor_pos);
