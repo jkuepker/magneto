@@ -1715,48 +1715,74 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_wmma_p1(
     if (b_tile < r_tiles) {
         union DownShared {
             struct {
-                uint4 hi[kFBM][16];
-                uint4 lo[kFBM][16];
-            } hl;
-            float red[8][kFBM][16];  // 8 KiB, aliases hl
+                uint4 hi[2][kFBM][16];
+                uint4 lo[2][kFBM][16];
+            } hl;                      // 16 KiB double-buffered
+            float red[8][kFBM][16];    // 8 KiB, aliases hl
         };
         __shared__ DownShared sh;
 
-        const uint32_t r0    = b_tile * 16u;
-        const uint32_t tm    = tid >> 4;
-        const uint32_t c8    = tid & 15u;
-        const bool     tm_ok = tm < num_tokens;
-        const uint32_t l_idx = lane & 15u;
-        const uint32_t h_hlf = lane >> 4;
-        const uint4    z4    = make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t r0     = b_tile * 16u;
+        const uint32_t tm     = tid >> 4;
+        const uint32_t c8     = tid & 15u;
+        const bool     tm_ok  = tm < num_tokens;
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
         v8f32          acc_hi = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         v8f32          acc_lo = acc_hi;
 
-        for (uint32_t kc = 0u; kc < kSliceK; kc += 128u) {
-            const uint32_t k_cur = k0_sp + kc;
-            uint4 hi = z4, lo = z4;
+        auto load_hn_128 = [&](uint32_t k_cur, float4& a, float4& b) {
             if (tm_ok) {
                 const float* xp = hn + uint64_t(tm) * kFK + k_cur + c8 * 8u;
-                const float4 a  = *reinterpret_cast<const float4*>(xp);
-                const float4 b  = *reinterpret_cast<const float4*>(xp + 4u);
+                a = *reinterpret_cast<const float4*>(xp);
+                b = *reinterpret_cast<const float4*>(xp + 4u);
+            } else {
+                a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                b = a;
+            }
+        };
+        auto store_hl = [&](uint32_t buf_idx, const float4& a, const float4& b) {
+            uint4 hi = z4, lo = z4;
+            if (tm_ok) {
                 hi = make_uint4(bf_pack2(a.x, a.y), bf_pack2(a.z, a.w), bf_pack2(b.x, b.y), bf_pack2(b.z, b.w));
                 lo = make_uint4(bf_pack2(a.x - bf_lo(hi.x), a.y - bf_hi(hi.x)),
                                 bf_pack2(a.z - bf_lo(hi.y), a.w - bf_hi(hi.y)),
                                 bf_pack2(b.x - bf_lo(hi.z), b.y - bf_hi(hi.z)),
                                 bf_pack2(b.z - bf_lo(hi.w), b.w - bf_hi(hi.w)));
             }
-            sh.hl.hi[tm][c8 ^ tm] = hi;
-            sh.hl.lo[tm][c8 ^ tm] = lo;
-            q4_lds_barrier();
+            sh.hl.hi[buf_idx][tm][c8 ^ tm] = hi;
+            sh.hl.lo[buf_idx][tm][c8 ^ tm] = lo;
+        };
 
-            const uint2  wv = *reinterpret_cast<const uint2*>(
-                w_down_i8 + uint64_t(r0 + l_idx) * kFK + k_cur + wid * 16u + h_hlf * 8u);
-            const v8bf16 wf = i8x8_to_v8bf16(wv);
+        float4 a0, b0;
+        load_hn_128(k0_sp, a0, b0);
+        store_hl(0u, a0, b0);
+        const uint64_t w_base = uint64_t(r0 + l_idx) * kFK + k0_sp + wid * 16u + h_hlf * 8u;
+        uint2          wv_cur = *reinterpret_cast<const uint2*>(w_down_i8 + w_base);
+        q4_lds_barrier();
+
+        uint32_t buf = 0u;
+        for (uint32_t kc = 0u; kc < kSliceK; kc += 128u) {
+            const bool has_next = (kc + 128u) < kSliceK;
+            float4     an, bn;
+            uint2      wv_nxt = make_uint2(0u, 0u);
+            if (has_next) {
+                load_hn_128(k0_sp + kc + 128u, an, bn);
+                wv_nxt = *reinterpret_cast<const uint2*>(w_down_i8 + w_base + kc + 128u);
+            }
+            const v8bf16   wf = i8x8_to_v8bf16(wv_cur);
             const uint32_t xc = (wid * 2u + h_hlf) ^ l_idx;
-            acc_hi = wmma_bf16(wf, u4_to_v8bf16(sh.hl.hi[l_idx][xc]), acc_hi);
-            acc_lo = wmma_bf16(wf, u4_to_v8bf16(sh.hl.lo[l_idx][xc]), acc_lo);
-            q4_lds_barrier();
+            acc_hi = wmma_bf16(wf, u4_to_v8bf16(sh.hl.hi[buf][l_idx][xc]), acc_hi);
+            acc_lo = wmma_bf16(wf, u4_to_v8bf16(sh.hl.lo[buf][l_idx][xc]), acc_lo);
+            if (has_next) {
+                store_hl(buf ^ 1u, an, bn);
+                q4_lds_barrier();
+                buf ^= 1u;
+                wv_cur = wv_nxt;
+            }
         }
+        q4_lds_barrier();
         const v8f32 acc = acc_hi + acc_lo;
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) sh.red[wid][l_idx][h_hlf * 8u + j] = acc[j];

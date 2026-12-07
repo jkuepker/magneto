@@ -587,9 +587,14 @@ constexpr uint64_t moe_shared_ws_off_up_f32(uint32_t num_tokens, uint32_t inter)
 constexpr uint64_t moe_shared_ws_off_down_f32(uint32_t num_tokens, uint32_t inter) noexcept {
     return moe_shared_ws_off_up_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * inter * 4u);
 }
+constexpr uint64_t moe_shared_ws_wmma_bytes(uint32_t num_tokens, uint32_t inter) noexcept {
+    return moe_shared_ws_off_gate_f32(num_tokens, inter) + 2u * q4_align256(4ull * num_tokens * inter * 4u);
+}
 constexpr uint64_t moe_shared_workspace_bytes(uint32_t num_tokens, uint32_t inter,
                                               uint32_t hidden = kQ4Hidden) noexcept {
-    return moe_shared_ws_off_down_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * hidden * 4u);
+    const uint64_t class_f = moe_shared_ws_off_down_f32(num_tokens, inter) + q4_align256(uint64_t(num_tokens) * hidden * 4u);
+    const uint64_t wmma    = moe_shared_ws_wmma_bytes(num_tokens, inter);
+    return class_f > wmma ? class_f : wmma;
 }
 
 // out = routed + sigmoid(gate_inp . x) * down_s(bf16(silu(gate_s . x) * (up_s . x)))  (FP32, one rounding

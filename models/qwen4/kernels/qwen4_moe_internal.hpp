@@ -35,6 +35,28 @@ struct MoeClassFArgs {
 // with a 1-instruction early exit on the device tile count).
 Status moe_class_f_run(const MoeClassFArgs& a);
 
+struct MoeSharedWmmaArgs {
+    void*           stream   = nullptr;
+    const uint16_t* x        = nullptr;  // BF16 [tokens, H]
+    const uint16_t* gate_w   = nullptr;  // BF16 [I, H]
+    const uint16_t* up_w     = nullptr;  // BF16 [I, H]
+    const uint16_t* down_w   = nullptr;  // BF16 [H, I]
+    const uint16_t* gate_inp = nullptr;  // BF16 [H]
+    const float*    routed   = nullptr;  // F32 [tokens, H], nullable
+    void*           out      = nullptr;  // BF16 or F32 [tokens, H], may alias routed for F32
+    uint16_t*       mid      = nullptr;  // BF16 [tokens, I]
+    float*          sgate    = nullptr;  // F32 [tokens]
+    float*          part_g   = nullptr;  // F32 [4, tokens, I]
+    float*          part_u   = nullptr;  // F32 [4, tokens, I]
+    uint32_t        tokens   = 0;
+    uint32_t        hidden   = 0;
+    uint32_t        inter    = 0;
+    bool            out_bf16 = false;
+};
+
+// Runs Split-K=4 BF16-WMMA shared gate/up -> reduce + silu*u + sgate -> Split-K=4 BF16-WMMA down+combine (T <= 16).
+Status moe_shared_wmma_bm16_run(const MoeSharedWmmaArgs& a);
+
 // (`moe_grid_avoid_stall` lives in qwen4_kernels.hpp, namespace detail.)
 
 } // namespace magneto::qwen4::detail

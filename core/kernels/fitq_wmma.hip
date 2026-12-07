@@ -1529,10 +1529,22 @@ inline constexpr int32_t kFitqWmmaC256Table[7] = {
     FitqTraits<6>::kC256
 };
 
+inline uint32_t fitq_avoid_2048_stall_gz(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t waves_per_blk) {
+    const uint64_t per_z = uint64_t(gx) * gy * waves_per_blk;
+    if (per_z == 0u || (per_z & 2047u) == 0u) return gz;
+    uint32_t g = gz;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        const uint64_t rem = (uint64_t(g) * per_z) & 2047u;
+        if (rem > 64u && rem < (2048u - 64u)) break;
+        ++g;
+    }
+    return g;
+}
+
 template <int CT>
 __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restrict__ a_sorted_i8,
                                                          const uint32_t* __restrict__ exp_st,
-                                                         int8_t (&sh_x)[2][16][80],
+                                                         int8_t (&sh_x)[2][16][144],
                                                          uint32_t p0,
                                                          uint32_t rows,
                                                          uint32_t H,
@@ -1544,7 +1556,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
                                                          uint32_t k_half,
                                                          v8i32& acc_g,
                                                          v8i32& acc_u) {
-    constexpr uint32_t BK = 64u;
+    constexpr uint32_t BK = 128u;
     const uint32_t nt_k   = H >> 4;
     const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
     const uint32_t* wg_row_ptr = exp_st + static_cast<uint64_t>(row_w >> 4) * nt_k * FitqTraits<CT>::kW;
@@ -1552,9 +1564,9 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
 
     auto prefetch_x = [&](uint32_t k_off) -> uint4 {
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < 128u) {
+            const uint32_t r_loc = tid >> 3;
+            const uint32_t c_loc = (tid & 7u) << 4;
             if (r_loc < rows && (k_off + c_loc) < H) {
                 val = *reinterpret_cast<const uint4*>(
                     a_sorted_i8 + static_cast<uint64_t>(p0 + r_loc) * H + k_off + c_loc);
@@ -1563,9 +1575,9 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
         return val;
     };
     auto store_x = [&](uint32_t buf_idx, uint4 v) {
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < 128u) {
+            const uint32_t r_loc = tid >> 3;
+            const uint32_t c_loc = (tid & 7u) << 4;
             *reinterpret_cast<uint4*>(&sh_x[buf_idx][r_loc][c_loc]) = v;
         }
     };
@@ -1578,7 +1590,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
     for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
         const uint32_t k_base   = kc * BK;
         const uint32_t next_buf = buf ^ 1u;
-        const uint32_t sub_lim  = min(4u, (H - k_base) >> 4);
+        const uint32_t sub_lim  = min(8u, (H - k_base) >> 4);
         const bool     has_next = (kc + 1u < num_k_chunks);
 
         uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
@@ -1593,7 +1605,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
         }
 
         #pragma unroll
-        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
             if (ks >= sub_lim) break;
             const uint32_t k_sub_off = ks * 16u + (k_half << 3);
 
@@ -1627,7 +1639,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
 template <int CT>
 __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict__ mid_a8,
                                                         const uint32_t* __restrict__ exp_st,
-                                                        int8_t (&sh_x)[2][16][80],
+                                                        int8_t (&sh_x)[2][16][144],
                                                         uint32_t p0,
                                                         uint32_t rows,
                                                         uint32_t H,
@@ -1638,16 +1650,16 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
                                                         uint32_t l_idx,
                                                         uint32_t k_half,
                                                         v8i32& acc) {
-    constexpr uint32_t BK = 64u;
+    constexpr uint32_t BK = 128u;
     const uint32_t nt_k   = I >> 4;
     const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
     const uint32_t* w_row_ptr = exp_st + static_cast<uint64_t>(row_w >> 4) * nt_k * FitqTraits<CT>::kW;
 
     auto prefetch_x = [&](uint32_t k_off) -> uint4 {
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < 128u) {
+            const uint32_t r_loc = tid >> 3;
+            const uint32_t c_loc = (tid & 7u) << 4;
             if (r_loc < rows && (k_off + c_loc) < I) {
                 val = *reinterpret_cast<const uint4*>(
                     mid_a8 + static_cast<uint64_t>(p0 + r_loc) * I + k_off + c_loc);
@@ -1656,9 +1668,9 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
         return val;
     };
     auto store_x = [&](uint32_t buf_idx, uint4 v) {
-        if (tid < 64u) {
-            const uint32_t r_loc = tid >> 2;
-            const uint32_t c_loc = (tid & 3u) << 4;
+        if (tid < 128u) {
+            const uint32_t r_loc = tid >> 3;
+            const uint32_t c_loc = (tid & 7u) << 4;
             *reinterpret_cast<uint4*>(&sh_x[buf_idx][r_loc][c_loc]) = v;
         }
     };
@@ -1671,7 +1683,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
     for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
         const uint32_t k_base   = kc * BK;
         const uint32_t next_buf = buf ^ 1u;
-        const uint32_t sub_lim  = min(4u, (I - k_base) >> 4);
+        const uint32_t sub_lim  = min(8u, (I - k_base) >> 4);
         const bool     has_next = (kc + 1u < num_k_chunks);
 
         uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
@@ -1684,7 +1696,7 @@ __device__ __forceinline__ void fitq_wmma_bm16_w2_kloop(const int8_t* __restrict
         }
 
         #pragma unroll
-        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
             if (ks >= sub_lim) break;
             const uint32_t k_sub_off = ks * 16u + (k_half << 3);
 
@@ -1726,11 +1738,13 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
                                          uint32_t rot_out,
                                          float gate_cap,
                                          float up_cap,
-                                         uint32_t act) {
+                                         uint32_t act,
+                                         uint32_t num_experts) {
     constexpr uint32_t BM = 16u;
     constexpr uint32_t BN = 128u;
 
-    const uint32_t e     = blockIdx.z;
+    const uint32_t e = blockIdx.z;
+    if (e >= num_experts) return;
     const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
     const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
     const uint32_t m_off = blockIdx.y * BM;
@@ -1754,7 +1768,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_all(const int8_t* __restrict__ a_sorted_i8,
     const uint32_t k_half = lane >> 4;
 
     union SharedMem {
-        int8_t x[2][16][80];
+        alignas(16) int8_t x[2][16][144];
         struct {
             float g[16][128];
             float u[16][128];
@@ -1853,11 +1867,13 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_all(const int8_t* __restrict__ mid_a8,
                                         uint16_t* __restrict__ y_pair_bf16_out,
                                         uint32_t H,
                                         uint32_t I,
-                                        uint32_t rot_out) {
+                                        uint32_t rot_out,
+                                        uint32_t num_experts) {
     constexpr uint32_t BM = 16u;
     constexpr uint32_t BN = 128u;
 
-    const uint32_t e     = blockIdx.z;
+    const uint32_t e = blockIdx.z;
+    if (e >= num_experts) return;
     const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
     const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
     const uint32_t m_off = blockIdx.y * BM;
@@ -1880,7 +1896,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_all(const int8_t* __restrict__ mid_a8,
     const uint32_t k_half = lane >> 4;
 
     union SharedMem {
-        int8_t x[2][16][80];
+        alignas(16) int8_t x[2][16][144];
         float  epi[16][128];
     };
     __shared__ SharedMem sh;
@@ -2065,11 +2081,13 @@ void k_fitq_moe_w13_het_a8_wmma_bm32_all(const int8_t* __restrict__ a_sorted_i8,
                                          uint32_t rot_out,
                                          float gate_cap,
                                          float up_cap,
-                                         uint32_t act) {
+                                         uint32_t act,
+                                         uint32_t num_experts) {
     constexpr uint32_t BM = 32u;
     constexpr uint32_t BN = 128u;
 
-    const uint32_t e     = blockIdx.z;
+    const uint32_t e = blockIdx.z;
+    if (e >= num_experts) return;
     const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
     const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
     const uint32_t m_off = blockIdx.y * BM;
@@ -2276,11 +2294,13 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_all(const int8_t* __restrict__ mid_a8,
                                         uint16_t* __restrict__ y_pair_bf16_out,
                                         uint32_t H,
                                         uint32_t I,
-                                        uint32_t rot_out) {
+                                        uint32_t rot_out,
+                                        uint32_t num_experts) {
     constexpr uint32_t BM = 64u;
     constexpr uint32_t BN = 128u;
 
-    const uint32_t e     = blockIdx.z;
+    const uint32_t e = blockIdx.z;
+    if (e >= num_experts) return;
     const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
     const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
     const uint32_t m_off = blockIdx.y * BM;
@@ -3265,8 +3285,9 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
     const uint32_t gx = (p.inter_size + 127u) / 128u;
     if (max_rows_per_expert <= 16u) {
         // Single-launch concurrent heterogeneous BM=16 INT8 WMMA across ALL experts!
+        const uint32_t gz = fitq_avoid_2048_stall_gz(gx, 1u, p.num_experts, 8u);
         hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm16_all,
-                           dim3(gx, 1u, p.num_experts), dim3(256), 0, s,
+                           dim3(gx, 1u, gz), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
                            static_cast<const int32_t*>(suma_sorted_i32),
@@ -3278,12 +3299,13 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
+                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation), p.num_experts);
     } else if (max_rows_per_expert <= 32u && fitq_prefill_single_launch_enabled()) {
         // Short prompts (e.g. M=64..256): single-launch BM=32 cuts TTFT by 15-21% vs 6 bucketed launches!
         const uint32_t gy32 = (max_rows_per_expert + 31u) / 32u;
+        const uint32_t gz32 = fitq_avoid_2048_stall_gz(gx, gy32, p.num_experts, 8u);
         hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm32_all,
-                           dim3(gx, gy32, p.num_experts), dim3(256), 0, s,
+                           dim3(gx, gy32, gz32), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
                            static_cast<const int32_t*>(suma_sorted_i32),
@@ -3295,7 +3317,7 @@ void launch_fitq_moe_w13_het_a8_wmma(void* stream,
                            static_cast<const uint32_t*>(w13_osigns_u32),
                            static_cast<uint16_t*>(mid_bf16_tmp),
                            p.hidden_size, p.inter_size,
-                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
+                           p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation), p.num_experts);
     } else {
         const uint32_t gy = (max_rows_per_expert + 63u) / 64u;
         auto run = [&]<int CT>() {
@@ -3351,8 +3373,9 @@ void launch_fitq_moe_w2_het_a8_wmma(void* stream,
     const uint32_t gx = (p.hidden_size + 127u) / 128u;
     if (max_rows_per_expert <= 16u) {
         // Single-launch concurrent heterogeneous BM=16 INT8 WMMA across ALL experts!
+        const uint32_t gz = fitq_avoid_2048_stall_gz(gx, 1u, p.num_experts, 8u);
         hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm16_all,
-                           dim3(gx, 1u, p.num_experts), dim3(256), 0, s,
+                           dim3(gx, 1u, gz), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
                            static_cast<const float*>(mid_amax),
                            static_cast<const int32_t*>(mid_suma),
@@ -3362,13 +3385,14 @@ void launch_fitq_moe_w2_het_a8_wmma(void* stream,
                            static_cast<const uint16_t*>(w2_srow_f16),
                            static_cast<const uint32_t*>(w2_osigns_u32),
                            static_cast<uint16_t*>(y_pair_bf16_out),
-                           p.hidden_size, p.inter_size, p.rot_out);
+                           p.hidden_size, p.inter_size, p.rot_out, p.num_experts);
         return;
     }
     if (max_rows_per_expert <= 32u && fitq_prefill_single_launch_enabled()) {
         const uint32_t gy64 = (max_rows_per_expert + 63u) / 64u;
+        const uint32_t gz64 = fitq_avoid_2048_stall_gz(gx, gy64, p.num_experts, 8u);
         hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm64_all,
-                           dim3(gx, gy64, p.num_experts), dim3(256), 0, s,
+                           dim3(gx, gy64, gz64), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
                            static_cast<const float*>(mid_amax),
                            static_cast<const int32_t*>(mid_suma),
@@ -3378,7 +3402,7 @@ void launch_fitq_moe_w2_het_a8_wmma(void* stream,
                            static_cast<const uint16_t*>(w2_srow_f16),
                            static_cast<const uint32_t*>(w2_osigns_u32),
                            static_cast<uint16_t*>(y_pair_bf16_out),
-                           p.hidden_size, p.inter_size, p.rot_out);
+                           p.hidden_size, p.inter_size, p.rot_out, p.num_experts);
         return;
     }
     const bool use_bm64 = (max_rows_per_expert <= 64u);

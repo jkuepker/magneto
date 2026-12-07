@@ -1756,7 +1756,7 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
     const DeviceView sh_out = tp2 ? rt : y;
     const Q4DType    sh_dt  = tp2 ? Q4DType::F32 : Q4DType::BF16;
     if (ex.recurrent) {
-        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, true));
+        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, d_exact));
     } else {
         const uint64_t   TI4  = uint64_t(T) * Is * 4u;
         const DeviceView gate = sws.slice(moe_shared_ws_off_gate_f32(T, Is), TI4);
@@ -1803,14 +1803,14 @@ Status Qwen4Graph::phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
     } else {
         Q4_TRY(launch_moe_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
     }
-    // Class X (recurrent / decode / verify, rows_exact SIMT) vs Class F (prefill: grouped FP8 WMMA + hipBLASLt).
+    // Class X (rows_exact SIMT) vs Class F (prefill BF16-WMMA / opt-in FP8-WMMA).
     Q4_TRY(launch_moe_fp8_routed(s, x, ids, wt, L.experts, rt, rws, T, K, ex.recurrent, fused_route));
     const bool      tp2 = opts_.tp == 2u;
     const DeviceView sh_out = tp2 ? rt : y;
     const Q4DType   sh_dt  = tp2 ? Q4DType::F32 : Q4DType::BF16;
     if (ex.recurrent) {
-        // F32 partial = routed_r + sigmoid(g . x) * shared_r (scalar rows_exact GEMVs).
-        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, true));
+        // F32 partial = routed_r + sigmoid(g . x) * shared_r (SIMT when d_exact, Split-K WMMA when !d_exact & T in [9,16]).
+        Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, d_exact));
     } else {
         // Prefill: shared gate/up/down on hipBLASLt (F32 outputs), only mid is rounded to BF16.
         const uint64_t  TI4 = uint64_t(T) * Is * 4u;

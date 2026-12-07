@@ -4787,6 +4787,201 @@ void test_q4_gdn_ab_bf16_property() {
     }
 }
 
+double rel_l2_f32(const float* a, const float* b, size_t n) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = double(a[i]) - double(b[i]);
+        num += d * d;
+        den += double(b[i]) * double(b[i]);
+    }
+    return std::sqrt(num / std::max(den, 1e-30));
+}
+
+void test_moe_fp8_bm16_wmma_property() {
+    std::printf("[6d-2] FP8 routed MoE BM=16 BF16-WMMA vs exact SIMT (T=1, 9, 16; prebucketed={false, true})\n");
+    Rng r(0x6D02ULL);
+    const size_t E = 32, H = kQ4Hidden, K = kQ4MoeTopk;
+    for (const size_t I : {size_t(256), size_t(512)}) {
+        MoeW W;
+        W.E  = E;
+        W.gw = gen_fp8(r, E * I * H);
+        W.uw = gen_fp8(r, E * I * H);
+        W.dw = gen_fp8(r, E * H * I);
+        W.gs = gen_scales(r, E * (I / 128) * (H / 128));
+        W.us = gen_scales(r, E * (I / 128) * (H / 128));
+        W.ds = gen_scales(r, E * (H / 128) * (I / 128));
+        auto dgw = dup(W.gw), duw = dup(W.uw), ddw = dup(W.dw), dgs = dup(W.gs), dus = dup(W.us), dds = dup(W.ds);
+        MoeFp8Experts ex{};
+        ex.gate_w      = dgw.view();
+        ex.gate_s      = dgs.view();
+        ex.up_w        = duw.view();
+        ex.up_s        = dus.view();
+        ex.down_w      = ddw.view();
+        ex.down_s      = dds.view();
+        ex.num_experts = static_cast<uint32_t>(E);
+        ex.hidden      = static_cast<uint32_t>(H);
+        ex.inter       = static_cast<uint32_t>(I);
+
+        for (const uint32_t T : {1u, 9u, 16u}) {
+            const auto x = rand_bf16(r, size_t(T) * H, 1.0);
+            std::vector<float> logits(size_t(T) * E);
+            for (auto& v : logits) v = static_cast<float>(2.0 * r.uni() - 1.0);
+            auto dx = dup(x), dlg = dup(logits);
+            auto dids = dalloc(size_t(T) * K * 4u), dwt = dalloc(size_t(T) * K * 4u);
+            auto dids_b = dalloc(size_t(T) * K * 4u), dwt_b = dalloc(size_t(T) * K * 4u);
+            const uint64_t wb = moe_routed_workspace_bytes(T, static_cast<uint32_t>(K), static_cast<uint32_t>(I),
+                                                           static_cast<uint32_t>(H));
+            auto ws_ref = dalloc(wb), ws_wm = dalloc(wb), ws_pb = dalloc(wb);
+            auto o_ref  = dalloc(size_t(T) * H * 4u), o_wm = dalloc(size_t(T) * H * 4u), o_pb = dalloc(size_t(T) * H * 4u);
+
+            CHECK_OK(launch_moe_topk_softmax(*gpu.st, dlg.view(), dids.view(), dwt.view(), T, uint32_t(E), uint32_t(K), true));
+            CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(), dids.view(), dwt.view(), ex, o_ref.view(), ws_ref.view(),
+                                           T, uint32_t(K), true, false));
+            CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(), dids.view(), dwt.view(), ex, o_wm.view(), ws_wm.view(),
+                                           T, uint32_t(K), false, false));
+            CHECK_OK(launch_moe_topk_and_bucket(*gpu.st, dlg.view(), dids_b.view(), dwt_b.view(), ws_pb.view(), T,
+                                                uint32_t(E), uint32_t(K), true));
+            CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(), dids_b.view(), dwt_b.view(), ex, o_pb.view(),
+                                           ws_pb.view(), T, uint32_t(K), false, true));
+            sync();
+
+            const auto y_ref = dl<float>(o_ref.view(), size_t(T) * H);
+            const auto y_wm  = dl<float>(o_wm.view(), size_t(T) * H);
+            const auto y_pb  = dl<float>(o_pb.view(), size_t(T) * H);
+            size_t nf = 0;
+            for (float v : y_wm)
+                if (!std::isfinite(v)) ++nf;
+            CHECK(nf == 0);
+            const double rel = rel_l2_f32(y_wm.data(), y_ref.data(), y_wm.size());
+            std::printf("  ok   moe_bm16 I=%zu T=%u rel_l2=%.3g nf=%zu\n", I, T, rel, nf);
+            CHECK(rel < 1e-3);
+            const std::string tag = "moe_bm16 prebucket I=" + std::to_string(I) + " T=" + std::to_string(T);
+            check_bits(tag.c_str(), y_pb.data(), y_wm.data(), size_t(T) * H * 4u);
+        }
+    }
+}
+
+void test_moe_fp8_down8col_exact_property() {
+    std::printf("[6d-2b] MoE FP8 8-col SIMT down & gate_up kFull 0-bit-diff vs T=1 (T=16, I=256/128, E=32)\n");
+    Rng r(0x6D2BULL);
+    const uint32_t E = 32u, H = kQ4Hidden, K = kQ4MoeTopk, T = 16u;
+    for (const uint32_t I : {256u, 128u}) {
+        const auto gw = gen_fp8(r, size_t(E) * I * H);
+        const auto uw = gen_fp8(r, size_t(E) * I * H);
+        const auto dw = gen_fp8(r, size_t(E) * H * I);
+        const auto gs = gen_scales(r, size_t(E) * (I / 128u) * (H / 128u));
+        const auto us = gen_scales(r, size_t(E) * (I / 128u) * (H / 128u));
+        const auto ds = gen_scales(r, size_t(E) * (H / 128u) * (I / 128u));
+        auto dgw = dup(gw), duw = dup(uw), ddw = dup(dw), dgs = dup(gs), dus = dup(us), dds = dup(ds);
+        MoeFp8Experts ex{};
+        ex.gate_w      = dgw.view();
+        ex.gate_s      = dgs.view();
+        ex.up_w        = duw.view();
+        ex.up_s        = dus.view();
+        ex.down_w      = ddw.view();
+        ex.down_s      = dds.view();
+        ex.num_experts = E;
+        ex.hidden      = H;
+        ex.inter       = I;
+
+        const auto x = rand_bf16(r, size_t(T) * H, 1.0);
+        std::vector<int32_t> ids(size_t(T) * K);
+        std::vector<float>   wt(size_t(T) * K);
+        for (uint32_t t = 0u; t < T; ++t) {
+            std::vector<int32_t> perm(E);
+            std::iota(perm.begin(), perm.end(), 0);
+            for (uint32_t i = E - 1u; i > 0u; --i) std::swap(perm[i], perm[r.below(i + 1u)]);
+            double sum = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                ids[size_t(t) * K + k] = perm[k];
+                wt[size_t(t) * K + k]  = static_cast<float>(0.05 + r.uni());
+                sum += wt[size_t(t) * K + k];
+            }
+            for (uint32_t k = 0u; k < K; ++k) wt[size_t(t) * K + k] = static_cast<float>(wt[size_t(t) * K + k] / sum);
+        }
+        auto dx = dup(x), dids = dup(ids), dwt = dup(wt);
+        auto ws16 = dalloc(moe_routed_workspace_bytes(T, K, I, H));
+        auto ws1  = dalloc(moe_routed_workspace_bytes(1u, K, I, H));
+        auto o16  = dalloc(size_t(T) * H * 4u);
+        auto o1   = dalloc(size_t(H) * 4u);
+
+        CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(), dids.view(), dwt.view(), ex, o16.view(), ws16.view(), T, K,
+                                       true, false));
+        sync();
+        const auto got = dl<float>(o16.view(), size_t(T) * H);
+
+        std::vector<float> ref(size_t(T) * H);
+        for (uint32_t t = 0u; t < T; ++t) {
+            CHECK_OK(launch_moe_fp8_routed(*gpu.st, dx.view(size_t(t) * H * 2u, size_t(H) * 2u),
+                                           dids.view(size_t(t) * K * 4u, size_t(K) * 4u),
+                                           dwt.view(size_t(t) * K * 4u, size_t(K) * 4u), ex, o1.view(), ws1.view(), 1u,
+                                           K, true, false));
+            sync();
+            const auto row = dl<float>(o1.view(), H);
+            std::memcpy(&ref[size_t(t) * H], row.data(), size_t(H) * sizeof(float));
+        }
+        const std::string lbl = "moe_fp8 down8col T=16 vs 16x T=1 (I=" + std::to_string(I) + ")";
+        check_bits(lbl.c_str(), got.data(), ref.data(), size_t(T) * H * sizeof(float));
+    }
+}
+
+void test_moe_shared_wmma_bm16_property() {
+    std::printf("[6d-3] Shared expert Split-K=4 BF16-WMMA vs exact SIMT (T=9, 12, 16; F32/BF16 + aliasing)\n");
+    Rng r(0x6D03ULL);
+    const uint32_t H = kQ4Hidden;
+    for (const uint32_t I : {256u, 512u}) {
+        const auto gw = rand_bf16(r, size_t(I) * H, 0.05), uw = rand_bf16(r, size_t(I) * H, 0.05),
+                   dw = rand_bf16(r, size_t(H) * I, 0.1), gi = rand_bf16(r, H, 0.05);
+        auto dgw = dup(gw), duw = dup(uw), ddw = dup(dw), dgi = dup(gi);
+        MoeSharedExpert sh{dgw.view(), duw.view(), ddw.view(), dgi.view(), H, I};
+        for (const uint32_t T : {9u, 12u, 16u}) {
+            const auto x = rand_bf16(r, size_t(T) * H, 1.0);
+            std::vector<float> rt(size_t(T) * H);
+            for (auto& v : rt) v = static_cast<float>(0.5 * (2.0 * r.uni() - 1.0));
+            auto dx = dup(x), drt = dup(rt);
+            auto ws = dalloc(moe_shared_workspace_bytes(T, I, H));
+            for (const bool with_rt : {false, true}) {
+                for (const Q4DType dt : {Q4DType::F32, Q4DType::BF16}) {
+                    const size_t ob = q4_dtype_bytes(dt);
+                    auto o_ref = dalloc(size_t(T) * H * ob), o_wm = dalloc(size_t(T) * H * ob);
+                    const DeviceView rview = with_rt ? drt.view() : DeviceView{};
+                    CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rview, o_ref.view(), dt, ws.view(), T, true));
+                    CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rview, o_wm.view(), dt, ws.view(), T, false));
+                    sync();
+                    double rel = 0.0, ma = 0.0;
+                    if (dt == Q4DType::F32) {
+                        const auto a = dl<float>(o_ref.view(), size_t(T) * H);
+                        const auto b = dl<float>(o_wm.view(), size_t(T) * H);
+                        for (float v : b) CHECK(std::isfinite(v));
+                        rel = rel_l2_f32(b.data(), a.data(), b.size());
+                        for (size_t i = 0; i < b.size(); ++i) ma = std::max(ma, std::abs(double(a[i]) - double(b[i])));
+                    } else {
+                        const auto ab = dl<uint16_t>(o_ref.view(), size_t(T) * H);
+                        const auto bb = dl<uint16_t>(o_wm.view(), size_t(T) * H);
+                        const auto af = dec(ab), bf = dec(bb);
+                        for (double v : bf) CHECK(std::isfinite(v));
+                        rel = rel_l2(bf.data(), af.data(), bf.size());
+                        for (size_t i = 0; i < bf.size(); ++i) ma = std::max(ma, std::abs(af[i] - bf[i]));
+                    }
+                    std::printf("  ok   shared_wmma I=%u T=%u rt=%d dt=%s rel_l2=%.3g max_abs=%.3g\n",
+                                I, T, int(with_rt), dt == Q4DType::F32 ? "F32" : "BF16", rel, ma);
+                    CHECK(rel < 5e-4);
+                    CHECK(ma < (dt == Q4DType::F32 ? 5e-3 : 0.05));
+                }
+            }
+            // Exact in-place `out == routed` F32 aliasing check (matches TP=2 phase_moe_compute).
+            auto drt_ref = dup(rt), drt_wm = dup(rt);
+            CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, drt_ref.view(), drt_ref.view(), Q4DType::F32, ws.view(), T, true));
+            CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, drt_wm.view(), drt_wm.view(), Q4DType::F32, ws.view(), T, false));
+            sync();
+            const auto ar = dl<float>(drt_ref.view(), size_t(T) * H), bw = dl<float>(drt_wm.view(), size_t(T) * H);
+            const double rel_al = rel_l2_f32(bw.data(), ar.data(), bw.size());
+            std::printf("  ok   shared_wmma alias I=%u T=%u rel_l2=%.3g\n", I, T, rel_al);
+            CHECK(rel_al < 5e-4);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4854,6 +5049,9 @@ int main() {
     test_fitq_wmma_bm16_splitk_property();
     test_hc_i8_wmma_property();
     test_q4_gdn_ab_bf16_property();
+    test_moe_fp8_bm16_wmma_property();
+    test_moe_fp8_down8col_exact_property();
+    test_moe_shared_wmma_bm16_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
