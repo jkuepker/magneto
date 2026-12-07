@@ -236,6 +236,8 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
     // (still subject to `--no-head-screen` == !spec.enable_head_screen).
     const char* hs_env = std::getenv("MAGNETO_QWEN4_HEAD_SCREEN");
     o.no_head_screen   = !(hs_env != nullptr && hs_env[0] == '1' && e.spec.enable_head_screen);
+    const char* fhs_env     = std::getenv("MAGNETO_FITQ_HEAD_SCREEN");
+    o.no_fitq_head_screen   = !e.spec.enable_head_screen || (fhs_env != nullptr && fhs_env[0] == '0');
     // 8 AllReduce blocks (kP2PDefaultBlocks = 32 costs 32 flag round-trips x 80 AllReduces / token).
     // `MAGNETO_P2P_BLOCKS=n` (0 = kP2PDefaultBlocks, <= kP2PMaxBlocks) overrides.
     o.p2p_blocks = 8u;
@@ -517,6 +519,20 @@ Status Qwen4Graph::init_weights_fitq() {
     for (uint32_t r = 0; r < tp; ++r) {
         if (Status s = resolve_views(r); !s.ok()) return s;
     }
+    // Exact FITQ Plain8 lm_head HeadScreen (4-bit group-32 table + Cauchy-Schwarz exact-fallback bound).
+    // Wins on full-vocab ranks (1x / DP=2: 248K rows); on TP=2 (124K rows) full SIMT is faster (override via =1).
+    const char* fhs_env = std::getenv("MAGNETO_FITQ_HEAD_SCREEN");
+    bool fhs = !opts_.no_fitq_head_screen && vocab_local_ >= 4096u && (H_ % 32u) == 0u &&
+               H_ <= kernels::kFitqPlain8HsMaxK && (tp == 1u || (fhs_env != nullptr && fhs_env[0] == '1'));
+    if (fhs_env != nullptr && fhs_env[0] == '0') fhs = false;
+    for (uint32_t r = 0; r < tp && fhs; ++r) {
+        const auto& lm = views_[r].f_lm_head;
+        if (!lm.valid() || lm.kind != FitqStorageKind::Plain8 || lm.rot_out != 1u ||
+            lm.rows != vocab_local_ || lm.cols != H_) {
+            fhs = false;
+        }
+    }
+    fitq_hs_on_ = fhs;
     return Status::Ok();
 }
 
@@ -969,6 +985,13 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.hs_abits  = take(uint64_t(kernels::kNvhsMaxRowsHost) * Vl * 4u);
         w.hs_ws     = take(kernels::nvhs_workspace_bytes());
     }
+    if (fitq_hs_on_) {             // exact FITQ Plain8 lm_head HeadScreen (Vl x H -> ~0.53 B/elem) + workspace
+        const auto sz = kernels::fitq_plain8_hs_table_sizes(vocab_local_, H_);
+        w.fhs_q4     = take(sz.q4_bytes);
+        w.fhs_gscale = take(sz.gscale_bytes);
+        w.fhs_beta   = take(sz.beta_bytes);
+        w.fhs_ws     = take(kernels::fitq_plain8_hs_workspace_bytes(kFitqSimtChunk, vocab_local_));
+    }
     w.ple_all = ple_tables_.empty() ? DeviceView{} : take(uint64_t(ple_tables_.size()) * q4_align256(MT * ple_bpt_));
 
     // ---- union scratch (phases are stream-ordered, never live at the same time) ----
@@ -1044,7 +1067,8 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
             w.fitq_moe_exp_cnt       = take(E * 4u);
             w.fitq_moe_exp_off       = take((E + 1u) * 4u);
             w.fitq_moe_ypair         = take(P * H * 2u);
-            w.fitq_moe_splitk        = take(kFitqMoeSplitkBytes);
+            w.fitq_moe_splitk        = take(std::max<uint64_t>(
+                kFitqMoeSplitkBytes, kernels::fitq_moe_tile_ws_bytes(uint32_t(P), uint32_t(E))));
         }
     }
     end_union();
@@ -1084,7 +1108,7 @@ Status Qwen4Graph::init_workspaces() {
             }
         }
         w.batch = Q4Batch{};
-        if (hs_on_) Q4_TRY(build_head_screen(r));  // stream-ordered after the workspace zero-fill
+        if (hs_on_ || fitq_hs_on_) Q4_TRY(build_head_screen(r));  // stream-ordered after the workspace zero-fill
         if (Status s = stream(r).synchronize(); !s.ok()) return s;
     }
     workspace_bytes_ = bytes;
@@ -1110,7 +1134,17 @@ Status Qwen4Graph::init_workspaces() {
 // inkling2 unembed uses; `QuantKind::None` == dense BF16 exact rescore, SIMT reduction identical to
 // `launch_dense_gemv_bf16`, ties -> lowest id, NaN never wins).
 Status Qwen4Graph::build_head_screen(uint32_t r) {
-    RankWs&           w  = ws_[r];
+    RankWs& w = ws_[r];
+    if (fitq_hs_on_) {
+        const auto& lm = views_[r].f_lm_head;
+        if (!lm.valid() || lm.kind != FitqStorageKind::Plain8 || lm.rows != vocab_local_ || lm.cols != H_) {
+            return bad("build_head_screen: FITQ Plain8 lm_head invalid");
+        }
+        kernels::launch_fitq_plain8_hs_build(stream(r).native_handle(), lm.payload.dev_ptr, lm.s_row.dev_ptr,
+                                             w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, vocab_local_,
+                                             H_);
+        return Status::Ok();
+    }
     const DeviceView& lm = views_[r].lm_head;
     if (lm.dev_ptr == nullptr || lm.size < uint64_t(vocab_local_) * H_ * 2u) {
         return bad("build_head_screen: lm_head view too small");
@@ -1744,21 +1778,37 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
             st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, wt.dev_ptr,
             w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr,
             w.fitq_moe_suma_sorted.dev_ptr, w.fitq_moe_wts_sorted.dev_ptr, P, K, H_);
-        const void* b13[kFitqNumCodeTypes]{};
-        const void* b2[kFitqNumCodeTypes]{};
-        for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
-            b13[ct] = gu.bucket_eids[ct].dev_ptr;
-            b2[ct]  = dn.bucket_eids[ct].dev_ptr;
+        static const bool tiled_moe = []() {
+            const char* v = std::getenv("MAGNETO_FITQ_TILED_MOE");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        if (tiled_moe) {
+            kernels::launch_fitq_moe_w13_het_a8_wmma_tiled(
+                st, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
+                w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
+                w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
+                w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13);
+            kernels::launch_fitq_moe_w2_het_a8_wmma_tiled(
+                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+        } else {
+            const void* b13[kFitqNumCodeTypes]{};
+            const void* b2[kFitqNumCodeTypes]{};
+            for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
+                b13[ct] = gu.bucket_eids[ct].dev_ptr;
+                b2[ct]  = dn.bucket_eids[ct].dev_ptr;
+            }
+            kernels::launch_fitq_moe_w13_het_a8_wmma(
+                st, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
+                w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.bucket_counts,
+                b13, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_mid_bf16.dev_ptr,
+                w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13);
+            kernels::launch_fitq_moe_w2_het_a8_wmma(
+                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.bucket_counts, b2, dn.s_row.dev_ptr, w2_osigns,
+                w.fitq_moe_ypair.dev_ptr, T, mp2);
         }
-        kernels::launch_fitq_moe_w13_het_a8_wmma(
-            st, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
-            w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.bucket_counts,
-            b13, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_mid_bf16.dev_ptr,
-            w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13);
-        kernels::launch_fitq_moe_w2_het_a8_wmma(
-            st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
-            w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.bucket_counts, b2, dn.s_row.dev_ptr, w2_osigns,
-            w.fitq_moe_ypair.dev_ptr, T, mp2);
         kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
                                                       rt.dev_ptr, T, K, H_, /*out_is_f32=*/true);
     }
@@ -1893,10 +1943,21 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
     const bool hc_exact   = hc_rows_exact || mtp || n == 1u;
     Q4_TRY(hc_collapse(r, hc, src, xf, nullptr, n, float(cfg_.rms_norm_eps), hc_exact));
     if (greedy_hs) {
-        // Exact HeadScreen: per-rank argmax of x @ lm_head_r^T without reading the 485 MiB BF16 shard (NVFP4 screen +
-        // exact SIMT BF16 rescore of <= 64 candidates; ties -> lowest id, NaN never wins, on-device full fallback).
+        // Exact HeadScreen: per-rank argmax of x @ lm_head_r^T without reading the full lm_head shard.
         if (!greedy_hs_eligible(n, head_exact) || uint64_t(row_offset) + n > opts_.logits_rows) {
             return bad("head_rank: greedy HeadScreen not eligible for this head");
+        }
+        if (fitq_hs_on_) {
+            const auto& lm = views_[r].f_lm_head;
+            kernels::launch_fitq_rotate_quant_a8(
+                s.native_handle(), xf.dev_ptr, lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr,
+                w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, n, H_, lm.rot_in);
+            kernels::launch_fitq_plain8_hs_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr,
+                w.fhs_ws.dev_ptr, w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
+                w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, H_);
+            return Status::Ok();
         }
         const DeviceView& lm = views_[r].lm_head;
         kernels::launch_nvhs_multi_pipeline(
@@ -2450,7 +2511,7 @@ Status Qwen4Graph::prewarm_graphs() {
 
     for (uint32_t hc_taps = 0; hc_taps <= ((spec && has_mtp_) ? 1u : 0u); ++hc_taps) {
         const bool want_hc = hc_taps != 0u;
-        for (uint32_t hs = 0; hs <= (hs_on_ ? 1u : 0u); ++hs) {  // full-logits head, then the greedy HeadScreen head
+        for (uint32_t hs = 0; hs <= ((hs_on_ || fitq_hs_on_) ? 1u : 0u); ++hs) {  // full-logits head, then greedy HeadScreen
             for (uint32_t b = 1; b <= max_b; ++b) Q4_TRY(shape(b, 1u, false, want_hc, hs != 0u));
             if (spec) {
                 for (uint32_t R = 2; R <= std::min<uint32_t>(kQ4GraphMaxRows, 1u + opts_.spec_rows); ++R) {

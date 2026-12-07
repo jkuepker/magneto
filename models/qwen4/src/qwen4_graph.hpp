@@ -37,7 +37,9 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 
+#include "fitq_head_screen.hpp"
 #include "fitq_launchers.hpp"
+#include "fitq_wmma_tiles.hpp"
 #include "p2p_allreduce.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_state.hpp"
@@ -88,6 +90,7 @@ struct Qwen4GraphOptions {
     bool        enable_snapshots      = true;
     bool        use_hip_graphs        = true;
     bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
+    bool        no_fitq_head_screen   = false;   // false (default): build the exact FITQ Plain8 lm_head HeadScreen
     uint32_t    graph_warmup_steps    = 1;       // eager executions of a graph shape before it is captured
     uint32_t    p2p_blocks            = 8;       // AllReduce blocks; 0 = k_p2p::kP2PDefaultBlocks (32)
     uint64_t    p2p_spin_limit        = 0;       // 0 = spin forever (production); tests should bound it
@@ -380,7 +383,7 @@ public:
     bool head_screen_enabled() const noexcept { return runtime_hs_.load(std::memory_order_relaxed); }
     // True when the HeadScreen is built and `n` rows on the exact (SIMT-identical) head path can use it.
     bool greedy_hs_eligible(uint32_t n, bool head_exact) const noexcept {
-        return hs_on_ && head_exact && n >= 1u && n <= 16u;
+        return (hs_on_ || fitq_hs_on_) && head_exact && n >= 1u && n <= 16u;
     }
     // y[m, n] = x[m, k] @ w[n, k]^T on rank r's compute stream. `rows_exact` (and k % 8 == 0) dispatches an
     // exact, per-row-independent-of-m kernel (decode / verify / MTP parity): the BF16 WMMA twin when k % 64 == 0
@@ -446,6 +449,8 @@ private:
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
+    // exact FITQ Plain8 lm_head HeadScreen (group-32 4-bit screening table + workspace)
+    DeviceView fhs_q4, fhs_gscale, fhs_beta, fhs_ws;
     DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
         // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
         //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
@@ -573,6 +578,7 @@ private:
     uint32_t moe_topk_ = 0, moe_inter_local_ = 0, shared_inter_local_ = 0;
     uint32_t blob_cu_ = 0, blob_in_ = 0, blob_out_ = 0, blob_pos_ = 0, blob_slot_ = 0, blob_tok_ = 0, blob_ints_ = 0;
     bool     hs_on_        = false;  // per-rank NVFP4 lm_head HeadScreen buffers built (greedy fast path)
+    bool     fitq_hs_on_   = false;  // per-rank FITQ Plain8 lm_head HeadScreen buffers built (greedy fast path)
     std::atomic<bool> runtime_hs_{true};  // runtime A/B switch (magneto-bench --abba): false => no greedy HeadScreen
     bool     last_hs_      = false;  // the last forward wrote am_ids/am_vals (HeadScreen) instead of logits
     bool     embed_fused_  = false;  // last stage_batch shipped ids only: enter_residual gathers + enters

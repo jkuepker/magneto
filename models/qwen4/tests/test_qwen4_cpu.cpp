@@ -1737,7 +1737,23 @@ static void test_burst_spec_admission_policy() {
     }
 }
 
+// Phase 6H DFlash2 adaptive confidence cutoff policy.
+static void test_dflash_adaptive_cut_6h_property() {
+    for (uint32_t k = 0u; k <= 16u; ++k) {
+        for (int pct = 0; pct <= 100; pct += 5) {
+            const double ema = double(pct) / 100.0;
+            const float  cut = qwen4_dflash_adaptive_cut(k, ema);
+            CHECK(cut >= 0.0f && cut <= 0.50f);
+            if (k <= 3u) CHECK(cut == 0.0f);
+            else if (ema >= 0.70) CHECK(cut == 0.0f);
+            else if (ema >= 0.45) CHECK(cut == 0.25f);
+            else CHECK(cut == 0.50f);
+        }
+    }
+}
+
 int main() {
+    test_dflash_adaptive_cut_6h_property();
     test_burst_spec_admission_policy();
     test_packed_prefill_planner();
     test_hybrid_merge_drafts_policy();
