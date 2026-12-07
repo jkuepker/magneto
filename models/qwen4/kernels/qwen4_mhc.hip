@@ -534,6 +534,117 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_t1(const float* __res
     }
 }
 
+// Fused T == 1 zero-centered RMSNorm + hc_down(+inj) for S == 4, H == 2048, K == 8192, INT8 w_down:
+// computes inv_rms[0..3] bit-identically to launch_zero_centered_rmsnorm, streams h + norm_w into the exact
+// k_hc_down_x_i8_t1 dot8_i8/dot8 accumulation order, and has blockIdx.x == 0 store hnw[0..8191] for up_mix.
+__global__ __launch_bounds__(kThreads) void k_hc_norm_down_x_i8_t1(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, float* __restrict__ hnw,
+    const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj,
+    uint32_t lowrank, uint32_t rows, float eps) {
+    __shared__ float s_rms[4u][kWaves];
+    __shared__ float s_inv[4u];
+    __shared__ float s_red[kWaves];
+
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;  // block-uniform (stall-avoidance padding), before any barrier
+
+    const uint32_t  tid      = threadIdx.x;
+    const uint32_t  lane     = tid & 31u;
+    const uint32_t  wave     = tid >> 5;
+    const bool      is_i8    = r < lowrank;
+    const bool      write_hn = (r == 0u);
+    const int8_t*   wi8      = is_i8 ? (w_down_i8 + uint64_t(r) * 8192u) : nullptr;
+    const uint16_t* wbf      = is_i8 ? nullptr : (w_inj + uint64_t(r - lowrank) * 8192u);
+
+    // Phase 1: exact zero-centered RMSNorm inv_rms[0..3] (matches k_rmsnorm<uint16_t, float, 256u, false>).
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        float           ss = 0.0f;
+        const uint16_t* hs = h + uint64_t(s) * 2048u;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const float v = bf2f(hs[k * 256u + tid]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss = wave32_sum(ss);
+        if (lane == 0u) s_rms[s][wave] = ss;
+    }
+    q4_lds_barrier();
+    if (tid < 4u) {
+        float sum = s_rms[tid][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves; ++w) sum += s_rms[tid][w];
+        s_inv[tid] = 1.0f / sqrtf(sum / float(2048u) + eps);
+    }
+    q4_lds_barrier();
+
+    // Phase 2: stream h, norm_w, and weights across j = 0..3 (j == stream s).
+    auto load_chunk = [&](uint32_t c, uint4& hv, uint4& nw, uint4& wv) {
+        hv = *reinterpret_cast<const uint4*>(h + c);
+        nw = *reinterpret_cast<const uint4*>(norm_w + c);
+        wv = make_uint4(0u, 0u, 0u, 0u);
+        if (is_i8) {
+            const uint2 qv = *reinterpret_cast<const uint2*>(wi8 + c);
+            wv.x = qv.x;
+            wv.y = qv.y;
+        } else {
+            wv = *reinterpret_cast<const uint4*>(wbf + c);
+        }
+    };
+
+    const uint32_t c0 = tid * 8u;
+    uint4          hv_cur{}, nw_cur{}, wv_cur{};
+    load_chunk(c0, hv_cur, nw_cur, wv_cur);
+
+    float a = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t c_cur = (j * 256u + tid) * 8u;
+        uint4          hv_nxt{}, nw_nxt{}, wv_nxt{};
+        if (j + 1u < 4u) {
+            const uint32_t c_nxt = ((j + 1u) * 256u + tid) * 8u;
+            load_chunk(c_nxt, hv_nxt, nw_nxt, wv_nxt);
+        }
+        const float  inv_r = s_inv[j];
+        const float  o0    = (bf_lo(hv_cur.x) * inv_r) * (1.0f + bf_lo(nw_cur.x));
+        const float  o1    = (bf_hi(hv_cur.x) * inv_r) * (1.0f + bf_hi(nw_cur.x));
+        const float  o2    = (bf_lo(hv_cur.y) * inv_r) * (1.0f + bf_lo(nw_cur.y));
+        const float  o3    = (bf_hi(hv_cur.y) * inv_r) * (1.0f + bf_hi(nw_cur.y));
+        const float  o4    = (bf_lo(hv_cur.z) * inv_r) * (1.0f + bf_lo(nw_cur.z));
+        const float  o5    = (bf_hi(hv_cur.z) * inv_r) * (1.0f + bf_hi(nw_cur.z));
+        const float  o6    = (bf_lo(hv_cur.w) * inv_r) * (1.0f + bf_lo(nw_cur.w));
+        const float  o7    = (bf_hi(hv_cur.w) * inv_r) * (1.0f + bf_hi(nw_cur.w));
+        const float4 x0    = make_float4(o0, o1, o2, o3);
+        const float4 x1    = make_float4(o4, o5, o6, o7);
+        if (write_hn) {
+            *reinterpret_cast<float4*>(hnw + c_cur)      = x0;
+            *reinterpret_cast<float4*>(hnw + c_cur + 4u) = x1;
+        }
+        if (is_i8) {
+            a = dot8_i8(make_uint2(wv_cur.x, wv_cur.y), x0, x1, a);
+        } else {
+            a = dot8(wv_cur, x0, x1, a);
+        }
+        if (j + 1u < 4u) {
+            hv_cur = hv_nxt;
+            nw_cur = nw_nxt;
+            wv_cur = wv_nxt;
+        }
+    }
+    a = wave32_sum(a);
+    if (lane == 0u) s_red[wave] = a;
+    const float w_sc = (tid == 0u && is_i8) ? w_down_s[r] : 0.0f;
+    q4_lds_barrier();
+    if (tid == 0u) {
+        float sum = s_red[0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves; ++w) sum += s_red[w];
+        if (is_i8) dws[r] = silu_f32((sum * w_sc) / 4.0f);
+        else       inj[r - lowrank] = 2.0f * sigmoid_f32(sum / 4.0f);
+    }
+}
+
 constexpr uint32_t kXUpCols = 2u;
 
 // Low-VGPR streaming Class X up+mix for T == 1: keeps only 2 streams of W_up in flight (cur + nxt prefetch)
@@ -946,6 +1057,14 @@ void launch_up_mix_x_i8(hipStream_t st, const float* hn, const float* dws, const
                        w.hidden, w.lowrank);
 }
 
+bool hc_fused_t1_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_FUSED_T1");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 // Shared body of launch_hc_read (with_inj) and launch_hc_mixer.
 Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                    const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps) {
@@ -988,15 +1107,26 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     const bool use_up_i8   = w.w_up_i8.dev_ptr != nullptr && w.w_up_s.dev_ptr != nullptr &&
                              fits(w.w_up_i8, K * R) && fits(w.w_up_s, K * 4u) && aligned8(w.w_up_i8);
 
-    Status s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
-                                            num_tokens * S, H, eps, /*weight_groups=*/S);
-    if (!s.ok()) return s;
+    const uint32_t Ku        = static_cast<uint32_t>(K);
+    const bool     use_fused_t1 = (num_tokens == 1u && S == 4u && H == 2048u && use_down_i8 && Ku == 8192u &&
+                                   aligned16(h) && aligned16(w.norm_w) && hc_fused_t1_enabled());
+    Status s = Status::Ok();
+    if (!use_fused_t1) {
+        s = launch_zero_centered_rmsnorm(stream, h, Q4DType::BF16, w.norm_w, hn, Q4DType::F32,
+                                         num_tokens * S, H, eps, /*weight_groups=*/S);
+        if (!s.ok()) return s;
+    }
 
     // ---- Class X (strict SIMT): multi-wave K-split down(+inj), register-resident / T=1 streaming W_up ----
     const uint32_t nit       = static_cast<uint32_t>((K + 2047u) / 2048u);
     const bool     down_fast = nit <= 8u;
-    const uint32_t Ku        = static_cast<uint32_t>(K);
-    if (nit <= 4u && use_down_i8) {
+    if (use_fused_t1) {
+        const uint32_t g1 = detail::moe_grid_avoid_stall(1u, rows, kWaves);
+        hipLaunchKernelGGL(k_hc_norm_down_x_i8_t1, dim3(g1), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                           hnw, static_cast<const int8_t*>(w.w_down_i8.dev_ptr),
+                           static_cast<const float*>(w.w_down_s.dev_ptr), wi, dws, inj, R, rows, eps);
+    } else if (nit <= 4u && use_down_i8) {
         if (nit <= 1u)      launch_down_x_i8<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
         else if (nit <= 2u) launch_down_x_i8<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
         else                launch_down_x_i8<4>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);

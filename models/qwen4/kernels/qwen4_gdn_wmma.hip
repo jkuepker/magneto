@@ -28,7 +28,9 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace magneto::qwen4 {
 namespace {
@@ -168,18 +170,22 @@ __device__ __forceinline__ void chunk_gates(const float* __restrict__ g, const f
 }
 
 // Stage rows [0, n) of a [T, nv, 128] F32 tensor chunk into a padded [64][kKS] LDS tile (rows >= n zeroed).
+// When kSwizzle == true, float4 columns d4 are XOR-swizzled by (row >> 2) & 7 to eliminate 8-way LDS bank conflicts.
+template <bool kSwizzle = false>
 __device__ __forceinline__ void stage_rows(const float* __restrict__ src, float* dst, uint32_t tc, uint32_t n,
                                            uint32_t nv, uint32_t h, uint32_t tid) {
     for (uint32_t idx = tid; idx < kC * (kD / 4u); idx += 256u) {
-        const uint32_t i = idx >> 5, d4 = idx & 31u;
-        float4         val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const uint32_t i       = idx >> 5, d4 = idx & 31u;
+        const uint32_t d4_phys = kSwizzle ? (d4 ^ ((i >> 2) & 7u)) : d4;
+        float4         val     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (i < n) val = *reinterpret_cast<const float4*>(src + rb(tc, i, nv, h) + d4 * 4u);
-        *reinterpret_cast<float4*>(dst + i * kKS + d4 * 4u) = val;
+        *reinterpret_cast<float4*>(dst + i * kKS + d4_phys * 4u) = val;
     }
 }
 
 // out[i][16 w + (l & 15)] = sum_j A[i][j] sc[j] X[j][16 w + (l & 15)] for the chunk rows i < n (X = Ks tile, rows >= n
 // are zero; A is lower triangular so the k-step ks only feeds row tiles ti >= ks). Wave w owns d-tile w.
+template <bool kSwizzle = false>
 __device__ __forceinline__ void apply_A(const float* __restrict__ Am, const float* __restrict__ Ks,
                                         const float* __restrict__ sc, float* __restrict__ out, uint32_t tc,
                                         uint32_t n, uint32_t nv, uint32_t h, uint32_t w, uint32_t lane) {
@@ -194,8 +200,9 @@ __device__ __forceinline__ void apply_A(const float* __restrict__ Am, const floa
             v8f32 bv;
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
-                const uint32_t j = ks * 16u + hh * 8u + e;
-                bv[e]            = sc[j] * Ks[j * kKS + dc];
+                const uint32_t j   = ks * 16u + hh * 8u + e;
+                const uint32_t col = kSwizzle ? ((((dc >> 2) ^ ((j >> 2) & 7u)) << 2) | (dc & 3u)) : dc;
+                bv[e]              = sc[j] * Ks[j * kKS + col];
             }
             const HL bh = split_hl(bv);
 #pragma unroll
@@ -401,6 +408,329 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
     stage_rows(v, Ks, tc, n, nv, h, tid);
     q4_lds_barrier();
     apply_A(Am, Ks, Bs, Uout, tc, n, nv, h, w, lane);
+}
+
+__device__ __forceinline__ void q4_wave_lds_wait() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#else
+    q4_lds_barrier();
+#endif
+}
+
+// Balanced 256-thread exact-FP32 k_gdn_chunk_prep:
+//   - Q is staged into LDS in two 64-dim halves (aliasing Am/Ls/Ts) with bank-conflict-free (row >> 2) & 7 swizzle.
+//   - All 256 threads compute 2x4 lower-triangular tiles (240 off-diag + 16 diag-bottom) in lockstep ascending-d fmaf;
+//     Wave 0 handles the 48 diag-top pairs (16x3) in 2 dots/lane across all 32 lanes.
+//   - Stage 2.0 (16x16 diagonal inversion) uses wave-local s_wait_dscnt 0 (1 barrier instead of 28).
+__global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ beta, const float* __restrict__ g, const int32_t* __restrict__ cu_seqlens,
+    uint32_t num_seqs, uint32_t nv, float* __restrict__ Wout, float* __restrict__ Uout, float* __restrict__ Pout) {
+    constexpr uint32_t kQH  = 64u;
+    constexpr uint32_t kQHS = kQH + 4u;  // 68 floats (272 B)
+    union alignas(16) PrepScratch {
+        struct {
+            float Am[kC * kAS];   // 17,408 B
+            float Ls[3u * 256u];  //  3,072 B
+            float Ts[3u * 256u];  //  3,072 B
+        } inv;                    // 23,552 B
+        float Qs[kC * kQHS];      // 17,408 B (live during Step 1 only)
+    };
+    __shared__ __attribute__((aligned(16))) float Ks[kC * kKS];  // K (then V) tile, swizzled
+    __shared__ PrepScratch sh;
+    __shared__ float Gs[kC];
+    __shared__ float Bs[kC];
+    __shared__ float Cs[kC];  // beta * exp(G)
+
+    uint32_t tc = 0u, n = 0u;
+    if (!locate_chunk(cu_seqlens, num_seqs, blockIdx.x, tc, n)) return;  // uniform over the block
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t w    = tid >> 5;
+    const uint32_t h    = blockIdx.y;
+
+    stage_rows<true>(k, Ks, tc, n, nv, h, tid);
+    chunk_gates(g, beta, Gs, Bs, tc, n, nv, h, tid);  // barrier inside: Ks, Gs, Bs visible
+    if (tid < kC) Cs[tid] = tid < n ? Bs[tid] * expf(Gs[tid]) : 0.0f;
+
+    // (1) Exact FP32 ascending-d fmaf for L_raw and P_raw across all 256 threads.
+    {
+        uint32_t by = static_cast<uint32_t>(sqrtf(static_cast<float>(tid) + 0.5f));
+        if (by * by > tid) --by;
+        if ((by + 1u) * (by + 1u) <= tid) ++by;
+        const uint32_t rem = tid - by * by;
+        const uint32_t bx  = rem >> 1;
+        const uint32_t sub = (bx == by) ? 1u : (rem & 1u);
+        const uint32_t i0  = by * 4u + sub * 2u;
+        const uint32_t j0  = bx * 4u;
+
+        float accL[2][4];
+        float accP[2][4];
+#pragma unroll
+        for (uint32_t a = 0u; a < 2u; ++a) {
+#pragma unroll
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                accL[a][b] = 0.0f;
+                accP[a][b] = 0.0f;
+            }
+        }
+        float d_a = 0.0f;
+        float d_b = 0.0f;
+
+#pragma unroll
+        for (uint32_t dh = 0u; dh < 2u; ++dh) {
+            const uint32_t d4_base = dh * 16u;
+            for (uint32_t idx = tid; idx < kC * (kQH / 4u); idx += 256u) {
+                const uint32_t i       = idx >> 4;
+                const uint32_t d4      = idx & 15u;
+                const uint32_t d4_phys = d4 ^ ((i >> 2) & 7u);
+                float4         val     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (i < n) val = *reinterpret_cast<const float4*>(q + rb(tc, i, nv, h) + (d4_base + d4) * 4u);
+                *reinterpret_cast<float4*>(sh.Qs + i * kQHS + d4_phys * 4u) = val;
+            }
+            q4_lds_barrier();
+
+            if (i0 < n) {
+                const uint32_t sw_i0 = (i0 >> 2) & 7u;
+                const uint32_t sw_j0 = (j0 >> 2) & 7u;
+                for (uint32_t d4 = 0u; d4 < 16u; ++d4) {
+                    const uint32_t dq  = d4 ^ sw_i0;
+                    const uint32_t dk  = (d4_base + d4) ^ sw_i0;
+                    const uint32_t db  = (d4_base + d4) ^ sw_j0;
+                    const float4   ak0 = *reinterpret_cast<const float4*>(Ks + (i0 + 0u) * kKS + dk * 4u);
+                    const float4   ak1 = *reinterpret_cast<const float4*>(Ks + (i0 + 1u) * kKS + dk * 4u);
+                    const float4   aq0 = *reinterpret_cast<const float4*>(sh.Qs + (i0 + 0u) * kQHS + dq * 4u);
+                    const float4   aq1 = *reinterpret_cast<const float4*>(sh.Qs + (i0 + 1u) * kQHS + dq * 4u);
+                    const float4   bk0 = *reinterpret_cast<const float4*>(Ks + (j0 + 0u) * kKS + db * 4u);
+                    const float4   bk1 = *reinterpret_cast<const float4*>(Ks + (j0 + 1u) * kKS + db * 4u);
+                    const float4   bk2 = *reinterpret_cast<const float4*>(Ks + (j0 + 2u) * kKS + db * 4u);
+                    const float4   bk3 = *reinterpret_cast<const float4*>(Ks + (j0 + 3u) * kKS + db * 4u);
+                    auto fma4 = [](float acc, const float4& u, const float4& vv) {
+                        acc = fmaf(u.x, vv.x, acc);
+                        acc = fmaf(u.y, vv.y, acc);
+                        acc = fmaf(u.z, vv.z, acc);
+                        acc = fmaf(u.w, vv.w, acc);
+                        return acc;
+                    };
+                    accL[0][0] = fma4(accL[0][0], ak0, bk0);
+                    accL[0][1] = fma4(accL[0][1], ak0, bk1);
+                    accL[0][2] = fma4(accL[0][2], ak0, bk2);
+                    accL[0][3] = fma4(accL[0][3], ak0, bk3);
+                    accL[1][0] = fma4(accL[1][0], ak1, bk0);
+                    accL[1][1] = fma4(accL[1][1], ak1, bk1);
+                    accL[1][2] = fma4(accL[1][2], ak1, bk2);
+                    accL[1][3] = fma4(accL[1][3], ak1, bk3);
+                    accP[0][0] = fma4(accP[0][0], aq0, bk0);
+                    accP[0][1] = fma4(accP[0][1], aq0, bk1);
+                    accP[0][2] = fma4(accP[0][2], aq0, bk2);
+                    accP[0][3] = fma4(accP[0][3], aq0, bk3);
+                    accP[1][0] = fma4(accP[1][0], aq1, bk0);
+                    accP[1][1] = fma4(accP[1][1], aq1, bk1);
+                    accP[1][2] = fma4(accP[1][2], aq1, bk2);
+                    accP[1][3] = fma4(accP[1][3], aq1, bk3);
+                }
+            }
+            if (w == 0u) {
+                const uint32_t k_blk      = lane & 15u;
+                const uint32_t r_base     = k_blk * 4u;
+                const bool     is_diag_pp = (lane >= 16u);
+                if (r_base < n) {
+                    const uint32_t sw = k_blk & 7u;
+                    for (uint32_t d4 = 0u; d4 < 16u; ++d4) {
+                        const uint32_t dq = d4 ^ sw;
+                        const uint32_t dk = (d4_base + d4) ^ sw;
+                        if (!is_diag_pp) {
+                            const float4 ak1 = *reinterpret_cast<const float4*>(Ks + (r_base + 1u) * kKS + dk * 4u);
+                            const float4 aq1 = *reinterpret_cast<const float4*>(sh.Qs + (r_base + 1u) * kQHS + dq * 4u);
+                            const float4 bk0 = *reinterpret_cast<const float4*>(Ks + (r_base + 0u) * kKS + dk * 4u);
+                            d_a = fmaf(ak1.x, bk0.x, d_a);
+                            d_a = fmaf(ak1.y, bk0.y, d_a);
+                            d_a = fmaf(ak1.z, bk0.z, d_a);
+                            d_a = fmaf(ak1.w, bk0.w, d_a);
+                            d_b = fmaf(aq1.x, bk0.x, d_b);
+                            d_b = fmaf(aq1.y, bk0.y, d_b);
+                            d_b = fmaf(aq1.z, bk0.z, d_b);
+                            d_b = fmaf(aq1.w, bk0.w, d_b);
+                        } else {
+                            const float4 aq0 = *reinterpret_cast<const float4*>(sh.Qs + (r_base + 0u) * kQHS + dq * 4u);
+                            const float4 aq1 = *reinterpret_cast<const float4*>(sh.Qs + (r_base + 1u) * kQHS + dq * 4u);
+                            const float4 bk0 = *reinterpret_cast<const float4*>(Ks + (r_base + 0u) * kKS + dk * 4u);
+                            const float4 bk1 = *reinterpret_cast<const float4*>(Ks + (r_base + 1u) * kKS + dk * 4u);
+                            d_a = fmaf(aq0.x, bk0.x, d_a);
+                            d_a = fmaf(aq0.y, bk0.y, d_a);
+                            d_a = fmaf(aq0.z, bk0.z, d_a);
+                            d_a = fmaf(aq0.w, bk0.w, d_a);
+                            d_b = fmaf(aq1.x, bk1.x, d_b);
+                            d_b = fmaf(aq1.y, bk1.y, d_b);
+                            d_b = fmaf(aq1.z, bk1.z, d_b);
+                            d_b = fmaf(aq1.w, bk1.w, d_b);
+                        }
+                    }
+                }
+            }
+            q4_lds_barrier();
+        }
+
+        // Now sh.Qs is dead -> initialize sh.inv.Am to 0 before scattering L into Am.
+        for (uint32_t idx = tid; idx < kC * kAS; idx += 256u) sh.inv.Am[idx] = 0.0f;
+        q4_lds_barrier();
+
+        if (i0 < n) {
+#pragma unroll
+            for (uint32_t a = 0u; a < 2u; ++a) {
+                const uint32_t i = i0 + a;
+                if (i < n) {
+                    float pr[4];
+#pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint32_t j = j0 + b;
+                        if (j <= i) {
+                            const float ex = expf(Gs[i] - Gs[j]);
+                            if (j < i) sh.inv.Am[i * kAS + j] = -(Bs[i] * accL[a][b]) * ex;
+                            pr[b] = accP[a][b] * ex;
+                        } else {
+                            pr[b] = 0.0f;
+                        }
+                    }
+                    *reinterpret_cast<float4*>(Pout + ri(tc, i, nv, h) * kC + j0) =
+                        make_float4(pr[0], pr[1], pr[2], pr[3]);
+                }
+            }
+        }
+        if (w == 0u) {
+            const uint32_t k_blk  = lane & 15u;
+            const uint32_t r_base = k_blk * 4u;
+            if (lane < 16u) {
+                const uint32_t i = r_base + 1u;
+                const uint32_t j = r_base;
+                if (i < n) {
+                    const float ex           = expf(Gs[i] - Gs[j]);
+                    sh.inv.Am[i * kAS + j]   = -(Bs[i] * d_a) * ex;
+                    Pout[ri(tc, i, nv, h) * kC + j] = d_b * ex;
+                }
+            } else {
+                if (r_base < n) {
+                    float* pr0 = Pout + ri(tc, r_base, nv, h) * kC + r_base;
+                    pr0[0]     = d_a;
+                    pr0[1]     = 0.0f;
+                    pr0[2]     = 0.0f;
+                    pr0[3]     = 0.0f;
+                }
+                if (r_base + 1u < n) {
+                    float* pr1 = Pout + ri(tc, r_base + 1u, nv, h) * kC + r_base;
+                    pr1[1]     = d_b;
+                    pr1[2]     = 0.0f;
+                    pr1[3]     = 0.0f;
+                }
+            }
+        }
+        for (uint32_t idx = tid; idx < 120u * 4u; idx += 256u) {
+            const uint32_t u  = idx >> 2;
+            const uint32_t a  = idx & 3u;
+            uint32_t       ty = static_cast<uint32_t>((sqrtf(8.0f * static_cast<float>(u) + 1.0f) - 1.0f) * 0.5f + 1e-4f);
+            while ((ty + 1u) * (ty + 2u) / 2u <= u) ++ty;
+            while (ty * (ty + 1u) / 2u > u) --ty;
+            const uint32_t tx   = u - ty * (ty + 1u) / 2u;
+            const uint32_t by_u = 14u - ty;
+            const uint32_t bx_u = 15u - tx;
+            const uint32_t row  = by_u * 4u + a;
+            if (row < n) {
+                *reinterpret_cast<float4*>(Pout + ri(tc, row, nv, h) * kC + bx_u * 4u) =
+                    make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        if (tid < n) sh.inv.Am[tid * kAS + tid] = 1.0f;
+    }
+    q4_lds_barrier();  // L complete in Am, diag set to 1.0
+
+    // (2) A = (I - L)^-1: waves 0..3 invert the four diagonal 16x16 blocks independently (wave-local s_wait_dscnt 0).
+    if (w < 4u) {
+        const uint32_t b = w * 16u;
+        for (uint32_t i = 2u; i < 16u; ++i) {
+            const bool on  = (lane < i);
+            float      nv0 = 0.0f;
+            if (on) {
+                const uint32_t r = b + i;
+                const uint32_t c = b + lane;
+                float          a = sh.inv.Am[r * kAS + c];
+                for (uint32_t k_idx = lane + 1u; k_idx < i; ++k_idx) {
+                    a = fmaf(sh.inv.Am[r * kAS + (b + k_idx)], sh.inv.Am[(b + k_idx) * kAS + c], a);
+                }
+                nv0 = a;
+            }
+            q4_wave_lds_wait();
+            if (on) sh.inv.Am[(b + i) * kAS + (b + lane)] = nv0;
+            q4_wave_lds_wait();
+        }
+    }
+    {
+        const uint32_t br = tid >> 4;
+        const uint32_t bc = tid & 15u;
+        sh.inv.Ls[0u * 256u + tid] = sh.inv.Am[(32u + br) * kAS + (16u + bc)];
+        sh.inv.Ls[1u * 256u + tid] = sh.inv.Am[(48u + br) * kAS + (16u + bc)];
+        sh.inv.Ls[2u * 256u + tid] = sh.inv.Am[(48u + br) * kAS + (32u + bc)];
+    }
+    q4_lds_barrier();
+
+    auto mul_blk_am = [&](uint32_t px, uint32_t qx, uint32_t py, uint32_t qy, uint32_t br, uint32_t bc) {
+        float          s = 0.0f;
+        const uint32_t r = px * 16u + br, cx = qx * 16u, ry = py * 16u, c = qy * 16u + bc;
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) s = fmaf(sh.inv.Am[r * kAS + (cx + kk)], sh.inv.Am[(ry + kk) * kAS + c], s);
+        return s;
+    };
+    auto mul_ls_am = [&](uint32_t l_idx, uint32_t py, uint32_t qy, uint32_t br, uint32_t bc) {
+        float          s  = 0.0f;
+        const uint32_t ry = py * 16u, c = qy * 16u + bc;
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) s = fmaf(sh.inv.Ls[l_idx * 256u + br * 16u + kk], sh.inv.Am[(ry + kk) * kAS + c], s);
+        return s;
+    };
+    auto mul_am_ts = [&](uint32_t px, uint32_t qx, uint32_t t_idx, uint32_t br, uint32_t bc) {
+        float          s = 0.0f;
+        const uint32_t r = px * 16u + br, cx = qx * 16u;
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) s = fmaf(sh.inv.Am[r * kAS + (cx + kk)], sh.inv.Ts[t_idx * 256u + kk * 16u + bc], s);
+        return s;
+    };
+
+    {
+        const uint32_t br = tid >> 4;
+        const uint32_t bc = tid & 15u;
+        if (n > 16u) sh.inv.Ts[0u * 256u + tid] = mul_blk_am(1u, 0u, 0u, 0u, br, bc);
+        if (n > 32u) sh.inv.Ts[1u * 256u + tid] = mul_blk_am(2u, 1u, 1u, 1u, br, bc);
+        if (n > 48u) sh.inv.Ts[2u * 256u + tid] = mul_blk_am(3u, 2u, 2u, 2u, br, bc);
+        q4_lds_barrier();
+        if (16u + br < n) sh.inv.Am[(16u + br) * kAS + (0u + bc)]  = mul_am_ts(1u, 1u, 0u, br, bc);
+        if (32u + br < n) sh.inv.Am[(32u + br) * kAS + (16u + bc)] = mul_am_ts(2u, 2u, 1u, br, bc);
+        if (48u + br < n) sh.inv.Am[(48u + br) * kAS + (32u + bc)] = mul_am_ts(3u, 3u, 2u, br, bc);
+        q4_lds_barrier();
+
+        if (n > 32u) sh.inv.Ts[0u * 256u + tid] = mul_blk_am(2u, 0u, 0u, 0u, br, bc) + mul_ls_am(0u, 1u, 0u, br, bc);
+        if (n > 48u) sh.inv.Ts[1u * 256u + tid] = mul_blk_am(3u, 1u, 1u, 1u, br, bc) + mul_ls_am(2u, 2u, 1u, br, bc);
+        q4_lds_barrier();
+        if (32u + br < n) sh.inv.Am[(32u + br) * kAS + (0u + bc)]  = mul_am_ts(2u, 2u, 0u, br, bc);
+        if (48u + br < n) sh.inv.Am[(48u + br) * kAS + (16u + bc)] = mul_am_ts(3u, 3u, 1u, br, bc);
+        q4_lds_barrier();
+
+        if (n > 48u) {
+            sh.inv.Ts[0u * 256u + tid] = mul_blk_am(3u, 0u, 0u, 0u, br, bc) + mul_ls_am(1u, 1u, 0u, br, bc) +
+                                          mul_ls_am(2u, 2u, 0u, br, bc);
+        }
+        q4_lds_barrier();
+        if (48u + br < n) sh.inv.Am[(48u + br) * kAS + (0u + bc)] = mul_am_ts(3u, 3u, 0u, br, bc);
+        q4_lds_barrier();
+    }
+
+    // (3) W[i] = sum_{j <= i} A[i][j] (beta_j e^{G_j} k_j)
+    apply_A<true>(sh.inv.Am, Ks, Cs, Wout, tc, n, nv, h, w, lane);
+    q4_lds_barrier();  // everyone is done reading K
+
+    // (4) U[i] = sum_{j <= i} A[i][j] (beta_j v_j): the K tile is reused for V.
+    stage_rows<true>(v, Ks, tc, n, nv, h, tid);
+    q4_lds_barrier();
+    apply_A<true>(sh.inv.Am, Ks, Bs, Uout, tc, n, nv, h, w, lane);
 }
 
 // (hi, lo) BF16 fragment pair <-> 2 x 16 B of LDS (both 16 B aligned).
@@ -632,6 +962,14 @@ Status hip_err(hipError_t err, const char* op) {
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 
+bool gdn_prep_opt_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_OPT");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 } // namespace
 
 Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
@@ -664,10 +1002,17 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
     // Upper bound on the chunk count of ANY partition of T tokens into num_seqs sequences; extra blocks exit on device.
     const uint32_t max_chunks = (batch.num_tokens + kC - 1u) / kC + batch.num_seqs;
     const uint32_t gx         = detail::moe_grid_avoid_stall(nv, max_chunks, 8u);
-    hipLaunchKernelGGL(k_gdn_chunk_prep, dim3(gx, nv), dim3(256), 0, st, static_cast<const float*>(q.dev_ptr),
-                       static_cast<const float*>(k.dev_ptr), static_cast<const float*>(v.dev_ptr),
-                       static_cast<const float*>(beta.dev_ptr), static_cast<const float*>(g.dev_ptr), cu,
-                       batch.num_seqs, nv, W, U, P);
+    if (gdn_prep_opt_enabled()) {
+        hipLaunchKernelGGL(k_gdn_chunk_prep_opt, dim3(gx, nv), dim3(256), 0, st, static_cast<const float*>(q.dev_ptr),
+                           static_cast<const float*>(k.dev_ptr), static_cast<const float*>(v.dev_ptr),
+                           static_cast<const float*>(beta.dev_ptr), static_cast<const float*>(g.dev_ptr), cu,
+                           batch.num_seqs, nv, W, U, P);
+    } else {
+        hipLaunchKernelGGL(k_gdn_chunk_prep, dim3(gx, nv), dim3(256), 0, st, static_cast<const float*>(q.dev_ptr),
+                           static_cast<const float*>(k.dev_ptr), static_cast<const float*>(v.dev_ptr),
+                           static_cast<const float*>(beta.dev_ptr), static_cast<const float*>(g.dev_ptr), cu,
+                           batch.num_seqs, nv, W, U, P);
+    }
     s = hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill(prep)");
     if (!s.ok()) return s;
     // Waves per grid.y row must not be a multiple of 2048 (TP=1: 32*8 blocks * 8 waves = 2048): add one padding
@@ -684,6 +1029,14 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
                        static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
                        static_cast<uint16_t*>(o_out.dev_ptr), batch.num_seqs, nv);
     return hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill(scan)");
+}
+
+bool gdn_prep_opt_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_OPT");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
 }
 
 } // namespace magneto::qwen4
