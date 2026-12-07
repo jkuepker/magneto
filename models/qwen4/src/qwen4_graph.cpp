@@ -519,12 +519,15 @@ Status Qwen4Graph::init_weights_fitq() {
     for (uint32_t r = 0; r < tp; ++r) {
         if (Status s = resolve_views(r); !s.ok()) return s;
     }
-    // Exact FITQ Plain8 lm_head HeadScreen (4-bit group-32 table + Cauchy-Schwarz exact-fallback bound).
-    // Wins on full-vocab ranks (1x / DP=2: 248K rows); on TP=2 (124K rows) full SIMT is faster (override via =1).
+    // Exact FITQ Plain8 lm_head HeadScreen v2 (asymmetric 4-bit + 8-segment bound): wins on BOTH 1x/DP=2 and TP=2!
     const char* fhs_env = std::getenv("MAGNETO_FITQ_HEAD_SCREEN");
     bool fhs = !opts_.no_fitq_head_screen && vocab_local_ >= 4096u && (H_ % 32u) == 0u &&
-               H_ <= kernels::kFitqPlain8HsMaxK && (tp == 1u || (fhs_env != nullptr && fhs_env[0] == '1'));
+               H_ <= kernels::kFitqPlain8HsMaxK;
     if (fhs_env != nullptr && fhs_env[0] == '0') fhs = false;
+    if (fhs_env != nullptr && fhs_env[0] == '1' && !opts_.no_fitq_head_screen &&
+        vocab_local_ >= 4096u && (H_ % 32u) == 0u && H_ <= kernels::kFitqPlain8HsMaxK) {
+        fhs = true;
+    }
     for (uint32_t r = 0; r < tp && fhs; ++r) {
         const auto& lm = views_[r].f_lm_head;
         if (!lm.valid() || lm.kind != FitqStorageKind::Plain8 || lm.rot_out != 1u ||

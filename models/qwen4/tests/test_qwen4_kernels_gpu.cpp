@@ -5663,6 +5663,340 @@ void test_fitq_plain8_prefill_and_mhc_bm64_6h_property() {
     }
 }
 
+void test_fitq_hs_v2_6i_property() {
+    std::printf("[6i-1] HeadScreen v2 negative/zero-span/peaked 0-bit-diff property (M=1..16, K=2048,4096)\n");
+    namespace fk = magneto::kernels;
+    Rng   r(0x6901ULL);
+    void* st = gpu.st->native_handle();
+    for (const uint32_t K : {2048u, 4096u}) {
+        const uint32_t V = 4096u;
+        std::vector<uint8_t>  w(size_t(V) * K);
+        std::vector<uint16_t> sr(V);
+        for (auto& b : w) b = static_cast<uint8_t>(r.u64() >> 24);
+        // Include zero-span groups (constant 32-element group) and negative/tiny scales.
+        for (uint32_t k = 0; k < 64u; ++k) w[size_t(7u) * K + k] = 177u;
+        for (uint32_t v = 0; v < V; ++v) {
+            const uint16_t hpos = f2h_pos(0.04f + 0.25f * static_cast<float>(r.uni()));
+            sr[v] = (v % 5u == 0u) ? static_cast<uint16_t>(hpos | 0x8000u) : hpos;
+        }
+        auto dw = dup(w), dsr = dup(sr);
+        const auto sz = fk::fitq_plain8_hs_table_sizes(V, K);
+        auto dq4 = dalloc(sz.q4_bytes), dgs = dalloc(sz.gscale_bytes), dbeta = dalloc(sz.beta_bytes);
+        auto dws = dalloc(fk::fitq_plain8_hs_workspace_bytes(16u, V));
+        fk::launch_fitq_plain8_hs_build(st, dw.dev_ptr(), dsr.dev_ptr(), dq4.dev_ptr(), dgs.dev_ptr(),
+                                        dbeta.dev_ptr(), V, K);
+        sync();
+        for (const uint32_t M : {1u, 2u, 8u, 16u}) {
+            auto x = rand_bf16(r, size_t(M) * K, 1.0);
+            for (uint32_t c = 0; c < K; ++c) {
+                const float wt = static_cast<float>(int(w[size_t(333u) * K + c]) - 128) / 127.0f;
+                x[c] = f2b(static_cast<float>(r.gauss() * 0.25) + wt * 3.0f);
+            }
+            auto dx = dup(x);
+            auto da = dalloc(size_t(M) * K), damax = dalloc(M * 4u), dsuma = dalloc(M * 4u);
+            auto dlogits = dalloc(size_t(M) * V * 4u), dids = dalloc(M * 4u), dvals = dalloc(M * 4u);
+            fk::launch_fitq_rotate_quant_a8(st, dx.dev_ptr(), nullptr, da.dev_ptr(), damax.dev_ptr(),
+                                            dsuma.dev_ptr(), M, K, 1u);
+            fk::FitqDenseParams dp{};
+            dp.M = M; dp.N = V; dp.K = K; dp.rot_in = 1u; dp.rot_out = 1u;
+            dp.kind = FitqStorageKind::Plain8; dp.out_is_f32 = true;
+            fk::launch_fitq_dense_a8_simt(st, da.dev_ptr(), damax.dev_ptr(), dsuma.dev_ptr(), dw.dev_ptr(),
+                                          dsr.dev_ptr(), nullptr, dlogits.dev_ptr(), dp, nullptr);
+            fk::launch_fitq_plain8_hs_pipeline(st, da.dev_ptr(), damax.dev_ptr(), dsuma.dev_ptr(), dw.dev_ptr(),
+                                               dsr.dev_ptr(), dq4.dev_ptr(), dgs.dev_ptr(), dbeta.dev_ptr(),
+                                               dws.dev_ptr(), dids.dev_ptr(), dvals.dev_ptr(), M, V, K);
+            sync();
+            const auto logits   = dl<float>(dlogits.view(), size_t(M) * V);
+            const auto got_ids  = dl<int32_t>(dids.view(), M);
+            const auto got_vals = dl<uint32_t>(dvals.view(), M);
+            for (uint32_t m = 0; m < M; ++m) {
+                float bv = 0.0f; uint32_t bi = 0xFFFFFFFFu;
+                for (uint32_t v = 0; v < V; ++v) {
+                    const float lv = logits[size_t(m) * V + v];
+                    if (std::isnan(lv)) continue;
+                    if (bi == 0xFFFFFFFFu || lv > bv) { bv = lv; bi = v; }
+                }
+                CHECK(got_ids[m] == int32_t(bi));
+                uint32_t exp_bits = 0u;
+                std::memcpy(&exp_bits, &bv, 4u);
+                if (bv == 0.0f) CHECK(dl<float>(dvals.view(), M)[m] == 0.0f);
+                else CHECK(got_vals[m] == exp_bits);
+            }
+        }
+    }
+}
+
+void test_fitq_w2_singlepass_and_plain8_6i_property() {
+    std::printf("[6i-2] Single-pass fused w2+combine & Plain8 single-pass rows_exact 0-bit-diff (R=1..4)\n");
+    namespace fk = magneto::kernels;
+    constexpr uint32_t E = 16u, topk = 8u, H = 512u, I = 256u, w2_rot_in = 256u, rot_out = 128u;
+    Rng r(0x6902ULL);
+    void* st = gpu.st->native_handle();
+    const float units[kFitqNumCodeTypes] = {0.0188f, 0.0205f, 0.0209f, 0.1455f, 0.1202f, 0.0330f, 0.0368f};
+    const FitqCodeType cts[kFitqNumCodeTypes] = {FitqCodeType::T2, FitqCodeType::T2P5, FitqCodeType::T3, FitqCodeType::T3P5,
+                                                 FitqCodeType::T4, FitqCodeType::T5, FitqCodeType::T6};
+    std::vector<uint32_t> slab2;
+    std::vector<fk::FitqExpertDesc> d2(E);
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t c2 = e % 7u;
+        while (slab2.size() % 16u != 0u) slab2.push_back(0u);
+        d2[e] = {slab2.size(), units[c2], c2};
+        for (size_t i = 0; i < size_t(H / 16u) * (I / 16u) * fitq_code_spec(cts[c2])->W; ++i) slab2.push_back(rand_u32(r));
+    }
+    std::vector<uint16_t> sr2(size_t(E) * H);
+    for (auto& v : sr2) v = f2h_pos(0.05f + 0.20f * static_cast<float>(r.uni()));
+    std::vector<uint32_t> os2(size_t(E) * (H / 32u));
+    for (auto& w : os2) w = rand_u32(r);
+    auto d_s2 = dup(slab2), d_d2 = dup(d2), d_sr2 = dup(sr2), d_os2 = dup(os2);
+    auto d_ws = dalloc(4ull << 20);
+
+    constexpr uint32_t Rmax = 4u;
+    std::vector<int32_t> eids(Rmax * topk);
+    for (uint32_t i = 0; i < Rmax * topk; ++i) eids[i] = int32_t((i * 5u + 1u) % E);
+    std::vector<int8_t> mid8(size_t(Rmax) * topk * I);
+    for (auto& v : mid8) v = static_cast<int8_t>(int(r.u64() % 240u) - 120);
+    std::vector<float> midmax(Rmax * topk);
+    std::vector<int32_t> midsum(Rmax * topk, 0);
+    for (uint32_t p = 0; p < Rmax * topk; ++p) {
+        midmax[p] = 0.25f + 0.75f * static_cast<float>(r.uni());
+        int32_t s = 0;
+        for (uint32_t c = 0; c < I; ++c) s += int32_t(mid8[size_t(p) * I + c]);
+        midsum[p] = s;
+    }
+    auto d_eids = dup(eids), d_mid8 = dup(mid8), d_midmax = dup(midmax), d_midsum = dup(midsum);
+    for (const bool out_f32 : {false, true}) {
+        const size_t ob = out_f32 ? 4u : 2u;
+        auto d_r4 = dalloc(size_t(Rmax) * H * ob);
+        fk::FitqMoeParams mp{};
+        mp.num_rows = Rmax; mp.num_experts = E; mp.topk = topk; mp.hidden_size = H; mp.inter_size = I;
+        mp.rot_in = w2_rot_in; mp.rot_out = rot_out; mp.activation = fk::FitqMoeActivation::SiluSwiglu;
+        fk::launch_fitq_moe_w2_het_a8_simt_combine(
+            st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), d_eids.dev_ptr(), d_s2.dev_ptr(),
+            static_cast<const fk::FitqExpertDesc*>(d_d2.dev_ptr()), 0x7Fu, d_sr2.dev_ptr(), d_os2.dev_ptr(),
+            d_ws.dev_ptr(), d_r4.dev_ptr(), mp, out_f32);
+        sync();
+        const auto y4 = dl<uint8_t>(d_r4.view(), size_t(Rmax) * H * ob);
+        for (uint32_t row = 0; row < Rmax; ++row) {
+            std::vector<int32_t> e1(eids.begin() + row * topk, eids.begin() + (row + 1u) * topk);
+            std::vector<int8_t>  m1(mid8.begin() + size_t(row) * topk * I, mid8.begin() + size_t(row + 1u) * topk * I);
+            std::vector<float>   mx1(midmax.begin() + row * topk, midmax.begin() + (row + 1u) * topk);
+            std::vector<int32_t> ms1(midsum.begin() + row * topk, midsum.begin() + (row + 1u) * topk);
+            auto de1 = dup(e1), dm1 = dup(m1), dmx1 = dup(mx1), dms1 = dup(ms1), d_r1 = dalloc(size_t(H) * ob);
+            mp.num_rows = 1u;
+            fk::launch_fitq_moe_w2_het_a8_simt_combine(
+                st, dm1.dev_ptr(), dmx1.dev_ptr(), dms1.dev_ptr(), de1.dev_ptr(), d_s2.dev_ptr(),
+                static_cast<const fk::FitqExpertDesc*>(d_d2.dev_ptr()), 0x7Fu, d_sr2.dev_ptr(), d_os2.dev_ptr(),
+                d_ws.dev_ptr(), d_r1.dev_ptr(), mp, out_f32);
+            sync();
+            const auto y1 = dl<uint8_t>(d_r1.view(), size_t(H) * ob);
+            const std::string tag = "w2_combine rows_exact R=4 row=" + std::to_string(row) + (out_f32 ? " F32" : " BF16");
+            check_bits(tag.c_str(), &y4[size_t(row) * H * ob], y1.data(), size_t(H) * ob);
+        }
+    }
+
+    // Plain8 single-pass rows_exact across M=1, 4, 16 (N=2048,3072, K=2048, rot_out=1).
+    for (const uint32_t N : {2048u, 3072u}) {
+        const uint32_t K = 2048u;
+        std::vector<uint8_t>  w(size_t(N) * K);
+        std::vector<uint16_t> sr(N);
+        for (auto& b : w) b = static_cast<uint8_t>(r.u64() >> 24);
+        for (auto& v : sr) v = f2h_pos(0.05f + 0.25f * static_cast<float>(r.uni()));
+        auto dw = dup(w), dsr = dup(sr);
+        const auto x16 = rand_bf16(r, size_t(16u) * K, 1.0);
+        auto dx16 = dup(x16), da16 = dalloc(size_t(16u) * K), dam16 = dalloc(16u * 4u), dsm16 = dalloc(16u * 4u);
+        auto dy16 = dalloc(size_t(16u) * N * 2u);
+        fk::launch_fitq_rotate_quant_a8(st, dx16.dev_ptr(), nullptr, da16.dev_ptr(), dam16.dev_ptr(), dsm16.dev_ptr(),
+                                        16u, K, 1u);
+        fk::FitqDenseParams dp{};
+        dp.M = 16u; dp.N = N; dp.K = K; dp.rot_in = 1u; dp.rot_out = 1u;
+        dp.kind = FitqStorageKind::Plain8; dp.out_is_f32 = false;
+        fk::launch_fitq_dense_a8_simt(st, da16.dev_ptr(), dam16.dev_ptr(), dsm16.dev_ptr(), dw.dev_ptr(), dsr.dev_ptr(),
+                                      nullptr, dy16.dev_ptr(), dp, d_ws.dev_ptr());
+        sync();
+        const auto y16 = dl<uint16_t>(dy16.view(), size_t(16u) * N);
+        for (uint32_t row : {0u, 7u, 15u}) {
+            std::vector<uint16_t> x1(x16.begin() + size_t(row) * K, x16.begin() + size_t(row + 1u) * K);
+            auto dx1 = dup(x1), da1 = dalloc(K), dam1 = dalloc(4u), dsm1 = dalloc(4u), dy1 = dalloc(size_t(N) * 2u);
+            fk::launch_fitq_rotate_quant_a8(st, dx1.dev_ptr(), nullptr, da1.dev_ptr(), dam1.dev_ptr(), dsm1.dev_ptr(),
+                                            1u, K, 1u);
+            dp.M = 1u;
+            fk::launch_fitq_dense_a8_simt(st, da1.dev_ptr(), dam1.dev_ptr(), dsm1.dev_ptr(), dw.dev_ptr(),
+                                          dsr.dev_ptr(), nullptr, dy1.dev_ptr(), dp, d_ws.dev_ptr());
+            sync();
+            const auto y1 = dl<uint16_t>(dy1.view(), N);
+            const std::string tag = "plain8_singlepass rows_exact N=" + std::to_string(N) + " r=" + std::to_string(row);
+            check_bits(tag.c_str(), &y16[size_t(row) * N], y1.data(), size_t(N) * 2u);
+        }
+    }
+}
+
+void test_fitq_bm16_simt_and_t6_wmma_6i_property() {
+    std::printf("[6i-3] bm16_tiled low-row (<=4 vs >4) SIMT fast-path & Packed T6 WMMA 0-bit-diff property\n");
+    namespace fk = magneto::kernels;
+    constexpr uint32_t E = 32u, topk = 8u, H = 512u, I = 256u, rot_in = 512u, rot_out = 128u, w2_rot_in = 256u;
+    Rng r(0x6903ULL);
+    void* st = gpu.st->native_handle();
+    const float units[kFitqNumCodeTypes] = {0.0188f, 0.0205f, 0.0209f, 0.1455f, 0.1202f, 0.0330f, 0.0368f};
+    const FitqCodeType cts[kFitqNumCodeTypes] = {FitqCodeType::T2, FitqCodeType::T2P5, FitqCodeType::T3, FitqCodeType::T3P5,
+                                                 FitqCodeType::T4, FitqCodeType::T5, FitqCodeType::T6};
+    std::vector<uint32_t> slab13, slab2;
+    std::vector<fk::FitqExpertDesc> d13(E), d2(E);
+    std::vector<int32_t> b13[kFitqNumCodeTypes], b2[kFitqNumCodeTypes];
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t c13 = (e * 3u + 1u) % 7u, c2 = (e * 5u + 2u) % 7u;
+        while (slab13.size() % 16u != 0u) slab13.push_back(0u);
+        while (slab2.size() % 16u != 0u) slab2.push_back(0u);
+        d13[e] = {slab13.size(), units[c13], c13};
+        d2[e]  = {slab2.size(), units[c2], c2};
+        b13[c13].push_back(int32_t(e));
+        b2[c2].push_back(int32_t(e));
+        for (size_t i = 0; i < size_t(2u * I / 16u) * (H / 16u) * fitq_code_spec(cts[c13])->W; ++i)
+            slab13.push_back(rand_u32(r));
+        for (size_t i = 0; i < size_t(H / 16u) * (I / 16u) * fitq_code_spec(cts[c2])->W; ++i)
+            slab2.push_back(rand_u32(r));
+    }
+    std::vector<uint16_t> sr13(size_t(E) * 2u * I), sr2(size_t(E) * H);
+    for (auto& v : sr13) v = f2h_pos(0.05f + 0.20f * static_cast<float>(r.uni()));
+    for (auto& v : sr2) v = f2h_pos(0.05f + 0.20f * static_cast<float>(r.uni()));
+    std::vector<uint32_t> sin13(H / 32u), os13(size_t(E) * (2u * I / 32u)), sin2(size_t(E) * (I / 32u)),
+        os2(size_t(E) * (H / 32u));
+    for (auto& w : sin13) w = rand_u32(r);
+    for (auto& w : os13) w = rand_u32(r);
+    for (auto& w : sin2) w = rand_u32(r);
+    for (auto& w : os2) w = rand_u32(r);
+    auto d_s13 = dup(slab13), d_s2 = dup(slab2), d_d13 = dup(d13), d_d2 = dup(d2), d_sr13 = dup(sr13),
+         d_sr2 = dup(sr2), d_sin13 = dup(sin13), d_os13 = dup(os13), d_sin2 = dup(sin2), d_os2 = dup(os2);
+    DeviceBuffer d_b13[kFitqNumCodeTypes], d_b2[kFitqNumCodeTypes];
+    uint32_t n13[kFitqNumCodeTypes]{}, n2[kFitqNumCodeTypes]{};
+    const void *q13[kFitqNumCodeTypes]{}, *q2[kFitqNumCodeTypes]{};
+    for (uint32_t c = 0; c < kFitqNumCodeTypes; ++c) {
+        n13[c] = uint32_t(b13[c].size()); n2[c] = uint32_t(b2[c].size());
+        if (n13[c]) { d_b13[c] = dup(b13[c]); q13[c] = d_b13[c].dev_ptr(); }
+        if (n2[c])  { d_b2[c]  = dup(b2[c]);  q2[c]  = d_b2[c].dev_ptr();  }
+    }
+    // T = 6: mixed low-row experts (rows 1,2,3,4) AND >4-row experts (rows 6) so both paths execute in the same launch.
+    const uint32_t T = 6u, P = T * topk;
+    const auto x = rand_bf16(r, size_t(T) * H, 1.0);
+    std::vector<int32_t> eids(P);
+    std::vector<float> ewts(P);
+    for (uint32_t t = 0; t < T; ++t) {
+        eids[t * topk + 0u] = 0;                         // rows == 6 (> 4 -> WMMA path)
+        eids[t * topk + 1u] = int32_t(1u + (t / 4u));    // rows == 4 (== 4 -> low-row SIMT) and 2
+        eids[t * topk + 2u] = int32_t(3u + (t / 3u));    // rows == 3
+        eids[t * topk + 3u] = int32_t(5u + t);           // rows == 1
+        eids[t * topk + 4u] = int32_t(11u + t);          // rows == 1
+        eids[t * topk + 5u] = int32_t(17u + (t / 2u));   // rows == 2
+        eids[t * topk + 6u] = int32_t(20u + (t / 3u));   // rows == 3
+        eids[t * topk + 7u] = int32_t(22u + (t / 4u));   // rows == 4 / 2
+        for (uint32_t k = 0; k < topk; ++k) ewts[t * topk + k] = 0.125f + 0.01f * float(k);
+    }
+    auto d_x = dup(x), d_eids = dup(eids), d_ewts = dup(ewts);
+    auto d_a = dalloc(size_t(T) * H), d_amax = dalloc(T * 4u), d_suma = dalloc(T * 4u);
+    auto d_as = dalloc(size_t(P) * H), d_amaxs = dalloc(P * 4u), d_sumas = dalloc(P * 4u), d_wts = dalloc(P * 4u);
+    auto d_cnt = dalloc(E * 4u), d_off = dalloc((E + 1u) * 4u), d_pos = dalloc(P * 4u), d_src = dalloc(P * 4u);
+    auto d_mid = dalloc(size_t(P) * I * 2u), d_mid8 = dalloc(size_t(P) * I), d_midmax = dalloc(P * 4u),
+         d_midsum = dalloc(P * 4u), d_tile = dalloc(fk::fitq_moe_tile_ws_bytes(P, E));
+    auto d_ref_y = dalloc(size_t(P) * H * 2u), d_got_y = dalloc(size_t(P) * H * 2u);
+    auto d_ref = dalloc(size_t(T) * H * 4u), d_got = dalloc(size_t(T) * H * 4u);
+
+    fk::launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin13.dev_ptr(), d_a.dev_ptr(), d_amax.dev_ptr(),
+                                    d_suma.dev_ptr(), T, H, rot_in);
+    fk::launch_fitq_moe_group_prep(st, d_eids.dev_ptr(), d_cnt.dev_ptr(), d_off.dev_ptr(), d_pos.dev_ptr(),
+                                   d_src.dev_ptr(), T, E, topk);
+    fk::launch_fitq_moe_gather_a8(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), d_ewts.dev_ptr(),
+                                  d_src.dev_ptr(), d_as.dev_ptr(), d_amaxs.dev_ptr(), d_sumas.dev_ptr(),
+                                  d_wts.dev_ptr(), P, topk, H);
+    fk::FitqMoeParams mp{};
+    mp.num_rows = T; mp.num_experts = E; mp.topk = topk; mp.hidden_size = H; mp.inter_size = I;
+    mp.rot_in = rot_in; mp.rot_out = rot_out; mp.activation = fk::FitqMoeActivation::SiluSwiglu;
+    const auto* p13 = static_cast<const fk::FitqExpertDesc*>(d_d13.dev_ptr());
+    const auto* p2  = static_cast<const fk::FitqExpertDesc*>(d_d2.dev_ptr());
+    fk::launch_fitq_moe_w13_het_a8_wmma(st, d_as.dev_ptr(), d_amaxs.dev_ptr(), d_sumas.dev_ptr(), d_wts.dev_ptr(),
+                                        d_off.dev_ptr(), d_s13.dev_ptr(), p13, n13, q13, d_sr13.dev_ptr(),
+                                        d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in, d_mid.dev_ptr(),
+                                        d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), P, T, mp);
+    fk::launch_fitq_moe_w2_het_a8_wmma(st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(), d_off.dev_ptr(),
+                                       d_s2.dev_ptr(), p2, n2, q2, d_sr2.dev_ptr(), d_os2.dev_ptr(),
+                                       d_ref_y.dev_ptr(), T, mp);
+    fk::launch_fitq_moe_scatter_combine_bf16(st, d_ref_y.dev_ptr(), d_pos.dev_ptr(), d_ref.dev_ptr(), T, topk, H, true);
+    fk::launch_fitq_moe_w13_het_a8_wmma_tiled(st, d_as.dev_ptr(), d_amaxs.dev_ptr(), d_sumas.dev_ptr(),
+                                              d_wts.dev_ptr(), d_off.dev_ptr(), d_s13.dev_ptr(), p13,
+                                              d_sr13.dev_ptr(), d_os13.dev_ptr(), d_sin2.dev_ptr(), w2_rot_in,
+                                              d_tile.dev_ptr(), d_mid.dev_ptr(), d_mid8.dev_ptr(),
+                                              d_midmax.dev_ptr(), d_midsum.dev_ptr(), P, T, mp);
+    fk::launch_fitq_moe_w2_het_a8_wmma_tiled(st, d_mid8.dev_ptr(), d_midmax.dev_ptr(), d_midsum.dev_ptr(),
+                                             d_off.dev_ptr(), d_s2.dev_ptr(), p2, d_sr2.dev_ptr(), d_os2.dev_ptr(),
+                                             d_tile.dev_ptr(), d_got_y.dev_ptr(), P, T, mp);
+    fk::launch_fitq_moe_scatter_combine_bf16(st, d_got_y.dev_ptr(), d_pos.dev_ptr(), d_got.dev_ptr(), T, topk, H, true);
+    sync();
+    check_bits("bm16_tiled_lowrow_6i", dl<uint32_t>(d_got.view(), size_t(T) * H).data(),
+               dl<uint32_t>(d_ref.view(), size_t(T) * H).data(), size_t(T) * H * 4u);
+
+    // Packed T6 WMMA cross-chunk prefetch (M=64, N=2048, K=2048, rot_out=128) vs exact SIMT.
+    const uint32_t M = 64u, N = 2048u, K = 2048u;
+    const auto* spec = fitq_code_spec(FitqCodeType::T6);
+    std::vector<uint32_t> pay(size_t(N / 16u) * (K / 16u) * spec->W);
+    for (auto& v : pay) v = rand_u32(r);
+    std::vector<uint16_t> sr(N);
+    for (auto& v : sr) v = f2h_pos(0.05f + 0.25f * static_cast<float>(r.uni()));
+    std::vector<uint32_t> os(N / 32u);
+    for (auto& v : os) v = rand_u32(r);
+    const auto xd = rand_bf16(r, size_t(M) * K, 1.0);
+    auto d_pay = dup(pay), d_sr = dup(sr), d_os = dup(os), d_xd = dup(xd);
+    auto d_ad = dalloc(size_t(M) * K), d_amd = dalloc(M * 4u), d_smd = dalloc(M * 4u);
+    auto d_yref = dalloc(size_t(M) * N * 2u), d_ygot = dalloc(size_t(M) * N * 2u);
+    fk::launch_fitq_rotate_quant_a8(st, d_xd.dev_ptr(), nullptr, d_ad.dev_ptr(), d_amd.dev_ptr(), d_smd.dev_ptr(), M, K, 1u);
+    fk::FitqDenseParams dp{};
+    dp.M = M; dp.N = N; dp.K = K; dp.rot_in = 1u; dp.rot_out = 128u; dp.unit = 0.0368f;
+    dp.kind = FitqStorageKind::Packed; dp.code = FitqCodeType::T6; dp.out_is_f32 = false;
+    fk::launch_fitq_dense_a8_simt(st, d_ad.dev_ptr(), d_amd.dev_ptr(), d_smd.dev_ptr(), d_pay.dev_ptr(),
+                                  d_sr.dev_ptr(), d_os.dev_ptr(), d_yref.dev_ptr(), dp, nullptr);
+    fk::launch_fitq_dense_a8_wmma(st, d_ad.dev_ptr(), d_amd.dev_ptr(), d_smd.dev_ptr(), d_pay.dev_ptr(),
+                                  d_sr.dev_ptr(), d_os.dev_ptr(), d_ygot.dev_ptr(), dp, nullptr);
+    sync();
+    check_bits("packed_t6_wmma_6i", dl<uint16_t>(d_ygot.view(), size_t(M) * N).data(),
+               dl<uint16_t>(d_yref.view(), size_t(M) * N).data(), size_t(M) * N * 2u);
+}
+
+void test_mhc_fused_t1_6i_property() {
+    std::printf("[6i-4] Fused T=1 mHC RMSNorm+hc_down 0-bit-diff vs T=2 rows_exact (hn, dws, inj, x_out)\n");
+    Rng r(0x6904ULL);
+    const uint32_t H = 2048u, HC = 4u, LR = 256u, N = HC * H;
+    auto dnw = dup(rand_bf16(r, N, 0.5)), dwd = dup(rand_bf16(r, size_t(LR) * N, 0.3)),
+         dwu = dup(rand_bf16(r, size_t(N) * LR, 0.3)), dwi = dup(rand_bf16(r, size_t(HC) * N, 0.3));
+    auto dwd_i8 = dalloc(size_t(LR) * N), dwd_s = dalloc(size_t(LR) * 4u),
+         dwu_i8 = dalloc(size_t(N) * LR), dwu_s = dalloc(size_t(N) * 4u);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), LR, N));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), N, LR));
+    HcWeights hw{dnw.view(), dwd.view(), dwu.view(), dwi.view(),
+                 dwd_i8.view(), dwd_s.view(), dwu_i8.view(), dwu_s.view(), H, HC, LR};
+
+    const auto h2 = rand_bf16(r, size_t(2u) * N, 1.5);
+    auto dh2 = dup(h2), dx2 = dalloc(size_t(2u) * H * 2u), dinj2 = dalloc(size_t(2u) * HC * 4u),
+         dxm2 = dalloc(size_t(2u) * H * 2u);
+    auto ws2 = dalloc(hc_workspace_bytes(2u, H, HC, LR));
+    CHECK_OK(launch_hc_read(*gpu.st, hw, dh2.view(), dx2.view(), dinj2.view(), ws2.view(), 2u));
+    CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh2.view(), dxm2.view(), ws2.view(), 2u));
+    sync();
+    const auto x2 = dl<uint16_t>(dx2.view(), size_t(2u) * H), xm2 = dl<uint16_t>(dxm2.view(), size_t(2u) * H);
+    const auto inj2 = dl<float>(dinj2.view(), size_t(2u) * HC);
+
+    auto ws1 = dalloc(hc_workspace_bytes(1u, H, HC, LR));
+    for (uint32_t t = 0; t < 2u; ++t) {
+        std::vector<uint16_t> h1(h2.begin() + size_t(t) * N, h2.begin() + size_t(t + 1u) * N);
+        auto dh1 = dup(h1), dx1 = dalloc(size_t(H) * 2u), dinj1 = dalloc(size_t(HC) * 4u), dxm1 = dalloc(size_t(H) * 2u);
+        CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx1.view(), dinj1.view(), ws1.view(), 1u));
+        CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm1.view(), ws1.view(), 1u));
+        sync();
+        check_bits(("hc_fused_t1 x t=" + std::to_string(t)).c_str(), dl<uint16_t>(dx1.view(), H).data(),
+                   &x2[size_t(t) * H], size_t(H) * 2u);
+        check_bits(("hc_fused_t1 inj t=" + std::to_string(t)).c_str(), dl<float>(dinj1.view(), HC).data(),
+                   &inj2[size_t(t) * HC], size_t(HC) * 4u);
+        check_bits(("hc_fused_t1 xm t=" + std::to_string(t)).c_str(), dl<uint16_t>(dxm1.view(), H).data(),
+                   &xm2[size_t(t) * H], size_t(H) * 2u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5741,6 +6075,10 @@ int main() {
     test_fitq_plain8_hs_6h_property();
     test_fitq_moe_tiled_6h_property();
     test_fitq_plain8_prefill_and_mhc_bm64_6h_property();
+    test_fitq_hs_v2_6i_property();
+    test_fitq_w2_singlepass_and_plain8_6i_property();
+    test_fitq_bm16_simt_and_t6_wmma_6i_property();
+    test_mhc_fused_t1_6i_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

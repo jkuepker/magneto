@@ -177,20 +177,6 @@ void k_fitq_dense_a8_wmma(const int8_t* __restrict__ a_i8,
     if constexpr (IS_PLAIN8) {
         load_b_p8_half(0u, 0u, b_cur);
     }
-    // Packed: FITQ tile 0 (K bytes [0, 16)) is fetched here and every later tile is prefetched one WMMA K-step
-    // ahead (including across the 64-wide chunk boundary and its X store + barrier), so `w_cur` carries over chunks.
-    // `K % 16 == 0` => tile 0 always exists (K > 0 is checked by the launcher).
-    [[maybe_unused]] uint2 w_cur[N_TILES];
-    #pragma unroll
-    for (uint32_t ns = 0u; ns < N_TILES; ++ns) w_cur[ns] = make_uint2(0u, 0u);
-    if constexpr (!IS_PLAIN8) {
-        #pragma unroll
-        for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
-            if (row_w_arr[ns] < N) {
-                w_cur[ns] = fetch_tile_16x16_regs<CT>(w_row_ptr[ns], lane);
-            }
-        }
-    }
     store_x_regs(0u, x_regs);
     lds_barrier();
 
@@ -251,28 +237,34 @@ void k_fitq_dense_a8_wmma(const int8_t* __restrict__ a_i8,
         } else {
             const uint32_t sub_lim = min(4u, (K - k_base) >> 4);
 
-            // Software-pipeline FITQ tile fetches across `ks = 0..sub_lim-1` AND across chunks: tiles are numbered
-            // contiguously along K, and `has_next` implies this chunk is full (`sub_lim == 4`), so the tile after the
-            // last K-step of a full chunk is the first tile of chunk `kc + 1` (`tj0 + ks + 1`).
+            // Software-pipeline FITQ tile fetches across `ks = 0..sub_lim-1`
+            uint2 w_cur[N_TILES];
             const uint32_t tj0 = k_base >> 4;
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
+                w_cur[ns] = (row_w_arr[ns] < N && sub_lim > 0u)
+                    ? fetch_tile_16x16_regs<CT>(w_row_ptr[ns] + static_cast<uint64_t>(tj0) * FitqTraits<CT>::kW, lane)
+                    : make_uint2(0u, 0u);
+            }
 
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 if (ks >= sub_lim) break;
                 const uint32_t k_sub_off = ks * 16u + (k_half << 3);
 
-                // Issue global weight fetch for tile `tj0 + ks + 1` before unpacking & executing WMMAs for `ks`
+                // Issue global weight fetch for `ks + 1` before unpacking & executing WMMAs for `ks`
                 uint2 w_nxt[N_TILES];
-                #pragma unroll
-                for (uint32_t ns = 0u; ns < N_TILES; ++ns) w_nxt[ns] = make_uint2(0u, 0u);
-                if (ks + 1u < sub_lim || has_next) {
-                    const uint32_t tj_n = tj0 + ks + 1u;
+                if (ks + 1u < sub_lim) {
+                    const uint32_t tj_n = (k_base >> 4) + ks + 1u;
                     #pragma unroll
                     for (uint32_t ns = 0u; ns < N_TILES; ++ns) {
                         w_nxt[ns] = (row_w_arr[ns] < N)
                             ? fetch_tile_16x16_regs<CT>(w_row_ptr[ns] + static_cast<uint64_t>(tj_n) * FitqTraits<CT>::kW, lane)
                             : make_uint2(0u, 0u);
                     }
+                } else {
+                    #pragma unroll
+                    for (uint32_t ns = 0u; ns < N_TILES; ++ns) w_nxt[ns] = make_uint2(0u, 0u);
                 }
 
                 uint2 a_frag[M_TILES];
@@ -4708,15 +4700,16 @@ bool fitq_prefill_single_launch_enabled() noexcept {
 }
 
 // Max rows per BM=16 MoE tile for which the direct-register SIMT fast path replaces the WMMA tile.
-// `MAGNETO_FITQ_BM16_SIMT_MAXROWS` (default 4, clamped to [0, 4]; 0 disables). Read once on the host and passed
+// `MAGNETO_FITQ_BM16_SIMT_MAXROWS` (default 2, clamped to [0, 4]; 0 disables). Read once on the host and passed
 // as a plain kernel argument => HipGraph-capture safe (the value is baked into the captured kernel node).
 uint32_t fitq_bm16_simt_max_rows() noexcept {
     static const uint32_t v = []() -> uint32_t {
+        constexpr uint32_t kDefaultSimtRows = 2u;
         const char* s = std::getenv("MAGNETO_FITQ_BM16_SIMT_MAXROWS");
-        if (s == nullptr || s[0] == '\0') return kFitqSimtMaxRows;
+        if (s == nullptr || s[0] == '\0') return kDefaultSimtRows;
         char* end = nullptr;
         const unsigned long x = std::strtoul(s, &end, 10);
-        if (end == s) return kFitqSimtMaxRows;
+        if (end == s) return kDefaultSimtRows;
         return static_cast<uint32_t>(std::min<unsigned long>(x, kFitqSimtMaxRows));
     }();
     return v;
