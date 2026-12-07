@@ -791,8 +791,9 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
 // Optimized grouped sparse QSA prefill:
 //   - Coalesced 128 B v_cache loads + intra-wave xor-8 transpose into swizzled uint4 s_vt[256][4] (16,384 B,
 //     4x uint32_t LDS stores instead of 32-way uncoalesced loads + 8x uint16_t LDS stores).
-//   - kSelWinOpt = 64 (stride 68, zero 16-way bank conflicts, 256-thread branchless refill, no global sel fallback).
-//   - Power-of-2 bit-shift/mask page lookup in Wave 0 merge + 4-step kmin shuffle reduction.
+//   - kSelWinOpt = 64 (stride 68, reduced LDS bank conflicts, 256-thread branchless refill, global sel fallback
+//     only when skipped entries push offset >= 64).
+//   - Power-of-2 bit-shift/mask page lookup in Wave 0 merge.
 //   - Hoisted loop-invariant Q row pointer + prefetched Q loads overlapped with B1 / WMMA, uint4 s_mask loads,
 //     and wave-uniform corr != 1.0f rescale skip.
 constexpr uint32_t kSelWinOpt    = 64u;
@@ -983,6 +984,7 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
                 kmin = min(kmin, __shfl_xor(kmin, 2, 32));
                 kmin = min(kmin, __shfl_xor(kmin, 4, 32));
                 kmin = min(kmin, __shfl_xor(kmin, 8, 32));
+                kmin = min(kmin, __shfl_xor(kmin, 16, 32));
                 if (kmin == 0x7FFFFFFF) break;
                 const bool     hit  = (nk == kmin);
                 const uint32_t mask = static_cast<uint32_t>(__ballot(hit)) & 0xFFFFu;

@@ -414,7 +414,7 @@ __device__ __forceinline__ void q4_wave_lds_wait() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     asm volatile("s_wait_dscnt 0" ::: "memory");
 #else
-    q4_lds_barrier();
+    asm volatile("" ::: "memory");
 #endif
 }
 
@@ -1029,14 +1029,6 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
                        static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
                        static_cast<uint16_t*>(o_out.dev_ptr), batch.num_seqs, nv);
     return hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill(scan)");
-}
-
-bool gdn_prep_opt_enabled() noexcept {
-    static const bool enabled = []() {
-        const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_OPT");
-        return !(e != nullptr && std::string_view(e) == "0");
-    }();
-    return enabled;
 }
 
 } // namespace magneto::qwen4
