@@ -249,31 +249,84 @@ __device__ __forceinline__ void dense_rows32_bf16_p12(const uint8_t*  w_bytes,
         for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
     }
 
+    const bool fast_bf16 = (!IS_P12) && !fuse_gate && x_a16 && w_a16;
     if constexpr (MB == 1) {
         if (lane < k8) {
-            uint4 wv[P];
-            #pragma unroll
-            for (int q = 0; q < P; ++q) {
-                wv[q] = IS_P12 ? p12_load_chunk_mono(pr[q], lane, esc_pos[q])
-                               : bf_load8(wr_bf16[q] + static_cast<uint64_t>(lane) * 8ULL, w_a16);
-            }
-            for (uint32_t c = lane; c < k8; c += kWaveSize) {
-                const uint32_t cn = c + kWaveSize;
-                uint4 wv_n[P] = {};
-                if (cn < k8) {
-                    #pragma unroll
-                    for (int q = 0; q < P; ++q) {
-                        wv_n[q] = IS_P12 ? p12_load_chunk_mono(pr[q], cn, esc_pos[q])
-                                         : bf_load8(wr_bf16[q] + static_cast<uint64_t>(cn) * 8ULL, w_a16);
-                    }
+            if (fast_bf16) {
+                const uint4* __restrict__ w4_0 = reinterpret_cast<const uint4*>(wr_bf16[0]);
+                const uint4* __restrict__ w4_1 = reinterpret_cast<const uint4*>(wr_bf16[1]);
+                const uint4* __restrict__ x4   = reinterpret_cast<const uint4*>(X);
+                uint4 wv0 = w4_0[lane];
+                uint4 wv1 = w4_1[lane];
+                uint4 xv  = x4[lane];
+                for (uint32_t c = lane; c + kWaveSize < k8; c += kWaveSize) {
+                    const uint32_t cn    = c + kWaveSize;
+                    const uint4    wv0_n = w4_0[cn];
+                    const uint4    wv1_n = w4_1[cn];
+                    const uint4    xv_n  = x4[cn];
+                    float4 x0, x1, w0, w1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    bf_unpack8_f4(wv0, w0, w1);
+                    acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    bf_unpack8_f4(wv1, w0, w1);
+                    acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    wv0 = wv0_n;
+                    wv1 = wv1_n;
+                    xv  = xv_n;
                 }
-                const uint4 xv = load_x_gated8(X, G, c, x_a16, g_a16, fuse_gate);
+                float4 x0, x1, w0, w1;
+                bf_unpack8_f4(xv, x0, x1);
+                bf_unpack8_f4(wv0, w0, w1);
+                acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                bf_unpack8_f4(wv1, w0, w1);
+                acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+            } else {
+                uint4 wv[P];
                 #pragma unroll
                 for (int q = 0; q < P; ++q) {
-                    const float4 w0 = make_float4(bf_lo(wv[q].x), bf_hi(wv[q].x), bf_lo(wv[q].y), bf_hi(wv[q].y));
-                    const float4 w1 = make_float4(bf_lo(wv[q].z), bf_hi(wv[q].z), bf_lo(wv[q].w), bf_hi(wv[q].w));
-                    acc[q][0] += bf_dot8_decoded(w0, w1, xv);
-                    wv[q] = wv_n[q];
+                    wv[q] = IS_P12 ? p12_load_chunk_mono(pr[q], lane, esc_pos[q])
+                                   : bf_load8(wr_bf16[q] + static_cast<uint64_t>(lane) * 8ULL, w_a16);
+                }
+                for (uint32_t c = lane; c < k8; c += kWaveSize) {
+                    const uint32_t cn = c + kWaveSize;
+                    uint4 wv_n[P] = {};
+                    if (cn < k8) {
+                        #pragma unroll
+                        for (int q = 0; q < P; ++q) {
+                            wv_n[q] = IS_P12 ? p12_load_chunk_mono(pr[q], cn, esc_pos[q])
+                                             : bf_load8(wr_bf16[q] + static_cast<uint64_t>(cn) * 8ULL, w_a16);
+                        }
+                    }
+                    const uint4 xv = load_x_gated8(X, G, c, x_a16, g_a16, fuse_gate);
+                    float4 x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    #pragma unroll
+                    for (int q = 0; q < P; ++q) {
+                        float4 w0, w1;
+                        bf_unpack8_f4(wv[q], w0, w1);
+                        acc[q][0] += bf_dot8_f4(w0, w1, x0, x1);
+                        wv[q] = wv_n[q];
+                    }
+                }
+            }
+        }
+    } else if (fast_bf16) {
+        const uint4* __restrict__ w4_0 = reinterpret_cast<const uint4*>(wr_bf16[0]);
+        const uint4* __restrict__ w4_1 = reinterpret_cast<const uint4*>(wr_bf16[1]);
+        for (uint32_t c = lane; c < k8; c += kWaveSize) {
+            float4 w0[P], w1[P];
+            bf_unpack8_f4(w4_0[c], w0[0], w1[0]);
+            bf_unpack8_f4(w4_1[c], w0[1], w1[1]);
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                if (static_cast<uint32_t>(m) < m_valid) {
+                    const uint4 xv = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(m) * K)[c];
+                    float4 x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    #pragma unroll
+                    for (int q = 0; q < P; ++q) {
+                        acc[q][m] += bf_dot8_f4(w0[q], w1[q], x0, x1);
+                    }
                 }
             }
         }
@@ -284,8 +337,7 @@ __device__ __forceinline__ void dense_rows32_bf16_p12(const uint8_t*  w_bytes,
             for (int q = 0; q < P; ++q) {
                 const uint4 wv = IS_P12 ? p12_load_chunk_mono(pr[q], c, esc_pos[q])
                                         : bf_load8(wr_bf16[q] + static_cast<uint64_t>(c) * 8ULL, w_a16);
-                w0[q] = make_float4(bf_lo(wv.x), bf_hi(wv.x), bf_lo(wv.y), bf_hi(wv.y));
-                w1[q] = make_float4(bf_lo(wv.z), bf_hi(wv.z), bf_lo(wv.w), bf_hi(wv.w));
+                bf_unpack8_f4(wv, w0[q], w1[q]);
             }
             #pragma unroll
             for (int m = 0; m < MB; ++m) {
@@ -293,9 +345,11 @@ __device__ __forceinline__ void dense_rows32_bf16_p12(const uint8_t*  w_bytes,
                     const uint4 xv = load_x_gated8(X + static_cast<uint64_t>(m) * K,
                                                    G ? (G + static_cast<uint64_t>(m) * K) : nullptr,
                                                    c, x_a16, g_a16, fuse_gate);
+                    float4 x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
                     #pragma unroll
                     for (int q = 0; q < P; ++q) {
-                        acc[q][m] += bf_dot8_decoded(w0[q], w1[q], xv);
+                        acc[q][m] += bf_dot8_f4(w0[q], w1[q], x0, x1);
                     }
                 }
             }
@@ -575,7 +629,7 @@ __device__ __forceinline__ void dense_row8_nvfp4(const uint8_t*  wr,
 // ============================================================================
 // 3. Generic Single-Matrix Dense GEMV Kernels (wo_ud, wr, sink, lm_head, ctrl)
 // ============================================================================
-template <int MB, bool IS_P12, typename OutT>
+template <int MB, bool IS_P12, typename OutT, bool FUSE_GATE = false>
 __global__ __launch_bounds__(128) void dense_gemv_bf16_p12_kernel(const uint8_t* __restrict__  w_bytes,
                                                                   const uint32_t* __restrict__ p12_aux,
                                                                   const uint16_t* __restrict__ X,
@@ -589,14 +643,15 @@ __global__ __launch_bounds__(128) void dense_gemv_bf16_p12_kernel(const uint8_t*
     if (row0 >= p.out_rows || m0 >= p.num_rows) return;
     const uint32_t m_valid = (p.num_rows - m0 < static_cast<uint32_t>(MB)) ? (p.num_rows - m0) : static_cast<uint32_t>(MB);
 
+    if constexpr (!FUSE_GATE) (void)G;
     float totals[2 * MB];
     dense_rows32_bf16_p12<MB, IS_P12>(
         w_bytes, p12_aux, p.out_rows, 0u, row0, p.out_rows,
         X + static_cast<uint64_t>(m0) * p.in_cols,
-        G ? (G + static_cast<uint64_t>(m0) * p.in_cols) : nullptr,
+        FUSE_GATE ? (G ? (G + static_cast<uint64_t>(m0) * p.in_cols) : nullptr) : nullptr,
         p.in_cols,
         (p.flags & 2u) != 0u, (p.flags & 4u) != 0u,
-        (p.flags & 8u) != 0u, (p.flags & 1u) != 0u,
+        (p.flags & 8u) != 0u, FUSE_GATE,
         m_valid, lane, totals);
 
     if (lane == 0u) {
@@ -4607,6 +4662,19 @@ __global__ __launch_bounds__(256) void inproj_unified_wmma_nvfp4_kernel(
     }
 }
 
+template <bool IS_P12, typename OutT, bool FUSE_GATE>
+void launch_dense_bf16_p12_impl(hipStream_t hs, dim3 grid, dim3 block, uint32_t mb,
+                                const uint8_t* wb, const uint32_t* ab,
+                                const uint16_t* xp, const uint16_t* gp, OutT* yp,
+                                const DenseGemvParams& p) {
+    if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, IS_P12, OutT, FUSE_GATE>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+    else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, IS_P12, OutT, FUSE_GATE>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+    else if (mb == 8u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, IS_P12, OutT, FUSE_GATE>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+    else if constexpr (!IS_P12) {
+        hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<16, false, OutT, FUSE_GATE>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -4622,18 +4690,15 @@ void launch_dense_gemv_bf16(void* stream, const void* w_bf16, const void* x, con
     auto* wb = static_cast<const uint8_t*>(w_bf16);
     auto* xp = static_cast<const uint16_t*>(x);
     auto* gp = static_cast<const uint16_t*>(gate);
+    const bool fuse_gate = (p.flags & 1u) != 0u;
     if (f32_out) {
         auto* yp = static_cast<float*>(y);
-        if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else if (mb == 8u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<16, false, float>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        if (fuse_gate) launch_dense_bf16_p12_impl<false, float, true>(hs, grid, block, mb, wb, nullptr, xp, gp, yp, p);
+        else           launch_dense_bf16_p12_impl<false, float, false>(hs, grid, block, mb, wb, nullptr, xp, gp, yp, p);
     } else {
         auto* yp = static_cast<uint16_t*>(y);
-        if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else if (mb == 8u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<16, false, uint16_t>), grid, block, 0, hs, wb, nullptr, xp, gp, yp, p);
+        if (fuse_gate) launch_dense_bf16_p12_impl<false, uint16_t, true>(hs, grid, block, mb, wb, nullptr, xp, gp, yp, p);
+        else           launch_dense_bf16_p12_impl<false, uint16_t, false>(hs, grid, block, mb, wb, nullptr, xp, gp, yp, p);
     }
 }
 
@@ -4649,16 +4714,15 @@ void launch_dense_gemv_p12(void* stream, const void* w_codes, const void* p12_au
     auto* ab = static_cast<const uint32_t*>(p12_aux);
     auto* xp = static_cast<const uint16_t*>(x);
     auto* gp = static_cast<const uint16_t*>(gate);
+    const bool fuse_gate = (p.flags & 1u) != 0u;
     if (f32_out) {
         auto* yp = static_cast<float*>(y);
-        if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, true, float>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
-        else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, true, float>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, true, float>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+        if (fuse_gate) launch_dense_bf16_p12_impl<true, float, true>(hs, grid, block, mb, wb, ab, xp, gp, yp, p);
+        else           launch_dense_bf16_p12_impl<true, float, false>(hs, grid, block, mb, wb, ab, xp, gp, yp, p);
     } else {
         auto* yp = static_cast<uint16_t*>(y);
-        if (mb == 1u)      hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<1, true, uint16_t>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
-        else if (mb == 4u) hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<4, true, uint16_t>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
-        else               hipLaunchKernelGGL((dense_gemv_bf16_p12_kernel<8, true, uint16_t>), grid, block, 0, hs, wb, ab, xp, gp, yp, p);
+        if (fuse_gate) launch_dense_bf16_p12_impl<true, uint16_t, true>(hs, grid, block, mb, wb, ab, xp, gp, yp, p);
+        else           launch_dense_bf16_p12_impl<true, uint16_t, false>(hs, grid, block, mb, wb, ab, xp, gp, yp, p);
     }
 }
 

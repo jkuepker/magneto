@@ -47,4 +47,22 @@ constexpr uint32_t verify_commit_rows(uint32_t accepted, uint32_t n_emit) noexce
     return verified < emitted ? verified : emitted;
 }
 
+// Per-request speculative admission gate: even `suffix` stays off under burst concurrency (`admit_demand >
+// spec_max_batch`) so high-concurrency requests never speculate during tail drain.
+constexpr bool qwen4_request_spec_allowed(bool     spec_enabled,
+                                          bool     has_drafter,
+                                          bool     greedy,
+                                          uint32_t admit_demand,
+                                          uint32_t spec_max_batch) noexcept {
+    return spec_enabled && has_drafter && greedy && admit_demand <= spec_max_batch;
+}
+
+// Per-step decode-group gate keyed by total active slots (not just `dec.size()`) so staggered prefill completion
+// inside a high-concurrency burst never treats an early-finishing slot as a solo `c <= 2` speculative step.
+constexpr bool qwen4_spec_batch_allowed(uint32_t active_seqs,
+                                        uint32_t spec_max_batch,
+                                        uint32_t spec_k) noexcept {
+    return active_seqs <= spec_max_batch && spec_k > 0u;
+}
+
 } // namespace magneto::qwen4

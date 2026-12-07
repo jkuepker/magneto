@@ -45,6 +45,7 @@
 #include "magneto/tokenizer.hpp"
 #include "magneto/types.hpp"
 
+#include "../../../core/runtime/scheduler.hpp"
 #include "../../../core/runtime/suffix_automaton.hpp"
 
 #include <algorithm>
@@ -745,6 +746,32 @@ private:
                 }
                 if (stop_req_) break;
             }
+            // Zero-solo-penalty burst drain before admitting / stepping: when a sibling thread is mid-burst-submit
+            // (`global_inflight_burst_submits > 0`) or (while idle) tokenizing a concurrent HTTP request
+            // (`global_inflight_tokenizing > 0`), wait <= 2.5 ms so all B requests enter admission together.
+            {
+                uint32_t in_sub = cache::global_inflight_burst_submits().load(std::memory_order_acquire);
+                uint32_t in_tok = (active_.load(std::memory_order_relaxed) == 0u)
+                                      ? cache::global_inflight_tokenizing().load(std::memory_order_acquire)
+                                      : 0u;
+                if (in_sub > 0u || in_tok > 0u) {
+                    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
+                    uint32_t spins = 0u;
+                    while (!stop_req_ && std::chrono::steady_clock::now() < wait_deadline) {
+                        in_sub = cache::global_inflight_burst_submits().load(std::memory_order_acquire);
+                        in_tok = (active_.load(std::memory_order_relaxed) == 0u)
+                                     ? cache::global_inflight_tokenizing().load(std::memory_order_acquire)
+                                     : 0u;
+                        if (in_sub == 0u && in_tok == 0u) break;
+                        if (in_sub > 0u && spins < 64u) {
+                            ++spins;
+                            std::this_thread::yield();
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::microseconds(75));
+                        }
+                    }
+                }
+            }
             std::lock_guard<std::mutex> g(gpu_mu_);
             iteration();
         }
@@ -873,13 +900,14 @@ private:
         s.t_admit         = Clock::now();
         s.rng             = s.req.sampling.has_seed ? s.req.sampling.seed ^ 0x9E3779B97F4A7C15ULL
                                                     : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
-        const bool spec      = runtime_spec_.load(std::memory_order_relaxed);
-        const uint32_t smax  = spec_max_batch();
-        s.use_mtp            = spec && mtp_ != nullptr && !(s.req.sampling.temperature > 0.0f) && admit_demand_ <= smax;
-        s.use_suffix         = spec && !suffix_.empty();
+        const bool     spec   = runtime_spec_.load(std::memory_order_relaxed);
+        const bool     greedy = !(s.req.sampling.temperature > 0.0f);
+        const uint32_t smax   = spec_max_batch();
+        s.use_mtp             = qwen4_request_spec_allowed(spec, mtp_ != nullptr, greedy, admit_demand_, smax);
+        s.use_suffix          = qwen4_request_spec_allowed(spec, !suffix_.empty(), greedy, admit_demand_, smax);
         // DFlash2 only drafts for greedy requests at low load (spec batches are <= spec_max_batch() sequences): above
         // that the draft KV would have to be ingested for nothing, and a missed ingest cannot be recovered.
-        s.use_dflash         = spec && dflash_ != nullptr && !(s.req.sampling.temperature > 0.0f) && admit_demand_ <= smax;
+        s.use_dflash          = qwen4_request_spec_allowed(spec, dflash_ != nullptr, greedy, admit_demand_, smax);
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (dflash_) dflash_->reset_slot_index(slot);
         if (prefix_cache_ && P >= 64u) {
@@ -1226,7 +1254,7 @@ private:
             if (s.active && s.phase == Seq::Phase::Decode) dec.push_back(&s);
         }
         if (dec.empty()) return;
-        const bool     spec_batch = dec.size() <= spec_max_batch() && spec_k_ > 0u;
+        const bool     spec_batch = qwen4_spec_batch_allowed(active_.load(std::memory_order_relaxed), spec_max_batch(), spec_k_);
         const uint32_t cap_rows   = std::min<uint32_t>(graph_->max_tokens(), kQ4GraphMaxRows);
         const uint32_t rows_max   = 1u + (spec_batch ? spec_k_ : 0u);
         uint32_t       per_group  = std::max<uint32_t>(1u, std::min<uint32_t>(graph_->options().max_seqs_per_step, cap_rows / rows_max));

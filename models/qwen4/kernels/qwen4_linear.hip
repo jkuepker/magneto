@@ -19,10 +19,9 @@
 namespace magneto::qwen4 {
 namespace {
 
-using kernels::bf_dot8_decoded;
-using kernels::bf_hi;
-using kernels::bf_lo;
+using kernels::bf_dot8_f4;
 using kernels::bf_load8;
+using kernels::bf_unpack8_f4;
 using kernels::f2bf_rne;
 using kernels::kWaveSize;
 using kernels::wave32_sum;
@@ -85,20 +84,98 @@ __global__ __launch_bounds__(128) void k_q4_multi_linear(const uint16_t* __restr
     }
 
     const uint16_t* Xb = X + static_cast<uint64_t>(m0) * K;
-    for (uint32_t c = lane; c < k8; c += kWaveSize) {
-        float4 w0[2], w1[2];
-        #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const uint4 wv = bf_load8(wr[q] + static_cast<uint64_t>(c) * 8ULL, w_a16);
-            w0[q] = make_float4(bf_lo(wv.x), bf_hi(wv.x), bf_lo(wv.y), bf_hi(wv.y));
-            w1[q] = make_float4(bf_lo(wv.z), bf_hi(wv.z), bf_lo(wv.w), bf_hi(wv.w));
+    if constexpr (MB == 1) {
+        if (lane < k8) {
+            if (x_a16 && w_a16) {
+                const uint4* __restrict__ w4_0 = reinterpret_cast<const uint4*>(wr[0]);
+                const uint4* __restrict__ w4_1 = reinterpret_cast<const uint4*>(wr[1]);
+                const uint4* __restrict__ x4   = reinterpret_cast<const uint4*>(Xb);
+                uint4 wv0 = w4_0[lane];
+                uint4 wv1 = w4_1[lane];
+                uint4 xv  = x4[lane];
+                for (uint32_t c = lane; c + kWaveSize < k8; c += kWaveSize) {
+                    const uint32_t cn    = c + kWaveSize;
+                    const uint4    wv0_n = w4_0[cn];
+                    const uint4    wv1_n = w4_1[cn];
+                    const uint4    xv_n  = x4[cn];
+                    float4 x0, x1, w0, w1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    bf_unpack8_f4(wv0, w0, w1);
+                    acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    bf_unpack8_f4(wv1, w0, w1);
+                    acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    wv0 = wv0_n;
+                    wv1 = wv1_n;
+                    xv  = xv_n;
+                }
+                float4 x0, x1, w0, w1;
+                bf_unpack8_f4(xv, x0, x1);
+                bf_unpack8_f4(wv0, w0, w1);
+                acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                bf_unpack8_f4(wv1, w0, w1);
+                acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+            } else {
+                uint4 wv0 = bf_load8(wr[0] + static_cast<uint64_t>(lane) * 8ULL, w_a16);
+                uint4 wv1 = bf_load8(wr[1] + static_cast<uint64_t>(lane) * 8ULL, w_a16);
+                uint4 xv  = bf_load8(Xb + static_cast<uint64_t>(lane) * 8ULL, x_a16);
+                for (uint32_t c = lane; c + kWaveSize < k8; c += kWaveSize) {
+                    const uint32_t cn    = c + kWaveSize;
+                    const uint4    wv0_n = bf_load8(wr[0] + static_cast<uint64_t>(cn) * 8ULL, w_a16);
+                    const uint4    wv1_n = bf_load8(wr[1] + static_cast<uint64_t>(cn) * 8ULL, w_a16);
+                    const uint4    xv_n  = bf_load8(Xb + static_cast<uint64_t>(cn) * 8ULL, x_a16);
+                    float4 x0, x1, w0, w1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    bf_unpack8_f4(wv0, w0, w1);
+                    acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    bf_unpack8_f4(wv1, w0, w1);
+                    acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+                    wv0 = wv0_n;
+                    wv1 = wv1_n;
+                    xv  = xv_n;
+                }
+                float4 x0, x1, w0, w1;
+                bf_unpack8_f4(xv, x0, x1);
+                bf_unpack8_f4(wv0, w0, w1);
+                acc[0][0] += bf_dot8_f4(w0, w1, x0, x1);
+                bf_unpack8_f4(wv1, w0, w1);
+                acc[1][0] += bf_dot8_f4(w0, w1, x0, x1);
+            }
         }
-        #pragma unroll
-        for (int m = 0; m < MB; ++m) {
-            if (static_cast<uint32_t>(m) < m_valid) {
-                const uint4 xv = bf_load8(Xb + static_cast<uint64_t>(m) * K + static_cast<uint64_t>(c) * 8ULL, x_a16);
-                #pragma unroll
-                for (int q = 0; q < 2; ++q) acc[q][m] += bf_dot8_decoded(w0[q], w1[q], xv);
+    } else if (x_a16 && w_a16) {
+        const uint4* __restrict__ w4_0 = reinterpret_cast<const uint4*>(wr[0]);
+        const uint4* __restrict__ w4_1 = reinterpret_cast<const uint4*>(wr[1]);
+        for (uint32_t c = lane; c < k8; c += kWaveSize) {
+            float4 w0[2], w1[2];
+            bf_unpack8_f4(w4_0[c], w0[0], w1[0]);
+            bf_unpack8_f4(w4_1[c], w0[1], w1[1]);
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                if (static_cast<uint32_t>(m) < m_valid) {
+                    const uint4 xv = reinterpret_cast<const uint4*>(Xb + static_cast<uint64_t>(m) * K)[c];
+                    float4 x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    #pragma unroll
+                    for (int q = 0; q < 2; ++q) acc[q][m] += bf_dot8_f4(w0[q], w1[q], x0, x1);
+                }
+            }
+        }
+    } else {
+        for (uint32_t c = lane; c < k8; c += kWaveSize) {
+            float4 w0[2], w1[2];
+            #pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const uint4 wv = bf_load8(wr[q] + static_cast<uint64_t>(c) * 8ULL, w_a16);
+                bf_unpack8_f4(wv, w0[q], w1[q]);
+            }
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                if (static_cast<uint32_t>(m) < m_valid) {
+                    const uint4 xv = bf_load8(Xb + static_cast<uint64_t>(m) * K + static_cast<uint64_t>(c) * 8ULL, x_a16);
+                    float4 x0, x1;
+                    bf_unpack8_f4(xv, x0, x1);
+                    #pragma unroll
+                    for (int q = 0; q < 2; ++q) acc[q][m] += bf_dot8_f4(w0[q], w1[q], x0, x1);
+                }
             }
         }
     }

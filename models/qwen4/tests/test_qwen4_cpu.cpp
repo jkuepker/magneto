@@ -10,6 +10,7 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
+#include "../src/qwen4_graph.hpp"
 #include "../src/qwen4_mtp.hpp"
 #include "../src/qwen4_prefix_cache.hpp"
 #include "../src/qwen4_state.hpp"
@@ -1600,7 +1601,59 @@ static void test_mtp_gate_policy() {
     }
 }
 
+// Dense-projection rows-exact policy (c = 16 hipBLASLt / FITQ WMMA dispatch): exhaustive over the step-shape space.
+static void test_dense_rows_exact_policy() {
+    for (int rec = 0; rec < 2; ++rec) {
+        const bool recurrent = rec != 0;
+        for (uint32_t tokens = 1; tokens <= 2048u; ++tokens) {
+            for (uint32_t seqs = 1; seqs <= 32u; ++seqs) {
+                const bool got = qwen4_dense_rows_exact(recurrent, tokens, seqs);
+                // 1. prefill (!recurrent) is never exact.
+                if (!recurrent) CHECK(!got);
+                // 2. c = 1..4 decode and spec verify windows (<= 4 x 4 = 16 rows) stay exact (parity paths).
+                if (recurrent && seqs <= 4u) CHECK(got);
+                // 3. sub-16-row recurrent steps (B = 5..15 decode) stay exact.
+                if (recurrent && tokens < 16u) CHECK(got);
+                // 4. c = 16 decode (16 seqs / 16 tokens) and larger batches leave the SIMT path.
+                if (recurrent && seqs > 4u && tokens >= 16u) CHECK(!got);
+                // Full characterization (no other input may differ).
+                CHECK(got == (recurrent && (seqs <= 4u || tokens < 16u)));
+            }
+        }
+    }
+    CHECK(!qwen4_dense_rows_exact(true, 16u, 16u));   // c = 16 decode
+    CHECK(qwen4_dense_rows_exact(true, 16u, 4u));     // B = 4 x R = 4 verify
+    CHECK(qwen4_dense_rows_exact(true, 15u, 15u));    // B = 15 decode
+    CHECK(!qwen4_dense_rows_exact(true, 16u, 8u));    // prewarm B = 8 x R = 2
+    CHECK(!qwen4_dense_rows_exact(false, 16u, 16u));  // prefill
+}
+
+// Burst speculative admission & step gate: no c > spec_max_batch burst may speculate even when dec_seqs <= 2.
+static void test_burst_spec_admission_policy() {
+    for (uint32_t smax : {2u, 4u}) {
+        for (uint32_t sk : {0u, 3u, 15u}) {
+            for (uint32_t active = 1u; active <= 32u; ++active) {
+                for (uint32_t demand = 1u; demand <= 32u; ++demand) {
+                    for (int g = 0; g < 2; ++g) {
+                        const bool greedy = (g != 0);
+                        const bool req_ok = qwen4_request_spec_allowed(true, true, greedy, demand, smax);
+                        CHECK(req_ok == (greedy && demand <= smax));
+                        CHECK(!qwen4_request_spec_allowed(false, true, greedy, demand, smax));
+                        CHECK(!qwen4_request_spec_allowed(true, false, greedy, demand, smax));
+                        if (demand > smax) CHECK(!req_ok);
+                    }
+                }
+                const bool step_ok = qwen4_spec_batch_allowed(active, smax, sk);
+                CHECK(step_ok == (active <= smax && sk > 0u));
+                if (active > smax) CHECK(!step_ok);  // staggered prefill dec_seqs==1 still blocked when active > smax
+            }
+        }
+    }
+}
+
 int main() {
+    test_burst_spec_admission_policy();
+    test_dense_rows_exact_policy();
     test_mtp_use_class_f_property();
     test_mtp_gate_policy();
     test_verify_commit_early_eos_property();

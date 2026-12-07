@@ -12,14 +12,18 @@
 //                     with both weight rows held in registers (each hn chunk loaded once for the pair); loops over
 //                     <= 16 tokens (weight reuse at B = 4..16). Per (row, token): fixed per-thread chunk order, wave32
 //                     butterfly, wave-ascending LDS merge -> independent of T. K == NIT * 2048 (8192) is specialized.
+//     k_hc_down_x_t1: T == 1 (c = 1 decode): one row per block, chunks streamed (no register-resident row), the exact
+//                     per-row arithmetic of k_hc_down_x (bit-identical).
 //     k_hc_up_mix_x : one wave per PAIR of hidden indices, the 2 x hc W_up rows register-resident, loops over <= 16
 //                     tokens; per index the arithmetic of the reference k_hc_up_mix (bit-identical, independent of T).
 //     The reference one-wave-per-row kernels (k_hc_down / k_hc_up_mix) remain the fallback for unusual dims.
-//   Class F (prefill, launch_hc_read_f / launch_hc_mixer_f; T >= 16, hc == 4, hc*H and lowrank % 16 == 0): hipBLASLt
-//     hi/lo split GEMMs. hn (F32) is split in the norm pass into hn_hi = bf16(hn), hn_lo = bf16(hn - hi); z = hi.W^T +
-//     lo.W^T runs as two BF16 -> F32 GEMMs into ONE F32 buffer (alpha = 1; beta = 0, then 1), so the FP32 activations
-//     keep ~16 mantissa bits against the exact BF16 weights (~1e-5 rel_l2 vs FP64). inj is a SIMT F32 x BF16 kernel
-//     (4 rows). SIMT kernels only fuse the elementwise parts (norm + split, silu + split, sigmoid * hn mean epilogue).
+//   Class F (prefill, launch_hc_read_f / launch_hc_mixer_f; T >= 16, hc == 4, hc*H and lowrank % 16 == 0). Both paths
+//     split the FP32 activations into hi = bf16(v), lo = bf16(v - hi) and run hi.W^T + lo.W^T against the exact BF16
+//     weights with F32 accumulation (~16 mantissa bits, ~1e-5 rel_l2 vs FP64); inj is an exact F32 x BF16 dot.
+//     Fused WMMA (H == 2048, lowrank <= 256, 16 B aligned views): k_hc_norm_down_wmma_f (norm + split + W_down WMMA +
+//     silu, inj fused) -> k_hc_up_mix_wmma_f (W_up WMMA + sigmoid * hn mean); only r_inv [T, 4] and d [T, lowrank]
+//     F32 touch memory. Otherwise hipBLASLt: two BF16 -> F32 GEMMs per projection into ONE F32 buffer (alpha = 1;
+//     beta = 0, then 1) with SIMT elementwise glue (norm + split [+ inj], silu + split, sigmoid * hn mean epilogue).
 // Grids avoid the 2048*k +- 64 wave stall windows (detail::moe_grid_avoid_stall; padding blocks exit block-uniformly
 // before any barrier). No kernel holds a dynamically indexed private array (PRIV = 0).
 
@@ -40,6 +44,7 @@ using kernels::bf_hi;
 using kernels::bf_lo;
 using kernels::bf_pack2;
 using kernels::f2bf_rne;
+using kernels::group16_sum;
 using kernels::wave32_sum;
 
 constexpr uint32_t kWaves     = 8u;
@@ -251,6 +256,48 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x(const float* __restrict_
     }
 }
 
+// Class X down (+ inj) for T == 1 (c = 1 decode): grid (rows)', block 256, block -> ONE weight row r (no token loop,
+// so nothing to reuse a register-resident row for: the chunks stream straight into the fmaf chain, half the VGPRs of
+// the row pair and 2x finer grid granularity). Per row EXACTLY the arithmetic of k_hc_down_x (same chunk map
+// c = (j * 256 + tid) * 8, same ascending dot8 chain, wave32 butterfly, wave-ascending merge, z = sum / hc, strict
+// silu / sigmoid) => bit-identical to row t of any T-row launch.
+template <uint32_t NIT, bool kFullK>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_t1(const float* __restrict__ hn,
+                                                           const uint16_t* __restrict__ w_down,
+                                                           const uint16_t* __restrict__ w_inj,
+                                                           float* __restrict__ dws, float* __restrict__ inj,
+                                                           uint32_t K, uint32_t hc, uint32_t lowrank, uint32_t rows) {
+    __shared__ float s_red[kWaves];
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;  // block-uniform (stall-avoidance padding), before the barrier
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  lane = tid & 31u;
+    const uint32_t  wave = tid >> 5;
+    const uint16_t* wrow = (r < lowrank) ? (w_down + uint64_t(r) * K) : (w_inj + uint64_t(r - lowrank) * K);
+    float           a    = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < NIT; ++j) {
+        const uint32_t c = (j * 256u + tid) * 8u;
+        if (kFullK || c < K) {
+            const uint4  wv = *reinterpret_cast<const uint4*>(wrow + c);
+            const float4 x0 = *reinterpret_cast<const float4*>(hn + c);
+            const float4 x1 = *reinterpret_cast<const float4*>(hn + c + 4u);
+            a = dot8(wv, x0, x1, a);
+        }
+    }
+    a = wave32_sum(a);
+    if (lane == 0u) s_red[wave] = a;
+    q4_lds_barrier();
+    if (tid == 0u) {
+        float sum = s_red[0];
+#pragma unroll
+        for (uint32_t w = 1; w < kWaves; ++w) sum += s_red[w];
+        const float z = sum / float(hc);
+        if (r < lowrank) dws[r] = silu_f32(z);
+        else             inj[r - lowrank] = 2.0f * sigmoid_f32(z);
+    }
+}
+
 constexpr uint32_t kXUpCols = 2u;
 
 // Low-VGPR streaming Class X up+mix for T == 1: keeps only 2 streams of W_up in flight (cur + nxt prefetch)
@@ -405,16 +452,27 @@ uint32_t elementwise_blocks(uint64_t n) {
     return detail::moe_grid_avoid_stall(1u, static_cast<uint32_t>(b < 8192u ? b : 8192u), 8u);
 }
 
-// Wave counts at the production shape (hc * H = 8192, rows = 256 + 4, H = 2048, T <= 16): down 130 blocks x 8 =
-// 1040 waves, up_mix 128 x 8 = 1024 waves -- one resident round, far from every 2048*k +- 64 window (the former
-// one-row / one-index-per-wave grids needed 260 / 256 blocks, padded to 265 = 2120 waves). moe_grid_avoid_stall stays
-// as the general guard (padding blocks exit block-uniformly before any barrier).
+// Wave counts at the production shape (hc * H = 8192, rows = 256 + 4, H = 2048): T >= 2 down 130 row-pair blocks x 8 =
+// 1040 waves per 16-token group, up_mix 128 x 8 = 1024 waves. T == 1 down is one row per block: 260 blocks x 8 = 2080
+// waves sits inside the 2048 +- 64 window, so moe_grid_avoid_stall pads it to 265 blocks (2120 waves). Padding blocks
+// exit block-uniformly before any barrier.
 template <uint32_t NIT>
 void launch_down_x(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
                    uint32_t T, uint32_t K, uint32_t rows) {
+    const auto* wd = static_cast<const uint16_t*>(w.w_down.dev_ptr);
+    if (T == 1u) {
+        const uint32_t g1 = detail::moe_grid_avoid_stall(1u, rows, kWaves);
+        if (K == NIT * 2048u) {
+            hipLaunchKernelGGL((k_hc_down_x_t1<NIT, true>), dim3(g1), dim3(kThreads), 0, st, hn, wd, wi, dws, inj, K,
+                               w.hc, w.lowrank, rows);
+        } else {
+            hipLaunchKernelGGL((k_hc_down_x_t1<NIT, false>), dim3(g1), dim3(kThreads), 0, st, hn, wd, wi, dws, inj, K,
+                               w.hc, w.lowrank, rows);
+        }
+        return;
+    }
     const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
     const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
-    const auto*    wd = static_cast<const uint16_t*>(w.w_down.dev_ptr);
     if (K == NIT * 2048u) {
         hipLaunchKernelGGL((k_hc_down_x<NIT, true>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wd, wi, dws, inj, T, K,
                            w.hc, w.lowrank, rows);
@@ -788,8 +846,418 @@ __global__ __launch_bounds__(256) void k_hc_up_epilogue_vec8(const float* __rest
     *reinterpret_cast<uint4*>(x_out + uint64_t(t) * hidden + d) = make_uint4(p0, p1, p2, p3);
 }
 
-// Class F collapse (see the header comment): norm + split -> [inj] -> hi/lo down GEMMs -> silu + split -> hi/lo up
-// GEMMs -> sigmoid * hn mean epilogue. Enqueue-only (HipGraph-capturable), deterministic for a given T.
+// ---------------------------------------------------------------------------------------------------------
+// Fused Class F (hc == 4, H == 2048, lowrank % 16 == 0 && lowrank <= 256): two BF16 WMMA kernels, no hipBLASLt.
+// gfx1201 wave32 v_wmma_f32_16x16x16_bf16, acc = wmma(wf, xf, acc): lane (l_idx = lane & 15, h_hlf = lane >> 4)
+// feeds row l_idx (K elements c_loc * 8 .. +7) of both operands and receives acc[j] = C[xf row l_idx][wf row
+// h_hlf * 8 + j] (same map as dense_gemv.hip dense_wmma_store_row8 / qwen4_moe_fp8_wmma.hip store_mid8). wf = weight
+// rows, xf = token rows, so every lane owns ONE token and 8 contiguous outputs: 16 B h / norm_w / x_out accesses and
+// 2 x float4 d stores.
+// ---------------------------------------------------------------------------------------------------------
+typedef float  v8f32  __attribute__((ext_vector_type(8)));
+typedef __bf16 v8bf16 __attribute__((ext_vector_type(8)));
+
+constexpr uint32_t kFBM = 16u;          // tokens per tile (one WMMA M/N edge)
+constexpr uint32_t kFH  = 2048u;        // hidden (fused path only)
+constexpr uint32_t kFK  = 4u * kFH;     // hc * H = 8192
+constexpr uint32_t kFBK = 128u;         // down-kernel K chunk: 16 tokens x 128 = one uint4 per thread
+constexpr uint32_t kFBC = kWaves * 16u; // up-kernel hidden columns per block (wave -> 16 columns)
+
+__device__ __forceinline__ v8bf16 u4_to_v8bf16(uint4 u) { return __builtin_bit_cast(v8bf16, u); }
+
+__device__ __forceinline__ v8f32 wmma_bf16(v8bf16 a, v8bf16 b, v8f32 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+// Wave-private LDS hand-off (s_w[wid] is written and read by its own wave only; DS ops of one wave execute in order):
+// a wavefront-scope compiler fence on BOTH sides of every write phase (WAR vs the previous reads, RAW for the next).
+__device__ __forceinline__ void q4_wave_lds_fence() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#endif
+}
+
+// acc += W_down[16 rows, 64 K] (wave-private sw, [r][c ^ (r & 7)]) x hn_{hi, lo}[16 tokens, same 64 K] for the kh-th
+// 64-wide half of the 128-wide chunk ([tm][c ^ tm]): 4 K-steps x (hi, lo).
+__device__ __forceinline__ v8f32 down_wmma_k64(const uint4 (&sw)[16][8], const uint4 (&shi)[kFBM][kFBK / 8u],
+                                               const uint4 (&slo)[kFBM][kFBK / 8u], uint32_t kh, uint32_t l_idx,
+                                               uint32_t h_hlf, v8f32 acc) {
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 4u; ++ks) {
+        const uint32_t c_loc = ks * 2u + h_hlf;
+        const uint32_t xc    = (kh * 8u + c_loc) ^ l_idx;
+        const v8bf16   wf    = u4_to_v8bf16(sw[l_idx][c_loc ^ (l_idx & 7u)]);
+        acc = wmma_bf16(wf, u4_to_v8bf16(shi[l_idx][xc]), acc);
+        acc = wmma_bf16(wf, u4_to_v8bf16(slo[l_idx][xc]), acc);
+    }
+    return acc;
+}
+
+// One wave's 16 x 64 W_down group (rows q * 4 + sub_r, q = 0..3, of the tile; p = &W_down[tile row sub_r, column
+// k0 + kh * 64 + sub_c * 8]): 4 named uint4 (no private array), 128 B coalesced per 8 lanes.
+__device__ __forceinline__ void load_w4(const uint16_t* __restrict__ p, uint4& a, uint4& b, uint4& c, uint4& d) {
+    a = *reinterpret_cast<const uint4*>(p);
+    b = *reinterpret_cast<const uint4*>(p + 4ull * kFK);
+    c = *reinterpret_cast<const uint4*>(p + 8ull * kFK);
+    d = *reinterpret_cast<const uint4*>(p + 12ull * kFK);
+}
+
+// Stage a load_w4 group into the wave-private sw ([r][c ^ (r & 7)]), fenced on both sides (WAR / RAW).
+__device__ __forceinline__ void stage_w4(uint4 (&sw)[16][8], uint32_t sub_r, uint32_t sub_c, uint4 a, uint4 b,
+                                         uint4 c, uint4 d) {
+    q4_wave_lds_fence();
+    sw[sub_r][sub_c ^ (sub_r & 7u)]               = a;
+    sw[sub_r + 4u][sub_c ^ ((sub_r + 4u) & 7u)]   = b;
+    sw[sub_r + 8u][sub_c ^ ((sub_r + 8u) & 7u)]   = c;
+    sw[sub_r + 12u][sub_c ^ ((sub_r + 12u) & 7u)] = d;
+    q4_wave_lds_fence();
+}
+
+// d[t, r_base + 8 h_hlf + j] = silu(acc[j] / 4) for the lane's token row (dst = &d[t, r_base + 8 h_hlf], 16 B aligned).
+__device__ __forceinline__ void store_silu8(float* __restrict__ dst, v8f32 a) {
+    *reinterpret_cast<float4*>(dst) = make_float4(silu_f32_fast(a[0] * 0.25f), silu_f32_fast(a[1] * 0.25f),
+                                                  silu_f32_fast(a[2] * 0.25f), silu_f32_fast(a[3] * 0.25f));
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(silu_f32_fast(a[4] * 0.25f), silu_f32_fast(a[5] * 0.25f),
+                                                      silu_f32_fast(a[6] * 0.25f), silu_f32_fast(a[7] * 0.25f));
+}
+
+// Kernel 1: norm + hi/lo split + W_down WMMA (+ exact F32 W_inj dot). grid (ceil(T / 16))', block 256 -> 16 tokens.
+//   pass 1: wave -> 8 (token, stream) rows, 32 lanes x 16 B per load (512 B coalesced), wave32 sum -> r_inv
+//           (s_rinv in LDS + r_inv[T, 4] F32 for kernel 2).
+//   pass 2: K = 8192 in 128-wide chunks (the stream s = k0 / 2048 is chunk-uniform). Thread (tm = tid / 16, c8 = tid %
+//           16) loads ONE uint4 of h and of norm_w, forms hn = (h r) (1 + w) in F32, writes hn_hi / hn_lo (zeros for
+//           tail tokens) to LDS and (kWithInj) accumulates the 4 W_inj dots from the exact F32 hn. Wave w owns the
+//           W_down row tiles 16 w and 16 (w + 8) (active when < lowrank: all 16 tiles of lowrank = 256 in ONE pass
+//           over h), staged through wave-private LDS with 128 B coalesced row segments.
+//   epilogue: d[t, r] = silu(z / 4) (F32 [T, lowrank]); inj = 2 sigmoid(z_inj / 4) via a 16-lane butterfly.
+// LDS 24,832 B (2 blocks / CU). Deterministic: fixed chunk order, fixed WMMA sequence, fixed butterfly.
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const uint16_t* __restrict__ w_down,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ r_inv, float* __restrict__ d, float* __restrict__ inj,
+    uint32_t num_tokens, uint32_t lowrank, float eps) {
+    __shared__ float s_rinv[kFBM][4];          //    256 B
+    __shared__ uint4 s_hi[kFBM][kFBK / 8u];    //  4,096 B  hn_hi chunk, [tm][c ^ tm]
+    __shared__ uint4 s_lo[kFBM][kFBK / 8u];    //  4,096 B  hn_lo chunk, [tm][c ^ tm]
+    __shared__ uint4 s_w[kWaves][16][8];       // 16,384 B  wave-private W_down 16 x 64 tiles, [r][c ^ (r & 7)]
+    const uint32_t t0 = blockIdx.x * kFBM;
+    if (t0 >= num_tokens) return;  // block-uniform (stall-avoidance padding), before any barrier
+    const uint32_t  m_valid = (num_tokens - t0) < kFBM ? (num_tokens - t0) : kFBM;
+    const uint32_t  tid     = threadIdx.x;
+    const uint32_t  lane    = tid & 31u;
+    const uint32_t  wid     = tid >> 5;
+    const uint16_t* hb      = h + uint64_t(t0) * kFK;
+
+    // ---- pass 1: r_inv[t, s] = 1 / sqrt(mean_c h[t, s, c]^2 + eps) ----
+#pragma unroll 1
+    for (uint32_t q = 0u; q < 8u; ++q) {
+        const uint32_t g  = wid * 8u + q;
+        const uint32_t tm = g >> 2;
+        const uint32_t s  = g & 3u;
+        float          r  = 0.0f;
+        if (tm < m_valid) {  // wave-uniform
+            const uint16_t* row = hb + uint64_t(tm) * kFK + s * kFH + lane * 8u;
+            float           ss  = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint4 v  = *reinterpret_cast<const uint4*>(row + i * 256u);
+                const float x0 = bf_lo(v.x), x1 = bf_hi(v.x), x2 = bf_lo(v.y), x3 = bf_hi(v.y);
+                const float x4 = bf_lo(v.z), x5 = bf_hi(v.z), x6 = bf_lo(v.w), x7 = bf_hi(v.w);
+                ss = fmaf(x0, x0, ss); ss = fmaf(x1, x1, ss); ss = fmaf(x2, x2, ss); ss = fmaf(x3, x3, ss);
+                ss = fmaf(x4, x4, ss); ss = fmaf(x5, x5, ss); ss = fmaf(x6, x6, ss); ss = fmaf(x7, x7, ss);
+            }
+            ss = wave32_sum(ss);
+            r  = 1.0f / sqrtf(ss * (1.0f / float(kFH)) + eps);
+            if (lane == 0u) r_inv[uint64_t(t0 + tm) * 4u + s] = r;
+        }
+        if (lane == 0u) s_rinv[tm][s] = r;  // 0 for tail tokens
+    }
+    q4_lds_barrier();
+
+    // ---- pass 2: streamed K chunks -> hn hi/lo (LDS) -> W_down WMMA ----
+    const uint32_t  tm     = tid >> 4;  // staging token row (16 threads per row: tm = 2 wid + h_hlf)
+    const uint32_t  c8     = tid & 15u; // staging uint4 column within the 128-wide chunk
+    const bool      row_ok = tm < m_valid;
+    const uint32_t  h_hlf  = lane >> 4;
+    const uint32_t  l_idx  = lane & 15u;
+    const uint32_t  sub_r  = lane >> 3;  // W_down staging: 4 rows x 128 B per load
+    const uint32_t  sub_c  = lane & 7u;
+    const uint32_t  r_t0   = wid * 16u;
+    const uint32_t  r_t1   = r_t0 + kWaves * 16u;
+    const bool      has0   = r_t0 < lowrank;  // wave-uniform
+    const bool      has1   = r_t1 < lowrank;  // wave-uniform
+    const uint16_t* hrow   = hb + uint64_t(row_ok ? tm : 0u) * kFK + c8 * 8u;
+    const uint16_t* nwp    = norm_w + c8 * 8u;
+    const uint16_t* wd0    = w_down + uint64_t(has0 ? (r_t0 + sub_r) : 0u) * kFK + sub_c * 8u;
+    const uint16_t* wd1    = w_down + uint64_t(has1 ? (r_t1 + sub_r) : 0u) * kFK + sub_c * 8u;
+    const uint4     z4     = make_uint4(0u, 0u, 0u, 0u);
+    const v8f32     z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32           acc0   = z8;
+    v8f32           acc1   = z8;
+    [[maybe_unused]] float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
+
+#pragma unroll 1
+    for (uint32_t k0 = 0u; k0 < kFK; k0 += kFBK) {
+        // Activation-side loads first (hn needs only these), then the first W_down group (tile 0, kh 0), whose
+        // latency hides behind the hn split + block barrier. No private arrays anywhere (PRIV = 0).
+        const uint4 hv = row_ok ? *reinterpret_cast<const uint4*>(hrow + k0) : z4;
+        const uint4 nw = *reinterpret_cast<const uint4*>(nwp + k0);
+        [[maybe_unused]] uint4 wi0 = z4, wi1 = z4, wi2 = z4, wi3 = z4;
+        if constexpr (kWithInj) {
+            const uint16_t* wip = w_inj + k0 + c8 * 8u;
+            wi0 = *reinterpret_cast<const uint4*>(wip);
+            wi1 = *reinterpret_cast<const uint4*>(wip + uint64_t(kFK));
+            wi2 = *reinterpret_cast<const uint4*>(wip + 2ull * kFK);
+            wi3 = *reinterpret_cast<const uint4*>(wip + 3ull * kFK);
+        }
+        uint4 wq0 = z4, wq1 = z4, wq2 = z4, wq3 = z4;  // current W_down group
+        uint4 wn0 = z4, wn1 = z4, wn2 = z4, wn3 = z4;  // next W_down group (in flight during the current WMMAs)
+        if (has0) load_w4(wd0 + k0, wq0, wq1, wq2, wq3);  // wave-uniform
+
+        const float r  = s_rinv[tm][k0 / kFH];
+        const float o0 = (bf_lo(hv.x) * r) * (1.0f + bf_lo(nw.x));
+        const float o1 = (bf_hi(hv.x) * r) * (1.0f + bf_hi(nw.x));
+        const float o2 = (bf_lo(hv.y) * r) * (1.0f + bf_lo(nw.y));
+        const float o3 = (bf_hi(hv.y) * r) * (1.0f + bf_hi(nw.y));
+        const float o4 = (bf_lo(hv.z) * r) * (1.0f + bf_lo(nw.z));
+        const float o5 = (bf_hi(hv.z) * r) * (1.0f + bf_hi(nw.z));
+        const float o6 = (bf_lo(hv.w) * r) * (1.0f + bf_lo(nw.w));
+        const float o7 = (bf_hi(hv.w) * r) * (1.0f + bf_hi(nw.w));
+        uint4 hi = z4;
+        uint4 lo = z4;
+        if (row_ok) {
+            hi = make_uint4(bf_pack2(o0, o1), bf_pack2(o2, o3), bf_pack2(o4, o5), bf_pack2(o6, o7));
+            lo = make_uint4(bf_pack2(o0 - bf_lo(hi.x), o1 - bf_hi(hi.x)), bf_pack2(o2 - bf_lo(hi.y), o3 - bf_hi(hi.y)),
+                            bf_pack2(o4 - bf_lo(hi.z), o5 - bf_hi(hi.z)), bf_pack2(o6 - bf_lo(hi.w), o7 - bf_hi(hi.w)));
+        }
+        s_hi[tm][c8 ^ tm] = hi;  // tail tokens stage zeros: WMMA never sees stale LDS
+        s_lo[tm][c8 ^ tm] = lo;
+        if constexpr (kWithInj) {
+            const float4 x0 = make_float4(o0, o1, o2, o3);
+            const float4 x1 = make_float4(o4, o5, o6, o7);
+            ia0 = dot8(wi0, x0, x1, ia0);
+            ia1 = dot8(wi1, x0, x1, ia1);
+            ia2 = dot8(wi2, x0, x1, ia2);
+            ia3 = dot8(wi3, x0, x1, ia3);
+        }
+        q4_lds_barrier();  // hn hi / lo chunk visible
+
+        // Groups (tile, kh) = (0, 0) -> (0, 1) -> (1, 0) -> (1, 1); each one's successor is loaded before its WMMAs.
+        // has1 implies has0 (r_t1 > r_t0). Per accumulator the K order is kh 0 then kh 1, as before.
+        if (has0) {  // wave-uniform
+            load_w4(wd0 + k0 + 64u, wn0, wn1, wn2, wn3);
+            stage_w4(s_w[wid], sub_r, sub_c, wq0, wq1, wq2, wq3);
+            acc0 = down_wmma_k64(s_w[wid], s_hi, s_lo, 0u, l_idx, h_hlf, acc0);
+            if (has1) load_w4(wd1 + k0, wq0, wq1, wq2, wq3);  // wave-uniform
+            stage_w4(s_w[wid], sub_r, sub_c, wn0, wn1, wn2, wn3);
+            acc0 = down_wmma_k64(s_w[wid], s_hi, s_lo, 1u, l_idx, h_hlf, acc0);
+            if (has1) {  // wave-uniform
+                load_w4(wd1 + k0 + 64u, wn0, wn1, wn2, wn3);
+                stage_w4(s_w[wid], sub_r, sub_c, wq0, wq1, wq2, wq3);
+                acc1 = down_wmma_k64(s_w[wid], s_hi, s_lo, 0u, l_idx, h_hlf, acc1);
+                stage_w4(s_w[wid], sub_r, sub_c, wn0, wn1, wn2, wn3);
+                acc1 = down_wmma_k64(s_w[wid], s_hi, s_lo, 1u, l_idx, h_hlf, acc1);
+            }
+        }
+        q4_lds_barrier();  // every wave is done with s_hi / s_lo (and s_w) before the next chunk overwrites them
+    }
+
+    if constexpr (kWithInj) {
+        // Lanes c8 = 0..15 of a half-wave own token tm: xor 1, 2, 4, 8 never crosses the half (all 32 lanes shuffle).
+        ia0 = group16_sum(ia0);
+        ia1 = group16_sum(ia1);
+        ia2 = group16_sum(ia2);
+        ia3 = group16_sum(ia3);
+        if (c8 == 0u && row_ok) {
+            float* ip = inj + uint64_t(t0 + tm) * 4u;
+            ip[0] = 2.0f * sigmoid_f32(ia0 * 0.25f);
+            ip[1] = 2.0f * sigmoid_f32(ia1 * 0.25f);
+            ip[2] = 2.0f * sigmoid_f32(ia2 * 0.25f);
+            ip[3] = 2.0f * sigmoid_f32(ia3 * 0.25f);
+        }
+    }
+    if (l_idx < m_valid) {
+        float* drow = d + uint64_t(t0 + l_idx) * lowrank + h_hlf * 8u;
+        if (has0) store_silu8(drow + r_t0, acc0);
+        if (has1) store_silu8(drow + r_t1, acc1);
+    }
+}
+
+// Kernel 2: up WMMA + sigmoid * hn mean. grid (2048 / 128, (ceil(T / 16))'), block 256 -> 16 tokens x 128 hidden
+// columns; wave w -> columns c_base = 128 bx + 16 w for all 4 streams. d [16, lowrank] is split once into d_hi / d_lo
+// in LDS (the ONLY block barrier); per stream the wave streams its 16 W_up rows in 32-wide r chunks through
+// wave-private LDS (64 B coalesced row segments, next chunk's loads in flight during the WMMAs), then folds
+// sigmoid(u) * hn (hn rebuilt from h, r_inv, norm_w with kernel 1's exact arithmetic) into 8 F32 accumulators.
+// x = bf16(acc / 4): one 16 B store per lane. LDS 24,832 B. Nothing of u touches memory.
+__global__ __launch_bounds__(kThreads) void k_hc_up_mix_wmma_f(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const uint16_t* __restrict__ w_up,
+    const float* __restrict__ r_inv, const float* __restrict__ d, uint16_t* __restrict__ x_out, uint32_t num_tokens,
+    uint32_t lowrank) {
+    __shared__ float s_rinv[kFBM][4];      //    256 B
+    __shared__ uint4 s_dhi[kFBM][32];      //  8,192 B  d_hi [tm][c ^ tm], lowrank <= 256
+    __shared__ uint4 s_dlo[kFBM][32];      //  8,192 B  d_lo [tm][c ^ tm]
+    __shared__ uint4 s_w[kWaves][16][4];   //  8,192 B  wave-private W_up 16 x 32 tiles, [r][c ^ ((r >> 2) & 3)]
+    const uint32_t t0 = blockIdx.y * kFBM;
+    if (t0 >= num_tokens) return;  // block-uniform (stall-avoidance padding), before the barrier
+    const uint32_t m_valid = (num_tokens - t0) < kFBM ? (num_tokens - t0) : kFBM;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wid     = tid >> 5;
+
+    if (tid < kFBM * 4u) {
+        const uint32_t tm = tid >> 2;
+        const uint32_t s  = tid & 3u;
+        s_rinv[tm][s] = tm < m_valid ? r_inv[uint64_t(t0 + tm) * 4u + s] : 0.0f;
+    }
+    const uint32_t nc8 = lowrank >> 3;  // <= 32 uint4 per token row
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t e  = i * kThreads + tid;
+        const uint32_t tm = e >> 5;
+        const uint32_t c8 = e & 31u;
+        if (c8 < nc8) {
+            float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 b = a;
+            if (tm < m_valid) {  // tail tokens stage zeros
+                const float* dp = d + uint64_t(t0 + tm) * lowrank + c8 * 8u;
+                a = *reinterpret_cast<const float4*>(dp);
+                b = *reinterpret_cast<const float4*>(dp + 4u);
+            }
+            const uint4 hi = make_uint4(bf_pack2(a.x, a.y), bf_pack2(a.z, a.w), bf_pack2(b.x, b.y), bf_pack2(b.z, b.w));
+            const uint4 lo = make_uint4(bf_pack2(a.x - bf_lo(hi.x), a.y - bf_hi(hi.x)),
+                                        bf_pack2(a.z - bf_lo(hi.y), a.w - bf_hi(hi.y)),
+                                        bf_pack2(b.x - bf_lo(hi.z), b.y - bf_hi(hi.z)),
+                                        bf_pack2(b.z - bf_lo(hi.w), b.w - bf_hi(hi.w)));
+            s_dhi[tm][c8 ^ tm] = hi;
+            s_dlo[tm][c8 ^ tm] = lo;
+        }
+    }
+    q4_lds_barrier();  // s_rinv, s_dhi, s_dlo visible; no block barrier after this point
+
+    const uint32_t  h_hlf  = lane >> 4;
+    const uint32_t  l_idx  = lane & 15u;
+    const uint32_t  sub_r  = lane >> 2;  // W_up staging: 8 rows x 64 B per load (rows sub_r, sub_r + 8)
+    const uint32_t  sub_c  = lane & 3u;
+    const uint32_t  sw_rd  = (l_idx >> 2) & 3u;
+    const uint32_t  sw_w0  = (sub_r >> 2) & 3u;
+    const uint32_t  sw_w1  = ((sub_r + 8u) >> 2) & 3u;
+    const uint32_t  c_base = blockIdx.x * kFBC + wid * 16u;
+    const bool      row_ok = l_idx < m_valid;
+    const uint16_t* hrow   = h + uint64_t(t0 + (row_ok ? l_idx : 0u)) * kFK + c_base + h_hlf * 8u;
+    const uint64_t  r8     = uint64_t(8u) * lowrank;
+    const uint4     z4     = make_uint4(0u, 0u, 0u, 0u);
+    const v8f32     z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32           out    = z8;
+
+#pragma unroll 1
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t  col  = s * kFH;
+        const uint4     hv   = row_ok ? *reinterpret_cast<const uint4*>(hrow + col) : z4;
+        const uint4     nw   = *reinterpret_cast<const uint4*>(norm_w + col + c_base + h_hlf * 8u);
+        const uint16_t* wrow = w_up + uint64_t(col + c_base + sub_r) * lowrank + sub_c * 8u;
+        const bool      ok0  = sub_c * 8u < lowrank;
+        uint4           wn0  = ok0 ? *reinterpret_cast<const uint4*>(wrow) : z4;
+        uint4           wn1  = ok0 ? *reinterpret_cast<const uint4*>(wrow + r8) : z4;
+        v8f32           u_hi = z8;
+        v8f32           u_lo = z8;
+#pragma unroll 1
+        for (uint32_t rk = 0u; rk < lowrank; rk += 32u) {
+            const uint4    w0 = wn0;
+            const uint4    w1 = wn1;
+            const uint32_t rn = rk + 32u;
+            if (rn < lowrank) {  // wave-uniform: prefetch the next 32-wide chunk
+                const bool ok = (rn + sub_c * 8u) < lowrank;
+                wn0 = ok ? *reinterpret_cast<const uint4*>(wrow + rn) : z4;
+                wn1 = ok ? *reinterpret_cast<const uint4*>(wrow + r8 + rn) : z4;
+            }
+            q4_wave_lds_fence();
+            s_w[wid][sub_r][sub_c ^ sw_w0]      = w0;
+            s_w[wid][sub_r + 8u][sub_c ^ sw_w1] = w1;
+            q4_wave_lds_fence();
+            const uint32_t xc0 = rk >> 3;
+            {
+                const v8bf16   wf = u4_to_v8bf16(s_w[wid][l_idx][h_hlf ^ sw_rd]);
+                const uint32_t xc = (xc0 + h_hlf) ^ l_idx;
+                u_hi = wmma_bf16(wf, u4_to_v8bf16(s_dhi[l_idx][xc]), u_hi);
+                u_lo = wmma_bf16(wf, u4_to_v8bf16(s_dlo[l_idx][xc]), u_lo);
+            }
+            if (rk + 16u < lowrank) {  // wave-uniform (lowrank % 32 == 16: the last chunk has one K-step)
+                const v8bf16   wf = u4_to_v8bf16(s_w[wid][l_idx][(2u + h_hlf) ^ sw_rd]);
+                const uint32_t xc = (xc0 + 2u + h_hlf) ^ l_idx;
+                u_hi = wmma_bf16(wf, u4_to_v8bf16(s_dhi[l_idx][xc]), u_hi);
+                u_lo = wmma_bf16(wf, u4_to_v8bf16(s_dlo[l_idx][xc]), u_lo);
+            }
+        }
+        const v8f32 u = u_hi + u_lo;
+        // u[j] = (W_up d)[t0 + l_idx, s * H + c_base + 8 h_hlf + j]; hn with kernel 1's exact arithmetic.
+        const float r = s_rinv[l_idx][s];
+        out[0] = fmaf(sigmoid_f32_fast(u[0]), (bf_lo(hv.x) * r) * (1.0f + bf_lo(nw.x)), out[0]);
+        out[1] = fmaf(sigmoid_f32_fast(u[1]), (bf_hi(hv.x) * r) * (1.0f + bf_hi(nw.x)), out[1]);
+        out[2] = fmaf(sigmoid_f32_fast(u[2]), (bf_lo(hv.y) * r) * (1.0f + bf_lo(nw.y)), out[2]);
+        out[3] = fmaf(sigmoid_f32_fast(u[3]), (bf_hi(hv.y) * r) * (1.0f + bf_hi(nw.y)), out[3]);
+        out[4] = fmaf(sigmoid_f32_fast(u[4]), (bf_lo(hv.z) * r) * (1.0f + bf_lo(nw.z)), out[4]);
+        out[5] = fmaf(sigmoid_f32_fast(u[5]), (bf_hi(hv.z) * r) * (1.0f + bf_hi(nw.z)), out[5]);
+        out[6] = fmaf(sigmoid_f32_fast(u[6]), (bf_lo(hv.w) * r) * (1.0f + bf_lo(nw.w)), out[6]);
+        out[7] = fmaf(sigmoid_f32_fast(u[7]), (bf_hi(hv.w) * r) * (1.0f + bf_hi(nw.w)), out[7]);
+    }
+    if (row_ok) {
+        *reinterpret_cast<uint4*>(x_out + uint64_t(t0 + l_idx) * kFH + c_base + h_hlf * 8u) =
+            make_uint4(bf_pack2(out[0] * 0.25f, out[1] * 0.25f), bf_pack2(out[2] * 0.25f, out[3] * 0.25f),
+                       bf_pack2(out[4] * 0.25f, out[5] * 0.25f), bf_pack2(out[6] * 0.25f, out[7] * 0.25f));
+    }
+}
+
+// Fused Class F host side. Workspace: r_inv F32 [T, 4] | d F32 [T, lowrank] (a tiny prefix of the Class F layout,
+// which the caller already validated). Enqueue-only (HipGraph-capturable), deterministic for a given T.
+Status hc_collapse_f_wmma(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                          const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps) {
+    const uint32_t R          = w.lowrank;
+    const uint64_t rinv_bytes = q4_align256(uint64_t(num_tokens) * 4u * sizeof(float));
+    const uint64_t d_bytes    = q4_align256(uint64_t(num_tokens) * R * sizeof(float));
+    if (!fits(workspace, rinv_bytes + d_bytes)) return bad("class F workspace too small");
+    auto* const     ws   = static_cast<uint8_t*>(workspace.dev_ptr);
+    float* const    rinv = reinterpret_cast<float*>(ws);
+    float* const    dws  = reinterpret_cast<float*>(ws + rinv_bytes);
+    const auto      st   = static_cast<hipStream_t>(stream.native_handle());
+    const auto*     hp   = static_cast<const uint16_t*>(h.dev_ptr);
+    const auto*     nwp  = static_cast<const uint16_t*>(w.norm_w.dev_ptr);
+    const auto*     wdp  = static_cast<const uint16_t*>(w.w_down.dev_ptr);
+    const auto*     wup  = static_cast<const uint16_t*>(w.w_up.dev_ptr);
+    uint16_t* const xo   = static_cast<uint16_t*>(x_out.dev_ptr);
+    const uint32_t  n_m  = (num_tokens + kFBM - 1u) / kFBM;
+
+    // T = 4096: 256 tiles x 8 = 2048 waves -> padded to 265 blocks (2120 waves).
+    const uint32_t g1 = detail::moe_grid_avoid_stall(1u, n_m, kWaves);
+    if (inj_out != nullptr) {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_f<true>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
+                           static_cast<const uint16_t*>(w.w_inj.dev_ptr), rinv, dws,
+                           static_cast<float*>(inj_out->dev_ptr), num_tokens, R, eps);
+    } else {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_f<false>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
+                           static_cast<const uint16_t*>(nullptr), rinv, dws, static_cast<float*>(nullptr), num_tokens,
+                           R, eps);
+    }
+    Status s = hip_err(hipGetLastError(), "hc_collapse_f(norm_down_wmma)");
+    if (!s.ok()) return s;
+    // T = 4096: 16 x 256 x 8 = 32,768 waves (16 x 2048) -> gy padded out of the window.
+    const uint32_t gx = kFH / kFBC;
+    const uint32_t gy = detail::moe_grid_avoid_stall(gx, n_m, kWaves);
+    hipLaunchKernelGGL(k_hc_up_mix_wmma_f, dim3(gx, gy), dim3(kThreads), 0, st, hp, nwp, wup,
+                       static_cast<const float*>(rinv), static_cast<const float*>(dws), xo, num_tokens, R);
+    return hip_err(hipGetLastError(), "hc_collapse_f(up_mix_wmma)");
+}
+
+// Class F collapse (see the header comment): fused WMMA path above when the shape allows, else norm + split -> [inj]
+// -> hi/lo down GEMMs -> silu + split -> hi/lo up GEMMs -> sigmoid * hn mean epilogue. Enqueue-only
+// (HipGraph-capturable), deterministic for a given T.
 Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
                      const DeviceView& x_out, const DeviceView* inj_out, const DeviceView& workspace,
                      uint32_t num_tokens, float eps) {
@@ -810,6 +1278,14 @@ Status hc_collapse_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& 
     }
     if (!fits(workspace, hc_class_f_workspace_bytes(num_tokens, H, S, R)) || !aligned16(workspace)) {
         return bad("class F workspace too small / unaligned");
+    }
+    // Fused 2-kernel WMMA path (covers the production hc = 4, H = 2048, lowrank = 256 for large prefills T >= 256):
+    // below 256 tokens (1..8 blocks on 64 CUs, including chat KL21 T = 16 and T = 128 short prefill) hipBLASLt is both
+    // higher-precision (rel_l2 1.1e-5 at T = 16) and faster; at T >= 256 the fused WMMA saturates CUs and eliminates
+    // hn / u global-memory round trips.
+    if (num_tokens >= 256u && S == 4u && H == kFH && (R % 16u) == 0u && R <= 256u && num_tokens <= 65535u &&
+        aligned16(h) && aligned16(w.norm_w) && aligned16(w.w_down) && aligned16(w.w_up) && aligned16(x_out)) {
+        return hc_collapse_f_wmma(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
     }
     const HcClassFLayout L  = hc_class_f_layout(num_tokens, H, S, R);
     const uint64_t       TK = uint64_t(num_tokens) * K, TR = uint64_t(num_tokens) * R;

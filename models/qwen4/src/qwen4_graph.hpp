@@ -244,6 +244,19 @@ struct Qwen4BatchDesc {
     bool gather_embed = true;
 };
 
+// Dense-projection dispatch policy (BF16 `linear_bf16` / FITQ `linear_fitq` / lm_head ONLY). `true` keeps the
+// per-row-independent SIMT (rows_exact) kernels; `false` lets the projection use hipBLASLt / INT8 WMMA.
+//  - prefill (`!recurrent`): never exact.
+//  - decode / verify with `num_seqs <= 4` (c = 1..4 and spec windows up to 4 x 4 = 16 rows: kMtpMaxBatch = 4,
+//    kDFlashMaxBatch = 2): always exact (G1-Q / KL21 / T=0 spec parity).
+//  - `num_tokens < 16`: always exact (B = 5..15 plain decode; hipBLASLt / WMMA need a full 16-row tile).
+//  - `num_seqs > 4 && num_tokens >= 16` (c = 16 decode): speculation is off at that width, so there is no
+//    spec=off vs spec=on parity to protect and the projections take the WMMA / hipBLASLt path.
+// GDN / GQA+QSA / hc_collapse / MoE / shared expert / wire_bf16 keep keying off `Qwen4LayerExec::recurrent`.
+constexpr bool qwen4_dense_rows_exact(bool recurrent, uint32_t num_tokens, uint32_t num_seqs) noexcept {
+    return recurrent && (num_seqs <= 4u || num_tokens < 16u);
+}
+
 // Shape of one staged step for the layer / head building blocks.
 struct Qwen4LayerExec {
     uint32_t num_tokens     = 0;
@@ -355,11 +368,13 @@ public:
     Status run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerExec& ex);
     // logits_shard(r)[row_offset + i] = lm_head(hc_mixer(residual(r)[rows[i]])) for i < rows.size()
     // (rows.size() <= logits_rows - row_offset). `mtp` selects the MTP hyper_connection_mixer.
-    // `rows_exact` forces the exact SIMT dense GEMV for the lm_head (also forced for mtp / a single row).
+    // `rows_exact` forces the exact SIMT dense GEMV for the lm_head (also forced for mtp / a single row): pass
+    // `qwen4_dense_rows_exact(...)`. `hc_rows_exact` selects the exact (non Class-F) final hc_collapse: pass
+    // `ex.recurrent` (default true = exact; the MTP callers rely on it).
     // `greedy_hs` (only valid when `greedy_hs_eligible(rows.size(), exact)`): instead of logits, the exact HeadScreen
     // writes per-rank argmax (rank-local id, value) into am_ids/am_vals rows [row_offset + i]; greedy() merges them.
     Status run_logits_head(bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
-                           bool greedy_hs = false);
+                           bool greedy_hs = false, bool hc_rows_exact = true);
     // Runtime A/B switch: when false, greedy forwards use the logits head even if the HeadScreen is built.
     void set_head_screen_enabled(bool on) noexcept { runtime_hs_.store(on, std::memory_order_relaxed); }
     bool head_screen_enabled() const noexcept { return runtime_hs_.load(std::memory_order_relaxed); }
@@ -491,7 +506,7 @@ private:
     Status validate_request(const Qwen4ForwardRequest& req);
     Status stage_sub_batch(const Qwen4ForwardRequest& req, std::span<const Segment> segs, uint32_t T);
     Status run_body(const BodyParams& bp, std::span<const uint32_t> logit_rows, uint32_t logit_offset);
-    Status run_host_logits(const Qwen4ForwardRequest& req, uint32_t T, bool rows_exact);
+    Status run_host_logits(const Qwen4ForwardRequest& req, uint32_t T, bool hc_rows_exact, bool dense_exact);
     Status execute_sub_batch(const Qwen4ForwardRequest& req, const BodyParams& bp, bool graph_ok, GraphMode mode,
                              std::span<const uint32_t> logit_rows, uint32_t logit_offset, bool* used_graph);
 
@@ -516,7 +531,7 @@ private:
     Status fitq_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
     Status fitq_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4FitqLinear* out);
     Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
-                     bool greedy_hs);
+                     bool greedy_hs, bool hc_rows_exact);
     Status build_head_screen(uint32_t r);
     Status mark_poisoned(Status s);
 

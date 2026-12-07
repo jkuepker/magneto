@@ -564,7 +564,7 @@ void test_mhc() {
     HipBlasLtContext& blt = gpu.dev->blaslt();
     CHECK(!hc_class_f_supported(15, kQ4Hidden, HC, LR));  // below one WMMA-sized tile: prefill glue stays on Class X
     CHECK(hc_class_f_supported(16, kQ4Hidden, HC, LR));
-    for (const size_t Tf : {size_t(16), size_t(32), size_t(64), size_t(257)}) {
+    for (const size_t Tf : {size_t(16), size_t(32), size_t(64), size_t(256), size_t(257)}) {
         const auto hF = rand_bf16(r, Tf * N, 1.5);
         auto dhF = dup(hF);
         auto dxF = dalloc(Tf * H * 2), dinjF = dalloc(Tf * HC * 4), dxmF = dalloc(Tf * H * 2);
