@@ -56,6 +56,14 @@ __device__ __forceinline__ void q4_lds_barrier() {
 #endif
 }
 
+__device__ __forceinline__ void q4_wave_lds_fence() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#endif
+}
+
 __device__ __forceinline__ v8f32 wmma_bf16(v8bf16 a, v8bf16 b, v8f32 c) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
@@ -217,17 +225,26 @@ __device__ __forceinline__ void apply_A(const float* __restrict__ Am, const floa
     }
 }
 
-// grid (chunk slots, nv), block 256 (8 waves). LDS ~52 KB.
+// grid (chunk slots, nv), block 256 (8 waves). LDS ~58 KB (Qhi/Qlo unioned with Am/Ls/Ts).
 __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict__ q, const float* __restrict__ k,
                                                         const float* __restrict__ v, const float* __restrict__ beta,
                                                         const float* __restrict__ g,
                                                         const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
                                                         uint32_t nv, float* __restrict__ Wout, float* __restrict__ Uout,
                                                         float* __restrict__ Pout) {
-    __shared__ __attribute__((aligned(16))) float Ks[kC * kKS];  // K (then V) tile, padded rows
-    __shared__ __attribute__((aligned(16))) float Am[kC * kAS];  // L -> A = (I - L)^-1 (lower triangular, rest 0)
-    __shared__ float Ls[3u * 256u];                              // saved off-diagonal L blocks: L_{2,1}, L_{3,1}, L_{3,2}
-    __shared__ float Ts[3u * 256u];                              // temporary block products for 16x16 inversion
+    union PrepShared {
+        struct {
+            float Am[kC * kAS];   // L -> A = (I - L)^-1 (lower triangular, rest 0)
+            float Ls[3u * 256u];  // saved off-diagonal L blocks: L_{2,1}, L_{3,1}, L_{3,2}
+            float Ts[3u * 256u];  // temporary block products for 16x16 inversion
+        } inv;
+        struct {
+            uint4 Qhi[kC][8];     // Q (hi) BF16 slice [64][64], [i][c8 ^ (i & 7)]
+            uint4 Qlo[kC][8];     // Q (lo) BF16 slice [64][64]
+        } q;
+    };
+    __shared__ __attribute__((aligned(16))) float      Ks[kC * kKS];  // K (then V) tile, padded rows
+    __shared__ __attribute__((aligned(16))) PrepShared sh;
     __shared__ float Gs[kC];
     __shared__ float Bs[kC];
     __shared__ float Cs[kC];  // beta * exp(G)
@@ -237,79 +254,186 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t w    = tid >> 5;
+    const uint32_t r16  = lane & 15u;
+    const uint32_t hh   = lane >> 4;
     const uint32_t h    = blockIdx.y;
 
     stage_rows(k, Ks, tc, n, nv, h, tid);
     chunk_gates(g, beta, Gs, Bs, tc, n, nv, h, tid);  // barrier inside: Ks, Gs, Bs visible
     if (tid < kC) Cs[tid] = tid < n ? Bs[tid] * expf(Gs[tid]) : 0.0f;
-    for (uint32_t idx = tid; idx < kC * kAS; idx += 256u) Am[idx] = 0.0f;
-    q4_lds_barrier();
 
-    // (1) L_raw = K K^T and P_raw = Q K^T in EXACT FP32 (4x4 register tiles, ascending-d fmaf chain): the (I - L)^-1
-    //     amplifies any error in L, so L must not carry WMMA quantization. 16x16 threads, thread (ty, tx) owns
-    //     rows 4 ty..4 ty + 3 x cols 4 tx..4 tx + 3; tiles strictly above the diagonal (tx > ty) are never used.
+    // (1a) P = Q K^T via wmma3 (hi+lo BF16 WMMA): Q is streamed in two K=64 slices through sh.q (unioned with
+    //      sh.inv, unused until Step 1b), and the 10 lower-triangular 16x16 tiles are distributed across the 8 waves
+    //      (waves 0, 1 own 2 tiles sharing tj; waves 2..7 own 1 tile). Only lower-triangular tiles are written.
     {
-        const uint32_t ty = tid >> 4, tx = tid & 15u;
-        const uint32_t i0 = ty * 4u, j0 = tx * 4u;
-        if (tx <= ty && i0 < n) {
-            float accL[4][4], accP[4][4];
+        const uint32_t ti0  = (w == 0u || w == 1u || w == 5u) ? 2u : (w == 2u ? 0u : (w <= 4u ? 1u : 3u));
+        const uint32_t tj0  = (w == 0u || w == 2u || w == 3u) ? 0u : ((w == 1u || w == 4u) ? 1u : (w <= 6u ? 2u : 3u));
+        const uint32_t ti1  = 3u;
+        const bool     has0 = ti0 * 16u < n;
+        const bool     has1 = (w < 2u) && (ti1 * 16u < n);
+        v8f32          pacc0 = zero8();
+        v8f32          pacc1 = zero8();
+
 #pragma unroll
-            for (uint32_t a = 0u; a < 4u; ++a) {
+        for (uint32_t kh = 0u; kh < 2u; ++kh) {
 #pragma unroll
-                for (uint32_t b = 0u; b < 4u; ++b) {
-                    accL[a][b] = 0.0f;
-                    accP[a][b] = 0.0f;
+            for (uint32_t rep = 0u; rep < 2u; ++rep) {
+                const uint32_t idx = rep * 256u + tid;
+                const uint32_t i   = idx >> 3;
+                const uint32_t c8  = idx & 7u;
+                const uint32_t col = c8 ^ (i & 7u);
+                if (i < n) {
+                    const HL qhl     = split_hl(load8(q + rb(tc, i, nv, h) + kh * 64u + c8 * 8u));
+                    sh.q.Qhi[i][col] = __builtin_bit_cast(uint4, qhl.hi);
+                    sh.q.Qlo[i][col] = __builtin_bit_cast(uint4, qhl.lo);
+                } else {
+                    const uint4 z4   = make_uint4(0u, 0u, 0u, 0u);
+                    sh.q.Qhi[i][col] = z4;
+                    sh.q.Qlo[i][col] = z4;
                 }
             }
-            for (uint32_t d4 = 0u; d4 < kD / 4u; ++d4) {
-                float4 ak[4], aq[4], bk[4];
+            q4_lds_barrier();
+
+            if (has0) {  // wave-uniform
+                const uint32_t r0 = ti0 * 16u + r16;
+                const uint32_t r1 = ti1 * 16u + r16;
+                const uint32_t rk = tj0 * 16u + r16;
 #pragma unroll
-                for (uint32_t a = 0u; a < 4u; ++a) {
-                    ak[a] = *reinterpret_cast<const float4*>(Ks + (i0 + a) * kKS + d4 * 4u);
-                    aq[a] = (i0 + a < n) ? *reinterpret_cast<const float4*>(q + rb(tc, i0 + a, nv, h) + d4 * 4u)
-                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    bk[a] = *reinterpret_cast<const float4*>(Ks + (j0 + a) * kKS + d4 * 4u);
-                }
-#pragma unroll
-                for (uint32_t a = 0u; a < 4u; ++a) {
-#pragma unroll
-                    for (uint32_t b = 0u; b < 4u; ++b) {
-                        accL[a][b] = fmaf(ak[a].x, bk[b].x, accL[a][b]);
-                        accL[a][b] = fmaf(ak[a].y, bk[b].y, accL[a][b]);
-                        accL[a][b] = fmaf(ak[a].z, bk[b].z, accL[a][b]);
-                        accL[a][b] = fmaf(ak[a].w, bk[b].w, accL[a][b]);
-                        accP[a][b] = fmaf(aq[a].x, bk[b].x, accP[a][b]);
-                        accP[a][b] = fmaf(aq[a].y, bk[b].y, accP[a][b]);
-                        accP[a][b] = fmaf(aq[a].z, bk[b].z, accP[a][b]);
-                        accP[a][b] = fmaf(aq[a].w, bk[b].w, accP[a][b]);
+                for (uint32_t ks_loc = 0u; ks_loc < 4u; ++ks_loc) {
+                    const uint32_t d_off  = kh * 64u + ks_loc * 16u + hh * 8u;
+                    const HL       khl    = split_hl(load8(Ks + rk * kKS + d_off));
+                    const uint32_t c_base = ks_loc * 2u + hh;
+                    {
+                        const uint32_t col0 = c_base ^ (r0 & 7u);
+                        HL             q0;
+                        q0.hi = __builtin_bit_cast(v8bf16, sh.q.Qhi[r0][col0]);
+                        q0.lo = __builtin_bit_cast(v8bf16, sh.q.Qlo[r0][col0]);
+                        pacc0 = wmma3(pacc0, q0, khl);
+                    }
+                    if (has1) {  // wave-uniform
+                        const uint32_t col1 = c_base ^ (r1 & 7u);
+                        HL             q1;
+                        q1.hi = __builtin_bit_cast(v8bf16, sh.q.Qhi[r1][col1]);
+                        q1.lo = __builtin_bit_cast(v8bf16, sh.q.Qlo[r1][col1]);
+                        pacc1 = wmma3(pacc1, q1, khl);
                     }
                 }
             }
+            q4_lds_barrier();  // done reading sh.q slice (and before sh.inv.Am is written after kh=1)
+        }
+
+        auto store_p_tile = [&](uint32_t ti, uint32_t tj, const v8f32& acc) {
+            const uint32_t j = tj * 16u + r16;
 #pragma unroll
-            for (uint32_t a = 0u; a < 4u; ++a) {
-                const uint32_t i = i0 + a;
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = ti * 16u + hh * 8u + e;
+                if (i < n) Pout[ri(tc, i, nv, h) * kC + j] = (j <= i) ? acc[e] * expf(Gs[i] - Gs[j]) : 0.0f;
+            }
+        };
+        if (has0) store_p_tile(ti0, tj0, pacc0);
+        if (has1) store_p_tile(ti1, tj0, pacc1);
+    }
+
+    float* const Am = sh.inv.Am;
+    float* const Ls = sh.inv.Ls;
+    float* const Ts = sh.inv.Ts;
+
+    // (1b) L = K K^T in EXACT FP32 (ascending-d fmaf chain): all 256 threads mapped evenly onto the 2,016
+    //      strictly-lower pairs (i > j): threads 0..239 each compute one 2x4 off-diagonal tile (8 pairs), threads
+    //      240..255 each compute one 4x4 diagonal block (6 strictly-lower pairs). Zeroing Am is overlapped with the
+    //      register dot-product loop.
+    {
+        for (uint32_t idx = tid; idx < kC * kAS; idx += 256u) Am[idx] = 0.0f;
+
+        float    accL[8];
 #pragma unroll
-                for (uint32_t b = 0u; b < 4u; ++b) {
-                    const uint32_t j  = j0 + b;
-                    const float    ex = expf((j <= i) ? Gs[i] - Gs[j] : 0.0f);
-                    if (i < n && j < i) Am[i * kAS + j] = -(Bs[i] * accL[a][b]) * ex;
-                    if (i < n) Pout[ri(tc, i, nv, h) * kC + j] = (j <= i) ? accP[a][b] * ex : 0.0f;
+        for (uint32_t e = 0u; e < 8u; ++e) accL[e] = 0.0f;
+        uint32_t i0 = 0u, j0 = 0u;
+
+        if (tid < 240u) {
+            const uint32_t tile_id = tid >> 1;
+            const uint32_t half    = tid & 1u;
+            const uint32_t u       = (tile_id * 2185u) >> 15;  // tile_id / 15 in 0..7
+            const uint32_t v       = tile_id - u * 15u;
+            const uint32_t ty_m1   = (u == 7u) ? 14u : ((v <= u) ? u : (13u - u));
+            const uint32_t tx      = (u == 7u) ? v : ((v <= u) ? v : (v - u - 1u));
+            const uint32_t ty      = ty_m1 + 1u;
+            i0 = ty * 4u + half * 2u;
+            j0 = tx * 4u;
+            if (i0 < n) {
+                for (uint32_t d4 = 0u; d4 < kD / 4u; ++d4) {
+                    const float4 ak0 = *reinterpret_cast<const float4*>(Ks + (i0 + 0u) * kKS + d4 * 4u);
+                    const float4 ak1 = *reinterpret_cast<const float4*>(Ks + (i0 + 1u) * kKS + d4 * 4u);
+                    float4       bk[4];
+#pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) bk[b] = *reinterpret_cast<const float4*>(Ks + (j0 + b) * kKS + d4 * 4u);
+#pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        accL[b] = fmaf(ak0.x, bk[b].x, accL[b]);
+                        accL[b] = fmaf(ak0.y, bk[b].y, accL[b]);
+                        accL[b] = fmaf(ak0.z, bk[b].z, accL[b]);
+                        accL[b] = fmaf(ak0.w, bk[b].w, accL[b]);
+                        accL[4u + b] = fmaf(ak1.x, bk[b].x, accL[4u + b]);
+                        accL[4u + b] = fmaf(ak1.y, bk[b].y, accL[4u + b]);
+                        accL[4u + b] = fmaf(ak1.z, bk[b].z, accL[4u + b]);
+                        accL[4u + b] = fmaf(ak1.w, bk[b].w, accL[4u + b]);
+                    }
                 }
             }
-        } else if (tx > ty && i0 < n) {
-            // Upper triangle of Pout: k_gdn_chunk_scan loads full 16x16 diagonal tiles and the workspace is NaN-poisoned.
-#pragma unroll
-            for (uint32_t a = 0u; a < 4u; ++a) {
-                if (i0 + a < n) {
-#pragma unroll
-                    for (uint32_t b = 0u; b < 4u; ++b) Pout[ri(tc, i0 + a, nv, h) * kC + j0 + b] = 0.0f;
+        } else {
+            i0 = (tid - 240u) * 4u;
+            if (i0 + 1u < n) {
+                for (uint32_t d4 = 0u; d4 < kD / 4u; ++d4) {
+                    const float4 k0 = *reinterpret_cast<const float4*>(Ks + (i0 + 0u) * kKS + d4 * 4u);
+                    const float4 k1 = *reinterpret_cast<const float4*>(Ks + (i0 + 1u) * kKS + d4 * 4u);
+                    const float4 k2 = *reinterpret_cast<const float4*>(Ks + (i0 + 2u) * kKS + d4 * 4u);
+                    const float4 k3 = *reinterpret_cast<const float4*>(Ks + (i0 + 3u) * kKS + d4 * 4u);
+                    auto dot_step = [](float4 x, float4 y, float a) {
+                        a = fmaf(x.x, y.x, a);
+                        a = fmaf(x.y, y.y, a);
+                        a = fmaf(x.z, y.z, a);
+                        return fmaf(x.w, y.w, a);
+                    };
+                    accL[0] = dot_step(k1, k0, accL[0]);
+                    accL[1] = dot_step(k2, k0, accL[1]);
+                    accL[2] = dot_step(k2, k1, accL[2]);
+                    accL[3] = dot_step(k3, k0, accL[3]);
+                    accL[4] = dot_step(k3, k1, accL[4]);
+                    accL[5] = dot_step(k3, k2, accL[5]);
                 }
+            }
+        }
+        q4_lds_barrier();  // uniform: Am zeroing complete
+        if (tid < 240u) {
+            if (i0 < n) {
+#pragma unroll
+                for (uint32_t a = 0u; a < 2u; ++a) {
+                    const uint32_t i = i0 + a;
+                    if (i < n) {
+#pragma unroll
+                        for (uint32_t b = 0u; b < 4u; ++b) {
+                            const uint32_t j = j0 + b;
+                            Am[i * kAS + j]  = -(Bs[i] * accL[a * 4u + b]) * expf(Gs[i] - Gs[j]);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (i0 + 1u < n) Am[(i0 + 1u) * kAS + i0] = -(Bs[i0 + 1u] * accL[0]) * expf(Gs[i0 + 1u] - Gs[i0]);
+            if (i0 + 2u < n) {
+                Am[(i0 + 2u) * kAS + i0]        = -(Bs[i0 + 2u] * accL[1]) * expf(Gs[i0 + 2u] - Gs[i0]);
+                Am[(i0 + 2u) * kAS + (i0 + 1u)] = -(Bs[i0 + 2u] * accL[2]) * expf(Gs[i0 + 2u] - Gs[i0 + 1u]);
+            }
+            if (i0 + 3u < n) {
+                Am[(i0 + 3u) * kAS + i0]        = -(Bs[i0 + 3u] * accL[3]) * expf(Gs[i0 + 3u] - Gs[i0]);
+                Am[(i0 + 3u) * kAS + (i0 + 1u)] = -(Bs[i0 + 3u] * accL[4]) * expf(Gs[i0 + 3u] - Gs[i0 + 1u]);
+                Am[(i0 + 3u) * kAS + (i0 + 2u)] = -(Bs[i0 + 3u] * accL[5]) * expf(Gs[i0 + 3u] - Gs[i0 + 2u]);
             }
         }
     }
     q4_lds_barrier();  // L complete in Am
 
-    // (2) A = (I - L)^-1 via 4x4 block (16x16) triangular solve (35 barriers instead of 124, parallel off-diag GEMMs):
+    // (2) A = (I - L)^-1 via 4x4 block (16x16) triangular solve (wave-local fences for Stage 2.0, parallel off-diag GEMMs):
     //     Stage 2.0: waves 0..3 invert the four diagonal 16x16 blocks A_{b,b} in parallel.
     for (uint32_t i = 2u; i < 16u; ++i) {
         float      nv0 = 0.0f;
@@ -324,10 +448,11 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep(const float* __restrict_
             }
             nv0 = a;
         }
-        q4_lds_barrier();
+        q4_wave_lds_fence();
         if (on) Am[(w * 16u + i) * kAS + (w * 16u + lane)] = nv0;
-        q4_lds_barrier();
+        q4_wave_lds_fence();
     }
+    q4_lds_barrier();
     if (tid < n) Am[tid * kAS + tid] = 1.0f;
     // Save L_{2,1}, L_{3,1}, L_{3,2} before Step 2a overwrites (2,1) and (3,2).
     {
