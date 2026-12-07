@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Render docs/assets/benchmarks.svg from measured magneto phase results."""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["resvg-py"]
+# ///
+"""Render 2x HiDPI docs/assets/benchmarks.png from measured magneto phase results."""
 
 from __future__ import annotations
 
 import html
 from pathlib import Path
 
+import resvg_py
+
 ROOT = Path(__file__).resolve().parent.parent
-OUT_SVG = ROOT / "docs" / "assets" / "benchmarks.svg"
+OUT_PNG = ROOT / "docs" / "assets" / "benchmarks.png"
 
 W = 1280
 H = 820
@@ -220,7 +226,7 @@ def render_svg() -> str:
     # Footer
     parts.extend([
         f'  <text x="32" y="798" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Phase 5E · Zero Python · Zero RCCL · Fused WMMA mHC · c=16 WMMA/BLASLt · Sw-Pipelined GEMV · O_DIRECT SSD</text>',
-        f'  <text x="1248" y="798" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: python3 tools/render_benchmarks_chart.py</text>',
+        f'  <text x="1248" y="798" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: uv run tools/render_benchmarks_chart.py</text>',
         "</svg>",
         "",
     ])
@@ -228,9 +234,10 @@ def render_svg() -> str:
 
 
 def main() -> None:
-    OUT_SVG.parent.mkdir(parents=True, exist_ok=True)
-    OUT_SVG.write_text(render_svg(), encoding="utf-8")
-    print(f"Wrote {OUT_SVG}")
+    OUT_PNG.parent.mkdir(parents=True, exist_ok=True)
+    png_bytes = bytes(resvg_py.svg_to_bytes(svg_string=render_svg(), zoom=2.0))
+    OUT_PNG.write_bytes(png_bytes)
+    print(f"Wrote {OUT_PNG} ({len(png_bytes):,} bytes)")
 
 
 if __name__ == "__main__":

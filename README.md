@@ -1,7 +1,7 @@
 # magneto
 
 <p align="center">
-  <img src="docs/assets/benchmarks.svg" alt="magneto Prefill and Decode Benchmarks on AMD Radeon AI PRO R9700 (gfx1201)" width="100%" />
+  <img src="docs/assets/benchmarks.png" alt="magneto Prefill and Decode Benchmarks on AMD Radeon AI PRO R9700 (gfx1201)" width="100%" />
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Zero Python, zero PyTorch, zero garbage collection, and zero RCCL in the serving
 
 - **Compiler & ISA:** `0` warnings (`-Wall -Wextra -Werror`) across host and device builds; **`1165/1165`** compiled `gfx1201` kernels in `magneto-bench` & `magneto-serve` at `PRIV=0, VSP=0, SSP=0`.
 - **Tests:** `6/6` CPU ctests (`0.53 s`, incl. `test_burst_spec_admission_policy`, `test_dense_rows_exact_policy`, `mtp_use_class_f`, & profit-gate property tests) and **`10/10` GPU ctests (`50.51 s`) PASS** (`core_hip`, `p2p_allreduce` + `wire_bf16` loopback, `inkling2` FITQ/EXL3/attention/MoE/forward/DFlash2, `qwen4` FP8/GDN/mHC/GQA/QSA/Split-K/causal-DFlash2 + `{64K,192K,1M,8M}` staging prefix-cache + Class-F `mHC` `T=16,32,64,256,257` property tests); `35B FP8 KL21` **`0.014734`** (`0/14`, `0` nonfinite); **`33/33` `T=0` parity** (`FP8 MTP` `12/12`, `FITQ5` `12/12`, `INK289` `9/9`) + `4/4` official `localeval 0.4.0` HTTP configs (`0.960` GSM8K) PASS.
-- **Regenerate chart:** `python3 tools/render_benchmarks_chart.py` (plus `resvg-py` for `docs/assets/benchmarks.png`).
+- **Regenerate chart:** `uv run tools/render_benchmarks_chart.py` (renders 2× HiDPI `2560×1640` `docs/assets/benchmarks.png`).
 
 </details>
 
