@@ -148,6 +148,16 @@ Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const
 Status launch_q4_gdn_ab_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w_a, const DeviceView& w_b,
                              const DeviceView& y_a, const DeviceView& y_b, uint32_t T, uint32_t N, uint32_t K);
 
+// Fast-math BF16-WMMA dense linear for !rows_exact medium batches M in [9, 16], N <= 4096, K % 128 == 0.
+// N >= 1024 && (N & 31) == 0 runs a single-launch block-local 4-way K-split (workspace unused).
+// N < 1024 && (N & 15) == 0 && (K & 511) == 0 runs Split-K=4 into workspace (>= 4 * M * N * 4 B).
+constexpr uint64_t q4_linear_bm16_workspace_bytes(uint32_t max_m = 16u, uint32_t max_sk_n = 1024u) noexcept {
+    return q4_align256(4ULL * max_m * max_sk_n * sizeof(float));
+}
+Status launch_q4_linear_bf16_wmma_bm16(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                       const DeviceView& y, const DeviceView& workspace, uint32_t m, uint32_t n,
+                                       uint32_t k, bool f32_out);
+
 // ============================================================================
 // 2. mHC 4-stream hyper-connections (`qwen4_mhc.hip`, §3.3)
 // ============================================================================

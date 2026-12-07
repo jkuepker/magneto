@@ -883,8 +883,9 @@ Status Qwen4Graph::init_p2p() {
     ar_large_.resize(2);
     const uint64_t max_payload   = uint64_t(opts_.max_tokens) * H_ * 4u;  // F32 partials [max_T, H]
     const uint64_t med_payload   = std::min<uint64_t>(max_payload, kP2PMedMaxElems * 4u);
-    const uint32_t large_blocks  = std::min<uint32_t>(k_p2p::kP2PMaxBlocks,
-                                                      std::max<uint32_t>(opts_.p2p_blocks == 0u ? k_p2p::kP2PDefaultBlocks : opts_.p2p_blocks, 32u));
+    const uint32_t large_blocks  = std::min<uint32_t>(
+        k_p2p::kP2PMaxBlocks,
+        std::max<uint32_t>(opts_.p2p_blocks == 0u ? k_p2p::kP2PDefaultBlocks : opts_.p2p_blocks, 64u));
     for (uint32_t r = 0; r < 2u; ++r) {
         if (Status s = devices_[r]->set_current(); !s.ok()) return s;
         if (Status s = k_p2p::p2p_allreduce_create(*devices_[r], int32_t(r), med_payload, opts_.p2p_blocks, &ar_[r]);
@@ -942,6 +943,7 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
     // hc_read + head mixer: Class X scratch for max(MT, LR) rows, Class F (hipBLASLt hi/lo, prefill) scratch for MT rows.
     w.hc_ws     = take(std::max(hc_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_),
                                 hc_class_f_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_)));
+    w.dense_sk_ws = take(q4_linear_bm16_workspace_bytes());
     w.y_part    = take(MT * H * 4u);
     w.y         = take(MT * H * 4u);       // F32 (mixer AllReduce) / BF16 view (MoE output)
     w.hc_states = take(MT * C * 2u);
@@ -1332,6 +1334,17 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
         (void)allow_wmma;  // WMMA twin no longer dispatched; SIMT is the single rows-exact path.
         kernels::launch_dense_gemv_bf16(stream(r).native_handle(), w.dev_ptr, x.dev_ptr, nullptr, y.dev_ptr, f32_out, gp);
         return Status::Ok();
+    }
+    static const bool kDenseBm16Wmma = []() {
+        const char* v = std::getenv("MAGNETO_Q4_DENSE_BM16_WMMA");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (!rows_exact && kDenseBm16Wmma && m >= 9u && m <= 16u && n <= 4096u && (k & 127u) == 0u &&
+        ((reinterpret_cast<uintptr_t>(x.dev_ptr) | reinterpret_cast<uintptr_t>(w.dev_ptr) |
+          reinterpret_cast<uintptr_t>(y.dev_ptr)) &
+         15u) == 0u &&
+        ((n >= 1024u && (n & 31u) == 0u) || (n < 1024u && (n & 15u) == 0u && (k & 511u) == 0u))) {
+        return launch_q4_linear_bf16_wmma_bm16(stream(r), x, w, y, ws_[r].dense_sk_ws, m, n, k, f32_out);
     }
     HipBlasLtContext& bl = devices_[r]->blaslt();
     return f32_out ? bl.gemm_bf16_to_f32(stream(r), x, w, y, m, n, k, false, true)

@@ -442,7 +442,7 @@ private:
         DeviceView blob;
         Q4Batch    batch;
         // persistent
-        DeviceView x_embed, h, x, inj, hc_ws, y_part, y, hc_states, h_gather, x_final, logits;
+        DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, y_part, y, hc_states, h_gather, x_final, logits;
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;

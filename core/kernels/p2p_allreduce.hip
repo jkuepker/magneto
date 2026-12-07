@@ -436,6 +436,122 @@ __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write(P2P
 }
 
 template <bool kRoundBf16, bool kHc4, bool kHidden2048>
+__global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_vec8(P2PHcWriteParams p) {
+    const uint32_t b      = blockIdx.x;
+    const uint64_t epoch  = p.seq[b] + 1u;
+    const uint64_t parity = epoch & 1u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t gtid   = static_cast<uint64_t>(b) * blockDim.x + threadIdx.x;
+
+    // ---- 1. push local F32 partial -> peer.recv[parity] ----
+    {
+        const uint4* src = reinterpret_cast<const uint4*>(p.in);
+        uint4*       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes);
+        for (uint64_t v = gtid; v < p.n_vec; v += stride) {
+            dst[v] = src[v];
+        }
+    }
+
+    // ---- 2. release (system scope) + LDS-only barrier ----
+    release_system_then_lds_barrier();
+
+    // ---- 3. signal peer + advance local epoch ----
+    if (threadIdx.x == 0u) {
+        uint64_t* flag = p.peer_flags + (parity * kP2PMaxBlocks + b) * kP2PFlagStrideU64;
+        __hip_atomic_store(flag, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[b] = epoch;
+    }
+
+    // ---- 4. wait on local flags ----
+    {
+        uint64_t* flag  = p.local_flags + (parity * kP2PMaxBlocks + b) * kP2PFlagStrideU64;
+        uint64_t  spins = 0;
+        while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < epoch) {
+            __builtin_amdgcn_s_sleep(1);
+            if (p.spin_limit != 0u && ++spins >= p.spin_limit) {
+                if ((threadIdx.x & 31u) == 0u) {
+                    __hip_atomic_fetch_or(p.err, kP2PErrSpinTimeout, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                return;
+            }
+        }
+    }
+
+    // ---- 5. fixed-order FP32 reduction + 16 B uint4 RMW into h (0-bit-diff vs k_p2p_allreduce_hc_write) ----
+    const bool     r0     = (p.rank == 0u);
+    const uint4*   inl    = reinterpret_cast<const uint4*>(p.in);
+    const uint4*   recvl  = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes);
+    const uint32_t H      = kHidden2048 ? 2048u : p.hidden;
+    const uint32_t HC     = kHc4 ? 4u : p.hc;
+    const uint64_t n_vec2 = p.n_vec >> 1;
+
+    for (uint64_t v = gtid; v < n_vec2; v += stride) {
+        const uint4 ul0 = inl[2u * v];
+        const uint4 ul1 = inl[2u * v + 1u];
+        const uint4 up0 = recvl[2u * v];
+        const uint4 up1 = recvl[2u * v + 1u];
+
+        auto red4 = [&](uint4 u, uint4 q, float (&y)[4]) {
+            const float l0 = __uint_as_float(u.x), l1 = __uint_as_float(u.y), l2 = __uint_as_float(u.z), l3 = __uint_as_float(u.w);
+            const float q0 = __uint_as_float(q.x), q1 = __uint_as_float(q.y), q2 = __uint_as_float(q.z), q3 = __uint_as_float(q.w);
+            y[0] = (r0 ? l0 : q0) + (r0 ? q0 : l0);
+            y[1] = (r0 ? l1 : q1) + (r0 ? q1 : l1);
+            y[2] = (r0 ? l2 : q2) + (r0 ? q2 : l2);
+            y[3] = (r0 ? l3 : q3) + (r0 ? q3 : l3);
+            if constexpr (kRoundBf16) {
+                y[0] = bf16_bits_to_f32(f32_to_bf16_bits_rne(y[0]));
+                y[1] = bf16_bits_to_f32(f32_to_bf16_bits_rne(y[1]));
+                y[2] = bf16_bits_to_f32(f32_to_bf16_bits_rne(y[2]));
+                y[3] = bf16_bits_to_f32(f32_to_bf16_bits_rne(y[3]));
+            }
+        };
+        float y0[4], y1[4];
+        red4(ul0, up0, y0);
+        red4(ul1, up1, y1);
+
+        const uint64_t t = kHidden2048 ? (v >> 8) : ((v * 8u) / H);
+        const uint64_t d = kHidden2048 ? ((v & 255u) << 3) : ((v * 8u) - t * H);
+
+        if constexpr (kHc4) {
+            const float4   inj4  = *reinterpret_cast<const float4*>(p.inj + t * 4u);
+            const float    iv[4] = {inj4.x, inj4.y, inj4.z, inj4.w};
+            const uint64_t base  = t * 4u * H + d;
+#pragma unroll
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                uint16_t*      hp = p.h + base + uint64_t(st) * H;
+                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
+                const float    w  = iv[st];
+                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y0[0]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y0[1]) << 16);
+                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y0[2]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y0[3]) << 16);
+                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y1[0]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y1[1]) << 16);
+                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y1[2]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y1[3]) << 16);
+                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
+            }
+        } else {
+            const uint64_t base = t * HC * H + d;
+            for (uint32_t st = 0u; st < HC; ++st) {
+                uint16_t*      hp = p.h + base + uint64_t(st) * H;
+                const uint4    hu = *reinterpret_cast<const uint4*>(hp);
+                const float    w  = p.inj[t * HC + st];
+                const uint32_t p0 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x) + w * y0[0]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.x >> 16) + w * y0[1]) << 16);
+                const uint32_t p1 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y) + w * y0[2]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.y >> 16) + w * y0[3]) << 16);
+                const uint32_t p2 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z) + w * y1[0]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.z >> 16) + w * y1[1]) << 16);
+                const uint32_t p3 = f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w) + w * y1[2]) |
+                                    (f32_to_bf16_bits_rne(bf16_bits_to_f32(hu.w >> 16) + w * y1[3]) << 16);
+                *reinterpret_cast<uint4*>(hp) = make_uint4(p0, p1, p2, p3);
+            }
+        }
+    }
+}
+
+template <bool kRoundBf16, bool kHc4, bool kHidden2048>
 __global__ __launch_bounds__(kP2PBlockThreads) void k_p2p_allreduce_hc_write_wbf16(P2PHcWriteParams p) {
     const uint32_t b      = blockIdx.x;
     const uint64_t epoch  = p.seq[b] + 1u;
@@ -566,6 +682,9 @@ void launch_hc_write_dispatch(hipStream_t stream, uint32_t num_blocks, const P2P
 #define Q4_P2P_HC(R, HC4, H2K)                                                                                  \
     hipLaunchKernelGGL((k_p2p_allreduce_hc_write<R, HC4, H2K>), dim3(num_blocks), dim3(kP2PBlockThreads), 0,   \
                        stream, prm)
+#define Q4_P2P_HC_V8(R, HC4, H2K)                                                                               \
+    hipLaunchKernelGGL((k_p2p_allreduce_hc_write_vec8<R, HC4, H2K>), dim3(num_blocks), dim3(kP2PBlockThreads), \
+                       0, stream, prm)
 #define Q4_P2P_HC_WB(R, HC4, H2K)                                                                               \
     hipLaunchKernelGGL((k_p2p_allreduce_hc_write_wbf16<R, HC4, H2K>), dim3(num_blocks), dim3(kP2PBlockThreads), \
                        0, stream, prm)
@@ -581,6 +700,18 @@ void launch_hc_write_dispatch(hipStream_t stream, uint32_t num_blocks, const P2P
         }
         return;
     }
+    if ((prm.hidden & 7u) == 0u) {
+        if (round_bf16) {
+            if (hc4 && h2048) Q4_P2P_HC_V8(true, true, true);
+            else if (hc4)     Q4_P2P_HC_V8(true, true, false);
+            else              Q4_P2P_HC_V8(true, false, false);
+        } else {
+            if (hc4 && h2048) Q4_P2P_HC_V8(false, true, true);
+            else if (hc4)     Q4_P2P_HC_V8(false, true, false);
+            else              Q4_P2P_HC_V8(false, false, false);
+        }
+        return;
+    }
     if (round_bf16) {
         if (hc4 && h2048) Q4_P2P_HC(true, true, true);
         else if (hc4)     Q4_P2P_HC(true, true, false);
@@ -591,6 +722,7 @@ void launch_hc_write_dispatch(hipStream_t stream, uint32_t num_blocks, const P2P
         else              Q4_P2P_HC(false, false, false);
     }
 #undef Q4_P2P_HC_WB
+#undef Q4_P2P_HC_V8
 #undef Q4_P2P_HC
 }
 

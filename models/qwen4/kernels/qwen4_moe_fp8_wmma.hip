@@ -1194,5 +1194,208 @@ Status moe_shared_wmma_bm16_run(const MoeSharedWmmaArgs& a) {
     return hip_err(hipGetLastError(), "moe_shared_wmma_bm16_run(down)");
 }
 
+constexpr uint32_t kLinBm16SkSplits = 4u;
+
+template <bool kOutF32>
+__global__ __launch_bounds__(256) void k_q4_linear_bf16_wmma_bm16(const uint16_t* __restrict__ x,
+                                                                  const uint16_t* __restrict__ w, void* __restrict__ y,
+                                                                  uint32_t m, uint32_t n, uint32_t k) {
+    const uint32_t n0 = blockIdx.x * 32u;
+    if (n0 >= n) return;
+
+    union LinBm16Lds {
+        uint4 x[2][16][16];      // 8 KiB double-buffered BK=128 tile
+        float red[2][4][16][16]; // 8 KiB aliases x
+    };
+    __shared__ LinBm16Lds sh;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wid   = tid >> 5;
+    const uint32_t c16   = wid >> 2;  // 0..1 -> 16 output cols each
+    const uint32_t ks    = wid & 3u;  // 0..3 -> 4 K-splits of BK=128
+    const uint32_t lane  = tid & 31u;
+    const uint32_t l_idx = lane & 15u;
+    const uint32_t h_hlf = lane >> 4;
+    const uint32_t tm    = tid >> 4;
+    const uint32_t c8    = tid & 15u;
+    const uint64_t w_row = uint64_t(n0 + c16 * 16u + l_idx) * k;
+
+    sh.x[0][tm][c8 ^ tm] = (tm < m) ? *reinterpret_cast<const uint4*>(x + uint64_t(tm) * k + c8 * 8u)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+    q4_lds_barrier();
+
+    v8f32    acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t buf = 0u;
+    for (uint32_t kc = 0u; kc < k; kc += 128u) {
+        const bool has_next = (kc + 128u) < k;
+        uint4      x_nxt    = make_uint4(0u, 0u, 0u, 0u);
+        if (has_next && tm < m) {
+            x_nxt = *reinterpret_cast<const uint4*>(x + uint64_t(tm) * k + kc + 128u + c8 * 8u);
+        }
+#pragma unroll
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            const uint32_t k_off = kc + ks * 32u + sub * 16u;
+            const v8bf16   wf    = u4_to_v8bf16(*reinterpret_cast<const uint4*>(w + w_row + k_off + h_hlf * 8u));
+            const v8bf16   xf    = u4_to_v8bf16(sh.x[buf][l_idx][(ks * 4u + sub * 2u + h_hlf) ^ l_idx]);
+            acc = wmma_bf16(wf, xf, acc);
+        }
+        if (has_next) {
+            sh.x[buf ^ 1u][tm][c8 ^ tm] = x_nxt;
+            buf ^= 1u;
+        }
+        q4_lds_barrier();
+    }
+
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) sh.red[c16][ks][l_idx][h_hlf * 8u + j] = acc[j];
+    q4_lds_barrier();
+
+    for (uint32_t e = tid; e < m * 32u; e += 256u) {
+        const uint32_t t    = e >> 5;
+        const uint32_t col  = e & 31u;
+        const uint32_t tc16 = col >> 4;
+        const uint32_t tr   = col & 15u;
+        const float    sum  = sh.red[tc16][0][t][tr] + sh.red[tc16][1][t][tr] + sh.red[tc16][2][t][tr] +
+                              sh.red[tc16][3][t][tr];
+        const uint64_t o    = uint64_t(t) * n + n0 + col;
+        if constexpr (kOutF32) static_cast<float*>(y)[o] = sum;
+        else                   static_cast<uint16_t*>(y)[o] = f2bf_rne(sum);
+    }
+}
+
+__global__ __launch_bounds__(256) void k_q4_linear_bf16_wmma_bm16_sk_p1(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ partial, uint32_t m,
+    uint32_t n, uint32_t k) {
+    const uint32_t n0    = blockIdx.x * 16u;
+    const uint32_t split = blockIdx.y;
+    if (n0 >= n || split >= kLinBm16SkSplits) return;
+
+    union LinSkP1Lds {
+        uint4 x[2][16][16];    // 8 KiB
+        float red[8][16][16];  // 8 KiB aliases x
+    };
+    __shared__ LinSkP1Lds sh;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wid    = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t h_hlf  = lane >> 4;
+    const uint32_t tm     = tid >> 4;
+    const uint32_t c8     = tid & 15u;
+    const uint32_t sliceK = k / kLinBm16SkSplits;
+    const uint32_t k0_sp  = split * sliceK;
+    const uint64_t w_row  = uint64_t(n0 + l_idx) * k;
+
+    sh.x[0][tm][c8 ^ tm] = (tm < m) ? *reinterpret_cast<const uint4*>(x + uint64_t(tm) * k + k0_sp + c8 * 8u)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+    q4_lds_barrier();
+
+    v8f32    acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t buf = 0u;
+    for (uint32_t kc = 0u; kc < sliceK; kc += 128u) {
+        const uint32_t k_cur    = k0_sp + kc;
+        const bool     has_next = (kc + 128u) < sliceK;
+        uint4          x_nxt    = make_uint4(0u, 0u, 0u, 0u);
+        if (has_next && tm < m) {
+            x_nxt = *reinterpret_cast<const uint4*>(x + uint64_t(tm) * k + k_cur + 128u + c8 * 8u);
+        }
+        const v8bf16 wf = u4_to_v8bf16(*reinterpret_cast<const uint4*>(w + w_row + k_cur + wid * 16u + h_hlf * 8u));
+        const v8bf16 xf = u4_to_v8bf16(sh.x[buf][l_idx][(wid * 2u + h_hlf) ^ l_idx]);
+        acc = wmma_bf16(wf, xf, acc);
+        if (has_next) {
+            sh.x[buf ^ 1u][tm][c8 ^ tm] = x_nxt;
+            buf ^= 1u;
+        }
+        q4_lds_barrier();
+    }
+
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) sh.red[wid][l_idx][h_hlf * 8u + j] = acc[j];
+    q4_lds_barrier();
+
+    if (tid < m * 16u) {
+        const uint32_t t = tid >> 4;
+        const uint32_t r = tid & 15u;
+        float          s = sh.red[0][t][r];
+#pragma unroll
+        for (uint32_t widx = 1u; widx < 8u; ++widx) s += sh.red[widx][t][r];
+        partial[(uint64_t(split) * m + t) * n + n0 + r] = s;
+    }
+}
+
+template <bool kOutF32>
+__global__ __launch_bounds__(256) void k_q4_linear_bf16_wmma_bm16_sk_p2(const float* __restrict__ partial,
+                                                                        void* __restrict__ y, uint32_t m, uint32_t n) {
+    const uint32_t n0  = blockIdx.x * 16u;
+    const uint32_t tid = threadIdx.x;
+    if (n0 >= n || tid >= m * 16u) return;
+    const uint32_t t      = tid >> 4;
+    const uint32_t r      = n0 + (tid & 15u);
+    const uint64_t stride = uint64_t(m) * n;
+    const uint64_t off    = uint64_t(t) * n + r;
+    float          s      = partial[off];
+#pragma unroll
+    for (uint32_t sp = 1u; sp < kLinBm16SkSplits; ++sp) s += partial[uint64_t(sp) * stride + off];
+    if constexpr (kOutF32) static_cast<float*>(y)[off] = s;
+    else                   static_cast<uint16_t*>(y)[off] = f2bf_rne(s);
+}
+
 } // namespace detail
+
+Status launch_q4_linear_bf16_wmma_bm16(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                       const DeviceView& y, const DeviceView& workspace, uint32_t m, uint32_t n,
+                                       uint32_t k, bool f32_out) {
+    if (m == 0u || m > 16u || n == 0u || n > 4096u || k == 0u || (k & 127u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_q4_linear_bf16_wmma_bm16: unsupported shape");
+    }
+    const uint64_t ob = f32_out ? 4u : 2u;
+    if (x.size < uint64_t(m) * k * 2u || w.size < uint64_t(n) * k * 2u || y.size < uint64_t(m) * n * ob) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_q4_linear_bf16_wmma_bm16: views too small");
+    }
+    if (((reinterpret_cast<uintptr_t>(x.dev_ptr) | reinterpret_cast<uintptr_t>(w.dev_ptr) |
+          reinterpret_cast<uintptr_t>(y.dev_ptr)) &
+         15u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_q4_linear_bf16_wmma_bm16: 16B alignment required");
+    }
+    const auto st = static_cast<hipStream_t>(stream.native_handle());
+    if (n >= 1024u) {
+        if ((n & 31u) != 0u) {
+            return Status::Err(ErrorCode::InvalidArgument, "launch_q4_linear_bf16_wmma_bm16: N must be mult of 32");
+        }
+        const uint32_t gx = n >> 5;
+        if (f32_out) {
+            hipLaunchKernelGGL((detail::k_q4_linear_bf16_wmma_bm16<true>), dim3(gx), dim3(256), 0, st,
+                               static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(w.dev_ptr),
+                               y.dev_ptr, m, n, k);
+        } else {
+            hipLaunchKernelGGL((detail::k_q4_linear_bf16_wmma_bm16<false>), dim3(gx), dim3(256), 0, st,
+                               static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(w.dev_ptr),
+                               y.dev_ptr, m, n, k);
+        }
+        return hip_err(hipGetLastError(), "launch_q4_linear_bf16_wmma_bm16");
+    }
+    if ((n & 15u) != 0u || (k & 511u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "launch_q4_linear_bf16_wmma_bm16: split-K path requires N%16==0 and K%512==0");
+    }
+    if (!workspace.valid() || workspace.size < uint64_t(detail::kLinBm16SkSplits) * m * n * sizeof(float)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_q4_linear_bf16_wmma_bm16: workspace too small");
+    }
+    const uint32_t gx   = n >> 4;
+    auto* const    part = static_cast<float*>(workspace.dev_ptr);
+    hipLaunchKernelGGL(detail::k_q4_linear_bf16_wmma_bm16_sk_p1, dim3(gx, detail::kLinBm16SkSplits), dim3(256), 0, st,
+                       static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(w.dev_ptr), part, m, n, k);
+    Status s = hip_err(hipGetLastError(), "launch_q4_linear_bf16_wmma_bm16(sk_p1)");
+    if (!s.ok()) return s;
+    if (f32_out) {
+        hipLaunchKernelGGL((detail::k_q4_linear_bf16_wmma_bm16_sk_p2<true>), dim3(gx), dim3(256), 0, st, part, y.dev_ptr,
+                           m, n);
+    } else {
+        hipLaunchKernelGGL((detail::k_q4_linear_bf16_wmma_bm16_sk_p2<false>), dim3(gx), dim3(256), 0, st, part,
+                           y.dev_ptr, m, n);
+    }
+    return hip_err(hipGetLastError(), "launch_q4_linear_bf16_wmma_bm16(sk_p2)");
+}
+
 } // namespace magneto::qwen4

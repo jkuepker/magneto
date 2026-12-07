@@ -4982,6 +4982,50 @@ void test_moe_shared_wmma_bm16_property() {
     }
 }
 
+void test_q4_linear_bf16_wmma_bm16_property() {
+    std::printf("[6e-2] BF16-WMMA dense linear bm16 vs exact SIMT (M=9,12,16; N=256,640,2048,4096; F32/BF16)\n");
+    Rng r(0x6E02ULL);
+    const uint32_t K = kQ4Hidden;
+    auto ws = dalloc(q4_linear_bm16_workspace_bytes());
+    for (const uint32_t N : {256u, 640u, 2048u, 4096u}) {
+        const auto w = rand_bf16(r, size_t(N) * K, 0.05);
+        auto dw = dup(w);
+        for (const uint32_t M : {9u, 12u, 16u}) {
+            const auto x = rand_bf16(r, size_t(M) * K, 1.0);
+            auto dx = dup(x);
+            for (const bool f32_out : {false, true}) {
+                const size_t ob = f32_out ? 4u : 2u;
+                auto y_ref = dalloc(size_t(M) * N * ob);
+                auto y_wm  = dalloc(size_t(M) * N * ob);
+                kernels::DenseGemvParams gp{};
+                gp.num_rows = M;
+                gp.out_rows = N;
+                gp.in_cols  = K;
+                gp.flags    = 2u | 4u;
+                kernels::launch_dense_gemv_bf16(gpu.st->native_handle(), dw.view().dev_ptr, dx.view().dev_ptr, nullptr,
+                                                y_ref.view().dev_ptr, f32_out, gp);
+                CHECK_OK(launch_q4_linear_bf16_wmma_bm16(*gpu.st, dx.view(), dw.view(), y_wm.view(), ws.view(), M, N,
+                                                         K, f32_out));
+                sync();
+                double rel = 0.0;
+                if (f32_out) {
+                    const auto a = dl<float>(y_ref.view(), size_t(M) * N);
+                    const auto b = dl<float>(y_wm.view(), size_t(M) * N);
+                    for (float v : b) CHECK(std::isfinite(v));
+                    rel = rel_l2_f32(b.data(), a.data(), b.size());
+                } else {
+                    const auto af = dec(dl<uint16_t>(y_ref.view(), size_t(M) * N));
+                    const auto bf = dec(dl<uint16_t>(y_wm.view(), size_t(M) * N));
+                    for (double v : bf) CHECK(std::isfinite(v));
+                    rel = rel_l2(bf.data(), af.data(), bf.size());
+                }
+                std::printf("  ok   linear_bm16 M=%-2u N=%-4u dt=%s rel_l2=%.3g\n", M, N, f32_out ? "F32" : "BF16", rel);
+                CHECK(rel < 5e-4);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5052,6 +5096,7 @@ int main() {
     test_moe_fp8_bm16_wmma_property();
     test_moe_fp8_down8col_exact_property();
     test_moe_shared_wmma_bm16_property();
+    test_q4_linear_bf16_wmma_bm16_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
