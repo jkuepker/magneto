@@ -471,6 +471,103 @@ __global__ __launch_bounds__(kThreads) void k_hc_down_x_i8(const float* __restri
     }
 }
 
+// Vec16 twin of k_hc_down_x_i8 for T >= 2, K == 8192, aligned16(w_down_i8), even lowrank:
+// uses the exact uint4 (16B) dot16_i8 accumulation order of k_hc_norm_down_x_i8_t1_vec16 -> 0-bit-diff T == 1 == T >= 2.
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_vec16(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens,
+    uint32_t hc, uint32_t lowrank, uint32_t rows) {
+    __shared__ float s_part[kXTokens * kXDownRows * kWaves];
+    const uint32_t   r0 = blockIdx.x * kXDownRows;
+    if (r0 >= rows) return;  // block-uniform, before any barrier
+    const bool     has_r1 = (r0 + 1u) < rows;
+    const uint32_t r1     = has_r1 ? (r0 + 1u) : r0;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t t0     = blockIdx.y * kXTokens;
+    const uint32_t nt     = (num_tokens - t0) < kXTokens ? (num_tokens - t0) : kXTokens;
+    const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+
+    if (r0 < lowrank) {
+        uint4 wv0[2];
+        uint4 wv1[2];
+#pragma unroll
+        for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+            const uint32_t c = k16 * 4096u + tid * 16u;
+            wv0[k16]         = *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r0) * 8192u + c);
+            wv1[k16]         = has_r1 ? *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r1) * 8192u + c) : z4;
+        }
+        for (uint32_t t = 0u; t < nt; ++t) {
+            const float* x  = hn + uint64_t(t0 + t) * 8192u;
+            float        a0 = 0.0f;
+            float        a1 = 0.0f;
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                const uint32_t c  = k16 * 4096u + tid * 16u;
+                const float4   x0 = *reinterpret_cast<const float4*>(x + c);
+                const float4   x1 = *reinterpret_cast<const float4*>(x + c + 4u);
+                const float4   x2 = *reinterpret_cast<const float4*>(x + c + 8u);
+                const float4   x3 = *reinterpret_cast<const float4*>(x + c + 12u);
+                a0 = dot16_i8(wv0[k16], x0, x1, x2, x3, a0);
+                if (has_r1) a1 = dot16_i8(wv1[k16], x0, x1, x2, x3, a1);
+            }
+            a0 = wave32_sum(a0);
+            a1 = wave32_sum(a1);
+            if (lane == 0u) {
+                s_part[(t * kXDownRows + 0u) * kWaves + wave] = a0;
+                s_part[(t * kXDownRows + 1u) * kWaves + wave] = a1;
+            }
+        }
+    } else if (inj != nullptr) {
+        uint4 wv0[4];
+        uint4 wv1[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = (j * 256u + tid) * 8u;
+            wv0[j]           = *reinterpret_cast<const uint4*>(w_inj + uint64_t(r0 - lowrank) * 8192u + c);
+            wv1[j]           = has_r1 ? *reinterpret_cast<const uint4*>(w_inj + uint64_t(r1 - lowrank) * 8192u + c) : z4;
+        }
+        for (uint32_t t = 0u; t < nt; ++t) {
+            const float* x  = hn + uint64_t(t0 + t) * 8192u;
+            float        a0 = 0.0f;
+            float        a1 = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c  = (j * 256u + tid) * 8u;
+                const float4   x0 = *reinterpret_cast<const float4*>(x + c);
+                const float4   x1 = *reinterpret_cast<const float4*>(x + c + 4u);
+                a0 = dot8(wv0[j], x0, x1, a0);
+                if (has_r1) a1 = dot8(wv1[j], x0, x1, a1);
+            }
+            a0 = wave32_sum(a0);
+            a1 = wave32_sum(a1);
+            if (lane == 0u) {
+                s_part[(t * kXDownRows + 0u) * kWaves + wave] = a0;
+                s_part[(t * kXDownRows + 1u) * kWaves + wave] = a1;
+            }
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kXTokens * kXDownRows) {
+        const uint32_t q  = tid / kXTokens;
+        const uint32_t tt = tid % kXTokens;
+        if (tt < nt && (q == 0u || has_r1)) {
+            const float* sp  = &s_part[(tt * kXDownRows + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            const uint32_t t = t0 + tt;
+            const uint32_t r = r0 + q;
+            if (r < lowrank) {
+                dws[uint64_t(t) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            } else if (inj != nullptr) {
+                inj[uint64_t(t) * hc + (r - lowrank)] = 2.0f * sigmoid_f32(sum / float(hc));
+            }
+        }
+    }
+}
+
 template <uint32_t NIT, bool kFullK>
 __global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_t1(const float* __restrict__ hn,
                                                               const int8_t* __restrict__ w_down_i8,
@@ -1021,7 +1118,7 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix_x_i8_t1_vec16(const floa
                                                                       const float* __restrict__ w_up_s,
                                                                       uint16_t* __restrict__ x_out, uint32_t hidden,
                                                                       uint32_t lowrank) {
-    __shared__ float s_dws[256u];  // 1 KiB LDS
+    __shared__ __align__(16) float s_dws[256u];  // 1 KiB LDS (16B-aligned for float4 loads)
     const uint32_t   tid = threadIdx.x;
     if (tid < lowrank) s_dws[tid] = dws[tid];
     q4_lds_barrier();
@@ -1410,6 +1507,21 @@ void launch_up_mix_x(hipStream_t st, const float* hn, const float* dws, const Hc
                        static_cast<const uint16_t*>(w.w_up.dev_ptr), x_out, T, w.hidden, w.lowrank);
 }
 
+std::atomic<int> g_hc_t1_vec16_override{-1};
+std::atomic<int> g_hc_i8_wmma_hilo_override{-1};
+
+// MAGNETO_Q4_HC_T1_VEC16 (default 1): uint4 (16B) coalesced mHC T == 1 norm+down and up+mix kernels, plus matching
+// T >= 2 vec16 reduction order for 0-bit-diff rows_exact (0 = legacy/multi).
+bool hc_t1_vec16_enabled() noexcept {
+    const int ov = g_hc_t1_vec16_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_T1_VEC16");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 template <uint32_t NIT>
 void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
                       uint32_t T, uint32_t K, uint32_t rows) {
@@ -1428,6 +1540,11 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
     }
     const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
     const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
+    if (K == 8192u && (w.lowrank & 1u) == 0u && aligned16(w.w_down_i8) && hc_t1_vec16_enabled()) {
+        hipLaunchKernelGGL(k_hc_down_x_i8_vec16, dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T,
+                           w.hc, w.lowrank, rows);
+        return;
+    }
     if (K == NIT * 2048u) {
         hipLaunchKernelGGL((k_hc_down_x_i8<NIT, true>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
                            inj, T, K, w.hc, w.lowrank, rows);
@@ -1435,20 +1552,6 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
         hipLaunchKernelGGL((k_hc_down_x_i8<NIT, false>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
                            inj, T, K, w.hc, w.lowrank, rows);
     }
-}
-
-std::atomic<int> g_hc_t1_vec16_override{-1};
-std::atomic<int> g_hc_i8_wmma_hilo_override{-1};
-
-// MAGNETO_Q4_HC_T1_VEC16 (default 1): uint4 (16B) coalesced mHC T == 1 norm+down and up+mix kernels (0 = legacy/multi).
-bool hc_t1_vec16_enabled() noexcept {
-    const int ov = g_hc_t1_vec16_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool enabled = []() {
-        const char* e = std::getenv("MAGNETO_Q4_HC_T1_VEC16");
-        return !(e != nullptr && std::string_view(e) == "0");
-    }();
-    return enabled;
 }
 
 template <uint32_t NS>

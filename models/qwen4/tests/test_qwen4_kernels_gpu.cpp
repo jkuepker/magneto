@@ -754,7 +754,6 @@ void test_mhc() {
 
 void test_mhc_i8() {
     std::printf("[2b] mHC INT8 shadow quantize + Class X rows_exact + hc_write_vec8 parity\n");
-    hc_set_t1_vec16_override_for_test(0);
     Rng r(202);
     const size_t H = 2048, HC = 4, LR = 256, N = HC * H;
     const auto nw_b = rand_bf16(r, N, 0.5), wd_b = rand_bf16(r, LR * N, 0.3), wu_b = rand_bf16(r, N * LR, 0.3),
@@ -869,7 +868,6 @@ void test_mhc_i8() {
         check_bits("hc_write_vec8 vs scalar BF16", rv.data(), rs.data(), Tw * N * 2);
         check_bits("hc_write_vec8 vs scalar F32", rvf.data(), rsf.data(), Tw * N * 2);
     }
-    hc_set_t1_vec16_override_for_test(-1);
 }
 
 // ============================================================================
@@ -5977,7 +5975,6 @@ void test_fitq_bm16_simt_and_t6_wmma_6i_property() {
 
 void test_mhc_fused_t1_6i_property() {
     std::printf("[6i-4] Fused T=1 mHC RMSNorm+hc_down 0-bit-diff vs T=2 rows_exact (hn, dws, inj, x_out)\n");
-    hc_set_t1_vec16_override_for_test(0);
     Rng r(0x6904ULL);
     const uint32_t H = 2048u, HC = 4u, LR = 256u, N = HC * H;
     auto dnw = dup(rand_bf16(r, N, 0.5)), dwd = dup(rand_bf16(r, size_t(LR) * N, 0.3)),
@@ -6013,7 +6010,6 @@ void test_mhc_fused_t1_6i_property() {
         check_bits(("hc_fused_t1 xm t=" + std::to_string(t)).c_str(), dl<uint16_t>(dxm1.view(), H).data(),
                    &xm2[size_t(t) * H], size_t(H) * 2u);
     }
-    hc_set_t1_vec16_override_for_test(-1);
 }
 
 void test_fitq_hs_6j_property() {
@@ -6881,27 +6877,50 @@ void test_mhc_t1_vec16_and_wmma_hilo_6k_property() {
     const auto wdf_q = quant_dequant_rows(wdf, LR, N);
     const auto wuf_q = quant_dequant_rows(wuf, N, LR);
 
-    // Part A: T=1 MAGNETO_Q4_HC_T1_VEC16=1 vs VEC16=0 reference (with & without inj) + FP64 reference.
+    // Part A: T=1 MAGNETO_Q4_HC_T1_VEC16=1 vs VEC16=0 (with & without inj; hn, dws, inj, x) + T=4 rows_exact 0-bit-diff.
     {
         auto ws = dalloc(hc_workspace_bytes(1u, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        const uint64_t hn_bytes = q4_align256(uint64_t(N) * 4u);
         for (uint32_t sample = 0u; sample < 4u; ++sample) {
             const auto h1 = rand_bf16(r, N, 1.5);
             auto dh1 = dup(h1);
             auto dx_ref = dalloc(H * 2u), dinj_ref = dalloc(HC * 4u), dxm_ref = dalloc(H * 2u);
             auto dx_vec = dalloc(H * 2u), dinj_vec = dalloc(HC * 4u), dxm_vec = dalloc(H * 2u);
 
+            // VEC16=0 reference (capture hn + dws from launch_hc_read and launch_hc_mixer).
             hc_set_t1_vec16_override_for_test(0);
             CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx_ref.view(), dinj_ref.view(), ws.view(), 1u));
+            sync();
+            const auto hn_ref_r  = dl<float>(ws.view(0, N * 4u), N);
+            const auto dws_ref_r = dl<float>(ws.view(hn_bytes, LR * 4u), LR);
             CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm_ref.view(), ws.view(), 1u));
+            sync();
+            const auto hn_ref_m  = dl<float>(ws.view(0, N * 4u), N);
+            const auto dws_ref_m = dl<float>(ws.view(hn_bytes, LR * 4u), LR);
 
+            // VEC16=1 (default) path (with inj & without inj).
             hc_set_t1_vec16_override_for_test(1);
             CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx_vec.view(), dinj_vec.view(), ws.view(), 1u));
+            sync();
+            const auto hn_vec_r  = dl<float>(ws.view(0, N * 4u), N);
+            const auto dws_vec_r = dl<float>(ws.view(hn_bytes, LR * 4u), LR);
             CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm_vec.view(), ws.view(), 1u));
             sync();
+            const auto hn_vec_m  = dl<float>(ws.view(0, N * 4u), N);
+            const auto dws_vec_m = dl<float>(ws.view(hn_bytes, LR * 4u), LR);
 
             const auto xr  = dl<uint16_t>(dx_ref.view(), H), xmr = dl<uint16_t>(dxm_ref.view(), H);
             const auto xv  = dl<uint16_t>(dx_vec.view(), H), xmv = dl<uint16_t>(dxm_vec.view(), H);
             const auto ir  = dl<float>(dinj_ref.view(), HC), iv  = dl<float>(dinj_vec.view(), HC);
+
+            // Exact 0-bit-diff on hn; FP32 dws and inj strictly < 1e-6 vs VEC16=0 reference.
+            check_bits(("hc_t1_vec16 hn read s=" + std::to_string(sample)).c_str(), hn_vec_r.data(), hn_ref_r.data(),
+                       N * 4u);
+            check_bits(("hc_t1_vec16 hn mixer s=" + std::to_string(sample)).c_str(), hn_vec_m.data(), hn_ref_m.data(),
+                       N * 4u);
+            const double rl2_dws_r = rel_l2(dws_vec_r.data(), dws_ref_r.data(), LR);
+            const double rl2_dws_m = rel_l2(dws_vec_m.data(), dws_ref_m.data(), LR);
+            CHECK(rl2_dws_r < 1e-6 && rl2_dws_m < 1e-6);
 
             std::vector<double> xr_q, injr_q;
             hc_reference(1u, H, HC, LR, h1, nwd, wdf_q, wuf_q, wif, xr_q, injr_q);
@@ -6922,13 +6941,46 @@ void test_mhc_t1_vec16_and_wmma_hilo_6k_property() {
             const double rl2_inj_fp  = rel_l2(iv.data(), injr_q.data(), HC);
             const double rl2_x_fp    = rel_l2(fxv.data(), xr_q.data(), H);
             const double rl2_xm_fp   = rel_l2(fxmv.data(), xr_q.data(), H);
-            // F32 inj is < 1e-6 (exact dot8); BF16 x_out has <= 1 BF16 ULP tie flips vs vec16=0 and ~1e-3 vs unrounded FP64.
             CHECK(rl2_inj_ref < 1e-6 && rl2_inj_fp < 1e-6);
             CHECK(max_ulp_x <= 1 && max_ulp_xm <= 1);
             CHECK(rl2_x_ref <= 5e-4 && rl2_xm_ref <= 5e-4);
             CHECK(rl2_x_fp <= 2e-3 && rl2_xm_fp <= 2e-3);
-            std::printf("  ok   hc_t1_vec16 s=%u rl2(vs vec16=0): read_x=%.2e(ulp=%d) mixer_x=%.2e(ulp=%d) inj=%.2e\n",
-                        sample, rl2_x_ref, max_ulp_x, rl2_xm_ref, max_ulp_xm, rl2_inj_ref);
+            std::printf("  ok   hc_t1_vec16 s=%u rl2(vs vec16=0): dws=%.2e/%.2e inj=%.2e x=%.2e(ulp=%d)/%.2e(ulp=%d)\n",
+                        sample, rl2_dws_r, rl2_dws_m, rl2_inj_ref, rl2_x_ref, max_ulp_x, rl2_xm_ref, max_ulp_xm);
+        }
+
+        // rows_exact under VEC16=1: T=1 == T=4 row t (0-bit-diff on hn, dws, inj, read_x, mixer_x).
+        const uint32_t T4 = 4u;
+        const auto h4 = rand_bf16(r, size_t(T4) * N, 1.5);
+        auto dh4 = dup(h4), dx4 = dalloc(size_t(T4) * H * 2u), dinj4 = dalloc(size_t(T4) * HC * 4u),
+             dxm4 = dalloc(size_t(T4) * H * 2u);
+        auto ws4 = dalloc(hc_workspace_bytes(T4, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        const uint64_t hn4_bytes = q4_align256(uint64_t(T4) * N * 4u);
+        hc_set_t1_vec16_override_for_test(1);
+        CHECK_OK(launch_hc_read(*gpu.st, hw, dh4.view(), dx4.view(), dinj4.view(), ws4.view(), T4));
+        sync();
+        const auto dws4_r = dl<float>(ws4.view(hn4_bytes, size_t(T4) * LR * 4u), size_t(T4) * LR);
+        CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh4.view(), dxm4.view(), ws4.view(), T4));
+        sync();
+        const auto x4   = dl<uint16_t>(dx4.view(), size_t(T4) * H);
+        const auto xm4  = dl<uint16_t>(dxm4.view(), size_t(T4) * H);
+        const auto inj4 = dl<float>(dinj4.view(), size_t(T4) * HC);
+        for (uint32_t t = 0u; t < T4; ++t) {
+            auto dh1 = dup(std::vector<uint16_t>(h4.begin() + size_t(t) * N, h4.begin() + size_t(t + 1u) * N));
+            auto dx1 = dalloc(H * 2u), dinj1 = dalloc(HC * 4u), dxm1 = dalloc(H * 2u);
+            CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx1.view(), dinj1.view(), ws.view(), 1u));
+            sync();
+            const auto dws1_r = dl<float>(ws.view(hn_bytes, LR * 4u), LR);
+            CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm1.view(), ws.view(), 1u));
+            sync();
+            check_bits(("hc_t1_vec16 rows_exact dws t=" + std::to_string(t)).c_str(), dws1_r.data(),
+                       &dws4_r[size_t(t) * LR], LR * 4u);
+            check_bits(("hc_t1_vec16 rows_exact inj t=" + std::to_string(t)).c_str(),
+                       dl<float>(dinj1.view(), HC).data(), &inj4[size_t(t) * HC], HC * 4u);
+            check_bits(("hc_t1_vec16 rows_exact x t=" + std::to_string(t)).c_str(),
+                       dl<uint16_t>(dx1.view(), H).data(), &x4[size_t(t) * H], H * 2u);
+            check_bits(("hc_t1_vec16 rows_exact xm t=" + std::to_string(t)).c_str(),
+                       dl<uint16_t>(dxm1.view(), H).data(), &xm4[size_t(t) * H], H * 2u);
         }
         hc_set_t1_vec16_override_for_test(-1);
     }
