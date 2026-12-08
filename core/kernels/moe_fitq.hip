@@ -5360,14 +5360,14 @@ void launch_fitq_moe_w13_het_a8_simt(void* stream,
             }
             return 12u;  // 2*8*12 = 192 blocks = 1536 waves (clear of 2048 stall), 24 waves/CU on R9700
         }();
-        // `I == 512` (`c == 1`): `MAGNETO_FITQ_MOE_SPLITK_R1_Q4_W13_512` (1..16, default 8).
+        // `I == 512` (`c == 1`): `MAGNETO_FITQ_MOE_SPLITK_R1_Q4_W13_512` (1..16, default 6).
         static const uint32_t kQ4R1Splits512 = []() {
             const char* v = std::getenv("MAGNETO_FITQ_MOE_SPLITK_R1_Q4_W13_512");
             if (v != nullptr && v[0] != '\0') {
                 const unsigned long x = std::strtoul(v, nullptr, 10);
                 if (x >= 1ul && x <= 16ul) return static_cast<uint32_t>(x);
             }
-            return 8u;
+            return 6u;
         }();
         const uint32_t kSplits = (p.inter_size == 256u)
             ? ((p.num_rows == 1u) ? kQ4R1Splits256 : ((p.num_rows == 2u) ? 8u : 4u))

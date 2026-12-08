@@ -1196,7 +1196,7 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
 bool gqa_sparse_opt_enabled() noexcept {
     static const bool enabled = []() {
         const char* e = std::getenv("MAGNETO_Q4_GQA_SPARSE_OPT");
-        return !(e != nullptr && std::string_view(e) == "0");
+        return e != nullptr && std::string_view(e) == "1";
     }();
     return enabled;
 }

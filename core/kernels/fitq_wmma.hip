@@ -5476,23 +5476,23 @@ uint32_t fitq_bm16_simt_max_rows() noexcept {
     return v;
 }
 
-// `MAGNETO_FITQ_BM16_SPLIT_SIMT` (default ON; `0` = inline SIMT inside the WMMA kernel): launch the dedicated low-VGPR
-// SIMT kernels back-to-back with the WMMA kernels (each early-exits for the complementary rows). Read once on the host
-// and only selects kernel args / an extra launch on the same fixed grid => HipGraph-capture safe.
+// `MAGNETO_FITQ_BM16_SPLIT_SIMT` (default OFF; `1` = launch separate low-VGPR SIMT kernels back-to-back with
+// WMMA): inline SIMT inside `bm16_tiled` avoids +160 extra launches/step (+46.9 tok/s on 1x c=16). Read once on
+// the host and only selects kernel args / launch => HipGraph-capture safe.
 bool fitq_bm16_split_simt_enabled() noexcept {
     static const bool enabled = []() {
         const char* v = std::getenv("MAGNETO_FITQ_BM16_SPLIT_SIMT");
-        return !(v != nullptr && v[0] == '0');
+        return v != nullptr && v[0] == '1';
     }();
     return enabled;
 }
 
-// `MAGNETO_FITQ_MOE_BM64_1X8` (default ON; `0` = A/B baseline): selects the `__launch_bounds__(256, 3)` (ON) vs
-// `(256, 2)` (OFF) instantiation of the `BM = 64` tile-indexed het MoE kernels. Host-only kernel selection => HipGraph safe.
+// `MAGNETO_FITQ_MOE_BM64_1X8` (default OFF; `1` = `__launch_bounds__(256, 3)`): `(256, 2)` wins `4K` prefill
+// (+26 tok/s on 1x FITQ5). Host-only kernel selection => HipGraph safe.
 bool fitq_moe_bm64_1x8_enabled() noexcept {
     static const bool enabled = []() {
         const char* v = std::getenv("MAGNETO_FITQ_MOE_BM64_1X8");
-        return !(v != nullptr && v[0] == '0');
+        return v != nullptr && v[0] == '1';
     }();
     return enabled;
 }

@@ -1239,12 +1239,12 @@ bool gdn_prep_opt_enabled() noexcept {
     return enabled;
 }
 
-// MAGNETO_Q4_GDN_PREP_WMMA_P (default 1): P_raw = Q K^T on BF16 WMMA (lower-triangular tiles) + exact FP32 4x4
-// L_raw in k_gdn_chunk_prep_opt; "0" restores exact FP32 for both L_raw and P_raw. Read once and cached.
+// MAGNETO_Q4_GDN_PREP_WMMA_P (default 0): exact FP32 4x4 L_raw and P_raw keeps o_rel_l2 <= 8e-4; set to "1" to opt
+// into BF16 WMMA P_raw = Q K^T (causes ~3.1e-3 o_rel_l2). Read once and cached.
 bool gdn_prep_wmma_p_enabled() noexcept {
     static const bool enabled = []() {
         const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_WMMA_P");
-        return !(e != nullptr && std::string_view(e) == "0");
+        return e != nullptr && std::string_view(e) == "1";
     }();
     return enabled;
 }
