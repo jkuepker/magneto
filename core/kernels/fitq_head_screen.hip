@@ -657,6 +657,237 @@ void k_fitq_plain8_hs_screen(const HsScreenArgs args) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Pass 1 (WMMA): `v_wmma_i32_16x16x16_iu8`. 8 waves/block, each wave owns a tile of 16 consecutive vocabulary rows
+// `r0 = (blockIdx.x * 8 + wave) * 16` (grid stride `gridDim.x * 128`), all `Mact <= 16` token rows at once.
+//   WMMA:  C[m][n] = sum_k A[m][k] * B[n][k],  A = int8 activations (signed, token m), B = 4-bit codes (unsigned, vocab row n).
+//   Lane (l_idx = lane & 15, k_half = lane >> 4): A row / B column `l_idx` and K bytes `[8 k_half, 8 k_half + 8)` of the
+//   16-wide K step; C `acc[j]` = (token m = 8 k_half + j, vocab row n = l_idx)  (same mapping as `fitq_wmma.hip`).
+//   Both operands of one WMMA use the same per-lane byte slot => byte i of the A `uint2` and of the B `uint2` are the
+//   same group element (the K order inside a WMMA is irrelevant for a full int32 sum).
+//   One 32-element group = 2 WMMA steps; with `w` = the group's uint4 of codes (word t = elements 8t..8t+7,
+//   `w_t & 0x0F0F0F0F` = 8t..8t+3 (a word 2t), `(w_t >> 4) & 0x0F0F0F0F` = 8t+4..8t+7 (a word 2t+1)):
+//       k_half | step | A uint2 (token l_idx, group elements)                | B uint2 (vocab row l_idx)
+//       -------+------+-----------------------------------------------------+---------------------------------
+//          0   |  0   | a words {0,1}  = elements  0..7                     | {w.x & M, (w.x >> 4) & M}
+//          0   |  1   | a words {2,3}  = elements  8..15                    | {w.y & M, (w.y >> 4) & M}
+//          1   |  0   | a words {4,5}  = elements 16..23                    | {w.z & M, (w.z >> 4) & M}
+//          1   |  1   | a words {6,7}  = elements 24..31                    | {w.w & M, (w.w >> 4) & M}
+//   => `sd[j]` (fresh zero accumulator per group) = the exact int32 group dot of `hs_group_sdot` for (token, row).
+// Weights are staged per wave through wave-private LDS (`s_q`/`s_gs`: 4 groups x 16 rows per chunk, 64 B/row coalesced
+// loads, software-prefetched one chunk ahead); NO block barrier inside the vocabulary loop. The per-group term is added
+// as ONE parenthesized expression in ascending g (rounding depth G + 3 <= G + 8, see the header proof).
+// ---------------------------------------------------------------------------------------------------------------
+struct HsWmmaPrefetch {
+    uint4    q[2];  // rows (lane >> 2) and 8 + (lane >> 2) of the chunk, group (lane & 3)
+    uint32_t gs[2]; // matching `lo | span << 8`
+    uint4    a[4];  // activation bytes [16 k_half, 16 k_half + 16) of groups 4c .. 4c+3 of token row l_idx
+};
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
+    __shared__ uint4    s_q[8][16][4];
+    __shared__ uint16_t s_gs[8][16][4];
+    __shared__ __attribute__((aligned(16))) float s_gsumT[kHsGMax / 4u][16]; // [group][token] (G <= 64)
+    __shared__ __attribute__((aligned(16))) float s_segT[8][16];             // [segment][token]
+    __shared__ __attribute__((aligned(16))) float s_scal[3][16];             // scale_a, suma, slop
+    __shared__ uint32_t s_bb[8][16];
+    __shared__ uint32_t s_bi[8][16];
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t V      = args.V;
+    const uint32_t G      = args.G;
+    const uint32_t K      = args.K;
+    const uint32_t Mact   = args.Mact;
+
+    // Entry staging (block-wide, the ONLY barrier before the merge): zero-fill tokens >= Mact and groups >= G.
+    for (uint32_t i = tid; i < (kHsGMax / 4u) * 16u; i += 256u) {
+        const uint32_t g = i >> 4;
+        const uint32_t m = i & 15u;
+        s_gsumT[g][m] = (m < Mact && g < G) ? args.a_gsum[m * kHsGMax + g] : 0.0f;
+    }
+    if (tid < 128u) {
+        const uint32_t s = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_segT[s][m] = (m < Mact) ? args.a_seg[m * 8u + s] : 0.0f;
+    }
+    if (tid < 48u) {
+        const uint32_t f = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_scal[f][m] = (m < Mact) ? args.m_scal[f * 16u + m] : 0.0f;
+    }
+    lds_barrier();
+
+    float    bv[8];
+    uint32_t bi[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        bv[j] = __uint_as_float(kHsNanBits);
+        bi[j] = kHsNoId;
+    }
+
+    const uint4*    qv    = reinterpret_cast<const uint4*>(args.q4);
+    const uint16_t* g16   = args.gs16;
+    const bool      a_ok  = l_idx < Mact;
+    const uint4*    a_row = reinterpret_cast<const uint4*>(args.a_i8 + static_cast<uint64_t>(a_ok ? l_idx : 0u) * K);
+    const uint32_t  nch   = G >> 2;                // chunks of 4 groups (K % 128 == 0)
+    const uint32_t  tstr  = gridDim.x * 128u;      // tile stride (rows)
+    const uint32_t  ld_r  = lane >> 2;             // staging row within an 8-row half-tile
+    const uint32_t  ld_g  = lane & 3u;             // staging group within the chunk
+    const uint32_t  qsw   = (l_idx >> 1) & 3u;     // LDS swizzle of this lane's compute row
+
+    auto load_chunk = [&](HsWmmaPrefetch& p, uint32_t rt, uint32_t c) {
+        #pragma unroll
+        for (uint32_t it = 0u; it < 2u; ++it) {
+            const uint32_t rr  = rt + it * 8u + ld_r;
+            const bool     ok  = rr < V;
+            const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
+            p.q[it]  = ok ? qv[idx] : make_uint4(0u, 0u, 0u, 0u);
+            p.gs[it] = ok ? static_cast<uint32_t>(g16[idx]) : 0u;
+        }
+        #pragma unroll
+        for (uint32_t gq = 0u; gq < 4u; ++gq) {
+            p.a[gq] = a_ok ? a_row[(c * 4u + gq) * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    uint32_t r0 = (blockIdx.x * 8u + wave) * 16u;
+    HsWmmaPrefetch pf{};
+    if (r0 < V) load_chunk(pf, r0, 0u); // wave-uniform
+
+    constexpr uint32_t kM = 0x0F0F0F0Fu;
+    for (; r0 < V; r0 += tstr) { // wave-uniform: EXEC is full at every WMMA
+        const uint32_t r     = r0 + l_idx;
+        const bool     r_ok  = r < V;
+        const uint64_t rr    = r_ok ? static_cast<uint64_t>(r) : 0ULL;
+        // beta16 rows are 16-B aligned (256-B aligned table slice, 8 x FP16 per row).
+        const uint4    b4    = r_ok ? *reinterpret_cast<const uint4*>(args.beta16 + rr * 8u) : make_uint4(0u, 0u, 0u, 0u);
+        const float    sr    = r_ok ? __half2float(__ushort_as_half(args.s_row[r])) : 0.0f;
+
+        float acc[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc[j] = 0.0f;
+
+        for (uint32_t c = 0u; c < nch; ++c) {
+            // Commit the prefetched chunk to the wave-private LDS tile (row stride swizzled by (row >> 1) & 3).
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t rw = it * 8u + ld_r;
+                s_q[wave][rw][ld_g ^ ((rw >> 1) & 3u)] = pf.q[it];
+                s_gs[wave][rw][ld_g]                   = static_cast<uint16_t>(pf.gs[it]);
+            }
+            hs_wave_lds_fence();
+            const uint4 av0 = pf.a[0], av1 = pf.a[1], av2 = pf.a[2], av3 = pf.a[3];
+            const uint4 av[4] = {av0, av1, av2, av3};
+
+            // Prefetch the next chunk (next tile's chunk 0 after the last chunk).
+            {
+                const bool     more = (c + 1u) < nch;
+                const uint32_t nr0  = more ? r0 : (r0 + tstr);
+                const uint32_t nc   = more ? (c + 1u) : 0u;
+                if (nr0 < V) load_chunk(pf, nr0, nc); // wave-uniform
+            }
+
+            #pragma unroll
+            for (uint32_t gl = 0u; gl < 4u; ++gl) {
+                const uint32_t g  = c * 4u + gl;
+                const uint4    w  = s_q[wave][l_idx][gl ^ qsw];
+                const uint32_t gs = static_cast<uint32_t>(s_gs[wave][l_idx][gl]);
+                const uint32_t w0 = k_half ? w.z : w.x; // step 0 codes (elements 16 k_half + 0..7)
+                const uint32_t w1 = k_half ? w.w : w.y; // step 1 codes (elements 16 k_half + 8..15)
+                v8i32 sd = {0, 0, 0, 0, 0, 0, 0, 0};
+                sd = fitq_wmma_i32_iu8(make_uint2(av[gl].x, av[gl].y), make_uint2(w0 & kM, (w0 >> 4) & kM), sd);
+                sd = fitq_wmma_i32_iu8(make_uint2(av[gl].z, av[gl].w), make_uint2(w1 & kM, (w1 >> 4) & kM), sd);
+
+                const float4 gA = *reinterpret_cast<const float4*>(&s_gsumT[g][k_half * 8u]);
+                const float4 gB = *reinterpret_cast<const float4*>(&s_gsumT[g][k_half * 8u + 4u]);
+                const float  gsum[8] = {gA.x, gA.y, gA.z, gA.w, gB.x, gB.y, gB.z, gB.w};
+                const float  lo_f = static_cast<float>(gs & 0xFFu);
+                const float  sp_f = static_cast<float>(gs >> 8);
+                const float  spk  = sp_f * kHsInv15;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] += (lo_f * gsum[j] + spk * static_cast<float>(sd[j]));
+                }
+            }
+        }
+
+        // Per-tile epilogue: sum_s an_s * beta_s, the rigorous bound, `u_buf` store, running best approximate row.
+        const uint32_t bw[4] = {b4.x, b4.y, b4.z, b4.w};
+        float pb[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) pb[j] = 0.0f;
+        #pragma unroll
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            const uint32_t hb   = (s & 1u) ? (bw[s >> 1] >> 16) : (bw[s >> 1] & 0xFFFFu);
+            const float    beta = __half2float(__ushort_as_half(static_cast<uint16_t>(hb)));
+            const float4   sA   = *reinterpret_cast<const float4*>(&s_segT[s][k_half * 8u]);
+            const float4   sB   = *reinterpret_cast<const float4*>(&s_segT[s][k_half * 8u + 4u]);
+            const float    sg[8] = {sA.x, sA.y, sA.z, sA.w, sB.x, sB.y, sB.z, sB.w};
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) pb[j] += sg[j] * beta;
+        }
+        float scm[8], sum_m[8], slp[8];
+        {
+            const float4 c0 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u]);
+            const float4 c1 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u + 4u]);
+            const float4 d0 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u]);
+            const float4 d1 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u + 4u]);
+            const float4 e0 = *reinterpret_cast<const float4*>(&s_scal[2][k_half * 8u]);
+            const float4 e1 = *reinterpret_cast<const float4*>(&s_scal[2][k_half * 8u + 4u]);
+            scm[0] = c0.x; scm[1] = c0.y; scm[2] = c0.z; scm[3] = c0.w; scm[4] = c1.x; scm[5] = c1.y; scm[6] = c1.z; scm[7] = c1.w;
+            sum_m[0] = d0.x; sum_m[1] = d0.y; sum_m[2] = d0.z; sum_m[3] = d0.w; sum_m[4] = d1.x; sum_m[5] = d1.y; sum_m[6] = d1.z; sum_m[7] = d1.w;
+            slp[0] = e0.x; slp[1] = e0.y; slp[2] = e0.z; slp[3] = e0.w; slp[4] = e1.x; slp[5] = e1.y; slp[6] = e1.z; slp[7] = e1.w;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t m       = k_half * 8u + j;
+            const float    D       = acc[j] - 128.0f * sum_m[j];
+            const float    cc      = scm[j] * sr;
+            const float    val     = cc * D;
+            const float    slop    = slp[j] + 0x1.0p-21f * fabsf(D);
+            float          u       = val + fabsf(cc) * ((pb[j] + slop) * 1.00004f) + 1.0e-20f;
+            if (!ink_isfinite(u)) u = __builtin_inff(); // NaN / -inf / +inf: never pruned
+            if (m < Mact && r_ok) {
+                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                if (ink_argmax_better(val, r, bv[j], bi[j])) {
+                    bv[j] = val;
+                    bi[j] = r;
+                }
+            }
+        }
+    }
+
+    // Per-wave reduction across the 16 vocabulary lanes of each half-wave (token halves stay disjoint).
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        uint32_t bits = __float_as_uint(bv[j]);
+        uint32_t uid  = bi[j];
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            const uint32_t ob = __shfl_xor(bits, off);
+            const uint32_t ou = __shfl_xor(uid, off);
+            hs_argmax_merge(bits, uid, ob, ou);
+        }
+        if (l_idx == 0u) {
+            s_bb[wave][k_half * 8u + j] = bits;
+            s_bi[wave][k_half * 8u + j] = uid;
+        }
+    }
+    lds_barrier();
+    if (tid < 16u && tid < Mact) {
+        uint32_t best_bits = s_bb[0][tid];
+        uint32_t best_id   = s_bi[0][tid];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) hs_argmax_merge(best_bits, best_id, s_bb[w][tid], s_bi[w][tid]);
+        args.seed_ids[tid * kHsSeedCap + blockIdx.x] = best_id;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Seed eval: rescore the per-block seeds with the EXACT formula (8 seeds per block, 1 per wave); per-eval-block best
 // -> `eval_bits/eval_ids`. Block (0, m) also resets the per-row counters / flags.
 // ---------------------------------------------------------------------------------------------------------------
@@ -984,7 +1215,25 @@ void hs_launch_screen_t(hipStream_t s, uint32_t nb, const HsScreenArgs& a) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen<MT, NI>), dim3(nb), dim3(256), 0, s, a);
 }
 
+// Minimum active token rows for the WMMA screen (`MAGNETO_FITQ_HS_WMMA_MIN_M`, default 5; > 16 disables it).
+// Read once (function-local static): HipGraph-safe, no host sync.
+uint32_t hs_wmma_min_m() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* e = std::getenv("MAGNETO_FITQ_HS_WMMA_MIN_M");
+        if (e == nullptr || *e == '\0') return 5u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(e, &end, 10);
+        if (end == e) return 5u;
+        return (x > 1000ul) ? 1000u : static_cast<uint32_t>(x);
+    }();
+    return v;
+}
+
 void hs_launch_screen(hipStream_t s, uint32_t mt, uint32_t ni, uint32_t nb, const HsScreenArgs& a) {
+    if (a.Mact >= hs_wmma_min_m() && (a.K & 127u) == 0u && a.K <= 2048u && a.Mact <= 16u) {
+        hipLaunchKernelGGL(k_fitq_plain8_hs_screen_wmma, dim3(nb), dim3(256), 0, s, a);
+        return;
+    }
     if (mt == 16u) {
         if (ni <= 1u) hs_launch_screen_t<16, 1>(s, nb, a);
         else          hs_launch_screen_t<16, 2>(s, nb, a);
