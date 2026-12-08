@@ -6045,9 +6045,8 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        const auto w13_kern = fitq_moe_bm64_1x8_enabled() ? &k_fitq_moe_w13_het_a8_wmma_bm64_tiled<3>
-                                                          : &k_fitq_moe_w13_het_a8_wmma_bm64_tiled<2>;
-        hipLaunchKernelGGL(w13_kern,
+        auto run_w13 = [&]<int MinB>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w13_het_a8_wmma_bm64_tiled<MinB>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
@@ -6063,6 +6062,9 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size,
                            p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
+        };
+        if (fitq_moe_bm64_1x8_enabled()) run_w13.template operator()<3>();
+        else                             run_w13.template operator()<2>();
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
@@ -6156,9 +6158,8 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        const auto w2_kern = fitq_moe_bm64_1x8_enabled() ? &k_fitq_moe_w2_het_a8_wmma_bm64_tiled<3>
-                                                         : &k_fitq_moe_w2_het_a8_wmma_bm64_tiled<2>;
-        hipLaunchKernelGGL(w2_kern,
+        auto run_w2 = [&]<int MinB>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
                            static_cast<const float*>(mid_amax),
@@ -6172,6 +6173,9 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(num_tiles_u32),
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size, p.rot_out);
+        };
+        if (fitq_moe_bm64_1x8_enabled()) run_w2.template operator()<3>();
+        else                             run_w2.template operator()<2>();
     }
 }
 
