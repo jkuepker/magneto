@@ -800,7 +800,8 @@ Status load_rank(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLo
         if (auto s = fitq_slice(g, e.split, e.windows, tp, rank, &lr.sl); !s.ok()) return err(s.code, e.name + ": " + s.message);
         lr.payload = alloc.reserve(lr.sl.payload_bytes());
         lr.s_row   = alloc.reserve(lr.sl.s_row_bytes());
-        if (lr.sl.sign_in.size() == 1 &&
+        if (lr.rec->has_sign_in && !lr.rec->sign_in.empty() &&
+            lr.sl.sign_in.size() == 1 &&
             (lr.sl.sign_in[0].runs == 1 || lr.sl.sign_in[0].src_stride == lr.sl.sign_in[0].run_bytes)) {
             const SignInKey key{lr.rec->sign_in, lr.sl.sign_in[0].src_off, lr.sl.sign_in[0].total_bytes()};
             auto [it, inserted] = sign_in_dedup.emplace(key, Handle{});
