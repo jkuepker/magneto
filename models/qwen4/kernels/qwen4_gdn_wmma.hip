@@ -1,7 +1,10 @@
 // models/qwen4/kernels/qwen4_gdn_wmma.hip — Qwen4 GDN chunk-64 WY prefill (Class F; fast-math TU: `*_wmma*.hip`).
 //
 //   k_gdn_chunk_prep : pass 1, grid (chunk slots, nv), 256 thr, one chunk per block:
-//                        L = -beta_i (k_i . k_j) e^{G_i - G_j} (j < i), P = (q_i . k_j) e^{G_i - G_j} (j <= i)   [exact FP32 SIMT]
+//                        L = -beta_i (k_i . k_j) e^{G_i - G_j} (j < i), P = (q_i . k_j) e^{G_i - G_j} (j <= i)
+//                          [exact FP32 SIMT; k_gdn_chunk_prep_opt defaults to wmma3 (hi + lo BF16, FP32 accumulate),
+//                           MAGNETO_Q4_GDN_PREP_WMMA_LP=0 restores the exact FP32 path -- (I - L)^-1 amplifies L error,
+//                           so re-run the G0-Q chunk-vs-recurrent gate with both settings]
 //                        A = (I - L)^-1                              [FP32 SIMT, one thread per column, registers]
 //                        W = A (beta e^G k),  U = A (beta v)          [WMMA]       -> workspace W, U, P (F32)
 //   k_gdn_chunk_scan : pass 2, grid (nv * 8, seq slots), 256 thr: a block owns S[:, 16 v columns] (F32, registers;
@@ -418,11 +421,41 @@ __device__ __forceinline__ void q4_wave_lds_wait() {
 #endif
 }
 
-// Balanced 256-thread exact-FP32 k_gdn_chunk_prep:
-//   - Q is staged into LDS in two 64-dim halves (aliasing Am/Ls/Ts) with bank-conflict-free (row >> 2) & 7 swizzle.
-//   - All 256 threads compute 2x4 lower-triangular tiles (240 off-diag + 16 diag-bottom) in lockstep ascending-d fmaf;
-//     Wave 0 handles the 48 diag-top pairs (16x3) in 2 dots/lane across all 32 lanes.
+// One lane's 8 consecutive F32 K elements d = 4 * d4a .. 4 * d4a + 7 of row `row` of a swizzled [64][kKS] tile
+// (stage_rows<true>: float4 column d4 lives at d4 ^ ((row >> 2) & 7); d4a is even so d4a / d4a + 1 are a swizzle pair)
+// as a (hi, lo) BF16 WMMA fragment.
+__device__ __forceinline__ HL frag_hl_swz(const float* __restrict__ tile, uint32_t row, uint32_t d4a) {
+    const uint32_t sw = (row >> 2) & 7u;
+    const float*   p  = tile + row * kKS;
+    const float4   a  = *reinterpret_cast<const float4*>(p + ((d4a ^ sw) * 4u));
+    const float4   b  = *reinterpret_cast<const float4*>(p + (((d4a + 1u) ^ sw) * 4u));
+    v8f32          x;
+    x[0] = a.x;
+    x[1] = a.y;
+    x[2] = a.z;
+    x[3] = a.w;
+    x[4] = b.x;
+    x[5] = b.y;
+    x[6] = b.z;
+    x[7] = b.w;
+    return split_hl(x);
+}
+
+// Balanced 256-thread k_gdn_chunk_prep (Step 1 selectable, MAGNETO_Q4_GDN_PREP_WMMA_LP):
+//   kWmmaLP == false: exact FP32 ascending-d fmaf for L_raw / P_raw.
+//     - Q is staged into LDS in two 64-dim halves (aliasing Am/Ls/Ts) with bank-conflict-free (row >> 2) & 7 swizzle.
+//     - All 256 threads compute 2x4 lower-triangular tiles (240 off-diag + 16 diag-bottom) in lockstep ascending-d
+//       fmaf; Wave 0 handles the 48 diag-top pairs (16x3) in 2 dots/lane across all 32 lanes.
+//   kWmmaLP == true: L_raw = K K^T and P_raw = Q K^T on WMMA with the (hi, lo) BF16 3-term product (wmma3,
+//     ah*bh + ah*bl + al*bh, FP32 accumulation; ~2^-16 relative operand error, NOT bit-equal to the FP32 path).
+//     The 16 (ti, tj) 16x16 tiles of the 4x4 tile grid are enumerated as slot = 4 ti + tj; wave w owns slots w and
+//     w + 8 (10 lower-triangular tiles -> <= 2 matmul tiles per wave; the 6 tiles above the diagonal only store
+//     zeros). Fragments are split on the fly: K from the swizzled F32 Ks tile in LDS, Q straight from global memory
+//     (rows >= n zero-filled by SELECT), so no extra LDS, no Q staging and no extra barrier is needed, and nothing
+//     in PrepScratch is clobbered before Step 2. Step 1 writes EVERY Am element (L below the diagonal, 1.0 on the
+//     diagonal of rows < n, 0 elsewhere) and every Pout column of rows < n (0 above the diagonal).
 //   - Stage 2.0 (16x16 diagonal inversion) uses wave-local s_wait_dscnt 0 (1 barrier instead of 28).
+template <bool kWmmaLP>
 __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ beta, const float* __restrict__ g, const int32_t* __restrict__ cu_seqlens,
@@ -442,6 +475,8 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
     __shared__ float Gs[kC];
     __shared__ float Bs[kC];
     __shared__ float Cs[kC];  // beta * exp(G)
+    static_assert(kC * kKS * sizeof(float) + sizeof(PrepScratch) + 3u * kC * sizeof(float) <= 65536u,
+                  "k_gdn_chunk_prep_opt LDS must stay <= 64 KiB");
 
     uint32_t tc = 0u, n = 0u;
     if (!locate_chunk(cu_seqlens, num_seqs, blockIdx.x, tc, n)) return;  // uniform over the block
@@ -454,8 +489,54 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
     chunk_gates(g, beta, Gs, Bs, tc, n, nv, h, tid);  // barrier inside: Ks, Gs, Bs visible
     if (tid < kC) Cs[tid] = tid < n ? Bs[tid] * expf(Gs[tid]) : 0.0f;
 
-    // (1) Exact FP32 ascending-d fmaf for L_raw and P_raw across all 256 threads.
-    {
+    if constexpr (kWmmaLP) {
+        // (1) wmma3 L_raw / P_raw (see the kernel header). No barrier inside: tile slots are wave-uniform and every
+        //     Am / Pout element is written by exactly one lane.
+        const uint32_t r16 = lane & 15u;
+        const uint32_t hh  = lane >> 4;
+#pragma unroll 1
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t slot  = w + pass * 8u;
+            const uint32_t ti    = slot >> 2;
+            const uint32_t tj    = slot & 3u;
+            const bool     calc  = (tj <= ti) && (ti * 16u < n);  // wave-uniform
+            v8f32          accL  = zero8();
+            v8f32          accP  = zero8();
+            if (calc) {
+                const uint32_t ia   = ti * 16u + r16;  // A row (K / Q row i)
+                const uint32_t ib   = tj * 16u + r16;  // B column (K row j)
+                const bool     q_ok = ia < n;
+                const float*   qrow = q + rb(tc, q_ok ? ia : 0u, nv, h) + hh * 8u;  // clamped: rows >= n may be OOB
+#pragma unroll
+                for (uint32_t ks = 0u; ks < kD / 16u; ++ks) {
+                    const uint32_t d4a = ks * 4u + hh * 2u;
+                    const HL       bk  = frag_hl_swz(Ks, ib, d4a);
+                    const HL       ak  = frag_hl_swz(Ks, ia, d4a);
+                    v8f32          qv  = load8(qrow + ks * 16u);
+                    if (!q_ok) qv = zero8();  // select, never multiply-by-zero
+                    const HL aq = split_hl(qv);
+                    accL        = wmma3(accL, ak, bk);
+                    accP        = wmma3(accP, aq, bk);
+                }
+            }
+            // acc[e] = C[i = 16 ti + 8 hh + e][j = 16 tj + r16].
+            const uint32_t j = tj * 16u + r16;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i  = ti * 16u + hh * 8u + e;
+                float          lv = 0.0f;
+                float          pv = 0.0f;
+                if (calc) {  // wave-uniform; j <= i is the per-lane triangle test (expf argument kept finite)
+                    const float ex = expf((j <= i) ? Gs[i] - Gs[j] : 0.0f);
+                    lv             = (j < i) ? -(Bs[i] * accL[e]) * ex : 0.0f;
+                    pv             = (j <= i) ? accP[e] * ex : 0.0f;
+                }
+                sh.inv.Am[i * kAS + j] = (i < n) ? ((i == j) ? 1.0f : lv) : 0.0f;
+                if (i < n) Pout[ri(tc, i, nv, h) * kC + j] = pv;
+            }
+        }
+    } else {
+        // (1) Exact FP32 ascending-d fmaf for L_raw and P_raw across all 256 threads.
         uint32_t by = static_cast<uint32_t>(sqrtf(static_cast<float>(tid) + 0.5f));
         if (by * by > tid) --by;
         if ((by + 1u) * (by + 1u) <= tid) ++by;
@@ -970,6 +1051,16 @@ bool gdn_prep_opt_enabled() noexcept {
     return enabled;
 }
 
+// MAGNETO_Q4_GDN_PREP_WMMA_LP (default 1): wmma3 (hi + lo BF16) L / P in k_gdn_chunk_prep_opt; 0 = exact FP32 SIMT.
+// Read once (first call) and cached: the launch is HipGraph-invariant.
+bool gdn_prep_wmma_lp_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_WMMA_LP");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 } // namespace
 
 Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
@@ -1003,10 +1094,17 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
     const uint32_t max_chunks = (batch.num_tokens + kC - 1u) / kC + batch.num_seqs;
     const uint32_t gx         = detail::moe_grid_avoid_stall(nv, max_chunks, 8u);
     if (gdn_prep_opt_enabled()) {
-        hipLaunchKernelGGL(k_gdn_chunk_prep_opt, dim3(gx, nv), dim3(256), 0, st, static_cast<const float*>(q.dev_ptr),
-                           static_cast<const float*>(k.dev_ptr), static_cast<const float*>(v.dev_ptr),
-                           static_cast<const float*>(beta.dev_ptr), static_cast<const float*>(g.dev_ptr), cu,
-                           batch.num_seqs, nv, W, U, P);
+        if (gdn_prep_wmma_lp_enabled()) {
+            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<true>), dim3(gx, nv), dim3(256), 0, st,
+                               static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
+                               static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
+                               static_cast<const float*>(g.dev_ptr), cu, batch.num_seqs, nv, W, U, P);
+        } else {
+            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<false>), dim3(gx, nv), dim3(256), 0, st,
+                               static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
+                               static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
+                               static_cast<const float*>(g.dev_ptr), cu, batch.num_seqs, nv, W, U, P);
+        }
     } else {
         hipLaunchKernelGGL(k_gdn_chunk_prep, dim3(gx, nv), dim3(256), 0, st, static_cast<const float*>(q.dev_ptr),
                            static_cast<const float*>(k.dev_ptr), static_cast<const float*>(v.dev_ptr),
