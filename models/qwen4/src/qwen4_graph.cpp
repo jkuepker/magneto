@@ -53,8 +53,42 @@ constexpr uint64_t kFitqSplitkBytes      = std::max<uint64_t>(4ULL * 8u * 9216u 
 constexpr uint64_t kP2PTinyMaxElems      = 8192u;        // <= 32 KiB (decode T <= 4, H = 2048) -> 1-block P2P state
 constexpr uint64_t kP2PMedMaxElems       = 65536u;       // <= 256 KiB (T <= 32, H = 2048) -> 8-block P2P state
 constexpr uint64_t kFitqMoeSplitkBytes   = 5ULL * 8u * 2048u * 4u * 2u; // SIMT split-K w2 (T<=5, topk 8, H 2048, <=4 splits) x2 slack
-constexpr uint32_t kFitqMoeWmmaMinM      = 6;            // routed MoE: T < 6 SIMT (+fused combine), else grouped INT8 WMMA
-constexpr uint32_t kFitqWmmaMinM         = 8;           // below: SIMT A8 (decode); at/above: INT8 WMMA (prefill)
+// Routed MoE: T < min_m SIMT (+fused combine), else grouped INT8 WMMA (bm16_tiled). `MAGNETO_FITQ_MOE_WMMA_MIN_M`
+// (default 6, clamped 1..6 so the SIMT branch never sees T > 5, the bound `kFitqMoeSplitkBytes` is sized for).
+uint32_t fitq_moe_wmma_min_m() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_FITQ_MOE_WMMA_MIN_M");
+        if (s == nullptr || s[0] == '\0') return 6u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return 6u;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(x, 1ul, 6ul));
+    }();
+    return v;
+}
+
+// FITQ INT8 WMMA is integer-exact (0-bit-diff vs the SIMT A8 kernel, per-row independent), so unlike BF16 it may serve
+// rows_exact steps. `MAGNETO_FITQ_WMMA_MIN_M` (default 8): rows below stay on SIMT A8; at/above use INT8 WMMA.
+// `MAGNETO_FITQ_WMMA_ROWS_EXACT` (default 1; `0` restores the old rule: rows_exact && M <= 16 -> SIMT).
+uint32_t fitq_wmma_min_m() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_FITQ_WMMA_MIN_M");
+        if (s == nullptr || s[0] == '\0') return 8u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return 8u;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(x, 1ul, 16ul));
+    }();
+    return v;
+}
+
+bool fitq_wmma_rows_exact_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_WMMA_ROWS_EXACT");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
 
 bool fitq_tiled_moe_enabled() noexcept {
     static const bool enabled = []() {
@@ -1532,11 +1566,10 @@ Status Qwen4Graph::linear_bf16(uint32_t r, const DeviceView& x, const DeviceView
                    : bl.gemm_bf16_to_bf16(stream(r), x, w, y, m, n, k, false, true);
 }
 
-// FITQ dense projection: fused R_in + dynamic A8 quantize -> SIMT A8 (decode, M < 8, or rows_exact M <= 16) / INT8 WMMA
-// (prefill). Output BF16 [m, rows] or F32 (`out_is_f32`: lm_head logits, TP partial sums of Cols-split matrices).
-// `rows_exact` (decode / verify / MTP parity) keeps every row on the same SIMT kernel (<= kFitqSimtChunk = 16 rows per
-// launch), so a row's result does not depend on how many rows share the step. Beyond 16 rows (never on those paths) it
-// falls to WMMA. `!rows_exact && m >= kFitqWmmaMinM` (c = 16 decode, prefill) takes the INT8 WMMA kernel.
+// FITQ dense projection: fused R_in + dynamic A8 quantize -> SIMT A8 (M < MAGNETO_FITQ_WMMA_MIN_M, default 4) / INT8 WMMA
+// (M >= min_m, incl. rows_exact verify: integer-exact, so 0-bit-diff vs SIMT; BF16 linear_bf16 is unaffected). Output BF16 [m, rows] or F32 (`out_is_f32`: lm_head logits, TP partial sums of Cols-split matrices).
+// With MAGNETO_FITQ_WMMA_ROWS_EXACT=0, `rows_exact` instead keeps every row on SIMT (<= kFitqSimtChunk = 16 rows per
+// launch). Split-K scratch: splits (4 if N <= 4096 else 2) * m * N * 4 B <= 1 MiB for m <= 16, N <= 8192 (< 2 MiB).
 Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
                                bool out_is_f32, bool rows_exact, bool reuse_quant) {
     if (r >= devices_.size()) return bad("linear_fitq: rank out of range");
@@ -1571,7 +1604,7 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
     fp.out_is_f32 = out_is_f32;
 
     const void* out_signs = w.rot_out > 1u ? w.out_signs.dev_ptr : nullptr;
-    const bool  simt      = m < kFitqWmmaMinM || (rows_exact && m <= 16u);
+    const bool  simt      = m < fitq_wmma_min_m() || (rows_exact && !fitq_wmma_rows_exact_enabled() && m <= 16u);
     if (!simt) {
         fp.M                     = m;
         const uint32_t sk_splits = (w.rows <= 4096u) ? 4u : 2u;
@@ -1908,7 +1941,7 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
     const auto* d13 = static_cast<const kernels::FitqExpertDesc*>(gu.desc.dev_ptr);
     const auto* d2  = static_cast<const kernels::FitqExpertDesc*>(dn.desc.dev_ptr);
 
-    if (T < kFitqMoeWmmaMinM) {
+    if (T < fitq_moe_wmma_min_m()) {
         // Decode / small verify: SIMT w13 (+ fused rotate/quant of mid), then SIMT w2 split-K with the top-k
         // combine fused straight into F32 `rt`.
         if (K != 8u || dn.rot_out != 128u || w2_osigns == nullptr) {

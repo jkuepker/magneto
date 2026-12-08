@@ -27,8 +27,11 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace magneto::qwen4 {
 namespace {
@@ -38,6 +41,7 @@ using kernels::bf_hi;
 using kernels::bf_lo;
 using kernels::bf_pack2;
 using kernels::f2bf_rne;
+using kernels::group16_sum;
 using kernels::rA_f32;
 using kernels::wave32_excl_scan_u32;
 using kernels::wave32_sum;
@@ -319,6 +323,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
     // sel is an ascending unique list inside [0, pos]: count == pos + 1 <=> the list is exactly [0 .. pos].
     const bool dense_pfx = (sel == nullptr) || (count == pos + 1);
     const int32_t* const selt = (sel != nullptr) ? (sel + uint64_t(t) * sel_stride) : nullptr;
+    const bool     pt_pow2   = (page_tokens & (page_tokens - 1u)) == 0u;
+    const uint32_t pt_shift  = pt_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int32_t>(page_tokens)) - 1) : 0u;
+    const uint32_t pt_mask   = page_tokens - 1u;
 
     for (uint32_t i = tid; i < ratio * kGqaHd; i += blockDim.x) {
         s_q[i] = bf2f(q[(uint64_t(t) * nq + uint64_t(kvh) * ratio + (i >> 8)) * kGqaHd + (i & 255u)]);
@@ -336,8 +343,11 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
         // ---- one page-table lookup per tile position (blockDim >= 32 >= n_tile). The barrier also retires every
         //      wave's PV reads of the previous tile's V rows before s_kv / s_kv_off are overwritten. ----
         if (tid < n_tile) {
-            const int32_t j = dense_pfx ? int32_t(i0 + tid) : selt[i0 + tid];
-            s_kv_off[tid]   = kv_off(page_table, max_pages, slot, j, page_tokens, page_stride, nkv, kvh);
+            const uint32_t j     = uint32_t(dense_pfx ? int32_t(i0 + tid) : selt[i0 + tid]);
+            const uint32_t p_idx = pt_pow2 ? (j >> pt_shift) : (j / page_tokens);
+            const uint32_t row   = pt_pow2 ? (j & pt_mask) : (j % page_tokens);
+            const int32_t  page  = page_table[uint64_t(slot) * max_pages + p_idx];
+            s_kv_off[tid]        = uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * (kGqaHd * 2u);
         }
         q4_lds_barrier();
         // ---- stage K rows of this tile (coalesced 16 B loads; lane = 16 B chunk of a 512 B row) ----
@@ -750,6 +760,271 @@ __global__ __launch_bounds__(kSelThreads) void k_qsa_select(const int32_t* __res
     if (tid == 0u) sel_count[t] = int32_t(out_groups * kCmp + ntail);
 }
 
+// Optimized QSA score (MAGNETO_Q4_QSA_7B_OPT, default 1): 16 lanes per group (2 groups/wave, 16 groups/block),
+// 16 B uint4 loads of iq_out and ik_groups, group16_sum (4 shuffles/head), and 2x fewer blocks at pf4k.
+__global__ __launch_bounds__(256) void k_qsa_score_opt(const int32_t* __restrict__ tok_pos,
+                                                       const int32_t* __restrict__ tok_slot,
+                                                       const uint16_t* __restrict__ iq_out,
+                                                       const uint8_t* __restrict__ groups, uint64_t groups_stride,
+                                                       float* __restrict__ scores, uint32_t max_groups, uint32_t T) {
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t sub   = lane & 15u;
+    const uint32_t half  = lane >> 4;
+    const uint32_t t     = blockIdx.y;
+    if (t >= T) return;
+    const int32_t  pos   = tok_pos[t];
+    const int32_t  slot  = tok_slot[t];
+    if (slot < 0 || pos < 0) return;
+    const uint32_t L     = uint32_t(pos) + 1u;
+    if (L <= kSelCap) return;
+    const uint32_t n_c    = L / kCmp;
+    const uint32_t limit  = (n_c < max_groups) ? n_c : max_groups;
+    const uint32_t stride = gridDim.x * 16u;
+    uint32_t       g      = (blockIdx.x * 8u + (threadIdx.x >> 5)) * 2u + half;
+    if (g >= limit) return;  // half-wave uniform (group16_sum never crosses 16-lane boundary)
+
+    static_assert(kQsaNh <= 8u, "k_qsa_score_opt iq register hoist sized for <= 8 indexer heads");
+    uint4 qu[kQsaNh];
+#pragma unroll
+    for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
+        qu[hh] = *reinterpret_cast<const uint4*>(iq_out + (uint64_t(t) * kQsaNh + hh) * kQsaHd + sub * 8u);
+    }
+    const auto* keys = reinterpret_cast<const uint16_t*>(groups + uint64_t(slot) * groups_stride) + sub * 8u;
+    uint4 ku = *reinterpret_cast<const uint4*>(keys + uint64_t(g) * kQsaHd);
+    for (;;) {
+        const uint32_t g_nxt  = g + stride;
+        uint4          ku_nxt = make_uint4(0u, 0u, 0u, 0u);
+        if (g_nxt < limit) ku_nxt = *reinterpret_cast<const uint4*>(keys + uint64_t(g_nxt) * kQsaHd);
+        const float k0 = bf_lo(ku.x), k1 = bf_hi(ku.x), k2 = bf_lo(ku.y), k3 = bf_hi(ku.y);
+        const float k4 = bf_lo(ku.z), k5 = bf_hi(ku.z), k6 = bf_lo(ku.w), k7 = bf_hi(ku.w);
+        float sc = 0.0f;
+#pragma unroll
+        for (uint32_t hh = 0u; hh < kQsaNh; ++hh) {
+            float p = bf_lo(qu[hh].x) * k0;
+            p = fmaf(bf_hi(qu[hh].x), k1, p);
+            p = fmaf(bf_lo(qu[hh].y), k2, p);
+            p = fmaf(bf_hi(qu[hh].y), k3, p);
+            p = fmaf(bf_lo(qu[hh].z), k4, p);
+            p = fmaf(bf_hi(qu[hh].z), k5, p);
+            p = fmaf(bf_lo(qu[hh].w), k6, p);
+            p = fmaf(bf_hi(qu[hh].w), k7, p);
+            const float d = group16_sum(p);
+            sc += (d > 0.0f) ? d : 0.0f;
+        }
+        if (sub == 0u) scores[uint64_t(t) * max_groups + g] = sc / sqrtf(float(kQsaHd));
+        if (g_nxt >= limit) break;  // half-wave uniform
+        g  = g_nxt;
+        ku = ku_nxt;
+    }
+}
+
+// Optimized deterministic QSA select (MAGNETO_Q4_QSA_7B_OPT, default 1):
+//   - Preserves L <= 2051 exact-dense invariant verbatim.
+//   - Caches score_key(sc[g]) in 16 KiB LDS s_keys[4096] for n_c <= 4096 (up to 16K ctx) -> 1 global pass instead of 17+.
+//   - Clears s_hist during read-out (13 radix barriers vs 17), counts cgt + ceq together and skips binary search
+//     when m_ties == 0 or m_ties >= ceq (0 barriers instead of 24), uses 1-pass LDS chunk scan for 0 < m_ties < ceq,
+//     and ping-pongs wtot[2][8] in compaction (1 barrier/chunk instead of 2). Bit-identical to k_qsa_select.
+constexpr uint32_t kSelLdsCap = 4096u;
+__global__ __launch_bounds__(kSelThreads) void k_qsa_select_opt(const int32_t* __restrict__ tok_pos,
+                                                                const int32_t* __restrict__ tok_slot,
+                                                                const float* __restrict__ scores, uint32_t max_groups,
+                                                                int32_t* __restrict__ sel,
+                                                                int32_t* __restrict__ sel_count) {
+    static_assert(kSelThreads == 256u, "radix select: one histogram bin per thread");
+    __shared__ uint32_t s_keys[kSelLdsCap];  // 16,384 B
+    __shared__ uint32_t red[kSelWaves];       //     32 B
+    __shared__ uint32_t wtot[2][kSelWaves];   //     64 B
+    __shared__ uint32_t s_hist[256];          //  1,024 B
+    __shared__ uint32_t s_rsel[2];            //      8 B
+    __shared__ uint32_t s_tie_bound;          //      4 B
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t t    = blockIdx.x;
+    const int32_t  pos  = tok_pos[t];
+    const int32_t  slot = tok_slot[t];
+    int32_t*       out  = sel + uint64_t(t) * kSelCap;
+    if (slot < 0 || pos < 0) {
+        if (tid == 0u) sel_count[t] = 0;
+        return;
+    }
+    const uint32_t L = uint32_t(pos) + 1u;
+    if (L <= kSelCap) {  // exact dense: every causal token
+        for (uint32_t i = tid; i < L; i += kSelThreads) out[i] = int32_t(i);
+        if (tid == 0u) sel_count[t] = int32_t(L);
+        return;
+    }
+    const uint32_t n_c_raw = L / kCmp;
+    const uint32_t n_c     = n_c_raw < max_groups ? n_c_raw : max_groups;
+    const uint32_t forced  = ((L % kCmp) == 0u) ? (n_c_raw - 1u) : 0xFFFFFFFFu;
+    const uint32_t K       = kQ4QsaTopkGroups - ((forced != 0xFFFFFFFFu) ? 1u : 0u);
+    const float*   sc      = scores + uint64_t(t) * max_groups;
+    const bool     use_lds = (n_c <= kSelLdsCap);
+
+    if (use_lds) {
+        for (uint32_t g = tid; g < n_c; g += kSelThreads) s_keys[g] = score_key(sc[g]);
+    }
+    s_hist[tid] = 0u;
+    if (tid == 0u) s_tie_bound = n_c;
+    q4_lds_barrier();
+
+    auto key_at = [&](uint32_t g) -> uint32_t { return use_lds ? s_keys[g] : score_key(sc[g]); };
+
+    // (1) 4-pass MSB-first 8-bit radix select.
+    uint32_t thr = 0u;
+    if (K == 0u) {
+        thr = 0x7FFFFFFFu;
+    } else {
+        uint32_t prefix = 0u;
+        uint32_t mask   = 0u;
+        uint32_t k_rem  = K;
+        for (uint32_t pass = 0u; pass < 4u; ++pass) {
+            const uint32_t shift = 24u - 8u * pass;
+            for (uint32_t g = tid; g < n_c; g += kSelThreads) {
+                if (g == forced) continue;
+                const uint32_t k = key_at(g);
+                if ((k & mask) == prefix) atomicAdd(&s_hist[(k >> shift) & 0xFFu], 1u);
+            }
+            q4_lds_barrier();
+            const uint32_t digit = 255u - tid;
+            const uint32_t h     = s_hist[digit];
+            s_hist[digit]        = 0u;  // zero for the next pass before end-of-pass barrier
+            const uint32_t excl  = wave32_excl_scan_u32(h, lane);
+            if (lane == 31u) wtot[0][wid] = excl + h;
+            q4_lds_barrier();
+            uint32_t before = 0u;
+            uint32_t total  = 0u;
+#pragma unroll
+            for (uint32_t i = 0u; i < kSelWaves; ++i) {
+                before += (i < wid) ? wtot[0][i] : 0u;
+                total  += wtot[0][i];
+            }
+            const uint32_t cum_excl = before + excl;
+            if (cum_excl < k_rem && k_rem <= cum_excl + h) {
+                s_rsel[0] = digit;
+                s_rsel[1] = k_rem - cum_excl;
+            }
+            q4_lds_barrier();
+            if (total < k_rem) break;
+            prefix |= s_rsel[0] << shift;
+            mask   |= 0xFFu << shift;
+            k_rem   = s_rsel[1];
+            if (pass == 3u) thr = prefix;
+        }
+    }
+
+    // (2) Single-pass cgt + ceq count -> fast tie_bound (skip binary search when m_ties == 0 or >= ceq).
+    uint32_t cgt = 0u;
+    uint32_t ceq = 0u;
+    for (uint32_t g = tid; g < n_c; g += kSelThreads) {
+        if (g != forced) {
+            const uint32_t k = key_at(g);
+            cgt += (k > thr) ? 1u : 0u;
+            ceq += (k == thr) ? 1u : 0u;
+        }
+    }
+    const uint32_t cgt_w = wave32_sum_u32(cgt);
+    const uint32_t ceq_w = wave32_sum_u32(ceq);
+    if (lane == 0u) {
+        red[wid]     = cgt_w;
+        wtot[0][wid] = ceq_w;
+    }
+    q4_lds_barrier();
+    uint32_t total_gt = 0u;
+    uint32_t total_eq = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kSelWaves; ++i) {
+        total_gt += red[i];
+        total_eq += wtot[0][i];
+    }
+    q4_lds_barrier();
+
+    const uint32_t m_ties = (K > total_gt) ? (K - total_gt) : 0u;
+    uint32_t       tie_bound = 0u;
+    if (m_ties == 0u) {
+        tie_bound = 0u;
+    } else if (m_ties >= total_eq) {
+        tie_bound = n_c;
+    } else if (use_lds) {
+        uint32_t eq_so_far = 0u;
+        for (uint32_t base = 0u, iter = 0u; base < n_c; base += kSelThreads, ++iter) {
+            const uint32_t g     = base + tid;
+            const uint32_t is_eq = (g < n_c && g != forced && s_keys[g] == thr) ? 1u : 0u;
+            const uint32_t excl  = wave32_excl_scan_u32(is_eq, lane);
+            if (lane == 31u) wtot[iter & 1u][wid] = excl + is_eq;
+            q4_lds_barrier();
+            uint32_t before   = 0u;
+            uint32_t chunk_eq = 0u;
+#pragma unroll
+            for (uint32_t i = 0u; i < kSelWaves; ++i) {
+                before   += (i < wid) ? wtot[iter & 1u][i] : 0u;
+                chunk_eq += wtot[iter & 1u][i];
+            }
+            if (eq_so_far < m_ties && m_ties <= eq_so_far + chunk_eq) {
+                if (is_eq != 0u && eq_so_far + before + excl + 1u == m_ties) s_tie_bound = g + 1u;
+                break;
+            }
+            eq_so_far += chunk_eq;
+        }
+        q4_lds_barrier();
+        tie_bound = s_tie_bound;
+    } else {
+        uint32_t lo = 0u;
+        uint32_t hi = n_c;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) >> 1;
+            uint32_t       c   = 0u;
+            for (uint32_t g = tid; g < mid; g += kSelThreads) c += (g != forced && score_key(sc[g]) == thr) ? 1u : 0u;
+            if (block_count(c, red) >= m_ties) hi = mid;
+            else                               lo = mid + 1u;
+        }
+        tie_bound = lo;
+    }
+
+    // (3) Ordered compaction with ping-pong wtot[2][8] (1 barrier per 256-group chunk).
+    uint32_t out_groups = 0u;
+    for (uint32_t base = 0u, iter = 0u; base < n_c; base += kSelThreads, ++iter) {
+        const uint32_t g = base + tid;
+        uint32_t       f = 0u;
+        if (g < n_c) {
+            const uint32_t k = key_at(g);
+            f                = (g == forced || k > thr || (k == thr && g < tie_bound)) ? 1u : 0u;
+        }
+        const uint32_t excl = wave32_excl_scan_u32(f, lane);
+        if (lane == 31u) wtot[iter & 1u][wid] = excl + f;
+        q4_lds_barrier();
+        uint32_t before = 0u;
+        uint32_t total  = 0u;
+#pragma unroll
+        for (uint32_t i = 0u; i < kSelWaves; ++i) {
+            before += (i < wid) ? wtot[iter & 1u][i] : 0u;
+            total  += wtot[iter & 1u][i];
+        }
+        if (f != 0u) {
+            const uint32_t slot_i = out_groups + before + excl;
+#pragma unroll
+            for (uint32_t qq = 0u; qq < kCmp; ++qq) out[slot_i * kCmp + qq] = int32_t(g * kCmp + qq);
+        }
+        out_groups += total;
+    }
+    const uint32_t tail0 = n_c_raw * kCmp;
+    const uint32_t ntail = L - tail0;
+    if (tid < ntail) out[out_groups * kCmp + tid] = int32_t(tail0 + tid);
+    if (tid == 0u) sel_count[t] = int32_t(out_groups * kCmp + ntail);
+}
+
+std::atomic<int> g_qsa_7b_opt_override{-1};
+
+bool qsa_7b_opt_enabled() noexcept {
+    const int ov = g_qsa_7b_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_QSA_7B_OPT");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------------------
@@ -1046,24 +1321,45 @@ Status launch_qsa_index_and_select(HipStream& stream, const Q4Batch& batch, cons
     if (!s.ok()) return s;
 
     const uint64_t ctx    = (max_ctx_tokens != 0u) ? max_ctx_tokens : uint64_t(bufs.max_groups) * kCmp;
+    const bool     use_7b = qsa_7b_opt_enabled();
     if (ctx > kSelCap) {
         const uint64_t gb     = (ctx + kCmp - 1u) / kCmp;
         const uint32_t gbound = static_cast<uint32_t>(gb < bufs.max_groups ? gb : bufs.max_groups);
-        const uint32_t gx = std::min<uint32_t>((gbound + 7u) / 8u, kScoreMaxBlocksX);
-        // Pad grid.y (rows) away from the 2048*k +- 64 wave stall windows; padded rows exit on `t >= T`.
-        const uint32_t gy = detail::moe_grid_avoid_stall(gx, batch.num_tokens, 8u);
-        if (gy > 65535u) return bad("score grid.y exceeds 65535");
-        hipLaunchKernelGGL(k_qsa_score, dim3(gx, gy), dim3(256), 0, st, pos, slot,
-                           static_cast<const uint16_t*>(iq), static_cast<const uint8_t*>(grp),
-                           bufs.ik_groups.stride_bytes, static_cast<float*>(scores.dev_ptr), bufs.max_groups,
-                           batch.num_tokens);
+        if (use_7b) {
+            const uint32_t gx = std::min<uint32_t>((gbound + 15u) / 16u, kScoreMaxBlocksX);
+            const uint32_t gy = detail::moe_grid_avoid_stall(gx, batch.num_tokens, 8u);
+            if (gy > 65535u) return bad("score grid.y exceeds 65535");
+            hipLaunchKernelGGL(k_qsa_score_opt, dim3(gx, gy), dim3(256), 0, st, pos, slot,
+                               static_cast<const uint16_t*>(iq), static_cast<const uint8_t*>(grp),
+                               bufs.ik_groups.stride_bytes, static_cast<float*>(scores.dev_ptr), bufs.max_groups,
+                               batch.num_tokens);
+        } else {
+            const uint32_t gx = std::min<uint32_t>((gbound + 7u) / 8u, kScoreMaxBlocksX);
+            // Pad grid.y (rows) away from the 2048*k +- 64 wave stall windows; padded rows exit on `t >= T`.
+            const uint32_t gy = detail::moe_grid_avoid_stall(gx, batch.num_tokens, 8u);
+            if (gy > 65535u) return bad("score grid.y exceeds 65535");
+            hipLaunchKernelGGL(k_qsa_score, dim3(gx, gy), dim3(256), 0, st, pos, slot,
+                               static_cast<const uint16_t*>(iq), static_cast<const uint8_t*>(grp),
+                               bufs.ik_groups.stride_bytes, static_cast<float*>(scores.dev_ptr), bufs.max_groups,
+                               batch.num_tokens);
+        }
         s = hip_err(hipGetLastError(), "launch_qsa_index_and_select(score)");
         if (!s.ok()) return s;
     }
-    hipLaunchKernelGGL(k_qsa_select, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
-                       static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
-                       static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+    if (use_7b) {
+        hipLaunchKernelGGL(k_qsa_select_opt, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
+                           static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
+                           static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+    } else {
+        hipLaunchKernelGGL(k_qsa_select, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
+                           static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
+                           static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+    }
     return hip_err(hipGetLastError(), "launch_qsa_index_and_select(select)");
+}
+
+void qsa_set_7b_opt_override_for_test(int mode) {
+    g_qsa_7b_opt_override.store(mode, std::memory_order_relaxed);
 }
 
 } // namespace magneto::qwen4

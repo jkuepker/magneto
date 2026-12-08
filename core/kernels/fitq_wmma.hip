@@ -1,7 +1,10 @@
 // kernels/fitq_wmma.hip — High-Throughput `gfx1201` (RDNA 4) INT8 WMMA (`v_wmma_i32_16x16x16_iu8`)
 // Prefill & Batched GEMM + Grouped MoE Prefill Kernels for FITQ v1.0.
 //
-// Automatically compiled with fast-math (`_wmma` filename rule in `cmake/HipR9700.cmake`).
+// Compiled IEEE-strict (`-O3 -fno-fast-math -ffp-contract=off`): `cmake/HipR9700.cmake` explicitly excludes
+// `fitq_wmma.hip` from the `_wmma` fast-math rule because the mainloop is exact int32 WMMA. The float epilogue
+// (`(256 * acc - c256 * sum_a) * tok_s * s_row`, `wave32_hadamard_*_strict`, BF16-RNE) is therefore the same IEEE
+// expression sequence as the SIMT `M = 1` kernels (`rows_exact` 0-bit-diff).
 // Architecture highlights:
 //   - Hits R9700's 383 TOPS INT8 WMMA hardware tier (2x BF16/FP16 WMMA!) using native mixed-sign
 //     `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_i8, false, b_u8, c_i32, false)`.
@@ -15,6 +18,7 @@
 #include "fitq_device.cuh"
 #include "fitq_wmma_tiles.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <type_traits>
 
@@ -398,7 +402,9 @@ void k_fitq_dense_a8_wmma(const int8_t* __restrict__ a_i8,
 // ONE M-tile at a time (2 VGPRs live). Integer accumulation order per output element is unchanged => 0-bit-diff vs
 // the 2 x 4 kernel. Epilogue: 8 strips of 16 rows, ALL 8 waves write `sh.epi[16][128]` (`c_loc = wave*16 + l_idx`).
 
-template <int CT, bool IS_PLAIN8>
+// `kOpt` (`MAGNETO_FITQ_1X8_OPT`): Packed only. The first weight tile of chunk `kc + 1` is fetched during the last K-step
+// of chunk `kc` (baseline re-issues + waits for it at the top of every chunk). Plain8 is already carried across chunks.
+template <int CT, bool IS_PLAIN8, bool kOpt = false>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_dense_a8_wmma_1x8(const int8_t* __restrict__ a_i8,
                               const float* __restrict__ amax_f32,
@@ -521,6 +527,11 @@ void k_fitq_dense_a8_wmma_1x8(const int8_t* __restrict__ a_i8,
     if constexpr (IS_PLAIN8) {
         b_cur = load_b_p8_half(0u, 0u);
     }
+    // Packed + `kOpt`: weight tile carried across chunk boundaries (tile 0 here, then `tj0 + ks + 1` per step).
+    [[maybe_unused]] uint2 w_carry = make_uint2(0u, 0u);
+    if constexpr (!IS_PLAIN8 && kOpt) {
+        if (row_w < N && nt_k > 0u) w_carry = fetch_tile_16x16_regs<CT>(w_row_ptr, lane);
+    }
     store_x_regs(0u, x_regs);
     lds_barrier();
 
@@ -561,6 +572,31 @@ void k_fitq_dense_a8_wmma_1x8(const int8_t* __restrict__ a_i8,
                 }
 
                 b_cur = b_nxt;
+            }
+        } else if constexpr (kOpt) {
+            const uint32_t sub_lim = min(4u, (K - k_base) >> 4);
+            const uint32_t tj0     = k_base >> 4;
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                if (ks >= sub_lim) break;
+                const uint32_t k_sub_off = ks * 16u + (k_half << 3);
+
+                // Tile `tj0 + ks + 1` (the next chunk's first tile when `ks == 3`) is in flight during this step.
+                uint2 w_nxt = make_uint2(0u, 0u);
+                if (row_w < N && (tj0 + ks + 1u) < nt_k) {
+                    w_nxt = fetch_tile_16x16_regs<CT>(w_row_ptr + static_cast<uint64_t>(tj0 + ks + 1u) * FitqTraits<CT>::kW, lane);
+                }
+
+                uint2 b_frag = make_uint2(0u, 0u);
+                if (row_w < N) {
+                    b_frag = unpack_tile_16x16_regs<CT>(w_carry, lmap);
+                    w_carry = w_nxt;
+                }
+                #pragma unroll
+                for (uint32_t ms = 0u; ms < M_TILES; ++ms) {
+                    const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh.m.x[buf][ms * 16u + l_idx][k_sub_off]);
+                    acc[ms] = fitq_wmma_i32_iu8(a_frag, b_frag, acc[ms]);
+                }
             }
         } else {
             const uint32_t sub_lim = min(4u, (K - k_base) >> 4);
@@ -1878,7 +1914,7 @@ inline uint32_t fitq_avoid_2048_stall_gz(uint32_t gx, uint32_t gy, uint32_t gz, 
 // 128-wide K chunk is full, so all `row_w` / `sub_lim` / K-bound checks vanish and the 8 K-steps fully unroll
 // with the NEXT chunk's first weight tile fetched during the last K-step (no chunk-boundary load bubble).
 // The integer WMMA accumulation order is unchanged => bit-identical to `kAligned == false`.
-template <int CT, bool kAligned>
+template <int CT, bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restrict__ a_sorted_i8,
                                                          const uint32_t* __restrict__ exp_st,
                                                          int8_t (&sh_x)[2][16][144],
@@ -1924,6 +1960,54 @@ __device__ __forceinline__ void fitq_wmma_bm16_w13_kloop(const int8_t* __restric
     lds_barrier();
 
     const uint32_t num_k_chunks = (H + BK - 1u) / BK;
+    if constexpr (kAligned && kOpt) {
+        // `MAGNETO_FITQ_BM16_OPT`: 3-deep gate/up weight prefetch ring (tiles `t + 1`, `t + 2`, `t + 3` in flight while tile
+        // `t` is consumed). Only 16 acc VGPRs here, so the extra 12 VGPRs stay far below the cap. `nt_tiles = num_k_chunks * 8
+        // == nt_k >= 8`. Same (A, B) pairs in the same order => bit-identical int32 accumulators.
+        const uint64_t kW       = FitqTraits<CT>::kW;
+        const uint32_t nt_tiles = num_k_chunks * 8u;
+        uint2 wg_c0 = fetch_tile_16x16_regs<CT>(wg_row_ptr, lane);
+        uint2 wu_c0 = fetch_tile_16x16_regs<CT>(wu_row_ptr, lane);
+        uint2 wg_c1 = fetch_tile_16x16_regs<CT>(wg_row_ptr + kW, lane);
+        uint2 wu_c1 = fetch_tile_16x16_regs<CT>(wu_row_ptr + kW, lane);
+        uint2 wg_c2 = fetch_tile_16x16_regs<CT>(wg_row_ptr + 2u * kW, lane);
+        uint2 wu_c2 = fetch_tile_16x16_regs<CT>(wu_row_ptr + 2u * kW, lane);
+        for (uint32_t kc = 0u; kc < num_k_chunks; ++kc) {
+            const uint32_t next_buf = buf ^ 1u;
+            const bool     has_next = (kc + 1u < num_k_chunks);
+
+            uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t t = kc * 8u + ks;
+                uint2 wg_c3 = make_uint2(0u, 0u);
+                uint2 wu_c3 = make_uint2(0u, 0u);
+                if (t + 3u < nt_tiles) {
+                    const uint64_t toff = static_cast<uint64_t>(t + 3u) * kW;
+                    wg_c3 = fetch_tile_16x16_regs<CT>(wg_row_ptr + toff, lane);
+                    wu_c3 = fetch_tile_16x16_regs<CT>(wu_row_ptr + toff, lane);
+                }
+
+                const uint2 a_frag = *reinterpret_cast<const uint2*>(&sh_x[buf][l_idx][ks * 16u + (k_half << 3)]);
+                const uint2 bg = unpack_tile_16x16_regs<CT>(wg_c0, lmap);
+                const uint2 bu = unpack_tile_16x16_regs<CT>(wu_c0, lmap);
+                wg_c0 = wg_c1; wu_c0 = wu_c1;
+                wg_c1 = wg_c2; wu_c1 = wu_c2;
+                wg_c2 = wg_c3; wu_c2 = wu_c3;
+                acc_g = fitq_wmma_i32_iu8(a_frag, bg, acc_g);
+                acc_u = fitq_wmma_i32_iu8(a_frag, bu, acc_u);
+            }
+
+            if (has_next) {
+                store_x(next_buf, x_next);
+                lds_barrier();
+                buf = next_buf;
+            }
+        }
+        return;
+    }
     if constexpr (kAligned) {
         // `row_w < I` holds for every wave (`n0 < I`, `I % 128 == 0`); `H % 128 == 0` => 8 full K-steps / chunk.
         const uint64_t kW = FitqTraits<CT>::kW;
@@ -2957,7 +3041,7 @@ void k_fitq_moe_build_tiles(const int32_t* __restrict__ off_i32,
     if (tid == 0u) *num_tiles_u32 = running_total;
 }
 
-template <bool kAligned>
+template <bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_dispatch_bm16_w13(uint32_t ct,
                                                        const int8_t* __restrict__ a_sorted_i8,
                                                        const uint32_t* __restrict__ exp_st,
@@ -2967,13 +3051,13 @@ __device__ __forceinline__ void fitq_dispatch_bm16_w13(uint32_t ct,
                                                        uint32_t l_idx, uint32_t k_half,
                                                        v8i32& acc_g, v8i32& acc_u) {
     switch (ct) {
-        case 0u: fitq_wmma_bm16_w13_kloop<0, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 1u: fitq_wmma_bm16_w13_kloop<1, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 2u: fitq_wmma_bm16_w13_kloop<2, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 3u: fitq_wmma_bm16_w13_kloop<3, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 4u: fitq_wmma_bm16_w13_kloop<4, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 5u: fitq_wmma_bm16_w13_kloop<5, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 6u: fitq_wmma_bm16_w13_kloop<6, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 0u: fitq_wmma_bm16_w13_kloop<0, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 1u: fitq_wmma_bm16_w13_kloop<1, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 2u: fitq_wmma_bm16_w13_kloop<2, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 3u: fitq_wmma_bm16_w13_kloop<3, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 4u: fitq_wmma_bm16_w13_kloop<4, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 5u: fitq_wmma_bm16_w13_kloop<5, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 6u: fitq_wmma_bm16_w13_kloop<6, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
         default: break;
     }
 }
@@ -3139,7 +3223,7 @@ __device__ __forceinline__ void fitq_wmma_bm32_w13_tiled_kloop(const int8_t* __r
 }
 
 // BM = 64 `w2` K-loop with the `kAligned` fast path (`H % 128 == 0 && I % 128 == 0`), see above.
-template <int CT, bool kAligned>
+template <int CT, bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_wmma_bm64_w2_tiled_kloop(const int8_t* __restrict__ mid_a8,
                                                               const uint32_t* __restrict__ exp_st,
                                                               int8_t (&sh_x)[2][64][80],
@@ -3178,7 +3262,45 @@ __device__ __forceinline__ void fitq_wmma_bm64_w2_tiled_kloop(const int8_t* __re
     lds_barrier();
 
     const uint32_t num_kc = (I + BK - 1u) / BK;
-    if constexpr (kAligned) {
+    if constexpr (kAligned && kOpt) {
+        // `MAGNETO_FITQ_BM64_OPT`: 2-stage weight prefetch (tile `t + 2` is in flight while tile `t` is unpacked /
+        // consumed). `kAligned` => `num_kc * 4 == nt_k >= 4`, so tiles 0 / 1 always exist. Every (A, B) tile pair is
+        // still accumulated exactly once in the same order => bit-identical int32 accumulators.
+        const uint64_t kW       = FitqTraits<CT>::kW;
+        const uint32_t nt_tiles = num_kc * 4u;
+        uint2 w_c0 = fetch_tile_16x16_regs<CT>(w_ptr, lane);
+        uint2 w_c1 = fetch_tile_16x16_regs<CT>(w_ptr + kW, lane);
+        for (uint32_t kc = 0u; kc < num_kc; ++kc) {
+            const uint32_t next_buf = buf ^ 1u;
+            const bool     has_next = (kc + 1u < num_kc);
+
+            uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                const uint32_t t = kc * 4u + ks;
+                uint2 w_c2 = make_uint2(0u, 0u);
+                if (t + 2u < nt_tiles) w_c2 = fetch_tile_16x16_regs<CT>(w_ptr + static_cast<uint64_t>(t + 2u) * kW, lane);
+
+                const uint32_t k_sub_off = ks * 16u + (k_half << 3);
+                const uint2 bf = unpack_tile_16x16_regs<CT>(w_c0, lmap);
+                w_c0 = w_c1;
+                w_c1 = w_c2;
+                #pragma unroll
+                for (uint32_t ms = 0u; ms < 4u; ++ms) {
+                    const uint2 af = *reinterpret_cast<const uint2*>(&sh_x[buf][ms * 16u + l_idx][k_sub_off]);
+                    acc[ms] = fitq_wmma_i32_iu8(af, bf, acc[ms]);
+                }
+            }
+
+            if (has_next) {
+                store_x(next_buf, x_next);
+                lds_barrier();
+                buf = next_buf;
+            }
+        }
+    } else if constexpr (kAligned) {
         const uint64_t kW = FitqTraits<CT>::kW;
         uint2 w_cur = fetch_tile_16x16_regs<CT>(w_ptr, lane);
         for (uint32_t kc = 0u; kc < num_kc; ++kc) {
@@ -3277,7 +3399,7 @@ __device__ __forceinline__ void fitq_dispatch_bm32_w13(uint32_t ct,
     }
 }
 
-template <bool kAligned>
+template <bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_dispatch_bm64_w2(uint32_t ct,
                                                       const int8_t* __restrict__ mid_a8,
                                                       const uint32_t* __restrict__ exp_st,
@@ -3287,13 +3409,13 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w2(uint32_t ct,
                                                       uint32_t l_idx, uint32_t k_half,
                                                       v8i32 acc[4]) {
     switch (ct) {
-        case 0u: fitq_wmma_bm64_w2_tiled_kloop<0, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 1u: fitq_wmma_bm64_w2_tiled_kloop<1, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 2u: fitq_wmma_bm64_w2_tiled_kloop<2, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 3u: fitq_wmma_bm64_w2_tiled_kloop<3, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 4u: fitq_wmma_bm64_w2_tiled_kloop<4, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 5u: fitq_wmma_bm64_w2_tiled_kloop<5, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
-        case 6u: fitq_wmma_bm64_w2_tiled_kloop<6, kAligned>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 0u: fitq_wmma_bm64_w2_tiled_kloop<0, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 1u: fitq_wmma_bm64_w2_tiled_kloop<1, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 2u: fitq_wmma_bm64_w2_tiled_kloop<2, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 3u: fitq_wmma_bm64_w2_tiled_kloop<3, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 4u: fitq_wmma_bm64_w2_tiled_kloop<4, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 5u: fitq_wmma_bm64_w2_tiled_kloop<5, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
+        case 6u: fitq_wmma_bm64_w2_tiled_kloop<6, kAligned, kOpt>(mid_a8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc); break;
         default: break;
     }
 }
@@ -3767,6 +3889,7 @@ void k_fitq_moe_w13_het_simt_bm16_tiled(const int8_t* __restrict__ a_sorted_i8,
     }
 }
 
+template <bool kOpt = false>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
@@ -3870,9 +3993,9 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
 
     const bool aligned = (((H | I) & 127u) == 0u);
     if (aligned) {
-        fitq_dispatch_bm16_w13<true>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
+        fitq_dispatch_bm16_w13<true, kOpt>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
     } else {
-        fitq_dispatch_bm16_w13<false>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
+        fitq_dispatch_bm16_w13<false, kOpt>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
     }
 
     const uint16_t* sr_e = w13_srow_f16 + static_cast<uint64_t>(e) * N2;
@@ -4349,7 +4472,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm32_tiled(const int8_t* __restrict__ a_sorted_i
 // unpacked ONCE per K-step and reused across 4 M-tiles (half the global weight fetches + `unpack_tile_16x16_regs`
 // ALU of `BM = 32`). The A fragment is streamed from LDS ONE M-tile at a time (2 VGPRs live, never `uint2 a[4]`).
 // Integer accumulation order per output element is unchanged => bit-identical to the `BM = 32` kernel.
-template <int CT, bool kAligned>
+template <int CT, bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_wmma_bm64_w13_tiled_kloop(const int8_t* __restrict__ a_sorted_i8,
                                                                const uint32_t* __restrict__ exp_st,
                                                                int8_t (&sh_x)[2][64][80],
@@ -4393,7 +4516,53 @@ __device__ __forceinline__ void fitq_wmma_bm64_w13_tiled_kloop(const int8_t* __r
     lds_barrier();
 
     const uint32_t num_kc = (H + BK - 1u) / BK;
-    if constexpr (kAligned) {
+    if constexpr (kAligned && kOpt) {
+        // `MAGNETO_FITQ_BM64_OPT`: 2-stage gate/up weight prefetch (tile `t + 2` in flight while tile `t` is consumed).
+        // Same (A, B) pairs accumulated in the same order => bit-identical int32 accumulators.
+        const uint64_t kW       = FitqTraits<CT>::kW;
+        const uint32_t nt_tiles = num_kc * 4u;
+        uint2 wg_c0 = fetch_tile_16x16_regs<CT>(wg_ptr, lane);
+        uint2 wu_c0 = fetch_tile_16x16_regs<CT>(wu_ptr, lane);
+        uint2 wg_c1 = fetch_tile_16x16_regs<CT>(wg_ptr + kW, lane);
+        uint2 wu_c1 = fetch_tile_16x16_regs<CT>(wu_ptr + kW, lane);
+        for (uint32_t kc = 0u; kc < num_kc; ++kc) {
+            const uint32_t next_buf = buf ^ 1u;
+            const bool     has_next = (kc + 1u < num_kc);
+
+            uint4 x_next = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next) x_next = prefetch_x((kc + 1u) * BK);
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                const uint32_t t = kc * 4u + ks;
+                uint2 wg_c2 = make_uint2(0u, 0u);
+                uint2 wu_c2 = make_uint2(0u, 0u);
+                if (t + 2u < nt_tiles) {
+                    const uint64_t toff = static_cast<uint64_t>(t + 2u) * kW;
+                    wg_c2 = fetch_tile_16x16_regs<CT>(wg_ptr + toff, lane);
+                    wu_c2 = fetch_tile_16x16_regs<CT>(wu_ptr + toff, lane);
+                }
+
+                const uint32_t k_sub_off = ks * 16u + (k_half << 3);
+                const uint2 bg = unpack_tile_16x16_regs<CT>(wg_c0, lmap);
+                const uint2 bu = unpack_tile_16x16_regs<CT>(wu_c0, lmap);
+                wg_c0 = wg_c1; wu_c0 = wu_c1;
+                wg_c1 = wg_c2; wu_c1 = wu_c2;
+                #pragma unroll
+                for (uint32_t ms = 0u; ms < 4u; ++ms) {
+                    const uint2 af = *reinterpret_cast<const uint2*>(&sh_x[buf][ms * 16u + l_idx][k_sub_off]);
+                    acc_g[ms] = fitq_wmma_i32_iu8(af, bg, acc_g[ms]);
+                    acc_u[ms] = fitq_wmma_i32_iu8(af, bu, acc_u[ms]);
+                }
+            }
+
+            if (has_next) {
+                store_x(next_buf, x_next);
+                lds_barrier();
+                buf = next_buf;
+            }
+        }
+    } else if constexpr (kAligned) {
         const uint64_t kW = FitqTraits<CT>::kW;
         uint2 wg_cur = fetch_tile_16x16_regs<CT>(wg_ptr, lane);
         uint2 wu_cur = fetch_tile_16x16_regs<CT>(wu_ptr, lane);
@@ -4482,7 +4651,7 @@ __device__ __forceinline__ void fitq_wmma_bm64_w13_tiled_kloop(const int8_t* __r
     }
 }
 
-template <bool kAligned>
+template <bool kAligned, bool kOpt = false>
 __device__ __forceinline__ void fitq_dispatch_bm64_w13(uint32_t ct,
                                                        const int8_t* __restrict__ a_sorted_i8,
                                                        const uint32_t* __restrict__ exp_st,
@@ -4492,13 +4661,13 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w13(uint32_t ct,
                                                        uint32_t l_idx, uint32_t k_half,
                                                        v8i32 acc_g[4], v8i32 acc_u[4]) {
     switch (ct) {
-        case 0u: fitq_wmma_bm64_w13_tiled_kloop<0, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 1u: fitq_wmma_bm64_w13_tiled_kloop<1, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 2u: fitq_wmma_bm64_w13_tiled_kloop<2, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 3u: fitq_wmma_bm64_w13_tiled_kloop<3, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 4u: fitq_wmma_bm64_w13_tiled_kloop<4, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 5u: fitq_wmma_bm64_w13_tiled_kloop<5, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
-        case 6u: fitq_wmma_bm64_w13_tiled_kloop<6, kAligned>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 0u: fitq_wmma_bm64_w13_tiled_kloop<0, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 1u: fitq_wmma_bm64_w13_tiled_kloop<1, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 2u: fitq_wmma_bm64_w13_tiled_kloop<2, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 3u: fitq_wmma_bm64_w13_tiled_kloop<3, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 4u: fitq_wmma_bm64_w13_tiled_kloop<4, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 5u: fitq_wmma_bm64_w13_tiled_kloop<5, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
+        case 6u: fitq_wmma_bm64_w13_tiled_kloop<6, kAligned, kOpt>(a_sorted_i8, exp_st, sh_x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u); break;
         default: break;
     }
 }
@@ -4507,7 +4676,7 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w13(uint32_t ct,
 // Same 16 KiB LDS union as `bm32_tiled` (`x[2][64][80]` = 10 KiB overlaid with the 16 KiB `epi.{g,u}[16][128]`).
 // `kMinBlocks` (`MAGNETO_FITQ_MOE_BM64_1X8`: 3 when ON, 2 when OFF) is the `__launch_bounds__` min-WGs/CU hint. The LDS
 // union is 16 KiB, so 3 WGs/CU fit in LDS; the final active strip skips its trailing (block-uniform) `lds_barrier()`.
-template <int kMinBlocks>
+template <int kMinBlocks, bool kOpt = false>
 __global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
@@ -4589,7 +4758,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i
 
     const bool aligned = (((H | I) & 127u) == 0u);
     if (aligned) {
-        fitq_dispatch_bm64_w13<true>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
+        fitq_dispatch_bm64_w13<true, kOpt>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
     } else {
         fitq_dispatch_bm64_w13<false>(ct, a_sorted_i8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc_g, acc_u);
     }
@@ -4670,7 +4839,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i
     }
 }
 
-template <int kMinBlocks, bool kAtomicF32 = false>
+template <int kMinBlocks, bool kAtomicF32 = false, bool kOpt = false>
 __global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
@@ -4743,7 +4912,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
 
     const bool aligned = (((H | I) & 127u) == 0u);
     if (aligned) {
-        fitq_dispatch_bm64_w2<true>(ct, mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc);
+        fitq_dispatch_bm64_w2<true, kOpt>(ct, mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc);
     } else {
         fitq_dispatch_bm64_w2<false>(ct, mid_a8, exp_st, sh.x, p0, rows, H, I, row_w, tid, lane, l_idx, k_half, acc);
     }
@@ -5596,7 +5765,33 @@ bool fitq_w13_bm64_enabled() noexcept {
     return enabled;
 }
 
+// Phase 7B opt gates. Each is read ONCE from the environment (default ON; `0` restores the baseline kernels) and can be
+// overridden at runtime by `fitq_set_wmma_opt_override_for_test` (-1 = use env). They are read on the HOST at launch time
+// and only select which kernel instantiation is launched => HipGraph-capture safe.
+//   which 0: `MAGNETO_FITQ_BM64_OPT`  (bm64 tiled w13 / w2: 2-stage weight prefetch)
+//   which 1: `MAGNETO_FITQ_1X8_OPT`   (dense 1x8: K-loop register prefetch)
+//   which 2: `MAGNETO_FITQ_BM16_OPT`  (bm16 tiled w13: WMMA K-loop weight prefetch)
+constexpr int kFitqOptKinds = 3;
+std::atomic<int> g_fitq_opt_override[kFitqOptKinds] = {{-1}, {-1}, {-1}};
+
+bool fitq_wmma_opt_enabled(int which) noexcept {
+    static const bool env_on[kFitqOptKinds] = {
+        []() { const char* v = std::getenv("MAGNETO_FITQ_BM64_OPT");  return !(v != nullptr && v[0] == '0'); }(),
+        []() { const char* v = std::getenv("MAGNETO_FITQ_1X8_OPT");   return !(v != nullptr && v[0] == '0'); }(),
+        []() { const char* v = std::getenv("MAGNETO_FITQ_BM16_OPT");  return !(v != nullptr && v[0] == '0'); }(),
+    };
+    const int ov = g_fitq_opt_override[which].load(std::memory_order_relaxed);
+    return (ov < 0) ? env_on[which] : (ov != 0);
+}
+bool fitq_bm64_opt_enabled() noexcept  { return fitq_wmma_opt_enabled(0); }
+bool fitq_1x8_opt_enabled() noexcept   { return fitq_wmma_opt_enabled(1); }
+bool fitq_bm16_opt_enabled() noexcept  { return fitq_wmma_opt_enabled(2); }
+
 } // namespace
+
+void fitq_set_wmma_opt_override_for_test(int which, int mode) {
+    if (which >= 0 && which < kFitqOptKinds) g_fitq_opt_override[which].store(mode, std::memory_order_relaxed);
+}
 
 // ============================================================================
 // Public Host Launchers
@@ -5686,17 +5881,26 @@ void launch_fitq_dense_a8_wmma(void* stream,
                                p.M, p.N, p.K, p.rot_out, p.unit, p.out_is_f32, ld_out,
                                static_cast<uint16_t*>(p.y_out2), p.split_n);
         } else if (use_1x8) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_wmma_1x8<CT, IS_P8>),
-                               dim3(gx, gy), dim3(256), 0, s,
-                               static_cast<const int8_t*>(a_i8),
-                               static_cast<const float*>(amax_f32),
-                               static_cast<const int32_t*>(sum_a_i32),
-                               w_payload,
-                               static_cast<const uint16_t*>(s_row_f16),
-                               static_cast<const uint32_t*>(out_signs_u32),
-                               y_bf16_out,
-                               p.M, p.N, p.K, p.rot_out, p.unit, p.out_is_f32, ld_out,
-                               static_cast<uint16_t*>(p.y_out2), p.split_n);
+            auto run_1x8 = [&]<bool Opt>() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_wmma_1x8<CT, IS_P8, Opt>),
+                                   dim3(gx, gy), dim3(256), 0, s,
+                                   static_cast<const int8_t*>(a_i8),
+                                   static_cast<const float*>(amax_f32),
+                                   static_cast<const int32_t*>(sum_a_i32),
+                                   w_payload,
+                                   static_cast<const uint16_t*>(s_row_f16),
+                                   static_cast<const uint32_t*>(out_signs_u32),
+                                   y_bf16_out,
+                                   p.M, p.N, p.K, p.rot_out, p.unit, p.out_is_f32, ld_out,
+                                   static_cast<uint16_t*>(p.y_out2), p.split_n);
+            };
+            // Plain8 has no opt path (already carried across chunks): never instantiate `Opt = true` for it.
+            if constexpr (!IS_P8) {
+                if (fitq_1x8_opt_enabled()) run_1x8.template operator()<true>();
+                else                        run_1x8.template operator()<false>();
+            } else {
+                run_1x8.template operator()<false>();
+            }
         } else {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_wmma<CT, IS_P8, 128u>),
                                dim3(gx, gy), dim3(256), 0, s,
@@ -6098,7 +6302,9 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                                p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation),
                                simt_rows);
         }
-        hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm16_tiled,
+        // `MAGNETO_FITQ_BM16_OPT` (default ON): 3-deep WMMA K-loop weight prefetch ring for the aligned shape.
+        auto launch_bm16_w13 = [&]<bool Opt>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w13_het_a8_wmma_bm16_tiled<Opt>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
@@ -6115,6 +6321,9 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.hidden_size, p.inter_size,
                            p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation),
                            simt_rows, split);
+        };
+        if (fitq_bm16_opt_enabled()) launch_bm16_w13.template operator()<true>();
+        else                         launch_bm16_w13.template operator()<false>();
     } else if (fitq_w13_bm64_enabled() &&
                (p.num_rows >= 1024u ||
                 static_cast<uint64_t>(total_pairs) >= static_cast<uint64_t>(p.num_experts) * 32ULL)) {
@@ -6125,8 +6334,8 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        auto run_w13 = [&]<int MinB>() {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w13_het_a8_wmma_bm64_tiled<MinB>),
+        auto run_w13 = [&]<int MinB, bool Opt>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w13_het_a8_wmma_bm64_tiled<MinB, Opt>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
@@ -6143,8 +6352,11 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.hidden_size, p.inter_size,
                            p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
         };
-        if (fitq_moe_bm64_1x8_enabled()) run_w13.template operator()<3>();
-        else                             run_w13.template operator()<2>();
+        // `kOpt` (2-stage weight prefetch) is instantiated for `MinB = 2` only: the `(256, 3)` variant has the tightest
+        // VGPR cap, so it keeps the baseline K-loop (no spill risk).
+        if (fitq_moe_bm64_1x8_enabled())      run_w13.template operator()<3, false>();
+        else if (fitq_bm64_opt_enabled())     run_w13.template operator()<2, true>();
+        else                                  run_w13.template operator()<2, false>();
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
@@ -6241,8 +6453,8 @@ void fitq_launch_moe_w2_tiled_impl(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        auto run_w2 = [&]<int MinB>() {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB, kAtomicF32>),
+        auto run_w2 = [&]<int MinB, bool Opt>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB, kAtomicF32, Opt>),
                                dim3(gx, gy), dim3(256), 0, s,
                                static_cast<const int8_t*>(mid_a8),
                                static_cast<const float*>(mid_amax),
@@ -6257,8 +6469,9 @@ void fitq_launch_moe_w2_tiled_impl(void* stream,
                                static_cast<const uint32_t*>(tile_desc_u32),
                                p.hidden_size, p.inter_size, p.rot_out, sp_ptr, p.topk);
         };
-        if (fitq_moe_bm64_1x8_enabled()) run_w2.template operator()<3>();
-        else                             run_w2.template operator()<2>();
+        if (fitq_moe_bm64_1x8_enabled())      run_w2.template operator()<3, false>();
+        else if (fitq_bm64_opt_enabled())     run_w2.template operator()<2, true>();
+        else                                  run_w2.template operator()<2, false>();
     }
 }
 

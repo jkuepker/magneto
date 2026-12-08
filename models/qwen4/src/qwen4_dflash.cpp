@@ -29,6 +29,28 @@ namespace {
 
 namespace dj = simdjson::dom;
 
+// Same knobs as Qwen4Graph::linear_fitq: INT8 WMMA is integer-exact (0-bit-diff vs SIMT A8), so M >= min_m (default 8;
+// M=4 stays on SIMT for c=4 throughput) takes WMMA; MAGNETO_FITQ_WMMA_ROWS_EXACT=0 restores SIMT for M <= 16.
+uint32_t fitq_wmma_min_m() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_FITQ_WMMA_MIN_M");
+        if (s == nullptr || s[0] == '\0') return 8u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return 8u;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(x, 1ul, 16ul));
+    }();
+    return v;
+}
+
+bool fitq_wmma_rows_exact_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_WMMA_ROWS_EXACT");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
 constexpr uint64_t kMaxFitqHeader  = 256ULL << 20;
 constexpr uint32_t kTop16Chunks    = k_dflash::kDFlashTopChunks;
 constexpr uint32_t kTopK           = k_dflash::kDFlashTopK;
@@ -520,12 +542,12 @@ Status Qwen4DFlashDrafter::lin(const FLin& w, const void* x, void* out, uint32_t
     dp.out_stride = out_stride;
     void* dst = static_cast<uint8_t*>(out) + uint64_t(col_off) * (out_f32 ? 4u : 2u);
     const void* osg = w.rot_out > 1u ? w.out_signs.dev_ptr() : nullptr;
-    if (M <= 16u) {
+    if (M < fitq_wmma_min_m() || (M <= 16u && !fitq_wmma_rows_exact_enabled())) {
         kernels::launch_fitq_dense_a8_simt(st, a8_.dev_ptr(), amax_.dev_ptr(), suma_.dev_ptr(), w.payload.dev_ptr(),
                                            w.s_row.dev_ptr(), osg, dst, dp, splitk_.dev_ptr());
     } else {
         kernels::launch_fitq_dense_a8_wmma(st, a8_.dev_ptr(), amax_.dev_ptr(), suma_.dev_ptr(), w.payload.dev_ptr(),
-                                           w.s_row.dev_ptr(), osg, dst, dp, nullptr);
+                                           w.s_row.dev_ptr(), osg, dst, dp, M <= 16u ? splitk_.dev_ptr() : nullptr);
     }
     return Status::Ok();
 }

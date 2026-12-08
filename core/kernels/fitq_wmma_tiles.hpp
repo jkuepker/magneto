@@ -26,6 +26,11 @@
 
 namespace magneto::kernels {
 
+// Test hook for the Phase 7B opt gates (read on the host at launch => HipGraph safe). `which`: 0 = BM64 tiled MoE
+// 2-stage weight prefetch (`MAGNETO_FITQ_BM64_OPT`), 1 = dense 1x8 K-loop prefetch (`MAGNETO_FITQ_1X8_OPT`),
+// 2 = bm16 tiled w13 WMMA K-loop prefetch (`MAGNETO_FITQ_BM16_OPT`). `mode`: -1 = env (default ON), 0 = baseline, 1 = opt.
+void fitq_set_wmma_opt_override_for_test(int which, int mode);
+
 // Workspace byte size for the tile-indexed single-launch heterogeneous FITQ MoE WMMA path.
 uint64_t fitq_moe_tile_ws_bytes(uint32_t total_pairs, uint32_t num_experts);
 
