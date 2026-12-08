@@ -28,7 +28,9 @@
 //     F32 touch memory. For T >= 32 (MAGNETO_Q4_MHC_BM32, default 1; MAGNETO_Q4_MHC_BM64=0 also disables) the same two kernels
 //     run with 32-token blocks (k_hc_norm_down_wmma_f_bm32 / k_hc_up_mix_wmma_f_bm32: every W tile feeds 2 token
 //     tiles; bitwise equal outputs).
-//     T == 1 decode (Class X, fused norm + down): MAGNETO_Q4_HC_T1_MULTI (default 1) = 4 weight rows per block
+//     T == 1 decode (Class X, fused norm + down): MAGNETO_Q4_HC_T1_VEC16 (default 1) = uint4 (16B) 2-row fused
+//     norm+down + 16B up+mix (matching T >= 2 k_hc_down_x_i8_vec16 / k_hc_up_mix_x_i8 -> 0-bit-diff rows_exact);
+//     VEC16=0 falls back to MAGNETO_Q4_HC_T1_MULTI (default 1) = 4 weight rows per block
 //     (k_hc_norm_down_x_i8_t1_multi, bit-identical per row to k_hc_norm_down_x_i8_t1). Otherwise hipBLASLt: two BF16 -> F32 GEMMs per projection into ONE F32 buffer (alpha = 1;
 //     beta = 0, then 1) with SIMT elementwise glue (norm + split [+ inj], silu + split, sigmoid * hn mean epilogue).
 // Grids avoid the 2048*k +- 64 wave stall windows (detail::moe_grid_avoid_stall; padding blocks exit block-uniformly
@@ -1525,8 +1527,16 @@ bool hc_t1_vec16_enabled() noexcept {
 template <uint32_t NIT>
 void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
                       uint32_t T, uint32_t K, uint32_t rows) {
-    const auto* wdi = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
-    const auto* wds = static_cast<const float*>(w.w_down_s.dev_ptr);
+    const auto* wdi       = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
+    const auto* wds       = static_cast<const float*>(w.w_down_s.dev_ptr);
+    const bool  use_vec16 = (K == 8192u && (w.lowrank & 1u) == 0u && aligned16(w.w_down_i8) && hc_t1_vec16_enabled());
+    if (use_vec16) {
+        const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
+        const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
+        hipLaunchKernelGGL(k_hc_down_x_i8_vec16, dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T,
+                           w.hc, w.lowrank, rows);
+        return;
+    }
     if (T == 1u) {
         const uint32_t g1 = detail::moe_grid_avoid_stall(1u, rows, kWaves);
         if (K == NIT * 2048u) {
@@ -1540,11 +1550,6 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
     }
     const uint32_t tg = (T + kXTokens - 1u) / kXTokens;
     const uint32_t gx = detail::moe_grid_avoid_stall(tg, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
-    if (K == 8192u && (w.lowrank & 1u) == 0u && aligned16(w.w_down_i8) && hc_t1_vec16_enabled()) {
-        hipLaunchKernelGGL(k_hc_down_x_i8_vec16, dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T,
-                           w.hc, w.lowrank, rows);
-        return;
-    }
     if (K == NIT * 2048u) {
         hipLaunchKernelGGL((k_hc_down_x_i8<NIT, true>), dim3(gx, tg), dim3(kThreads), 0, st, hn, wdi, wds, wi, dws,
                            inj, T, K, w.hc, w.lowrank, rows);
