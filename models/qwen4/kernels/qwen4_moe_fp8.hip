@@ -18,7 +18,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace magneto::qwen4 {
@@ -1250,6 +1252,177 @@ __global__ __launch_bounds__(kThreads) void k_shared_down_combine_x(const uint16
     }
 }
 
+// Stall-free high-MLP T == 1 shared expert gate/up (+ shared_expert_gate scalar as row `inter`):
+// 4 output rows/block -> 129 blocks = 1,032 waves for I=512 (clear of the 2048+-64 wave stall window); 8 uint4
+// weight loads in flight per thread; minimal 256 B LDS; PRIV=0; 0-bit-diff vs k_shared_gate_up_x.
+template <bool kFullK>
+__global__ __launch_bounds__(kThreads) void k_shared_gate_up_x_t1(const uint16_t* __restrict__ x,
+                                                                  const uint16_t* __restrict__ gw,
+                                                                  const uint16_t* __restrict__ uw,
+                                                                  const uint16_t* __restrict__ ginp,
+                                                                  uint16_t* __restrict__ mid, float* __restrict__ sgate,
+                                                                  uint32_t hidden, uint32_t inter) {
+    __shared__ float s_part[4u * 2u * kWaves];  // 256 B: [q in 0..3][g=0|u=1][wave]
+    const uint32_t   r0   = blockIdx.x * 4u;
+    const uint32_t   rows = inter + 1u;
+    if (r0 >= rows) return;  // block-uniform, before any barrier
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t c      = tid * 8u;
+    const bool     active = kFullK || (c < hidden);
+    const uint32_t r1     = r0 + 1u;
+    const uint32_t r2     = r0 + 2u;
+    const uint32_t r3     = r0 + 3u;
+    const bool     has_r1 = r1 < rows;
+    const bool     has_r2 = r2 < rows;
+    const bool     has_r3 = r3 < rows;
+
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    uint4       wg0 = z4, wu0 = z4, wg1 = z4, wu1 = z4, wg2 = z4, wu2 = z4, wg3 = z4, wu3 = z4;
+    uint4       xv  = z4;
+    if (active) {
+        xv  = *reinterpret_cast<const uint4*>(x + c);
+        wg0 = *reinterpret_cast<const uint4*>((r0 < inter ? gw + uint64_t(r0) * hidden : ginp) + c);
+        if (r0 < inter) wu0 = *reinterpret_cast<const uint4*>(uw + uint64_t(r0) * hidden + c);
+        if (has_r1) {
+            wg1 = *reinterpret_cast<const uint4*>((r1 < inter ? gw + uint64_t(r1) * hidden : ginp) + c);
+            if (r1 < inter) wu1 = *reinterpret_cast<const uint4*>(uw + uint64_t(r1) * hidden + c);
+        }
+        if (has_r2) {
+            wg2 = *reinterpret_cast<const uint4*>((r2 < inter ? gw + uint64_t(r2) * hidden : ginp) + c);
+            if (r2 < inter) wu2 = *reinterpret_cast<const uint4*>(uw + uint64_t(r2) * hidden + c);
+        }
+        if (has_r3) {
+            wg3 = *reinterpret_cast<const uint4*>((r3 < inter ? gw + uint64_t(r3) * hidden : ginp) + c);
+            if (r3 < inter) wu3 = *reinterpret_cast<const uint4*>(uw + uint64_t(r3) * hidden + c);
+        }
+    }
+
+    const float g0 = wave32_sum(bf_dot8(wg0, xv));
+    const float u0 = wave32_sum(bf_dot8(wu0, xv));
+    const float g1 = wave32_sum(bf_dot8(wg1, xv));
+    const float u1 = wave32_sum(bf_dot8(wu1, xv));
+    const float g2 = wave32_sum(bf_dot8(wg2, xv));
+    const float u2 = wave32_sum(bf_dot8(wu2, xv));
+    const float g3 = wave32_sum(bf_dot8(wg3, xv));
+    const float u3 = wave32_sum(bf_dot8(wu3, xv));
+    if (lane == 0u) {
+        s_part[(0u * 2u + 0u) * kWaves + wave] = g0;
+        s_part[(0u * 2u + 1u) * kWaves + wave] = u0;
+        s_part[(1u * 2u + 0u) * kWaves + wave] = g1;
+        s_part[(1u * 2u + 1u) * kWaves + wave] = u1;
+        s_part[(2u * 2u + 0u) * kWaves + wave] = g2;
+        s_part[(2u * 2u + 1u) * kWaves + wave] = u2;
+        s_part[(3u * 2u + 0u) * kWaves + wave] = g3;
+        s_part[(3u * 2u + 1u) * kWaves + wave] = u3;
+    }
+    q4_lds_barrier();
+    if (tid < 4u) {
+        const uint32_t r = r0 + tid;
+        if (r < rows) {
+            const float* spg = &s_part[(tid * 2u + 0u) * kWaves];
+            float        g   = spg[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) g += spg[w];
+            if (r == inter) {
+                sgate[0] = sigmoid_f32(g);
+            } else {
+                const float* spu = &s_part[(tid * 2u + 1u) * kWaves];
+                float        u   = spu[0];
+#pragma unroll
+                for (uint32_t w = 1u; w < kWaves; ++w) u += spu[w];
+                mid[r] = f2bf_rne(silu_f32(g) * u);
+            }
+        }
+    }
+}
+
+// High-MLP T == 1 shared down + combine: 4 output rows/wave sharing loaded `mid` registers (2x weight MLP vs 2-col),
+// PRIV=0, exact 0-bit-diff vs k_shared_down_combine_x.
+template <bool kOutBf16, uint32_t NJ>
+__global__ __launch_bounds__(kThreads) void k_shared_down_combine_x_t1(const uint16_t* __restrict__ mid,
+                                                                       const float* __restrict__ sgate,
+                                                                       const uint16_t* __restrict__ dw,
+                                                                       const float* routed, void* out,
+                                                                       uint32_t hidden, uint32_t inter) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n0   = (blockIdx.x * kWaves + (threadIdx.x >> 5)) * 4u;
+    if (n0 >= hidden) return;  // wave-uniform; no barriers
+    const bool     has_n1 = (n0 + 1u) < hidden;
+    const bool     has_n2 = (n0 + 2u) < hidden;
+    const bool     has_n3 = (n0 + 3u) < hidden;
+    const uint32_t nch    = inter / 8u;
+    const uint64_t base0  = uint64_t(n0) * inter;
+
+    uint4 mv[NJ];
+    uint4 w0[NJ];
+    uint4 w1[NJ];
+    uint4 w2[NJ];
+    uint4 w3[NJ];
+#pragma unroll
+    for (uint32_t j = 0u; j < NJ; ++j) {
+        const uint32_t ci = j * 32u + lane;
+        const uint4    z4 = make_uint4(0u, 0u, 0u, 0u);
+        mv[j] = z4;
+        w0[j] = z4;
+        w1[j] = z4;
+        w2[j] = z4;
+        w3[j] = z4;
+        if (ci < nch) {
+            mv[j] = *reinterpret_cast<const uint4*>(mid + ci * 8u);
+            w0[j] = *reinterpret_cast<const uint4*>(dw + base0 + ci * 8u);
+            if (has_n1) w1[j] = *reinterpret_cast<const uint4*>(dw + base0 + uint64_t(inter) + ci * 8u);
+            if (has_n2) w2[j] = *reinterpret_cast<const uint4*>(dw + base0 + 2ull * inter + ci * 8u);
+            if (has_n3) w3[j] = *reinterpret_cast<const uint4*>(dw + base0 + 3ull * inter + ci * 8u);
+        }
+    }
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < NJ; ++j) {
+        const uint32_t ci = j * 32u + lane;
+        if (ci < nch) {
+            a0 += bf_dot8(w0[j], mv[j]);
+            if (has_n1) a1 += bf_dot8(w1[j], mv[j]);
+            if (has_n2) a2 += bf_dot8(w2[j], mv[j]);
+            if (has_n3) a3 += bf_dot8(w3[j], mv[j]);
+        }
+    }
+    a0 = wave32_sum(a0);
+    a1 = wave32_sum(a1);
+    a2 = wave32_sum(a2);
+    a3 = wave32_sum(a3);
+    if (lane == 0u) {
+        const float sgt = sgate[0];
+        const float r0  = (routed != nullptr) ? routed[n0] : 0.0f;
+        const float v0  = r0 + sgt * a0;
+        if constexpr (kOutBf16) static_cast<uint16_t*>(out)[n0] = f2bf_rne(v0);
+        else                    static_cast<float*>(out)[n0] = v0;
+        if (has_n1) {
+            const float r1 = (routed != nullptr) ? routed[n0 + 1u] : 0.0f;
+            const float v1 = r1 + sgt * a1;
+            if constexpr (kOutBf16) static_cast<uint16_t*>(out)[n0 + 1u] = f2bf_rne(v1);
+            else                    static_cast<float*>(out)[n0 + 1u] = v1;
+        }
+        if (has_n2) {
+            const float r2 = (routed != nullptr) ? routed[n0 + 2u] : 0.0f;
+            const float v2 = r2 + sgt * a2;
+            if constexpr (kOutBf16) static_cast<uint16_t*>(out)[n0 + 2u] = f2bf_rne(v2);
+            else                    static_cast<float*>(out)[n0 + 2u] = v2;
+        }
+        if (has_n3) {
+            const float r3 = (routed != nullptr) ? routed[n0 + 3u] : 0.0f;
+            const float v3 = r3 + sgt * a3;
+            if constexpr (kOutBf16) static_cast<uint16_t*>(out)[n0 + 3u] = f2bf_rne(v3);
+            else                    static_cast<float*>(out)[n0 + 3u] = v3;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Class F shared expert (hipBLASLt GEMMs with F32 outputs run between these elementwise stages).
 // No __restrict__ on the aliasing-capable pointers (out may alias routed).
@@ -1622,12 +1795,28 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
     return Status::Ok();
 }
 
+std::atomic<int> g_shared_t1_opt_override{-1};
+
+inline bool shared_t1_opt_enabled() {
+    const int ov = g_shared_t1_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* v = std::getenv("MAGNETO_Q4_SHARED_T1_OPT");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
 inline bool shared_wmma_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("MAGNETO_Q4_SHARED_WMMA");
         return !(v != nullptr && v[0] == '0');
     }();
     return on;
+}
+
+void shared_set_t1_opt_override_for_test(int mode) {
+    g_shared_t1_opt_override.store(mode, std::memory_order_relaxed);
 }
 
 Status launch_moe_shared_combine(HipStream& stream, const DeviceView& x, const MoeSharedExpert& sh,
@@ -1680,19 +1869,39 @@ Status launch_moe_shared_combine(HipStream& stream, const DeviceView& x, const M
         return detail::moe_shared_wmma_bm16_run(sa);
     }
     const auto st = static_cast<hipStream_t>(stream.native_handle());
+    const bool t1_opt = (num_tokens == 1u && shared_t1_opt_enabled());
     if (H <= 2048u && num_tokens <= 65535u) {
-        const uint32_t tg  = ceil_div(num_tokens, kSharedXTokens);
-        const uint32_t gx1 = detail::moe_grid_avoid_stall(tg, ceil_div(I + 1u, 2u), kWaves);
-        if (H == 2048u) {
-            hipLaunchKernelGGL((k_shared_gate_up_x<true>), dim3(gx1, tg), dim3(kThreads), 0, st,
-                               static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
-                               static_cast<const uint16_t*>(sh.up_w.dev_ptr),
-                               static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, num_tokens, H, I);
+        if (t1_opt) {
+            const uint32_t gx1 = detail::moe_grid_avoid_stall(1u, ceil_div(I + 1u, 4u), kWaves);
+            if (H == 2048u) {
+                hipLaunchKernelGGL((k_shared_gate_up_x_t1<true>), dim3(gx1), dim3(kThreads), 0, st,
+                                   static_cast<const uint16_t*>(x.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.up_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, H, I);
+            } else {
+                hipLaunchKernelGGL((k_shared_gate_up_x_t1<false>), dim3(gx1), dim3(kThreads), 0, st,
+                                   static_cast<const uint16_t*>(x.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.up_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, H, I);
+            }
         } else {
-            hipLaunchKernelGGL((k_shared_gate_up_x<false>), dim3(gx1, tg), dim3(kThreads), 0, st,
-                               static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
-                               static_cast<const uint16_t*>(sh.up_w.dev_ptr),
-                               static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, num_tokens, H, I);
+            const uint32_t tg  = ceil_div(num_tokens, kSharedXTokens);
+            const uint32_t gx1 = detail::moe_grid_avoid_stall(tg, ceil_div(I + 1u, 2u), kWaves);
+            if (H == 2048u) {
+                hipLaunchKernelGGL((k_shared_gate_up_x<true>), dim3(gx1, tg), dim3(kThreads), 0, st,
+                                   static_cast<const uint16_t*>(x.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.up_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, num_tokens, H, I);
+            } else {
+                hipLaunchKernelGGL((k_shared_gate_up_x<false>), dim3(gx1, tg), dim3(kThreads), 0, st,
+                                   static_cast<const uint16_t*>(x.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.up_w.dev_ptr),
+                                   static_cast<const uint16_t*>(sh.gate_inp.dev_ptr), mid, sgate, num_tokens, H, I);
+            }
         }
     } else {
         hipLaunchKernelGGL(k_shared_gate_up, dim3(ceil_div(I + 1u, kWaves), num_tokens), dim3(kThreads), 0, st,
@@ -1704,21 +1913,37 @@ Status launch_moe_shared_combine(HipStream& stream, const DeviceView& x, const M
     if (!s.ok()) return s;
     const float* routed = has_routed ? static_cast<const float*>(routed_f32.dev_ptr) : nullptr;
     if (I <= 512u && num_tokens <= 65535u) {
-        const uint32_t tg  = ceil_div(num_tokens, kSharedXTokens);
-        const uint32_t gx2 = detail::moe_grid_avoid_stall(tg, ceil_div(H, 2u * kWaves), kWaves);
-        const uint32_t nj  = ceil_div(I / 8u, 32u);
+        const uint32_t nj = ceil_div(I / 8u, 32u);
+        if (t1_opt) {
+            const uint32_t gx2 = detail::moe_grid_avoid_stall(1u, ceil_div(H, 4u * kWaves), kWaves);
+#define Q4_SHARED_DOWN_X_T1(BF16, NJ)                                                                                 \
+    hipLaunchKernelGGL((k_shared_down_combine_x_t1<BF16, NJ>), dim3(gx2), dim3(kThreads), 0, st,                      \
+                       static_cast<const uint16_t*>(mid), static_cast<const float*>(sgate),                           \
+                       static_cast<const uint16_t*>(sh.down_w.dev_ptr), routed, out.dev_ptr, H, I)
+            if (out_dtype == Q4DType::BF16) {
+                if (nj <= 1u) Q4_SHARED_DOWN_X_T1(true, 1u);
+                else          Q4_SHARED_DOWN_X_T1(true, 2u);
+            } else {
+                if (nj <= 1u) Q4_SHARED_DOWN_X_T1(false, 1u);
+                else          Q4_SHARED_DOWN_X_T1(false, 2u);
+            }
+#undef Q4_SHARED_DOWN_X_T1
+        } else {
+            const uint32_t tg  = ceil_div(num_tokens, kSharedXTokens);
+            const uint32_t gx2 = detail::moe_grid_avoid_stall(tg, ceil_div(H, 2u * kWaves), kWaves);
 #define Q4_SHARED_DOWN_X(BF16, NJ)                                                                                    \
     hipLaunchKernelGGL((k_shared_down_combine_x<BF16, NJ>), dim3(gx2, tg), dim3(kThreads), 0, st,                     \
                        static_cast<const uint16_t*>(mid), static_cast<const float*>(sgate),                           \
                        static_cast<const uint16_t*>(sh.down_w.dev_ptr), routed, out.dev_ptr, num_tokens, H, I)
-        if (out_dtype == Q4DType::BF16) {
-            if (nj <= 1u) Q4_SHARED_DOWN_X(true, 1u);
-            else          Q4_SHARED_DOWN_X(true, 2u);
-        } else {
-            if (nj <= 1u) Q4_SHARED_DOWN_X(false, 1u);
-            else          Q4_SHARED_DOWN_X(false, 2u);
-        }
+            if (out_dtype == Q4DType::BF16) {
+                if (nj <= 1u) Q4_SHARED_DOWN_X(true, 1u);
+                else          Q4_SHARED_DOWN_X(true, 2u);
+            } else {
+                if (nj <= 1u) Q4_SHARED_DOWN_X(false, 1u);
+                else          Q4_SHARED_DOWN_X(false, 2u);
+            }
 #undef Q4_SHARED_DOWN_X
+        }
     } else if (out_dtype == Q4DType::BF16) {
         hipLaunchKernelGGL((k_shared_down_combine<true>), dim3(ceil_div(H, kWaves), num_tokens), dim3(kThreads), 0, st,
                            static_cast<const uint16_t*>(mid), static_cast<const float*>(sgate),
