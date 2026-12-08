@@ -2,9 +2,10 @@
 //
 //   k_gdn_chunk_prep : pass 1, grid (chunk slots, nv), 256 thr, one chunk per block:
 //                        L = -beta_i (k_i . k_j) e^{G_i - G_j} (j < i), P = (q_i . k_j) e^{G_i - G_j} (j <= i)
-//                          [exact FP32 SIMT; k_gdn_chunk_prep_opt defaults to wmma3 (hi + lo BF16, FP32 accumulate),
-//                           MAGNETO_Q4_GDN_PREP_WMMA_LP=0 restores the exact FP32 path -- (I - L)^-1 amplifies L error,
-//                           so re-run the G0-Q chunk-vs-recurrent gate with both settings]
+//                          [k_gdn_chunk_prep_opt defaults to exact FP32 L (4x4 register tiles) + BF16-WMMA P
+//                           (MAGNETO_Q4_GDN_PREP_WMMA_P=0: exact FP32 for both; MAGNETO_Q4_GDN_PREP_WMMA_LP=1:
+//                           experimental wmma3 L / P) -- (I - L)^-1 amplifies L error, so L is never quantized;
+//                           re-run the G0-Q chunk-vs-recurrent gate with each setting]
 //                        A = (I - L)^-1                              [FP32 SIMT, one thread per column, registers]
 //                        W = A (beta e^G k),  U = A (beta v)          [WMMA]       -> workspace W, U, P (F32)
 //   k_gdn_chunk_scan : pass 2, grid (nv * 8, seq slots), 256 thr: a block owns S[:, 16 v columns] (F32, registers;
@@ -441,12 +442,29 @@ __device__ __forceinline__ HL frag_hl_swz(const float* __restrict__ tile, uint32
     return split_hl(x);
 }
 
-// Balanced 256-thread k_gdn_chunk_prep (Step 1 selectable, MAGNETO_Q4_GDN_PREP_WMMA_LP):
-//   kWmmaLP == false: exact FP32 ascending-d fmaf for L_raw / P_raw.
+// One lane's 8 consecutive F32 elements (see frag_hl_swz) rounded RNE to a single BF16 WMMA fragment.
+__device__ __forceinline__ v8bf16 frag_bf_swz(const float* __restrict__ tile, uint32_t row, uint32_t d4a) {
+    const uint32_t sw = (row >> 2) & 7u;
+    const float*   p  = tile + row * kKS;
+    const float4   a  = *reinterpret_cast<const float4*>(p + ((d4a ^ sw) * 4u));
+    const float4   b  = *reinterpret_cast<const float4*>(p + (((d4a + 1u) ^ sw) * 4u));
+    return __builtin_bit_cast(v8bf16, make_uint4(bf_pack2(a.x, a.y), bf_pack2(a.z, a.w), bf_pack2(b.x, b.y),
+                                                 bf_pack2(b.z, b.w)));
+}
+
+// Balanced 256-thread k_gdn_chunk_prep (Step 1 selectable by kMode):
+//   kMode == 2 (MAGNETO_Q4_GDN_PREP_WMMA_P, default): L_raw = K K^T stays 100% exact FP32 (4x4 register micro-tiles,
+//     the d range split in two halves d = 0..63 / 64..127 across a lane pair that exchange partial sums with one xor-1
+//     shuffle; the 16 diagonal 4x4 blocks run 6 exact dots over all d on threads 240..255; zero Q traffic there), while
+//     P_raw = Q K^T runs on BF16 WMMA (v_wmma_f32_16x16x16_bf16, FP32 accumulation) over ONLY the 10 lower-triangular
+//     16x16 tiles (compact table entry e -> (ti, tj <= ti); wave w owns entries w and w + 8). Q is loaded from global
+//     memory exactly once, rounded to BF16 into PrepScratch::Qb (17,408 B, aliasing the inverse scratch; dead before
+//     Am is zeroed); K fragments are rounded from the swizzled F32 Ks tile.
+//   kMode == 0: exact FP32 ascending-d fmaf for L_raw / P_raw.
 //     - Q is staged into LDS in two 64-dim halves (aliasing Am/Ls/Ts) with bank-conflict-free (row >> 2) & 7 swizzle.
 //     - All 256 threads compute 2x4 lower-triangular tiles (240 off-diag + 16 diag-bottom) in lockstep ascending-d
 //       fmaf; Wave 0 handles the 48 diag-top pairs (16x3) in 2 dots/lane across all 32 lanes.
-//   kWmmaLP == true: L_raw = K K^T and P_raw = Q K^T on WMMA with the (hi, lo) BF16 3-term product (wmma3,
+//   kMode == 1 (MAGNETO_Q4_GDN_PREP_WMMA_LP=1): L_raw = K K^T and P_raw = Q K^T on WMMA with the (hi, lo) BF16 3-term product (wmma3,
 //     ah*bh + ah*bl + al*bh, FP32 accumulation; ~2^-16 relative operand error, NOT bit-equal to the FP32 path).
 //     The 16 (ti, tj) 16x16 tiles of the 4x4 tile grid are enumerated as slot = 4 ti + tj; wave w owns slots w and
 //     w + 8 (10 lower-triangular tiles -> <= 2 matmul tiles per wave; the 6 tiles above the diagonal only store
@@ -455,7 +473,7 @@ __device__ __forceinline__ HL frag_hl_swz(const float* __restrict__ tile, uint32
 //     in PrepScratch is clobbered before Step 2. Step 1 writes EVERY Am element (L below the diagonal, 1.0 on the
 //     diagonal of rows < n, 0 elsewhere) and every Pout column of rows < n (0 above the diagonal).
 //   - Stage 2.0 (16x16 diagonal inversion) uses wave-local s_wait_dscnt 0 (1 barrier instead of 28).
-template <bool kWmmaLP>
+template <uint32_t kMode>
 __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ beta, const float* __restrict__ g, const int32_t* __restrict__ cu_seqlens,
@@ -468,7 +486,8 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
             float Ls[3u * 256u];  //  3,072 B
             float Ts[3u * 256u];  //  3,072 B
         } inv;                    // 23,552 B
-        float Qs[kC * kQHS];      // 17,408 B (live during Step 1 only)
+        float    Qs[kC * kQHS];       // 17,408 B (live during Step 1 only; kMode 0)
+        uint16_t Qb[kC * (kD + 8u)];  // 17,408 B BF16 Q (live during Step 1 only; kMode 2)
     };
     __shared__ __attribute__((aligned(16))) float Ks[kC * kKS];  // K (then V) tile, swizzled
     __shared__ PrepScratch sh;
@@ -489,7 +508,7 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
     chunk_gates(g, beta, Gs, Bs, tc, n, nv, h, tid);  // barrier inside: Ks, Gs, Bs visible
     if (tid < kC) Cs[tid] = tid < n ? Bs[tid] * expf(Gs[tid]) : 0.0f;
 
-    if constexpr (kWmmaLP) {
+    if constexpr (kMode == 1u) {
         // (1) wmma3 L_raw / P_raw (see the kernel header). No barrier inside: tile slots are wave-uniform and every
         //     Am / Pout element is written by exactly one lane.
         const uint32_t r16 = lane & 15u;
@@ -535,6 +554,175 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_prep_opt(
                 if (i < n) Pout[ri(tc, i, nv, h) * kC + j] = pv;
             }
         }
+    } else if constexpr (kMode == 2u) {
+        constexpr uint32_t kQbS = kD + 8u;  // 136 bf16 (272 B) per staged Q row
+        // (1a) Q -> BF16 LDS (single global read of Q; rows >= n zero).
+        for (uint32_t idx = tid; idx < kC * (kD / 4u); idx += 256u) {
+            const uint32_t i   = idx >> 5;
+            const uint32_t d4  = idx & 31u;
+            float4         val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (i < n) val = *reinterpret_cast<const float4*>(q + rb(tc, i, nv, h) + d4 * 4u);
+            *reinterpret_cast<uint2*>(sh.Qb + i * kQbS + d4 * 4u) =
+                make_uint2(bf_pack2(val.x, val.y), bf_pack2(val.z, val.w));
+        }
+        q4_lds_barrier();
+
+        // (1b) P_raw = Q K^T on BF16 WMMA over the 10 lower-triangular 16x16 tiles; the epilogue scales by
+        //      e^{G_i - G_j} and writes every Pout element of rows < n of those tiles (0 above the diagonal).
+        {
+            const uint32_t r16 = lane & 15u;
+            const uint32_t hh  = lane >> 4;
+#pragma unroll 1
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                const uint32_t e = w + pass * 8u;
+                if (e < 10u) {  // wave-uniform
+                    const uint32_t ti = (e >= 6u) ? 3u : ((e >= 3u) ? 2u : ((e >= 1u) ? 1u : 0u));
+                    const uint32_t tj = e - ti * (ti + 1u) / 2u;
+                    if (ti * 16u < n) {  // wave-uniform
+                        v8f32          accP = zero8();
+                        const uint32_t ia   = ti * 16u + r16;
+                        const uint32_t ib   = tj * 16u + r16;
+#pragma unroll
+                        for (uint32_t ks = 0u; ks < kD / 16u; ++ks) {
+                            const uint4  qa = *reinterpret_cast<const uint4*>(sh.Qb + ia * kQbS + ks * 16u + hh * 8u);
+                            const v8bf16 bk = frag_bf_swz(Ks, ib, ks * 4u + hh * 2u);
+                            accP            = wmma_bf16(__builtin_bit_cast(v8bf16, qa), bk, accP);
+                        }
+                        const uint32_t j = tj * 16u + r16;
+#pragma unroll
+                        for (uint32_t e2 = 0u; e2 < 8u; ++e2) {
+                            const uint32_t i = ti * 16u + hh * 8u + e2;
+                            if (i < n) {
+                                const float ex = expf((j <= i) ? Gs[i] - Gs[j] : 0.0f);
+                                Pout[ri(tc, i, nv, h) * kC + j] = (j <= i) ? accP[e2] * ex : 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+            // Tiles strictly above the diagonal: zeros (float4 column cb covers cols 4 cb .. 4 cb + 3).
+            for (uint32_t idx = tid; idx < kC * 16u; idx += 256u) {
+                const uint32_t i  = idx >> 4;
+                const uint32_t cb = idx & 15u;
+                if (i < n && cb * 4u >= ((i >> 4) + 1u) * 16u) {
+                    *reinterpret_cast<float4*>(Pout + ri(tc, i, nv, h) * kC + cb * 4u) =
+                        make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+        }
+
+        // (1c) L_raw = K K^T, exact FP32 ascending-d fmaf, 4x4 register micro-tiles (Ks only; Qb is not touched).
+        auto fma4 = [](float acc, const float4& u, const float4& vv) {
+            acc = fmaf(u.x, vv.x, acc);
+            acc = fmaf(u.y, vv.y, acc);
+            acc = fmaf(u.z, vv.z, acc);
+            acc = fmaf(u.w, vv.w, acc);
+            return acc;
+        };
+        float    fin[2][4];  // off-diagonal threads: raw L for rows 4 by + 2 half + a, cols 4 bx + b
+        float    dg[6];      // diagonal-block threads: raw L (1,0) (2,0) (2,1) (3,0) (3,1) (3,2)
+        uint32_t by = 0u, bx = 0u, half = 0u;
+#pragma unroll
+        for (uint32_t a = 0u; a < 2u; ++a) {
+#pragma unroll
+            for (uint32_t b = 0u; b < 4u; ++b) fin[a][b] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t e = 0u; e < 6u; ++e) dg[e] = 0.0f;
+        if (tid < 240u) {
+            const uint32_t u = tid >> 1;
+            half             = tid & 1u;
+            by               = static_cast<uint32_t>((1.0f + sqrtf(8.0f * static_cast<float>(u) + 1.0f)) * 0.5f);
+            if (by * (by - 1u) / 2u > u) --by;
+            if ((by + 1u) * by / 2u <= u) ++by;
+            bx                = u - by * (by - 1u) / 2u;  // 0 <= bx < by <= 15
+            const uint32_t i0 = by * 4u;
+            const uint32_t j0 = bx * 4u;
+            float          acc[4][4];
+#pragma unroll
+            for (uint32_t a = 0u; a < 4u; ++a) {
+#pragma unroll
+                for (uint32_t b = 0u; b < 4u; ++b) acc[a][b] = 0.0f;
+            }
+            if (i0 < n) {
+                const uint32_t sw_i = by & 7u;
+                const uint32_t sw_j = bx & 7u;
+#pragma unroll 2
+                for (uint32_t d4 = 0u; d4 < 16u; ++d4) {
+                    const uint32_t dg4 = half * 16u + d4;
+                    float4         ak[4], bk[4];
+#pragma unroll
+                    for (uint32_t a = 0u; a < 4u; ++a) {
+                        ak[a] = *reinterpret_cast<const float4*>(Ks + (i0 + a) * kKS + ((dg4 ^ sw_i) * 4u));
+                        bk[a] = *reinterpret_cast<const float4*>(Ks + (j0 + a) * kKS + ((dg4 ^ sw_j) * 4u));
+                    }
+#pragma unroll
+                    for (uint32_t a = 0u; a < 4u; ++a) {
+#pragma unroll
+                        for (uint32_t b = 0u; b < 4u; ++b) acc[a][b] = fma4(acc[a][b], ak[a], bk[b]);
+                    }
+                }
+            }
+            // Lane pair (2u, 2u + 1): half 0 finalizes rows 0, 1 and half 1 rows 2, 3 (sum of the two d halves).
+#pragma unroll
+            for (uint32_t a = 0u; a < 2u; ++a) {
+#pragma unroll
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    const float send = half ? acc[a][b] : acc[a + 2u][b];
+                    const float recv = __shfl_xor(send, 1, 32);
+                    fin[a][b]        = (half ? acc[a + 2u][b] : acc[a][b]) + recv;
+                }
+            }
+        } else {
+            const uint32_t dr = tid - 240u;
+            const uint32_t r0 = dr * 4u;
+            if (r0 < n) {
+                const uint32_t sw = dr & 7u;
+#pragma unroll 2
+                for (uint32_t d4 = 0u; d4 < kD / 4u; ++d4) {
+                    float4 rr[4];
+#pragma unroll
+                    for (uint32_t a = 0u; a < 4u; ++a) {
+                        rr[a] = *reinterpret_cast<const float4*>(Ks + (r0 + a) * kKS + ((d4 ^ sw) * 4u));
+                    }
+                    dg[0] = fma4(dg[0], rr[1], rr[0]);
+                    dg[1] = fma4(dg[1], rr[2], rr[0]);
+                    dg[2] = fma4(dg[2], rr[2], rr[1]);
+                    dg[3] = fma4(dg[3], rr[3], rr[0]);
+                    dg[4] = fma4(dg[4], rr[3], rr[1]);
+                    dg[5] = fma4(dg[5], rr[3], rr[2]);
+                }
+            }
+        }
+        q4_lds_barrier();  // everyone is done reading Qb -> the inverse scratch (Am) may be overwritten
+
+        for (uint32_t idx = tid; idx < kC * kAS; idx += 256u) sh.inv.Am[idx] = 0.0f;
+        q4_lds_barrier();
+
+        if (tid < 240u) {
+#pragma unroll
+            for (uint32_t a = 0u; a < 2u; ++a) {
+                const uint32_t i = by * 4u + half * 2u + a;
+                if (i < n) {
+#pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint32_t j       = bx * 4u + b;
+                        sh.inv.Am[i * kAS + j] = -(Bs[i] * fin[a][b]) * expf(Gs[i] - Gs[j]);
+                    }
+                }
+            }
+        } else {
+            const uint32_t r0 = (tid - 240u) * 4u;
+#pragma unroll
+            for (uint32_t e = 0u; e < 6u; ++e) {
+                const uint32_t ii = (e == 0u) ? 1u : ((e < 3u) ? 2u : 3u);
+                const uint32_t jj = (e < 2u) ? 0u : ((e == 2u) ? 1u : (e - 3u));
+                const uint32_t i  = r0 + ii;
+                const uint32_t j  = r0 + jj;
+                if (i < n) sh.inv.Am[i * kAS + j] = -(Bs[i] * dg[e]) * expf(Gs[i] - Gs[j]);
+            }
+        }
+        if (tid < n) sh.inv.Am[tid * kAS + tid] = 1.0f;
     } else {
         // (1) Exact FP32 ascending-d fmaf for L_raw and P_raw across all 256 threads.
         uint32_t by = static_cast<uint32_t>(sqrtf(static_cast<float>(tid) + 0.5f));
@@ -1051,6 +1239,16 @@ bool gdn_prep_opt_enabled() noexcept {
     return enabled;
 }
 
+// MAGNETO_Q4_GDN_PREP_WMMA_P (default 1): P_raw = Q K^T on BF16 WMMA (lower-triangular tiles) + exact FP32 4x4
+// L_raw in k_gdn_chunk_prep_opt; "0" restores exact FP32 for both L_raw and P_raw. Read once and cached.
+bool gdn_prep_wmma_p_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_WMMA_P");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 // MAGNETO_Q4_GDN_PREP_WMMA_LP (default 0): exact FP32 SIMT L/P passes G1-Q tiny parity + peak prefill speed;
 // set to "1" to opt into experimental wmma3 (hi + lo BF16) L / P in k_gdn_chunk_prep_opt.
 // Read once (first call) and cached: the launch is HipGraph-invariant.
@@ -1096,12 +1294,17 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
     const uint32_t gx         = detail::moe_grid_avoid_stall(nv, max_chunks, 8u);
     if (gdn_prep_opt_enabled()) {
         if (gdn_prep_wmma_lp_enabled()) {
-            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<true>), dim3(gx, nv), dim3(256), 0, st,
+            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<1u>), dim3(gx, nv), dim3(256), 0, st,
+                               static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
+                               static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
+                               static_cast<const float*>(g.dev_ptr), cu, batch.num_seqs, nv, W, U, P);
+        } else if (gdn_prep_wmma_p_enabled()) {
+            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<2u>), dim3(gx, nv), dim3(256), 0, st,
                                static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
                                static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
                                static_cast<const float*>(g.dev_ptr), cu, batch.num_seqs, nv, W, U, P);
         } else {
-            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<false>), dim3(gx, nv), dim3(256), 0, st,
+            hipLaunchKernelGGL((k_gdn_chunk_prep_opt<0u>), dim3(gx, nv), dim3(256), 0, st,
                                static_cast<const float*>(q.dev_ptr), static_cast<const float*>(k.dev_ptr),
                                static_cast<const float*>(v.dev_ptr), static_cast<const float*>(beta.dev_ptr),
                                static_cast<const float*>(g.dev_ptr), cu, batch.num_seqs, nv, W, U, P);
