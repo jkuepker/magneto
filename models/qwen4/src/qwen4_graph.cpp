@@ -42,7 +42,7 @@ namespace magneto::qwen4 {
 
 namespace {
 
-constexpr uint64_t kPleAllPinnedCapBytes = 24ULL << 20;  // <= 24 MiB/rank contiguous pinned PLE staging (<= 48 MiB TP=2)
+constexpr uint64_t kPleAllPinnedCapBytes = 40ULL << 20;  // <= 40 MiB/buf contiguous pinned PLE staging (double-buffered)
 constexpr uint32_t kBlobAlignInts        = 64;           // 256 B section alignment inside the descriptor blob
 constexpr uint32_t kMaxPleHeads          = 64;           // fixed index scratch for the PLE gather
 constexpr uint32_t kTopPProbe            = 1024;         // partial-sort probe before a full nucleus sort
@@ -55,6 +55,62 @@ constexpr uint64_t kP2PMedMaxElems       = 65536u;       // <= 256 KiB (T <= 32,
 constexpr uint64_t kFitqMoeSplitkBytes   = 5ULL * 8u * 2048u * 4u * 2u; // SIMT split-K w2 (T<=5, topk 8, H 2048, <=4 splits) x2 slack
 constexpr uint32_t kFitqMoeWmmaMinM      = 6;            // routed MoE: T < 6 SIMT (+fused combine), else grouped INT8 WMMA
 constexpr uint32_t kFitqWmmaMinM         = 8;           // below: SIMT A8 (decode); at/above: INT8 WMMA (prefill)
+
+bool fitq_tiled_moe_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_TILED_MOE");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
+bool fitq_moe_atomic_w2_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_MOE_ATOMIC_W2");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+
+bool fitq_hs_2bit_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_HS_2BIT");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+
+bool q4_gdn_fused_t1_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_Q4_GDN_FUSED_T1");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
+uint32_t q4_ple_threads() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_Q4_PLE_THREADS");
+        if (s == nullptr || s[0] == '\0') return 4u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return 4u;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(x, 1ul, 8ul));
+    }();
+    return v;
+}
+
+uint32_t q4_default_prefill_chunk() noexcept {
+    static const uint32_t v = []() -> uint32_t {
+        const char* s = std::getenv("MAGNETO_Q4_PREFILL_CHUNK");
+        if (s == nullptr || s[0] == '\0') return 2048u;
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(s, &end, 10);
+        if (end == s) return 2048u;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(x, 64ul, 8192ul));
+    }();
+    return v;
+}
 // Dense projections with N below this stay on the SIMT GEMV even when the step is not rows-exact (gdn_in_a / gdn_in_b:
 // N = 16 at TP=2, 32 at TP=1). HipBlasLtContext has no m/n/k alignment guard and only fails with Unsupported when
 // hipblasLtMatmulAlgoGetHeuristic returns no algo, which a 16-wide output tile cannot rule out without a GPU run.
@@ -223,7 +279,8 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
     o.device_ids[1] = e.tp_peer_device_id >= 0 ? e.tp_peer_device_id : e.device_id + 1;
     o.max_slots     = std::max<uint32_t>(1u, e.max_num_seqs);
     o.max_model_len = e.max_model_len;
-    o.max_tokens    = std::max<uint32_t>(kQ4MaxVerifyRows, e.prefill_chunk);
+    const uint32_t req_chunk = (e.prefill_chunk == 2048u) ? q4_default_prefill_chunk() : e.prefill_chunk;
+    o.max_tokens    = std::max<uint32_t>(kQ4MaxVerifyRows, req_chunk);
     o.max_seqs_per_step = std::max<uint32_t>(1u, e.max_num_seqs);
     o.page_tokens       = e.kv_page_tokens;
     o.kv_budget_bytes   = uint64_t(e.kv_budget_mb) << 20;
@@ -263,6 +320,7 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
 // Lifetime
 // ============================================================================
 Qwen4Graph::~Qwen4Graph() {
+    stop_ple_pool();
     // A poisoned TP=2 graph may have an unmatched AllReduce spinning on one rank: never block on it.
     if (poisoned_) return;
     for (HipDevice* d : devices_) {
@@ -270,6 +328,79 @@ Qwen4Graph::~Qwen4Graph() {
         (void)d->set_current();
         (void)d->compute_stream().synchronize();
     }
+}
+
+void Qwen4Graph::start_ple_pool() {
+    if (ple_tables_.empty() || !ple_workers_.empty()) return;
+    const uint32_t nthreads = std::min<uint32_t>(q4_ple_threads(), uint32_t(ple_tables_.size()));
+    if (nthreads <= 1u) return;
+    ple_stop_ = false;
+    const uint32_t nw = nthreads - 1u;  // calling thread participates in work too
+    ple_workers_.reserve(nw);
+    for (uint32_t w = 0; w < nw; ++w) {
+        ple_workers_.emplace_back([this]() {
+            uint64_t seen_gen = 0u;
+            for (;;) {
+                const std::function<void(uint32_t)>* fn = nullptr;
+                uint32_t total = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(ple_mu_);
+                    ple_cv_work_.wait(lk, [&]() { return ple_stop_ || ple_gen_ != seen_gen; });
+                    if (ple_stop_) return;
+                    seen_gen = ple_gen_;
+                    fn       = ple_fn_;
+                    total    = ple_total_tasks_;
+                }
+                for (;;) {
+                    const uint32_t idx = ple_next_idx_.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= total) break;
+                    (*fn)(idx);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(ple_mu_);
+                    if (--ple_active_ == 0u) ple_cv_done_.notify_one();
+                }
+            }
+        });
+    }
+}
+
+void Qwen4Graph::stop_ple_pool() noexcept {
+    if (ple_workers_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        ple_stop_ = true;
+        ++ple_gen_;
+    }
+    ple_cv_work_.notify_all();
+    for (std::thread& t : ple_workers_) {
+        if (t.joinable()) t.join();
+    }
+    ple_workers_.clear();
+}
+
+void Qwen4Graph::ple_parallel_tables(uint32_t num_tables, const std::function<void(uint32_t)>& fn) {
+    if (num_tables <= 1u || ple_workers_.empty()) {
+        for (uint32_t t = 0u; t < num_tables; ++t) fn(t);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        ple_fn_          = &fn;
+        ple_total_tasks_ = num_tables;
+        ple_next_idx_.store(0u, std::memory_order_relaxed);
+        ple_active_ = uint32_t(ple_workers_.size());
+        ++ple_gen_;
+    }
+    ple_cv_work_.notify_all();
+    for (;;) {
+        const uint32_t idx = ple_next_idx_.fetch_add(1u, std::memory_order_relaxed);
+        if (idx >= num_tables) break;
+        fn(idx);
+    }
+    std::unique_lock<std::mutex> lk(ple_mu_);
+    ple_cv_done_.wait(lk, [&]() { return ple_active_ == 0u; });
+    ple_fn_ = nullptr;
 }
 
 Status Qwen4Graph::mark_poisoned(Status s) {
@@ -988,11 +1119,16 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
         w.hs_abits  = take(uint64_t(kernels::kNvhsMaxRowsHost) * Vl * 4u);
         w.hs_ws     = take(kernels::nvhs_workspace_bytes());
     }
-    if (fitq_hs_on_) {             // exact FITQ Plain8 lm_head HeadScreen (Vl x H -> ~0.53 B/elem) + workspace
+    if (fitq_hs_on_) {             // exact FITQ Plain8 lm_head HeadScreen (Vl x H -> ~0.53 B/elem) + optional 2-bit + ws
         const auto sz = kernels::fitq_plain8_hs_table_sizes(vocab_local_, H_);
         w.fhs_q4     = take(sz.q4_bytes);
         w.fhs_gscale = take(sz.gscale_bytes);
         w.fhs_beta   = take(sz.beta_bytes);
+        if (fitq_hs_2bit_enabled()) {
+            const auto sz2 = kernels::fitq_plain8_hs2_table_sizes(vocab_local_, H_);
+            w.fhs_q2    = take(sz2.q2_bytes);
+            w.fhs_beta2 = take(sz2.beta_bytes);
+        }
         w.fhs_ws     = take(kernels::fitq_plain8_hs_workspace_bytes(kFitqSimtChunk, vocab_local_));
     }
     w.ple_all = ple_tables_.empty() ? DeviceView{} : take(uint64_t(ple_tables_.size()) * q4_align256(MT * ple_bpt_));
@@ -1069,7 +1205,9 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
             w.fitq_moe_src_pair      = take(P * 4u);
             w.fitq_moe_exp_cnt       = take(E * 4u);
             w.fitq_moe_exp_off       = take((E + 1u) * 4u);
-            w.fitq_moe_ypair         = take(P * H * 2u);
+            const bool compact_ypair = fitq_tiled_moe_enabled() && fitq_moe_atomic_w2_enabled();
+            const uint64_t ypair_p   = compact_ypair ? std::min<uint64_t>(P, 16ULL * K) : P;
+            w.fitq_moe_ypair         = take(ypair_p * H * 2u);
             w.fitq_moe_splitk        = take(std::max<uint64_t>(
                 kFitqMoeSplitkBytes, kernels::fitq_moe_tile_ws_bytes(uint32_t(P), uint32_t(E))));
         }
@@ -1106,14 +1244,17 @@ Status Qwen4Graph::init_workspaces() {
             return wrap(s, "pinned descriptor blob");
         }
         if (!ple_tables_.empty()) {
-            if (Status s = devices_[r]->pinned_pool().alloc(pin_ple_bytes, &w.pin_ple_all); !s.ok()) {
-                return wrap(s, "pinned PLE staging");
+            for (uint32_t bi = 0u; bi < 2u; ++bi) {
+                if (Status s = devices_[r]->pinned_pool().alloc(pin_ple_bytes, &w.pin_ple_all[bi]); !s.ok()) {
+                    return wrap(s, "pinned PLE staging");
+                }
             }
         }
         w.batch = Q4Batch{};
         if (hs_on_ || fitq_hs_on_) Q4_TRY(build_head_screen(r));  // stream-ordered after the workspace zero-fill
         if (Status s = stream(r).synchronize(); !s.ok()) return s;
     }
+    start_ple_pool();
     workspace_bytes_ = bytes;
 
     // DFlash2 target taps (rank 0 only): [max_T, num_taps * H] BF16 + [max_T, H] BF16 scratch (FinalHc / tail).
@@ -1146,6 +1287,10 @@ Status Qwen4Graph::build_head_screen(uint32_t r) {
         kernels::launch_fitq_plain8_hs_build(stream(r).native_handle(), lm.payload.dev_ptr, lm.s_row.dev_ptr,
                                              w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, vocab_local_,
                                              H_);
+        if (fitq_hs_2bit_enabled() && w.fhs_q2.valid()) {
+            kernels::launch_fitq_plain8_hs2_build(stream(r).native_handle(), lm.payload.dev_ptr, w.fhs_gscale.dev_ptr,
+                                                  w.fhs_q2.dev_ptr, w.fhs_beta2.dev_ptr, vocab_local_, H_);
+        }
         return Status::Ok();
     }
     const DeviceView& lm = views_[r].lm_head;
@@ -1589,13 +1734,18 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                 Q4_TRY(linear_bf16(r, x, L.gdn_in_b, b, T, nv, H_, false, d_exact || nv < kBlasLtMinN));
             }
         }
-        Q4_TRY(launch_gdn_conv_qk_beta_g(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
-                                         pool_->gdn_conv(r, lo), q, k, v, be, g,
-                                         w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d))));
         const SlotStateView st = pool_->gdn_state(r, lo);
-        if (ex.recurrent) Q4_TRY(launch_gdn_recurrent_step(s, w.batch, d, q, k, v, be, g, st, o));
-        else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o,
-                                               w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
+        if (ex.recurrent && T == ex.num_seqs && q4_gdn_fused_t1_enabled()) {
+            Q4_TRY(launch_gdn_fused_t1_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                            pool_->gdn_conv(r, lo), st, o));
+        } else {
+            Q4_TRY(launch_gdn_conv_qk_beta_g(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                             pool_->gdn_conv(r, lo), q, k, v, be, g,
+                                             w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d))));
+            if (ex.recurrent) Q4_TRY(launch_gdn_recurrent_step(s, w.batch, d, q, k, v, be, g, st, o));
+            else Q4_TRY(launch_gdn_chunk64_prefill(s, w.batch, d, q, k, v, be, g, st, o,
+                                                   w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
+        }
         Q4_TRY(launch_gated_rmsnorm_bf16(s, o, z, L.gdn_norm_w, on, T * nv, kQ4GdnHeadDim, eps));
         if (cfg_.is_fitq) return linear_fitq(r, on, L.f_gdn_out, yp, T, /*out_is_f32=*/true, d_exact);
         return linear_bf16(r, on, L.gdn_out_proj, yp, T, H_, vd, true, d_exact);
@@ -1781,20 +1931,26 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
             st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, wt.dev_ptr,
             w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr,
             w.fitq_moe_suma_sorted.dev_ptr, w.fitq_moe_wts_sorted.dev_ptr, P, K, H_);
-        static const bool tiled_moe = []() {
-            const char* v = std::getenv("MAGNETO_FITQ_TILED_MOE");
-            return !(v != nullptr && v[0] == '0');
-        }();
+        const bool tiled_moe = fitq_tiled_moe_enabled();
+        const bool atomic_w2 = tiled_moe && fitq_moe_atomic_w2_enabled();
         if (tiled_moe) {
             kernels::launch_fitq_moe_w13_het_a8_wmma_tiled(
                 st, w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
                 w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
                 w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
                 w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13);
-            kernels::launch_fitq_moe_w2_het_a8_wmma_tiled(
-                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
-                w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
-                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+            if (atomic_w2) {
+                Q4_TRY(s.memset_async(rt, 0u, rt.size));
+                kernels::launch_fitq_moe_w2_het_a8_wmma_atomic_tiled(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_splitk.dev_ptr, rt.dev_ptr, P, T, mp2);
+            } else {
+                kernels::launch_fitq_moe_w2_het_a8_wmma_tiled(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+            }
         } else {
             const void* b13[kFitqNumCodeTypes]{};
             const void* b2[kFitqNumCodeTypes]{};
@@ -1812,8 +1968,10 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
                 w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.bucket_counts, b2, dn.s_row.dev_ptr, w2_osigns,
                 w.fitq_moe_ypair.dev_ptr, T, mp2);
         }
-        kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
-                                                      rt.dev_ptr, T, K, H_, /*out_is_f32=*/true);
+        if (!atomic_w2) {
+            kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                          rt.dev_ptr, T, K, H_, /*out_is_f32=*/true);
+        }
     }
 
     // ---- shared expert (BF16, identical to the FP8 path) ----
@@ -1959,7 +2117,8 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
                 s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr,
                 lm.payload.dev_ptr, lm.s_row.dev_ptr, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr,
                 w.fhs_ws.dev_ptr, w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
-                w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, H_);
+                w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, H_,
+                n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr);
             return Status::Ok();
         }
         const DeviceView& lm = views_[r].lm_head;
@@ -2082,7 +2241,7 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
     const uint64_t bpt        = ple_bpt_;
     const uint32_t num_tables = uint32_t(ple_tables_.size());
     const uint64_t t_stride   = q4_align256(uint64_t(T) * bpt);
-    const uint64_t pin_cap    = ws_[0].pin_ple_all.size();
+    const uint64_t pin_cap    = ws_[0].pin_ple_all[0].size();
 
     ple_tok_ctx_.clear();
     ple_tok_ctx_.reserve(T);
@@ -2117,20 +2276,31 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
 
     if (t_stride <= pin_cap) {
         const uint32_t tables_per_chunk = std::max<uint32_t>(1u, uint32_t(pin_cap / t_stride));
-        uint8_t* const dst_base         = static_cast<uint8_t*>(ws_[0].pin_ple_all.host_ptr());
         for (uint32_t t0 = 0; t0 < num_tables; t0 += tables_per_chunk) {
-            const uint32_t t1 = std::min(num_tables, t0 + tables_per_chunk);
+            const uint32_t t1  = std::min(num_tables, t0 + tables_per_chunk);
+            const uint32_t pbi = ple_pin_idx_ & 1u;
+            ple_pin_idx_       = pbi ^ 1u;
+            uint8_t* const dst_base = static_cast<uint8_t*>(ws_[0].pin_ple_all[pbi].host_ptr());
             if (t0 > 0u) {
-                if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);  // pinned buffer reuse
+                if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);
             }
-            for (uint32_t t = t0; t < t1; ++t) {
-                fill_table_rows(*ple_tables_[t], 0u, T, dst_base + uint64_t(t - t0) * t_stride);
+            const uint32_t n_tbl = t1 - t0;
+            if (T >= 128u && n_tbl > 1u && !ple_workers_.empty()) {
+                ple_parallel_tables(n_tbl, [&](uint32_t dt) {
+                    fill_table_rows(*ple_tables_[t0 + dt], 0u, T, dst_base + uint64_t(dt) * t_stride);
+                });
+            } else {
+                for (uint32_t dt = 0; dt < n_tbl; ++dt) {
+                    fill_table_rows(*ple_tables_[t0 + dt], 0u, T, dst_base + uint64_t(dt) * t_stride);
+                }
             }
-            const uint64_t bytes = uint64_t(t1 - t0) * t_stride;
+            const uint64_t bytes = uint64_t(n_tbl) * t_stride;
             Status         s     = for_each_rank([&](uint32_t r) -> Status {
                 RankWs& w = ws_[r];
-                if (r > 0u) std::memcpy(w.pin_ple_all.host_ptr(), dst_base, bytes);
-                return stream(r).upload_async(w.pin_ple_all.view(0u, bytes),
+                if (r > 0u && bytes > 0u && bytes <= kPleAllPinnedCapBytes && bytes <= w.pin_ple_all[pbi].size()) {
+                    std::memcpy(w.pin_ple_all[pbi].host_ptr(), dst_base, bytes);
+                }
+                return stream(r).upload_async(w.pin_ple_all[pbi].view(0u, bytes),
                                               w.ple_all.slice(uint64_t(t0) * t_stride, bytes), bytes);
             });
             if (!s.ok()) return mark_poisoned(wrap(s, "PLE upload"));
@@ -2140,11 +2310,13 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
     }
 
     // Fallback when a single table slice exceeds `pin_ple_all` (very large `T * ple_bpt_`).
-    const uint32_t piece    = std::max<uint32_t>(1u, uint32_t(pin_cap / bpt));
-    uint8_t* const dst_base = static_cast<uint8_t*>(ws_[0].pin_ple_all.host_ptr());
+    const uint32_t piece = std::max<uint32_t>(1u, uint32_t(pin_cap / bpt));
     for (uint32_t t = 0; t < num_tables; ++t) {
         for (uint32_t r0 = 0; r0 < T; r0 += piece) {
-            const uint32_t rn = std::min(piece, T - r0);
+            const uint32_t rn  = std::min(piece, T - r0);
+            const uint32_t pbi = ple_pin_idx_ & 1u;
+            ple_pin_idx_       = pbi ^ 1u;
+            uint8_t* const dst_base = static_cast<uint8_t*>(ws_[0].pin_ple_all[pbi].host_ptr());
             if (t > 0u || r0 > 0u) {
                 if (Status s = sync_all(); !s.ok()) return mark_poisoned(s);
             }
@@ -2153,8 +2325,10 @@ Status Qwen4Graph::stage_sub_batch(const Qwen4ForwardRequest& req, std::span<con
             const uint64_t d_off = uint64_t(t) * t_stride + uint64_t(r0) * bpt;
             Status         s     = for_each_rank([&](uint32_t r) -> Status {
                 RankWs& w = ws_[r];
-                if (r > 0u) std::memcpy(w.pin_ple_all.host_ptr(), dst_base, bytes);
-                return stream(r).upload_async(w.pin_ple_all.view(0u, bytes), w.ple_all.slice(d_off, bytes), bytes);
+                if (r > 0u && bytes > 0u && bytes <= kPleAllPinnedCapBytes && bytes <= w.pin_ple_all[pbi].size()) {
+                    std::memcpy(w.pin_ple_all[pbi].host_ptr(), dst_base, bytes);
+                }
+                return stream(r).upload_async(w.pin_ple_all[pbi].view(0u, bytes), w.ple_all.slice(d_off, bytes), bytes);
             });
             if (!s.ok()) return mark_poisoned(wrap(s, "PLE upload"));
             m_.ple_h2d_bytes += bytes * opts_.tp;
@@ -2211,12 +2385,12 @@ Status Qwen4Graph::embed_tokens_rank0(const DeviceView& token_ids_i32, const Dev
 }
 
 Status Qwen4Graph::project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
-                                       std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards) {
+                                       std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards, bool exact) {
     if (poisoned_) return poisoned_err();
     if (n == 0u || n > opts_.logits_rows) return bad("project_lm_head_f32: n must be in [1, logits_rows]");
     const uint64_t hb = uint64_t(n) * H_ * 2u;
     if (hidden_bf16_rank0.size < hb) return bad("project_lm_head_f32: hidden too small");
-    const bool exact = n <= 16u;  // same per-row-independent SIMT reduction as the target head for decode-sized batches
+    const bool use_exact = exact && n <= 16u;
     if (opts_.tp == 2u) {
         // Rank 0's producer work must be complete before rank 1's stream pulls the rows over P2P (done BEFORE rank 0's
         // own GEMV is enqueued, so the two vocab-shard GEMVs still overlap).
@@ -2232,12 +2406,50 @@ Status Qwen4Graph::project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint
         const uint64_t vb  = uint64_t(vocab_local_) * 4u;
         const DeviceView lg = ws_[r].logits.slice(0, uint64_t(n) * vb);
         if (cfg_.is_fitq) {
-            Q4_TRY(linear_fitq(r, hid, views_[r].f_lm_head, lg, n, /*out_is_f32=*/true, exact));
+            Q4_TRY(linear_fitq(r, hid, views_[r].f_lm_head, lg, n, /*out_is_f32=*/true, use_exact));
         } else {
-            Q4_TRY(linear_bf16(r, hid, views_[r].lm_head, lg, n, vocab_local_, H_, /*f32_out=*/true, exact,
+            Q4_TRY(linear_bf16(r, hid, views_[r].lm_head, lg, n, vocab_local_, H_, /*f32_out=*/true, use_exact,
                                /*allow_wmma=*/false));
         }
         if (out_logits_shards != nullptr) (*out_logits_shards)[r] = ws_[r].logits;
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Graph::project_lm_head_top16_fitq(const DeviceView& hidden_bf16_rank0, uint32_t k,
+                                              std::array<DeviceView, kQ4MaxTpRanks> out_ids,
+                                              std::array<DeviceView, kQ4MaxTpRanks> out_vals) {
+    if (poisoned_) return poisoned_err();
+    if (!fitq_head_screen_top16_ready()) return bad("project_lm_head_top16_fitq: FITQ HeadScreen not built");
+    if (!kernels::fitq_plain8_hs_top16_supported(k, vocab_local_, H_)) {
+        return bad("project_lm_head_top16_fitq: unsupported k/V/H shape");
+    }
+    const uint64_t hb = uint64_t(k) * H_ * 2u;
+    const uint64_t ob = uint64_t(k) * 16u * 4u;
+    if (hidden_bf16_rank0.size < hb) return bad("project_lm_head_top16_fitq: hidden too small");
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        if (out_ids[r].size < ob || out_vals[r].size < ob) return bad("project_lm_head_top16_fitq: out view too small");
+    }
+    if (opts_.tp == 2u) {
+        if (Status s = devices_[0]->set_current(); !s.ok()) return s;
+        if (Status s = stream(0).synchronize(); !s.ok()) return s;
+        if (Status s = devices_[1]->set_current(); !s.ok()) return s;
+        Q4_TRY(stream(1).copy_peer_async(hidden_bf16_rank0.slice(0, hb), devices_[0]->caps().device_id,
+                                         ws_[1].x_final.slice(0, hb), devices_[1]->caps().device_id, hb));
+    }
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+        RankWs&          w   = ws_[r];
+        HipStream&       s   = stream(r);
+        const auto&      lm  = views_[r].f_lm_head;
+        const DeviceView hid = (r == 0u) ? hidden_bf16_rank0.slice(0, hb) : w.x_final.slice(0, hb);
+        kernels::launch_fitq_rotate_quant_a8(s.native_handle(), hid.dev_ptr,
+                                             lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
+                                             w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, k, H_, lm.rot_in);
+        kernels::launch_fitq_plain8_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr,
+                                                  w.fitq_suma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr,
+                                                  w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr,
+                                                  out_ids[r].dev_ptr, out_vals[r].dev_ptr, k, vocab_local_, H_);
     }
     return Status::Ok();
 }

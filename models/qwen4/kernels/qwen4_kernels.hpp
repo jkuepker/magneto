@@ -342,6 +342,13 @@ Status launch_gdn_recurrent_step(HipStream& stream, const Q4Batch& batch, const 
                                  const DeviceView& beta, const DeviceView& g,
                                  const SlotStateView& state, const DeviceView& o_out);
 
+// Single-launch fused T=1/seq GDN decode (conv1d+SiLU -> Q/K L2-norm + beta/g -> recurrent step), 0-bit-diff
+// vs launch_gdn_conv_qk_beta_g + launch_gdn_recurrent_step. Requires `batch.num_tokens == batch.num_seqs`.
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                const DeviceView& qkv_raw, const DeviceView& a_raw, const DeviceView& b_raw,
+                                const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out);
+
 // Scratch for launch_gdn_chunk64_prefill: W, U F32 [T, nv, 128] and P F32 [T, nv, 64] (row of token t inside its
 // sequence chunk, chunk-relative columns j), laid out back to back.
 constexpr uint64_t gdn_chunk64_workspace_bytes(uint32_t num_tokens, const GdnDims& d) noexcept {

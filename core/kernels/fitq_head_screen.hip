@@ -54,7 +54,11 @@ constexpr uint32_t kHsFilterBlkMax = 60u;  // 60 * 8 * mc = 480*mc waves, mc in 
 constexpr uint32_t kArgmaxBlocks  = 192u;  // 192 * 8 = 1536 waves
 constexpr uint32_t kHsNanBits     = 0x7FC00000u;
 constexpr uint32_t kHsNoId        = 0xFFFFFFFFu;
+constexpr uint32_t kHsTop16Blks   = 15u;  // 15 * 16 * 8 = 1920 waves (< 2048 - 64 stall window for all M <= 16)
+constexpr uint32_t kHsTop16PerBlk = 16u;  // 15 * 16 = 240 candidates per row
+constexpr uint32_t kHsTop16Rescore = 64u; // exact Plain8 rescore depth before selecting top-16
 constexpr float    kHsInv15       = 1.0f / 15.0f;
+constexpr float    kHsInv3        = 1.0f / 3.0f;
 constexpr float    kHsAmaxMax     = 1.0e20f;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -465,14 +469,14 @@ void k_fitq_plain8_hs_prep_a(const int8_t* __restrict__ a_i8,
 // ---------------------------------------------------------------------------------------------------------------
 struct HsScreenArgs {
     const int8_t*   a_i8;    // [Mact][K] (pre-offset to the sub-chunk)
-    const uint8_t*  q4;      // [V][G] uint4
+    const uint8_t*  q4;      // [V][G] uint4 (or uint2 for 2-bit table)
     const uint16_t* gs16;    // [V][G] (lo | span << 8)
-    const uint16_t* beta16;  // [V][8] FP16
+    const uint16_t* beta16;  // [V][8] FP16 (unused by top16_wmma)
     const uint16_t* s_row;   // [V] FP16
     const float*    a_gsum;  // [Mact][256]
-    const float*    a_seg;   // [Mact][8]
+    const float*    a_seg;   // [Mact][8] (unused by top16_wmma)
     const float*    m_scal;  // [3][16] (pre-offset by the sub-chunk base, stride 16)
-    uint32_t*       seed_ids; // [Mact][kHsSeedCap]
+    uint32_t*       seed_ids; // [Mact][kHsSeedCap] (unused by top16_wmma)
     float*          u_buf;   // [Mact][Vp]
     uint32_t V, Vp, K, G, Mact;
 };
@@ -888,6 +892,542 @@ void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 2-bit HeadScreen build & M == 1 rigorous screen (163 MB vs 292 MB on V=248320, K=2048; shares gscale_u8).
+// Each 32-weight group packs into uint2 (`w.x` = weights 0..15, `w.y` = weights 16..31; word `w` byte `b`
+// holds 2-bit codes for weights {b, 4+b, 8+b, 12+b} so `(w >> 2*k) & 0x03030303u` aligns 1:1 with `a[0..3]`).
+// ---------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ int32_t hs2_group_sdot(const uint2& w, const uint32_t (&a)[8]) {
+    constexpr uint32_t kM = 0x03030303u;
+    int32_t d = 0;
+    d = fitq_sudot4(a[0], w.x & kM, d);
+    d = fitq_sudot4(a[1], (w.x >> 2) & kM, d);
+    d = fitq_sudot4(a[2], (w.x >> 4) & kM, d);
+    d = fitq_sudot4(a[3], (w.x >> 6) & kM, d);
+    d = fitq_sudot4(a[4], w.y & kM, d);
+    d = fitq_sudot4(a[5], (w.y >> 2) & kM, d);
+    d = fitq_sudot4(a[6], (w.y >> 4) & kM, d);
+    d = fitq_sudot4(a[7], (w.y >> 6) & kM, d);
+    return d;
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs2_build(const uint8_t* __restrict__ p8_u8,
+                             const uint16_t* __restrict__ gscale_u8,
+                             uint8_t* __restrict__ q2_out,
+                             uint16_t* __restrict__ beta2_out,
+                             uint32_t V,
+                             uint32_t K) {
+    __shared__ uint32_t s_e2[8][kHsGMax];
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r    = blockIdx.x * 8u + wave;
+    if (r >= V) return;
+
+    const uint32_t G      = K >> 5;
+    const uint32_t segs   = ((K & 255u) == 0u) ? 8u : 1u;
+    const uint32_t SG     = G / segs;
+    const uint4* w_row    = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
+    const uint16_t* gs_in = gscale_u8 + static_cast<uint64_t>(r) * G;
+    uint2* q2_row         = reinterpret_cast<uint2*>(q2_out + static_cast<uint64_t>(r) * (K >> 2));
+
+    for (uint32_t g = lane; g < G; g += 32u) {
+        const uint4 v0 = w_row[2u * g];
+        const uint4 v1 = w_row[2u * g + 1u];
+        const uint32_t wd[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        const uint32_t gs   = static_cast<uint32_t>(gs_in[g]);
+        const uint32_t lo   = gs & 0xFFu;
+        const uint32_t span = gs >> 8;
+        const float    inv  = (span != 0u) ? (3.0f / static_cast<float>(span)) : 0.0f;
+
+        uint32_t pk[2] = {0u, 0u};
+        uint32_t e2    = 0u;
+        #pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                uint32_t packed_b = 0u;
+                #pragma unroll
+                for (uint32_t q_i = 0u; q_i < 4u; ++q_i) {
+                    const uint32_t p = (wd[4u * h + q_i] >> (8u * b)) & 0xFFu;
+                    const int32_t  d = static_cast<int32_t>(p) - static_cast<int32_t>(lo);
+                    int32_t q = static_cast<int32_t>(rintf(static_cast<float>(d) * inv));
+                    q = (q > 3) ? 3 : ((q < 0) ? 0 : q);
+                    const int32_t e = 3 * d - q * static_cast<int32_t>(span);
+                    e2 += static_cast<uint32_t>(e * e);
+                    packed_b |= static_cast<uint32_t>(q) << (2u * q_i);
+                }
+                pk[h] |= packed_b << (8u * b);
+            }
+        }
+        q2_row[g]     = make_uint2(pk[0], pk[1]);
+        s_e2[wave][g] = e2;
+    }
+    hs_wave_lds_fence();
+    if (lane < 8u) {
+        uint16_t h = 0u;
+        if (lane < segs) {
+            unsigned long long tot = 0ULL;
+            for (uint32_t k = 0u; k < SG; ++k) tot += s_e2[wave][lane * SG + k];
+            const float bf = (sqrtf(static_cast<float>(tot)) / 3.0f) * (1.0f + 1.0e-4f);
+            h = hs_f32_to_f16_up(bf);
+        }
+        beta2_out[static_cast<uint64_t>(r) * 8u + lane] = h;
+    }
+}
+
+template <int NI>
+struct Hs2RowRegs {
+    uint2    q[NI];
+    uint32_t gs[NI];
+    float    beta;
+    float    sr;
+};
+
+template <int NI>
+__device__ __forceinline__ void hs2_load_row(Hs2RowRegs<NI>& d, const HsScreenArgs& a, uint32_t r, uint32_t lane) {
+    const bool      valid = r < a.V;
+    const uint64_t  rr    = valid ? static_cast<uint64_t>(r) : 0ULL;
+    const uint2*    qrow  = reinterpret_cast<const uint2*>(a.q4) + rr * a.G;
+    const uint16_t* grow  = a.gs16 + rr * a.G;
+    #pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const uint32_t g  = lane + 32u * static_cast<uint32_t>(i);
+        const bool     ok = valid && (g < a.G);
+        d.q[i]  = ok ? qrow[g] : make_uint2(0u, 0u);
+        d.gs[i] = ok ? static_cast<uint32_t>(grow[g]) : 0u;
+    }
+    d.beta = (valid && lane < 8u) ? __half2float(__ushort_as_half(a.beta16[rr * 8u + lane])) : 0.0f;
+    d.sr   = valid ? __half2float(__ushort_as_half(a.s_row[r])) : 0.0f;
+}
+
+template <int NI>
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs2_screen_m1(const HsScreenArgs args) {
+    __shared__ float    s_bv[8];
+    __shared__ uint32_t s_bi[8];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t V    = args.V;
+    const uint32_t G    = args.G;
+
+    float gsr[NI];
+    #pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const uint32_t g = lane + 32u * static_cast<uint32_t>(i);
+        gsr[i] = (g < G) ? args.a_gsum[g] : 0.0f;
+    }
+    const float anl     = (lane < 8u) ? args.a_seg[lane] : 0.0f;
+    const float scale_a = args.m_scal[0];
+    const float suma_f  = args.m_scal[16];
+    const float slop_a  = args.m_scal[32];
+
+    uint32_t areg[NI][8];
+    const uint4* a16 = reinterpret_cast<const uint4*>(args.a_i8);
+    #pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const uint32_t g = lane + 32u * static_cast<uint32_t>(i);
+        uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
+        if (g < G) {
+            v0 = a16[2u * g];
+            v1 = a16[2u * g + 1u];
+        }
+        areg[i][0] = v0.x; areg[i][1] = v0.y; areg[i][2] = v0.z; areg[i][3] = v0.w;
+        areg[i][4] = v1.x; areg[i][5] = v1.y; areg[i][6] = v1.z; areg[i][7] = v1.w;
+    }
+
+    float    bv = __uint_as_float(kHsNanBits);
+    uint32_t bi = kHsNoId;
+
+    auto process = [&](const Hs2RowRegs<NI>& cur, uint32_t r) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const uint32_t g = lane + 32u * static_cast<uint32_t>(i);
+            if (g < G) {
+                const int32_t sd   = hs2_group_sdot(cur.q[i], areg[i]);
+                const float   lo_f = static_cast<float>(cur.gs[i] & 0xFFu);
+                const float   sp_f = static_cast<float>(cur.gs[i] >> 8);
+                acc += lo_f * gsr[i];
+                acc += (sp_f * kHsInv3) * static_cast<float>(sd);
+            }
+        }
+        float pb = (lane < 8u) ? anl * cur.beta : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_xor(acc, off);
+            pb  += __shfl_xor(pb, off);
+        }
+        const float D    = acc - 128.0f * suma_f;
+        const float c    = scale_a * cur.sr;
+        const float val  = c * D;
+        const float slop = slop_a + 0x1.0p-21f * fabsf(D);
+        float u = val + fabsf(c) * ((pb + slop) * 1.00004f) + 1.0e-20f;
+        if (!ink_isfinite(u)) u = __builtin_inff();
+        if (lane == 0u) args.u_buf[r] = u;
+        if (ink_argmax_better(val, r, bv, bi)) {
+            bv = val;
+            bi = r;
+        }
+    };
+
+    const uint32_t tw = gridDim.x * 8u;
+    uint32_t r = blockIdx.x * 8u + wave;
+    if constexpr (NI <= 4) {
+        Hs2RowRegs<NI> cur;
+        hs2_load_row<NI>(cur, args, r, lane);
+        while (r < V) {
+            Hs2RowRegs<NI> nxt;
+            hs2_load_row<NI>(nxt, args, r + tw, lane);
+            process(cur, r);
+            cur = nxt;
+            r += tw;
+        }
+    } else {
+        while (r < V) {
+            Hs2RowRegs<NI> cur;
+            hs2_load_row<NI>(cur, args, r, lane);
+            process(cur, r);
+            r += tw;
+        }
+    }
+
+    if (lane == 0u) {
+        s_bv[wave] = bv;
+        s_bi[wave] = bi;
+    }
+    lds_barrier();
+    if (tid == 0u) {
+        uint32_t best_bits = __float_as_uint(s_bv[0]);
+        uint32_t best_id   = s_bi[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) hs_argmax_merge(best_bits, best_id, __float_as_uint(s_bv[w]), s_bi[w]);
+        args.seed_ids[blockIdx.x] = best_id;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4-bit WMMA Top-16 approximate screen + top-64 exact Plain8 rescore (for DFlash2 M=1..16).
+// Reuses `q4`, `gs16`, `s_row`, and `ws.u_buf` + `ws.cand_ids`; ZERO extra weight VRAM and HipGraph-safe.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs_top16_wmma(const HsScreenArgs args) {
+    __shared__ uint4    s_q[8][16][4];
+    __shared__ uint16_t s_gs[8][16][4];
+    __shared__ __attribute__((aligned(16))) float s_gsumT[kHsGMax / 4u][16];
+    __shared__ __attribute__((aligned(16))) float s_scal[2][16];
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t V      = args.V;
+    const uint32_t G      = args.G;
+    const uint32_t K      = args.K;
+    const uint32_t Mact   = args.Mact;
+
+    for (uint32_t i = tid; i < (kHsGMax / 4u) * 16u; i += 256u) {
+        const uint32_t g = i >> 4;
+        const uint32_t m = i & 15u;
+        s_gsumT[g][m] = (m < Mact && g < G) ? args.a_gsum[m * kHsGMax + g] : 0.0f;
+    }
+    if (tid < 32u) {
+        const uint32_t f = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_scal[f][m] = (m < Mact) ? args.m_scal[f * 16u + m] : 0.0f;
+    }
+    lds_barrier();
+
+    const uint4*    qv    = reinterpret_cast<const uint4*>(args.q4);
+    const uint16_t* g16   = args.gs16;
+    const bool      a_ok  = l_idx < Mact;
+    const uint4*    a_row = reinterpret_cast<const uint4*>(args.a_i8 + static_cast<uint64_t>(a_ok ? l_idx : 0u) * K);
+    const uint32_t  nch   = G >> 2;
+    const uint32_t  tstr  = gridDim.x * 128u;
+    const uint32_t  ld_r  = lane >> 2;
+    const uint32_t  ld_g  = lane & 3u;
+    const uint32_t  qsw   = (l_idx >> 1) & 3u;
+
+    auto load_chunk = [&](HsWmmaPrefetch& p, uint32_t rt, uint32_t c) {
+        #pragma unroll
+        for (uint32_t it = 0u; it < 2u; ++it) {
+            const uint32_t rr  = rt + it * 8u + ld_r;
+            const bool     ok  = rr < V;
+            const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
+            p.q[it]  = ok ? qv[idx] : make_uint4(0u, 0u, 0u, 0u);
+            p.gs[it] = ok ? static_cast<uint32_t>(g16[idx]) : 0u;
+        }
+        #pragma unroll
+        for (uint32_t gq = 0u; gq < 4u; ++gq) {
+            p.a[gq] = a_ok ? a_row[(c * 4u + gq) * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    uint32_t r0 = (blockIdx.x * 8u + wave) * 16u;
+    HsWmmaPrefetch pf{};
+    if (r0 < V) load_chunk(pf, r0, 0u);
+
+    constexpr uint32_t kM = 0x0F0F0F0Fu;
+    for (; r0 < V; r0 += tstr) {
+        const uint32_t r    = r0 + l_idx;
+        const bool     r_ok = r < V;
+        const float    sr   = r_ok ? __half2float(__ushort_as_half(args.s_row[r])) : 0.0f;
+
+        float acc[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc[j] = 0.0f;
+
+        for (uint32_t c = 0u; c < nch; ++c) {
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t rw = it * 8u + ld_r;
+                s_q[wave][rw][ld_g ^ ((rw >> 1) & 3u)] = pf.q[it];
+                s_gs[wave][rw][ld_g]                   = static_cast<uint16_t>(pf.gs[it]);
+            }
+            hs_wave_lds_fence();
+            const uint4 av[4] = {pf.a[0], pf.a[1], pf.a[2], pf.a[3]};
+
+            {
+                const bool     more = (c + 1u) < nch;
+                const uint32_t nr0  = more ? r0 : (r0 + tstr);
+                const uint32_t nc   = more ? (c + 1u) : 0u;
+                if (nr0 < V) load_chunk(pf, nr0, nc);
+            }
+
+            #pragma unroll
+            for (uint32_t gl = 0u; gl < 4u; ++gl) {
+                const uint32_t g  = c * 4u + gl;
+                const uint4    w  = s_q[wave][l_idx][gl ^ qsw];
+                const uint32_t gs = static_cast<uint32_t>(s_gs[wave][l_idx][gl]);
+                const uint32_t w0 = k_half ? w.z : w.x;
+                const uint32_t w1 = k_half ? w.w : w.y;
+                v8i32 sd = {0, 0, 0, 0, 0, 0, 0, 0};
+                sd = fitq_wmma_i32_iu8(make_uint2(av[gl].x, av[gl].y), make_uint2(w0 & kM, (w0 >> 4) & kM), sd);
+                sd = fitq_wmma_i32_iu8(make_uint2(av[gl].z, av[gl].w), make_uint2(w1 & kM, (w1 >> 4) & kM), sd);
+
+                const float4 gA = *reinterpret_cast<const float4*>(&s_gsumT[g][k_half * 8u]);
+                const float4 gB = *reinterpret_cast<const float4*>(&s_gsumT[g][k_half * 8u + 4u]);
+                const float  gsum[8] = {gA.x, gA.y, gA.z, gA.w, gB.x, gB.y, gB.z, gB.w};
+                const float  lo_f = static_cast<float>(gs & 0xFFu);
+                const float  sp_f = static_cast<float>(gs >> 8);
+                const float  spk  = sp_f * kHsInv15;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] += (lo_f * gsum[j] + spk * static_cast<float>(sd[j]));
+                }
+            }
+        }
+
+        const float4 c0 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u]);
+        const float4 c1 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u + 4u]);
+        const float4 d0 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u]);
+        const float4 d1 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u + 4u]);
+        const float scm[8]   = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        const float sum_m[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t m = k_half * 8u + j;
+            if (m < Mact && r_ok) {
+                const float D   = acc[j] - 128.0f * sum_m[j];
+                const float val = (scm[j] * sr) * D;
+                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = ink_isfinite(val) ? val : -__builtin_inff();
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs_top16_pick(HsWs ws, uint32_t V, uint32_t Vp) {
+    __shared__ uint32_t s_vb[512];
+    __shared__ uint32_t s_id[512];
+    __shared__ uint32_t s_wb[8];
+    __shared__ uint32_t s_wi[8];
+    __shared__ uint32_t s_ws[8];
+
+    const uint32_t m    = blockIdx.y;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const float4*  ub   = reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp);
+    const uint32_t nvec = (V + 3u) >> 2;
+    const uint32_t step = gridDim.x * 256u;
+
+    uint32_t b0 = kHsNanBits, i0 = kHsNoId;
+    uint32_t b1 = kHsNanBits, i1 = kHsNoId;
+    auto push2 = [&](uint32_t vb, uint32_t id) {
+        if (ink_argmax_better(__uint_as_float(vb), id, __uint_as_float(b0), i0)) {
+            b1 = b0; i1 = i0;
+            b0 = vb; i0 = id;
+        } else if (ink_argmax_better(__uint_as_float(vb), id, __uint_as_float(b1), i1)) {
+            b1 = vb; i1 = id;
+        }
+    };
+
+    for (uint32_t vi = blockIdx.x * 256u + tid; vi < nvec; vi += step) {
+        const float4   u4    = ub[vi];
+        const uint32_t r0    = vi * 4u;
+        const float    uu[4] = {u4.x, u4.y, u4.z, u4.w};
+        #pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t rr = r0 + e;
+            if (rr < V) push2(__float_as_uint(uu[e]), rr);
+        }
+    }
+
+    s_vb[tid]        = b0;
+    s_id[tid]        = i0;
+    s_vb[256u + tid] = b1;
+    s_id[256u + tid] = i1;
+    lds_barrier();
+
+    uint32_t* dst_ids  = ws.cand_ids + static_cast<uint64_t>(m) * kHsCandCap + blockIdx.x * kHsTop16PerBlk;
+    uint32_t* dst_bits = ws.cand_ids + static_cast<uint64_t>(m) * kHsCandCap + 256u + blockIdx.x * kHsTop16PerBlk;
+
+    for (uint32_t it = 0u; it < kHsTop16PerBlk; ++it) {
+        const uint32_t va = s_vb[tid], ia = s_id[tid];
+        const uint32_t vb = s_vb[256u + tid], ib = s_id[256u + tid];
+        const bool take_b = ink_argmax_better(__uint_as_float(vb), ib, __uint_as_float(va), ia);
+        uint32_t mv = take_b ? vb : va;
+        uint32_t mi = take_b ? ib : ia;
+        uint32_t ms = take_b ? (256u + tid) : tid;
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint32_t ov = __shfl_xor(mv, off);
+            const uint32_t oi = __shfl_xor(mi, off);
+            const uint32_t os = __shfl_xor(ms, off);
+            if (ink_argmax_better(__uint_as_float(ov), oi, __uint_as_float(mv), mi)) {
+                mv = ov; mi = oi; ms = os;
+            }
+        }
+        if (lane == 0u) {
+            s_wb[wave] = mv;
+            s_wi[wave] = mi;
+            s_ws[wave] = ms;
+        }
+        lds_barrier();
+
+        if (tid == 0u) {
+            uint32_t fv = s_wb[0], fi = s_wi[0], fs = s_ws[0];
+            #pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                if (ink_argmax_better(__uint_as_float(s_wb[w]), s_wi[w], __uint_as_float(fv), fi)) {
+                    fv = s_wb[w]; fi = s_wi[w]; fs = s_ws[w];
+                }
+            }
+            dst_ids[it]  = fi;
+            dst_bits[it] = fv;
+            if (fs < 512u) {
+                s_vb[fs] = kHsNanBits;
+                s_id[fs] = kHsNoId;
+            }
+        }
+        lds_barrier();
+    }
+}
+
+__global__ __launch_bounds__(1024, 1)
+void k_fitq_plain8_hs_top16_rescore(const int8_t* __restrict__ a_i8,
+                                    const float* __restrict__ amax_f32,
+                                    const int32_t* __restrict__ sum_a_i32,
+                                    const uint8_t* __restrict__ p8_u8,
+                                    const uint16_t* __restrict__ s_row_f16,
+                                    HsWs ws,
+                                    int32_t* __restrict__ out_ids,
+                                    float* __restrict__ out_vals,
+                                    uint32_t V,
+                                    uint32_t K,
+                                    uint32_t num_cands) {
+    __shared__ uint32_t s_vb[256];
+    __shared__ uint32_t s_id[256];
+    __shared__ uint32_t s_eb[kHsTop16Rescore];
+    __shared__ uint32_t s_ei[kHsTop16Rescore];
+
+    const uint32_t m    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t* src_ids  = ws.cand_ids + static_cast<uint64_t>(m) * kHsCandCap;
+    const uint32_t* src_bits = src_ids + 256u;
+    if (tid < 256u) {
+        s_vb[tid] = (tid < num_cands) ? src_bits[tid] : kHsNanBits;
+        s_id[tid] = (tid < num_cands) ? src_ids[tid]  : kHsNoId;
+    }
+    lds_barrier();
+
+    // 256-element parallel bitonic sort (descending by score, ascending by id on ties).
+    for (uint32_t k = 2u; k <= 256u; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            if (tid < 256u) {
+                const uint32_t ixj = tid ^ j;
+                if (ixj > tid) {
+                    const uint32_t bt  = s_vb[tid], it  = s_id[tid];
+                    const uint32_t bo  = s_vb[ixj], io  = s_id[ixj];
+                    const bool o_better = ink_argmax_better(__uint_as_float(bo), io, __uint_as_float(bt), it);
+                    const bool desc = ((tid & k) == 0u);
+                    if ((desc && o_better) || (!desc && !o_better)) {
+                        s_vb[tid] = bo; s_id[tid] = io;
+                        s_vb[ixj] = bt; s_id[ixj] = it;
+                    }
+                }
+            }
+            lds_barrier();
+        }
+    }
+
+    // Exact Plain8 rescore of top-64 unique 4-bit candidates across 32 waves (2 candidates/wave).
+    const uint32_t k16    = K >> 4;
+    const uint4*   a_row  = reinterpret_cast<const uint4*>(a_i8 + static_cast<uint64_t>(m) * K);
+    const float    tok_s  = hs_exact_tok_s(amax_f32[m]);
+    const int32_t  suma_m = sum_a_i32[m];
+    for (uint32_t c = wave; c < kHsTop16Rescore; c += 32u) {
+        const uint32_t id = s_id[c];
+        uint32_t       eb = kHsNanBits;
+        if (id < V) {
+            const uint4*  w_row = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(id) * K);
+            const int32_t tot   = hs_p8_dot_wave(w_row, a_row, k16, lane);
+            const float   sr    = __half2float(__ushort_as_half(s_row_f16[id]));
+            eb = __float_as_uint(hs_exact_logit(tot, suma_m, tok_s, sr));
+        }
+        if (lane == 0u) {
+            s_eb[c] = eb;
+            s_ei[c] = id;
+        }
+    }
+    lds_barrier();
+
+    // Extract top-16 exact candidates (Wave 0, 2 elements/lane, 16 barrier-free wave argmax passes).
+    if (wave == 0u) {
+        uint32_t vbA = s_eb[lane],       idA = s_ei[lane];
+        uint32_t vbB = s_eb[lane + 32u], idB = s_ei[lane + 32u];
+        int32_t*  oi = out_ids  + static_cast<uint64_t>(m) * 16u;
+        float*    ov = out_vals + static_cast<uint64_t>(m) * 16u;
+        #pragma unroll
+        for (uint32_t it = 0u; it < 16u; ++it) {
+            const bool pickB = ink_argmax_better(__uint_as_float(vbB), idB, __uint_as_float(vbA), idA);
+            uint32_t bb = pickB ? vbB : vbA;
+            uint32_t bi = pickB ? idB : idA;
+            hs_wave_argmax(bb, bi);
+            bb = static_cast<uint32_t>(__shfl(static_cast<int>(bb), 0));
+            bi = static_cast<uint32_t>(__shfl(static_cast<int>(bi), 0));
+            if (lane == 0u) {
+                oi[it] = (bi == kHsNoId) ? 0 : static_cast<int32_t>(bi);
+                ov[it] = (bi == kHsNoId) ? -3.0e38f : __uint_as_float(bb);
+            }
+            if (bi != kHsNoId) {
+                if (idA == bi) { vbA = kHsNanBits; idA = kHsNoId; }
+                if (idB == bi) { vbB = kHsNanBits; idB = kHsNoId; }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Seed eval: rescore the per-block seeds with the EXACT formula (8 seeds per block, 1 per wave); per-eval-block best
 // -> `eval_bits/eval_ids`. Block (0, m) also resets the per-row counters / flags.
 // ---------------------------------------------------------------------------------------------------------------
@@ -1229,6 +1769,13 @@ uint32_t hs_wmma_min_m() noexcept {
     return v;
 }
 
+void hs_launch_screen2_m1(hipStream_t s, uint32_t ni, uint32_t nb, const HsScreenArgs& a) {
+    if (ni <= 1u)      hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs2_screen_m1<1>), dim3(nb), dim3(256), 0, s, a);
+    else if (ni == 2u) hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs2_screen_m1<2>), dim3(nb), dim3(256), 0, s, a);
+    else if (ni == 4u) hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs2_screen_m1<4>), dim3(nb), dim3(256), 0, s, a);
+    else               hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs2_screen_m1<8>), dim3(nb), dim3(256), 0, s, a);
+}
+
 void hs_launch_screen(hipStream_t s, uint32_t mt, uint32_t ni, uint32_t nb, const HsScreenArgs& a) {
     if (a.Mact >= hs_wmma_min_m() && (a.K & 127u) == 0u && a.K <= 2048u && a.Mact <= 16u) {
         hipLaunchKernelGGL(k_fitq_plain8_hs_screen_wmma, dim3(nb), dim3(256), 0, s, a);
@@ -1266,6 +1813,15 @@ FitqPlain8HsTableSizes fitq_plain8_hs_table_sizes(uint32_t V, uint32_t K) noexce
     return t;
 }
 
+FitqPlain8Hs2TableSizes fitq_plain8_hs2_table_sizes(uint32_t V, uint32_t K) noexcept {
+    FitqPlain8Hs2TableSizes t;
+    if (V == 0u || K == 0u) return t;
+    t.q2_bytes    = hs_align256(static_cast<uint64_t>(V) * ((static_cast<uint64_t>(K) + 3ULL) / 4ULL));
+    t.beta_bytes  = hs_align256(static_cast<uint64_t>(V) * 8ULL * sizeof(uint16_t));
+    t.total_bytes = t.q2_bytes + t.beta_bytes;
+    return t;
+}
+
 uint64_t fitq_plain8_hs_table_bytes(uint32_t V, uint32_t K) noexcept {
     return fitq_plain8_hs_table_sizes(V, K).total_bytes;
 }
@@ -1300,6 +1856,25 @@ void launch_fitq_plain8_hs_build(void* stream,
                        V, K);
 }
 
+void launch_fitq_plain8_hs2_build(void* stream,
+                                  const void* p8_u8,
+                                  const void* gscale_u8,
+                                  void* q2_out,
+                                  void* beta2_f16_out,
+                                  uint32_t V,
+                                  uint32_t K) {
+    if (V == 0u || K == 0u || (K & 31u) != 0u || K > kFitqPlain8HsMaxK) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t gx = avoid_2048_wave_stall((V + 7u) / 8u, 1u, 256u);
+    hipLaunchKernelGGL(k_fitq_plain8_hs2_build,
+                       dim3(gx), dim3(256), 0, s,
+                       static_cast<const uint8_t*>(p8_u8),
+                       static_cast<const uint16_t*>(gscale_u8),
+                       static_cast<uint8_t*>(q2_out),
+                       static_cast<uint16_t*>(beta2_f16_out),
+                       V, K);
+}
+
 void launch_fitq_plain8_hs_pipeline(void* stream,
                                     const void* a_i8,
                                     const void* amax_f32,
@@ -1314,11 +1889,15 @@ void launch_fitq_plain8_hs_pipeline(void* stream,
                                     void* out_vals_f32,
                                     uint32_t M,
                                     uint32_t V,
-                                    uint32_t K) {
+                                    uint32_t K,
+                                    const void* q2_data,
+                                    const void* beta2_f16) {
     if (M == 0u || V == 0u || K == 0u) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    const bool use_2bit  = (M == 1u) && ((K & 31u) == 0u) && (K <= kFitqPlain8HsMaxK) &&
+                           q2_data != nullptr && gscale_u8 != nullptr && beta2_f16 != nullptr;
     const bool screen_ok = ((K & 31u) == 0u) && (K <= kFitqPlain8HsMaxK) &&
-                           q4_data != nullptr && gscale_u8 != nullptr && beta_f16 != nullptr;
+                           gscale_u8 != nullptr && ((q4_data != nullptr && beta_f16 != nullptr) || use_2bit);
     const uint32_t Vp = static_cast<uint32_t>(hs_vpad(V));
     const uint32_t G  = K >> 5;
     const uint32_t nb = hs_screen_blocks(V);
@@ -1344,21 +1923,37 @@ void launch_fitq_plain8_hs_pipeline(void* stream,
             hipLaunchKernelGGL(k_fitq_plain8_hs_prep_a, dim3(mc), dim3(256), 0, s, a_c, amax_c, suma_c, ws, K);
             const uint32_t mt = hs_pick_mt(mc, K);
             const uint32_t ni = hs_group_bucket(G);
-            for (uint32_t ms = 0u; ms < mc; ms += mt) {
+            if (use_2bit && mc == 1u) {
                 HsScreenArgs a{};
-                a.a_i8     = a_c + static_cast<uint64_t>(ms) * K;
-                a.q4       = static_cast<const uint8_t*>(q4_data);
+                a.a_i8     = a_c;
+                a.q4       = static_cast<const uint8_t*>(q2_data);
                 a.gs16     = static_cast<const uint16_t*>(gscale_u8);
-                a.beta16   = static_cast<const uint16_t*>(beta_f16);
+                a.beta16   = static_cast<const uint16_t*>(beta2_f16);
                 a.s_row    = srow;
-                a.a_gsum   = ws.a_gsum + static_cast<uint64_t>(ms) * kHsGMax;
-                a.a_seg    = ws.a_seg + static_cast<uint64_t>(ms) * 8u;
-                a.m_scal   = ws.m_scal + ms;
-                a.seed_ids = ws.seed_ids + static_cast<uint64_t>(ms) * kHsSeedCap;
-                a.u_buf    = ws.u_buf + static_cast<uint64_t>(ms) * Vp;
-                a.V = V; a.Vp = Vp; a.K = K; a.G = G;
-                a.Mact = ((mc - ms) < mt) ? (mc - ms) : mt;
-                hs_launch_screen(s, mt, ni, nb, a);
+                a.a_gsum   = ws.a_gsum;
+                a.a_seg    = ws.a_seg;
+                a.m_scal   = ws.m_scal;
+                a.seed_ids = ws.seed_ids;
+                a.u_buf    = ws.u_buf;
+                a.V = V; a.Vp = Vp; a.K = K; a.G = G; a.Mact = 1u;
+                hs_launch_screen2_m1(s, ni, nb, a);
+            } else {
+                for (uint32_t ms = 0u; ms < mc; ms += mt) {
+                    HsScreenArgs a{};
+                    a.a_i8     = a_c + static_cast<uint64_t>(ms) * K;
+                    a.q4       = static_cast<const uint8_t*>(q4_data);
+                    a.gs16     = static_cast<const uint16_t*>(gscale_u8);
+                    a.beta16   = static_cast<const uint16_t*>(beta_f16);
+                    a.s_row    = srow;
+                    a.a_gsum   = ws.a_gsum + static_cast<uint64_t>(ms) * kHsGMax;
+                    a.a_seg    = ws.a_seg + static_cast<uint64_t>(ms) * 8u;
+                    a.m_scal   = ws.m_scal + ms;
+                    a.seed_ids = ws.seed_ids + static_cast<uint64_t>(ms) * kHsSeedCap;
+                    a.u_buf    = ws.u_buf + static_cast<uint64_t>(ms) * Vp;
+                    a.V = V; a.Vp = Vp; a.K = K; a.G = G;
+                    a.Mact = ((mc - ms) < mt) ? (mc - ms) : mt;
+                    hs_launch_screen(s, mt, ni, nb, a);
+                }
             }
             const uint32_t gxe = avoid_2048_wave_stall(nbe, mc, 256u);
             hipLaunchKernelGGL(k_fitq_plain8_hs_eval_seeds, dim3(gxe, mc), dim3(256), 0, s,
@@ -1376,6 +1971,68 @@ void launch_fitq_plain8_hs_pipeline(void* stream,
                            a_c, amax_c, suma_c, p8, srow, ws, V, K);
         hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p2, dim3(mc), dim3(128), 0, s, ws, ids_c, vals_c, fb_blks);
     }
+}
+
+bool fitq_plain8_hs_top16_supported(uint32_t M, uint32_t V, uint32_t K) noexcept {
+    return M >= 1u && M <= kHsRows && V > 0u && K > 0u && (K & 127u) == 0u && K <= 2048u;
+}
+
+void launch_fitq_plain8_hs_top16_wmma(void* stream,
+                                      const void* a_i8,
+                                      const void* amax_f32,
+                                      const void* sum_a_i32,
+                                      const void* p8_u8,
+                                      const void* s_row_f16,
+                                      const void* q4_data,
+                                      const void* gscale_u8,
+                                      void* ws_dev,
+                                      void* out_ids_i32,
+                                      void* out_vals_f32,
+                                      uint32_t M,
+                                      uint32_t V,
+                                      uint32_t K) {
+    if (!fitq_plain8_hs_top16_supported(M, V, K) || q4_data == nullptr || gscale_u8 == nullptr || ws_dev == nullptr) {
+        return;
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const HsWs ws = hs_bind(ws_dev, V, M);
+    const uint32_t Vp = static_cast<uint32_t>(hs_vpad(V));
+    const uint32_t G  = K >> 5;
+    const uint32_t nb = hs_screen_blocks(V);
+
+    hipLaunchKernelGGL(k_fitq_plain8_hs_prep_a, dim3(M), dim3(256), 0, s,
+                       static_cast<const int8_t*>(a_i8),
+                       static_cast<const float*>(amax_f32),
+                       static_cast<const int32_t*>(sum_a_i32),
+                       ws, K);
+
+    HsScreenArgs a{};
+    a.a_i8     = static_cast<const int8_t*>(a_i8);
+    a.q4       = static_cast<const uint8_t*>(q4_data);
+    a.gs16     = static_cast<const uint16_t*>(gscale_u8);
+    a.beta16   = nullptr;
+    a.s_row    = static_cast<const uint16_t*>(s_row_f16);
+    a.a_gsum   = ws.a_gsum;
+    a.a_seg    = ws.a_seg;
+    a.m_scal   = ws.m_scal;
+    a.seed_ids = nullptr;
+    a.u_buf    = ws.u_buf;
+    a.V = V; a.Vp = Vp; a.K = K; a.G = G; a.Mact = M;
+    hipLaunchKernelGGL(k_fitq_plain8_hs_top16_wmma, dim3(nb), dim3(256), 0, s, a);
+
+    hipLaunchKernelGGL(k_fitq_plain8_hs_top16_pick, dim3(kHsTop16Blks, M), dim3(256), 0, s, ws, V, Vp);
+
+    const uint32_t num_cands = kHsTop16Blks * kHsTop16PerBlk;
+    hipLaunchKernelGGL(k_fitq_plain8_hs_top16_rescore, dim3(M), dim3(1024), 0, s,
+                       static_cast<const int8_t*>(a_i8),
+                       static_cast<const float*>(amax_f32),
+                       static_cast<const int32_t*>(sum_a_i32),
+                       static_cast<const uint8_t*>(p8_u8),
+                       static_cast<const uint16_t*>(s_row_f16),
+                       ws,
+                       static_cast<int32_t*>(out_ids_i32),
+                       static_cast<float*>(out_vals_f32),
+                       V, K, num_cands);
 }
 
 void launch_fitq_plain8_coalesced_argmax(void* stream,

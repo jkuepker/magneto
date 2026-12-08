@@ -473,6 +473,262 @@ __global__ __launch_bounds__(256) void k_gdn_recurrent(const float* __restrict__
     }
 }
 
+__device__ __forceinline__ float gdn_conv4_eval_f32(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t xr,
+                                                    const uint16_t* cw) {
+    float a = bf2f(cw[0]) * bf2f(h0);
+    a = fmaf(bf2f(cw[1]), bf2f(h1), a);
+    a = fmaf(bf2f(cw[2]), bf2f(h2), a);
+    a = fmaf(bf2f(cw[3]), bf2f(xr), a);
+    return bf2f(f2bf_rne(silu_f32(a)));
+}
+
+template <bool kVec8>
+__device__ __forceinline__ void gdn_conv_chan4(const uint16_t* __restrict__ qkv_row,
+                                               const uint16_t* __restrict__ conv_w,
+                                               const uint16_t* __restrict__ state_base,
+                                               uint64_t conv_rec_elems,
+                                               int32_t rin,
+                                               uint32_t ch0,
+                                               uint32_t C,
+                                               float4& out_f,
+                                               uint16_t (&nxt_h0)[4],
+                                               uint16_t (&nxt_h1)[4],
+                                               uint16_t (&nxt_h2)[4]) {
+    uint16_t h0[4]{}, h1[4]{}, h2[4]{}, xr[4]{};
+    if (kVec8) {
+        if (rin >= 0) {
+            const uint16_t* sp = state_base + uint64_t(rin) * conv_rec_elems + ch0;
+            const uint2 u0 = *reinterpret_cast<const uint2*>(sp);
+            const uint2 u1 = *reinterpret_cast<const uint2*>(sp + C);
+            const uint2 u2 = *reinterpret_cast<const uint2*>(sp + 2u * C);
+            h0[0] = uint16_t(u0.x); h0[1] = uint16_t(u0.x >> 16); h0[2] = uint16_t(u0.y); h0[3] = uint16_t(u0.y >> 16);
+            h1[0] = uint16_t(u1.x); h1[1] = uint16_t(u1.x >> 16); h1[2] = uint16_t(u1.y); h1[3] = uint16_t(u1.y >> 16);
+            h2[0] = uint16_t(u2.x); h2[1] = uint16_t(u2.x >> 16); h2[2] = uint16_t(u2.y); h2[3] = uint16_t(u2.y >> 16);
+        }
+        const uint2 ux = *reinterpret_cast<const uint2*>(qkv_row + ch0);
+        xr[0] = uint16_t(ux.x); xr[1] = uint16_t(ux.x >> 16); xr[2] = uint16_t(ux.y); xr[3] = uint16_t(ux.y >> 16);
+    } else {
+        if (rin >= 0) {
+            const uint16_t* sp = state_base + uint64_t(rin) * conv_rec_elems + ch0;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                h0[j] = sp[j];
+                h1[j] = sp[C + j];
+                h2[j] = sp[2u * C + j];
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) xr[j] = qkv_row[ch0 + j];
+    }
+    const uint16_t* wp = conv_w + uint64_t(ch0) * 4u;
+    out_f.x = gdn_conv4_eval_f32(h0[0], h1[0], h2[0], xr[0], wp + 0u);
+    out_f.y = gdn_conv4_eval_f32(h0[1], h1[1], h2[1], xr[1], wp + 4u);
+    out_f.z = gdn_conv4_eval_f32(h0[2], h1[2], h2[2], xr[2], wp + 8u);
+    out_f.w = gdn_conv4_eval_f32(h0[3], h1[3], h2[3], xr[3], wp + 12u);
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        nxt_h0[j] = h1[j];
+        nxt_h1[j] = h2[j];
+        nxt_h2[j] = xr[j];
+    }
+}
+
+template <bool kVec8>
+__device__ __forceinline__ void gdn_conv_write4(uint16_t* __restrict__ state_base,
+                                                uint64_t conv_rec_elems,
+                                                int32_t ro,
+                                                uint32_t ch0,
+                                                uint32_t C,
+                                                const uint16_t (&h0)[4],
+                                                const uint16_t (&h1)[4],
+                                                const uint16_t (&h2)[4]) {
+    uint16_t* op = state_base + uint64_t(ro) * conv_rec_elems + ch0;
+    if (kVec8) {
+        *reinterpret_cast<uint2*>(op) =
+            make_uint2(uint32_t(h0[0]) | (uint32_t(h0[1]) << 16), uint32_t(h0[2]) | (uint32_t(h0[3]) << 16));
+        *reinterpret_cast<uint2*>(op + C) =
+            make_uint2(uint32_t(h1[0]) | (uint32_t(h1[1]) << 16), uint32_t(h1[2]) | (uint32_t(h1[3]) << 16));
+        *reinterpret_cast<uint2*>(op + 2u * C) =
+            make_uint2(uint32_t(h2[0]) | (uint32_t(h2[1]) << 16), uint32_t(h2[2]) | (uint32_t(h2[3]) << 16));
+    } else {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            op[j]          = h0[j];
+            op[C + j]      = h1[j];
+            op[2u * C + j] = h2[j];
+        }
+    }
+}
+
+// Fused 1-launch GDN T=1/seq decode: grid (nk [+ pad], num_seqs), block 256.
+// Zero intermediate buffers, zero conv-state race across v-heads (even when rin == ro), 0-bit-diff vs
+// launch_gdn_conv_qk_beta_g + launch_gdn_recurrent_step.
+template <bool kVec8>
+__global__ __launch_bounds__(256)
+void k_gdn_fused_t1_step(const uint16_t* __restrict__ qkv_raw,
+                         const uint16_t* __restrict__ a_raw,
+                         const uint16_t* __restrict__ b_raw,
+                         const uint16_t* __restrict__ conv_w,
+                         const uint16_t* __restrict__ A_log,
+                         const uint16_t* __restrict__ dt_bias,
+                         uint16_t* __restrict__ conv_state,
+                         uint64_t conv_rec_elems,
+                         float* __restrict__ gdn_state,
+                         uint64_t rec_f32,
+                         const int32_t* __restrict__ cu_seqlens,
+                         const int32_t* __restrict__ seq_in,
+                         const int32_t* __restrict__ tok_out,
+                         uint16_t* __restrict__ o,
+                         uint32_t nk,
+                         uint32_t nv) {
+    alignas(16) __shared__ float qs[kD];
+    alignas(16) __shared__ float ks[kD];
+    alignas(16) __shared__ float vs[kD];
+    alignas(16) __shared__ float red_k[8u][kD];
+    alignas(16) __shared__ float red_o[8u][kD];
+
+    const uint32_t hk = blockIdx.x;
+    if (hk >= nk) return;
+    const uint32_t s_id = blockIdx.y;
+    const int32_t  t0   = cu_seqlens[s_id];
+    const int32_t  t1   = cu_seqlens[s_id + 1u];
+    if (t0 >= t1) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t k0    = wave * 16u;
+    const uint32_t v4    = lane * 4u;
+    const uint32_t ratio = nv / nk;
+    const uint32_t C     = (2u * nk + nv) * kD;
+
+    const int32_t   rin     = seq_in[s_id];
+    const int32_t   ro      = tok_out[t0];
+    const uint16_t* qkv_row = qkv_raw + uint64_t(t0) * C;
+
+    // Wave 0 computes Q[hk] conv + L2-norm -> qs[]; Wave 1 computes K[hk] conv + L2-norm -> ks[].
+    // Disjoint Q / K conv channels mean rin == ro is 100% race-free.
+    if (wave == 0u) {
+        const uint32_t cq = hk * kD + v4;
+        float4 qv;
+        uint16_t nh0[4], nh1[4], nh2[4];
+        gdn_conv_chan4<kVec8>(qkv_row, conv_w, conv_state, conv_rec_elems, rin, cq, C, qv, nh0, nh1, nh2);
+        if (ro >= 0) gdn_conv_write4<kVec8>(conv_state, conv_rec_elems, ro, cq, C, nh0, nh1, nh2);
+        const float rq = 1.0f / sqrtf(wave32_sum(dot4(qv, qv)) + 1e-6f);
+        *reinterpret_cast<float4*>(&qs[v4]) =
+            make_float4((qv.x * rq) * kInvSqrtD, (qv.y * rq) * kInvSqrtD, (qv.z * rq) * kInvSqrtD, (qv.w * rq) * kInvSqrtD);
+    } else if (wave == 1u) {
+        const uint32_t ck = (nk + hk) * kD + v4;
+        float4 kv;
+        uint16_t nh0[4], nh1[4], nh2[4];
+        gdn_conv_chan4<kVec8>(qkv_row, conv_w, conv_state, conv_rec_elems, rin, ck, C, kv, nh0, nh1, nh2);
+        if (ro >= 0) gdn_conv_write4<kVec8>(conv_state, conv_rec_elems, ro, ck, C, nh0, nh1, nh2);
+        const float rk = 1.0f / sqrtf(wave32_sum(dot4(kv, kv)) + 1e-6f);
+        *reinterpret_cast<float4*>(&ks[v4]) = make_float4(kv.x * rk, kv.y * rk, kv.z * rk, kv.w * rk);
+    }
+    q4_lds_barrier();
+
+    for (uint32_t rh = 0u; rh < ratio; ++rh) {
+        const uint32_t hv   = hk * ratio + rh;
+        const uint32_t cv   = (2u * nk + hv) * kD + v4;
+        const uint64_t hoff = uint64_t(hv) * kD * kD;
+        const uint64_t th   = uint64_t(t0) * nv + hv;
+        const uint64_t hb   = th * kD;
+
+        // Only Wave 0 reads & updates conv_state[V[hv]] in program order -> 100% race-free even when rin == ro.
+        if (wave == 0u) {
+            float4 vt0;
+            uint16_t vh0[4], vh1[4], vh2[4];
+            gdn_conv_chan4<kVec8>(qkv_row, conv_w, conv_state, conv_rec_elems, rin, cv, C, vt0, vh0, vh1, vh2);
+            if (ro >= 0) gdn_conv_write4<kVec8>(conv_state, conv_rec_elems, ro, cv, C, vh0, vh1, vh2);
+            *reinterpret_cast<float4*>(&vs[v4]) = vt0;
+        }
+
+        float4 s[16];
+        if (rin >= 0) {
+            const float* sp = gdn_state + uint64_t(rin) * rec_f32 + hoff + v4;
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                s[i] = *reinterpret_cast<const float4*>(sp + uint64_t(k0 + i) * kD);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) s[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        const float bt = sigmoid_f32(bf2f(b_raw[th]));
+        const float eg = expf(-expf(bf2f(A_log[hv])) * softplus_f32(bf2f(a_raw[th]) + bf2f(dt_bias[hv])));
+
+        float4 kvm_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s[i].x *= eg;
+            s[i].y *= eg;
+            s[i].z *= eg;
+            s[i].w *= eg;
+            const float kv = ks[k0 + i];
+            kvm_w.x = fmaf(s[i].x, kv, kvm_w.x);
+            kvm_w.y = fmaf(s[i].y, kv, kvm_w.y);
+            kvm_w.z = fmaf(s[i].z, kv, kvm_w.z);
+            kvm_w.w = fmaf(s[i].w, kv, kvm_w.w);
+        }
+        *reinterpret_cast<float4*>(&red_k[wave][v4]) = kvm_w;
+        q4_lds_barrier();
+
+        const float4 vt = *reinterpret_cast<const float4*>(&vs[v4]);
+        float4 kvm = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const float4 r4 = *reinterpret_cast<const float4*>(&red_k[w][v4]);
+            kvm.x += r4.x;
+            kvm.y += r4.y;
+            kvm.z += r4.z;
+            kvm.w += r4.w;
+        }
+        const float4 delta = make_float4((vt.x - kvm.x) * bt, (vt.y - kvm.y) * bt,
+                                         (vt.z - kvm.z) * bt, (vt.w - kvm.w) * bt);
+
+        float4 oacc_w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const float kv = ks[k0 + i];
+            const float qv = qs[k0 + i];
+            s[i].x = fmaf(kv, delta.x, s[i].x);
+            s[i].y = fmaf(kv, delta.y, s[i].y);
+            s[i].z = fmaf(kv, delta.z, s[i].z);
+            s[i].w = fmaf(kv, delta.w, s[i].w);
+            oacc_w.x = fmaf(s[i].x, qv, oacc_w.x);
+            oacc_w.y = fmaf(s[i].y, qv, oacc_w.y);
+            oacc_w.z = fmaf(s[i].z, qv, oacc_w.z);
+            oacc_w.w = fmaf(s[i].w, qv, oacc_w.w);
+        }
+        *reinterpret_cast<float4*>(&red_o[wave][v4]) = oacc_w;
+        if (ro >= 0) {
+            float* dp = gdn_state + uint64_t(ro) * rec_f32 + hoff + v4;
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                *reinterpret_cast<float4*>(dp + uint64_t(k0 + i) * kD) = s[i];
+            }
+        }
+        q4_lds_barrier();
+
+        if (wave == 0u) {
+            float4 oacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const float4 r4 = *reinterpret_cast<const float4*>(&red_o[w][v4]);
+                oacc.x += r4.x;
+                oacc.y += r4.y;
+                oacc.z += r4.z;
+                oacc.w += r4.w;
+            }
+            const uint32_t p0 = f2bf_rne(oacc.x) | (f2bf_rne(oacc.y) << 16);
+            const uint32_t p1 = f2bf_rne(oacc.z) | (f2bf_rne(oacc.w) << 16);
+            *reinterpret_cast<uint2*>(o + hb + v4) = make_uint2(p0, p1);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Chunk-64 WY prefill REFERENCE (single pass; G0-Q oracle). grid (nv * 4, num_seqs), block 32. LDS ~41 KB.
 // ---------------------------------------------------------------------------------------------------------
@@ -742,6 +998,60 @@ Status launch_gdn_recurrent_step(HipStream& stream, const Q4Batch& batch, const 
                        static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
                        static_cast<uint16_t*>(o_out.dev_ptr), nv);
     return hip_err(hipGetLastError(), "launch_gdn_recurrent_step");
+}
+
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                const DeviceView& qkv_raw, const DeviceView& a_raw, const DeviceView& b_raw,
+                                const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    if (batch.num_tokens != batch.num_seqs) return bad("launch_gdn_fused_t1_step: requires num_tokens == num_seqs");
+    Status s = check_dims(dims);
+    if (!s.ok()) return s;
+    s = check_batch(batch);
+    if (!s.ok()) return s;
+    const uint32_t C  = dims.conv_channels();
+    const uint32_t nk = dims.num_k_heads;
+    const uint32_t nv = dims.num_v_heads;
+    const uint64_t T  = batch.num_tokens;
+    if (!fits(qkv_raw, T * C * 2u)) return bad("qkv_raw too small");
+    if (!fits(a_raw, T * nv * 2u) || !fits(b_raw, T * nv * 2u)) return bad("a_raw/b_raw too small");
+    if (!fits(conv_w, uint64_t(C) * kQ4GdnConvK * 2u)) return bad("conv_w too small");
+    if (!fits(A_log, uint64_t(nv) * 2u) || !fits(dt_bias, uint64_t(nv) * 2u)) return bad("A_log/dt_bias too small");
+    s = check_state(conv_state, uint64_t(kQ4GdnConvHistory) * C * 2u);
+    if (!s.ok()) return s;
+    s = check_state(state, uint64_t(nv) * kD * kD * 4u);
+    if (!s.ok()) return s;
+    if (!fits(o_out, T * dims.v_dim() * 2u)) return bad("o_out too small");
+
+    const bool vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) && aligned16(conv_state.base) &&
+                      (conv_state.stride_bytes & 15u) == 0u;
+    const auto     st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t gx = detail::moe_grid_avoid_stall(batch.num_seqs, nk, 8u);
+    if (vec8) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_gdn_fused_t1_step<true>), dim3(gx, batch.num_seqs), dim3(256), 0, st,
+                           static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(a_raw.dev_ptr),
+                           static_cast<const uint16_t*>(b_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
+                           static_cast<const uint16_t*>(A_log.dev_ptr), static_cast<const uint16_t*>(dt_bias.dev_ptr),
+                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<float*>(state.base.dev_ptr), state.stride_bytes / 4u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
+                           static_cast<uint16_t*>(o_out.dev_ptr), nk, nv);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_gdn_fused_t1_step<false>), dim3(gx, batch.num_seqs), dim3(256), 0, st,
+                           static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(a_raw.dev_ptr),
+                           static_cast<const uint16_t*>(b_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),
+                           static_cast<const uint16_t*>(A_log.dev_ptr), static_cast<const uint16_t*>(dt_bias.dev_ptr),
+                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<float*>(state.base.dev_ptr), state.stride_bytes / 4u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
+                           static_cast<uint16_t*>(o_out.dev_ptr), nk, nv);
+    }
+    return hip_err(hipGetLastError(), "launch_gdn_fused_t1_step");
 }
 
 // launch_gdn_chunk64_prefill (Class F WMMA) lives in qwen4_gdn_wmma.hip (fast-math TU).

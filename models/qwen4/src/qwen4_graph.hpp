@@ -46,11 +46,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -357,7 +360,13 @@ public:
     // P2P copy (rank 1's stream then orders everything after it); the lm_head GEMVs themselves stay async (call
     // sync_all() before reading the shards). Not graph-capturable (eager only).
     Status project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
-                               std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards);
+                               std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards, bool exact = true);
+    bool fitq_head_screen_top16_ready() const noexcept { return cfg_.is_fitq && fitq_hs_on_; }
+    // Fast 4-bit WMMA Top-16 + exact Plain8 top-64 rescore directly into per-rank caller buffers (`[k, 16]`).
+    // HipGraph-capturable when `tp == 1`; copies `hidden_bf16_rank0` over P2P when `tp == 2`.
+    Status project_lm_head_top16_fitq(const DeviceView& hidden_bf16_rank0, uint32_t k,
+                                      std::array<DeviceView, kQ4MaxTpRanks> out_ids,
+                                      std::array<DeviceView, kQ4MaxTpRanks> out_vals);
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
@@ -449,8 +458,8 @@ private:
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
-    // exact FITQ Plain8 lm_head HeadScreen (group-32 4-bit screening table + workspace)
-    DeviceView fhs_q4, fhs_gscale, fhs_beta, fhs_ws;
+    // exact FITQ Plain8 lm_head HeadScreen (group-32 4-bit + optional 2-bit screening tables + workspace)
+    DeviceView fhs_q4, fhs_gscale, fhs_beta, fhs_q2, fhs_beta2, fhs_ws;
     DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
         // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
         //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
@@ -475,8 +484,8 @@ private:
         // union scratch: MoE
         DeviceView m_logits, m_ids, m_w, m_routed, m_routed_ws, m_shared_ws;
         // pinned staging
-        PinnedBuffer pin_blob;
-        PinnedBuffer pin_ple_all;
+        PinnedBuffer                pin_blob;
+        std::array<PinnedBuffer, 2> pin_ple_all;
     };
     struct PairedGraph {
         std::array<std::unique_ptr<HipGraphExec>, kQ4MaxTpRanks> g{};
@@ -539,6 +548,9 @@ private:
                      bool greedy_hs, bool hc_rows_exact);
     Status build_head_screen(uint32_t r);
     Status build_hc_i8(uint32_t r);
+    void   start_ple_pool();
+    void   stop_ple_pool() noexcept;
+    void   ple_parallel_tables(uint32_t num_tables, const std::function<void(uint32_t)>& fn);
     Status mark_poisoned(Status s);
 
     // ---- members (declaration order == reverse destruction order: devices outlive everything) ----
@@ -598,6 +610,17 @@ private:
         PleContext ctx{};
     };
     std::vector<PleTokCtx>     ple_tok_ctx_;
+    uint32_t                   ple_pin_idx_ = 0u;
+    std::vector<std::thread>   ple_workers_;
+    std::mutex                 ple_mu_;
+    std::condition_variable    ple_cv_work_;
+    std::condition_variable    ple_cv_done_;
+    uint64_t                   ple_gen_         = 0u;
+    bool                       ple_stop_        = false;
+    std::atomic<uint32_t>      ple_next_idx_{0u};
+    uint32_t                   ple_total_tasks_ = 0u;
+    uint32_t                   ple_active_      = 0u;
+    const std::function<void(uint32_t)>* ple_fn_ = nullptr;
     std::vector<PleContext>    seq_ctx_;
     std::vector<std::array<int32_t, kQ4MaxVerifyRows>> seq_vrec_;
     std::vector<int32_t>       embed_ids_;

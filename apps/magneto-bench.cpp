@@ -290,7 +290,7 @@ public:
         }
         tok_       = std::move(tok);
         tok_dir_   = dir;
-        style_     = "realistic";
+        style_     = (requested_style == "code" || requested_style == "edit") ? requested_style : "realistic";
         specials_.synthetic_vocab = std::min<uint32_t>(std::max<uint32_t>(tok_->vocab_size(), 101u), 50100u);
 
         if (tok_is_qwen4) {
@@ -316,11 +316,17 @@ public:
         }
 
         const std::string closing =
-            "\n\nBased on the technical context above, write a clear, detailed explanation of "
-            "the core design trade-offs, followed by a clean C++20 implementation and complexity analysis.";
+            (style_ == "code")
+                ? "\n\nImplement the remaining C++20 helper class, header declarations, and unit test harness in "
+                  "clean production code with zero extra allocations on the hot path."
+                : (style_ == "edit")
+                      ? "\n\nApply ONLY the targeted refactoring edits above to add zero-copy arena views, "
+                        "preserve all existing comments and signatures, and output the complete updated code block."
+                      : "\n\nBased on the technical context above, write a clear, detailed explanation of "
+                        "the core design trade-offs, followed by a clean C++20 implementation and complexity analysis.";
         (void)tok_->encode(closing, /*allow_special=*/false, &closing_ids_);
 
-        static constexpr const char* kPassages[] = {
+        static constexpr const char* kPassagesRealistic[] = {
             "Modern GPU inference engines for sparse Mixture-of-Experts transformers must balance "
             "memory bandwidth during autoregressive decoding against matrix-multiply compute throughput "
             "during prompt prefill. On discrete GDDR6 accelerators with wave32 execution and 64 KB local "
@@ -436,12 +442,96 @@ public:
             "```\n\n",
         };
 
+        static constexpr const char* kPassagesCode[] = {
+            "```cpp\n"
+            "#pragma once\n"
+            "#include <cstdint>\n"
+            "#include <vector>\n"
+            "namespace magneto::core {\n"
+            "struct ArenaSlice {\n"
+            "    uint64_t offset = 0;\n"
+            "    uint64_t bytes  = 0;\n"
+            "};\n"
+            "class LinearAllocator {\n"
+            "public:\n"
+            "    explicit LinearAllocator(uint64_t capacity) : cap_(capacity) {}\n"
+            "    bool alloc(uint64_t size, uint64_t align, ArenaSlice* out) noexcept {\n"
+            "        const uint64_t mask = align - 1ULL;\n"
+            "        const uint64_t off  = (cur_ + mask) & ~mask;\n"
+            "        if (off + size > cap_) return false;\n"
+            "        out->offset = off;\n"
+            "        out->bytes  = size;\n"
+            "        cur_ = off + size;\n"
+            "        return true;\n"
+            "    }\n"
+            "private:\n"
+            "    uint64_t cap_ = 0;\n"
+            "    uint64_t cur_ = 0;\n"
+            "};\n"
+            "} // namespace magneto::core\n"
+            "```\n\n",
+            "```python\n"
+            "from dataclasses import dataclass\n"
+            "@dataclass(slots=True)\n"
+            "class KernelMetrics:\n"
+            "    name: str\n"
+            "    calls: int\n"
+            "    total_us: float\n"
+            "    vgpr: int = 0\n"
+            "    sgpr: int = 0\n"
+            "    priv_bytes: int = 0\n"
+            "    def mean_us(self) -> float:\n"
+            "        return self.total_us / self.calls if self.calls > 0 else 0.0\n"
+            "```\n\n",
+        };
+
+        static constexpr const char* kPassagesEdit[] = {
+            "// File: core/runtime/scheduler.hpp (refactor target: replace raw vector with fixed ring)\n"
+            "```cpp\n"
+            "struct RequestSlot {\n"
+            "    uint32_t slot_id   = 0;\n"
+            "    uint32_t prompt_len = 0;\n"
+            "    uint32_t generated  = 0;\n"
+            "    bool     active     = false;\n"
+            "};\n"
+            "// TODO: replace `std::vector<int32_t> pending_tokens;` with fixed-capacity span\n"
+            "class SlotTable {\n"
+            "public:\n"
+            "    explicit SlotTable(uint32_t cap) : slots_(cap) {}\n"
+            "    RequestSlot& at(uint32_t id) { return slots_.at(id); }\n"
+            "    const RequestSlot& at(uint32_t id) const { return slots_.at(id); }\n"
+            "    uint32_t capacity() const noexcept { return static_cast<uint32_t>(slots_.size()); }\n"
+            "private:\n"
+            "    std::vector<RequestSlot> slots_;\n"
+            "};\n"
+            "```\n\n",
+            "// File: core/cache/radix_tree.cpp (preserve public API, switch hash key to uint64_t[4])\n"
+            "```cpp\n"
+            "struct BlockKey {\n"
+            "    uint64_t words[4]{};\n"
+            "    bool operator==(const BlockKey& o) const noexcept {\n"
+            "        return words[0] == o.words[0] && words[1] == o.words[1] &&\n"
+            "               words[2] == o.words[2] && words[3] == o.words[3];\n"
+            "    }\n"
+            "};\n"
+            "```\n\n",
+        };
+
         passages_.clear();
-        for (const char* text : kPassages) {
-            std::vector<int32_t> p_ids;
-            if (tok_->encode(text, /*allow_special=*/false, &p_ids).ok() && !p_ids.empty()) {
-                passages_.push_back(std::move(p_ids));
+        const auto add_passages = [&](const char* const* arr, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                std::vector<int32_t> p_ids;
+                if (tok_->encode(arr[i], /*allow_special=*/false, &p_ids).ok() && !p_ids.empty()) {
+                    passages_.push_back(std::move(p_ids));
+                }
             }
+        };
+        if (style_ == "code") {
+            add_passages(kPassagesCode, std::size(kPassagesCode));
+        } else if (style_ == "edit") {
+            add_passages(kPassagesEdit, std::size(kPassagesEdit));
+        } else {
+            add_passages(kPassagesRealistic, std::size(kPassagesRealistic));
         }
         if (passages_.empty()) {
             tok_.reset();
@@ -453,7 +543,7 @@ public:
     const std::string& tokenizer_dir() const noexcept { return tok_dir_; }
 
     std::vector<int32_t> make_prompt(uint32_t n_tokens, uint64_t seed) const {
-        if (!tok_ || style_ != "realistic") {
+        if (!tok_ || (style_ != "realistic" && style_ != "code" && style_ != "edit")) {
             return make_synthetic_prompt(n_tokens, seed, specials_);
         }
         if (n_tokens == 0u) return {};
@@ -949,7 +1039,8 @@ struct BenchCli {
     float                 temperature = 0.0f;
     uint64_t              seed = 42;
     double                stagger_ms = 0.0;
-    std::string           prompt_style = "realistic"; // realistic | synthetic
+    std::string           prompt_style = "realistic"; // realistic | synthetic | code | edit
+    bool                  same_prompt  = false;
     std::string           golden_path;
     std::string           prompt_ids_csv;
     uint32_t              top_k = 20;
@@ -1012,7 +1103,8 @@ void print_usage() {
         << "  --no-prefix-cache            Disable radix prefix cache\n"
         << "  --ssd-cache-dir <dir>        Enable O_DIRECT NVMe SSD KV cache\n"
         << "  --temp <f>  --seed <N>       Sampling temperature (default: 0.0) and Philox seed (default: 42)\n"
-        << "  --prompt-style <mode>        Prompt source: realistic (default, auto tokenizer) | synthetic\n"
+        << "  --prompt-style <mode>        Prompt source: realistic (default) | synthetic | code | edit\n"
+        << "  --same-prompt                Reuse the identical prompt across all concurrent slots (c > 1)\n"
         << "  --json-out <file.json>       Write structured JSON output\n";
 }
 
@@ -1167,9 +1259,12 @@ BenchCli parse_cli(int argc, char** argv) {
             c.seed = std::stoull(need(i, "--seed"));
         } else if (a == "--prompt-style") {
             c.prompt_style = need(i, "--prompt-style");
-            if (c.prompt_style != "realistic" && c.prompt_style != "synthetic") {
-                throw std::invalid_argument("--prompt-style must be 'realistic' or 'synthetic'");
+            if (c.prompt_style != "realistic" && c.prompt_style != "synthetic" &&
+                c.prompt_style != "code" && c.prompt_style != "edit") {
+                throw std::invalid_argument("--prompt-style must be 'realistic', 'synthetic', 'code', or 'edit'");
             }
+        } else if (a == "--same-prompt") {
+            c.same_prompt = true;
         } else if (a == "--abba") {
             c.abba = true;
         } else if (a == "--cycles") {
@@ -1858,6 +1953,7 @@ int run_speed_abba(magneto::Engine& engine, const BenchCli& cli, const PromptBui
     std::ostringstream json;
     json << "{\n  \"mode\": \"abba\",\n"
          << "  \"prompt_style\": \"" << json_escape(pb.style()) << "\",\n"
+         << "  \"same_prompt\": " << (cli.same_prompt ? "true" : "false") << ",\n"
          << "  \"hip_graphs\": "
          << (cli.engine_cfg.use_hip_graphs ? "true" : "false")
          << ",\n  \"abba_records\": [\n";
@@ -1936,7 +2032,8 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
               << " batch_dflash_max_b=" << active_max_b
               << " batch_dflash_k=" << active_k_ov
               << " stagger_ms=" << std::fixed << std::setprecision(2) << cli.stagger_ms
-              << " prompt_style=" << pb.style();
+              << " prompt_style=" << pb.style()
+              << " same_prompt=" << (cli.same_prompt ? 1 : 0);
     if (!pb.tokenizer_dir().empty()) {
         std::cout << " tokenizer=" << pb.tokenizer_dir();
     }
@@ -1951,6 +2048,7 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
          << "  \"kv_dtype\": \"" << json_escape(info.kv_dtype) << "\",\n"
          << "  \"spec_mode\": \"" << json_escape(info.spec_mode) << "\",\n"
          << "  \"prompt_style\": \"" << json_escape(pb.style()) << "\",\n"
+         << "  \"same_prompt\": " << (cli.same_prompt ? "true" : "false") << ",\n"
          << "  \"prefill_chunk\": " << info.prefill_chunk << ",\n"
          << "  \"max_model_len\": " << info.max_model_len << ",\n"
          << "  \"batch_dflash_max_b\": " << active_max_b << ",\n"
@@ -2089,7 +2187,7 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                 std::vector<std::vector<int32_t>> prompts;
                 prompts.reserve(batch);
                 for (uint32_t s = 0; s < batch; ++s) {
-                    const uint64_t seed_s = cli.seed + (req_id + s) * 131ULL;
+                    const uint64_t seed_s = cli.same_prompt ? (cli.seed + rep * 9973ULL) : (cli.seed + (req_id + s) * 131ULL);
                     prompts.push_back(pb.make_prompt(sz, seed_s));
                 }
 
@@ -2220,6 +2318,7 @@ int run_parity_check(magneto::Engine& engine, const BenchCli& cli, const PromptB
          << "  \"spec_mode\": \"" << json_escape(info.spec_mode) << "\",\n"
          << "  \"dflash_model\": \"" << json_escape(info.dflash_model) << "\",\n"
          << "  \"prompt_style\": \"" << json_escape(pb.style()) << "\",\n"
+         << "  \"same_prompt\": " << (cli.same_prompt ? "true" : "false") << ",\n"
          << "  \"gen_tokens\": " << cli.gen_tokens << ",\n"
          << "  \"contexts\": [\n";
 

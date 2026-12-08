@@ -40,7 +40,14 @@ struct FitqPlain8HsTableSizes {
     uint64_t total_bytes  = 0; // sum of 256-B-aligned slices if packed into one slab
 };
 
+struct FitqPlain8Hs2TableSizes {
+    uint64_t q2_bytes    = 0; // V * (K / 4), 256 B aligned (shares `gscale_u8` from 4-bit build)
+    uint64_t beta_bytes  = 0; // V * 8 * sizeof(uint16_t), 256 B aligned
+    uint64_t total_bytes = 0;
+};
+
 FitqPlain8HsTableSizes fitq_plain8_hs_table_sizes(uint32_t V, uint32_t K) noexcept;
+FitqPlain8Hs2TableSizes fitq_plain8_hs2_table_sizes(uint32_t V, uint32_t K) noexcept;
 uint64_t fitq_plain8_hs_table_bytes(uint32_t V, uint32_t K) noexcept;
 // Pipeline workspace for up to `M` token rows per chunk (`M` is clamped to `[1, kFitqPlain8HsMaxRows]`; larger `M`
 // runs in chunks of 16 rows that reuse the same workspace) and vocabulary size `V` (`V == 0` -> 262144).
@@ -58,6 +65,15 @@ void launch_fitq_plain8_hs_build(void* stream,
                                  uint32_t V,
                                  uint32_t K);
 
+// Build 2-bit group-32 table sharing `gscale_u8` (`[lo, span]` per group) with the 4-bit table.
+void launch_fitq_plain8_hs2_build(void* stream,
+                                  const void* p8_u8,
+                                  const void* gscale_u8,
+                                  void* q2_out,
+                                  void* beta2_f16_out,
+                                  uint32_t V,
+                                  uint32_t K);
+
 void launch_fitq_plain8_hs_pipeline(void* stream,
                                     const void* a_i8,
                                     const void* amax_f32,
@@ -72,7 +88,27 @@ void launch_fitq_plain8_hs_pipeline(void* stream,
                                     void* out_vals_f32,
                                     uint32_t M,
                                     uint32_t V,
-                                    uint32_t K);
+                                    uint32_t K,
+                                    const void* q2_data = nullptr,
+                                    const void* beta2_f16 = nullptr);
+
+// 4-bit WMMA Top-16 approximate screen + exact Plain8 rescore of top-64 candidates into `[M, 16]`
+// descending exact logits (ties -> lowest id). Supported for `1 <= M <= 16`, `K <= 2048`, `K % 128 == 0`, `V >= 16`.
+bool fitq_plain8_hs_top16_supported(uint32_t M, uint32_t V, uint32_t K) noexcept;
+void launch_fitq_plain8_hs_top16_wmma(void* stream,
+                                      const void* a_i8,
+                                      const void* amax_f32,
+                                      const void* sum_a_i32,
+                                      const void* p8_u8,
+                                      const void* s_row_f16,
+                                      const void* q4_data,
+                                      const void* gscale_u8,
+                                      void* ws_dev,
+                                      void* out_ids_i32,
+                                      void* out_vals_f32,
+                                      uint32_t M,
+                                      uint32_t V,
+                                      uint32_t K);
 
 void launch_fitq_plain8_coalesced_argmax(void* stream,
                                          const void* a_i8,

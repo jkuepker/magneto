@@ -800,22 +800,42 @@ void Qwen4DFlashDrafter::launch_select(uint32_t k, uint32_t anchor_pos, float te
 Status Qwen4DFlashDrafter::head_and_top16(uint32_t k) {
     const uint32_t H = cfg_.hidden_size;
     if (k > g_.logits_rows_capacity()) return bad("k exceeds the graph logits rows");
-    std::array<DeviceView, kQ4MaxTpRanks> shards{};
-    Status st = g_.project_lm_head_f32(h_final_.view(0, uint64_t(k) * H * 2u), k, &shards);
-    if (!st.ok()) return st;
-
-    const uint32_t vloc = g_.vocab_shard_size();
     const bool direct = (tp_ == 1u && cfg_.output_multiplier == 1.0f);
-    for (uint32_t r = 0; r < tp_; ++r) {
-        if (!(st = g_.device(r).set_current()).ok()) return st;
-        RankScratch& s = rs_[r];
-        void* oi = direct ? cand_ids_dev_.dev_ptr() : s.cand_ids.dev_ptr();
-        void* ov = direct ? cand_base_dev_.dev_ptr() : s.cand_vals.dev_ptr();
-        k_dflash::hip_launch_dflash_top16(g_.stream(r).native_handle(), shards[r].dev_ptr, nullptr, s.s1_ids.dev_ptr(),
-                                          s.s1_vals.dev_ptr(), oi, ov, k, vloc, kTop16Chunks, 0u);
-    }
-    if (direct) return g_.device(0).set_current();
 
+    static const bool kDflashHs = []() {
+        const char* v = std::getenv("MAGNETO_Q4_DFLASH_HS");
+        return v != nullptr && v[0] == '1';
+    }();
+    std::array<DeviceView, kQ4MaxTpRanks> out_ids{};
+    std::array<DeviceView, kQ4MaxTpRanks> out_vals{};
+    for (uint32_t r = 0; r < tp_; ++r) {
+        out_ids[r]  = direct ? cand_ids_dev_.view(0, uint64_t(k) * kTopK * 4u)
+                             : rs_[r].cand_ids.view(0, uint64_t(k) * kTopK * 4u);
+        out_vals[r] = direct ? cand_base_dev_.view(0, uint64_t(k) * kTopK * 4u)
+                             : rs_[r].cand_vals.view(0, uint64_t(k) * kTopK * 4u);
+    }
+
+    if (kDflashHs && g_.fitq_head_screen_top16_ready() && kernels::fitq_plain8_hs_top16_supported(k, g_.vocab_shard_size(), H)) {
+        Status st = g_.project_lm_head_top16_fitq(h_final_.view(0, uint64_t(k) * H * 2u), k, out_ids, out_vals);
+        if (!st.ok()) return st;
+        if (direct) return g_.device(0).set_current();
+    } else {
+        std::array<DeviceView, kQ4MaxTpRanks> shards{};
+        Status st = g_.project_lm_head_f32(h_final_.view(0, uint64_t(k) * H * 2u), k, &shards, /*exact=*/false);
+        if (!st.ok()) return st;
+
+        const uint32_t vloc = g_.vocab_shard_size();
+        for (uint32_t r = 0; r < tp_; ++r) {
+            if (!(st = g_.device(r).set_current()).ok()) return st;
+            RankScratch& s = rs_[r];
+            k_dflash::hip_launch_dflash_top16(g_.stream(r).native_handle(), shards[r].dev_ptr, nullptr, s.s1_ids.dev_ptr(),
+                                              s.s1_vals.dev_ptr(), out_ids[r].dev_ptr, out_vals[r].dev_ptr, k, vloc,
+                                              kTop16Chunks, 0u);
+        }
+        if (direct) return g_.device(0).set_current();
+    }
+
+    Status st = Status::Ok();
     for (uint32_t r = 0; r < tp_; ++r) {
         if (!(st = g_.device(r).set_current()).ok()) return st;
         const uint64_t nb = uint64_t(k) * kTopK * 4u;

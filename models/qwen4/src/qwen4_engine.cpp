@@ -626,6 +626,7 @@ private:
     };
 
     uint32_t prefill_chunk() const noexcept {
+        if (cfg_.prefill_chunk == 2048u) return std::max<uint32_t>(1u, graph_->max_tokens());
         return std::max<uint32_t>(1u, std::min<uint32_t>(cfg_.prefill_chunk, graph_->max_tokens()));
     }
 

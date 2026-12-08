@@ -2176,6 +2176,131 @@ void k_fitq_plain8_rot128_singlepass(const int8_t* __restrict__ a_i8,
     }
 }
 
+// Register-resident M == 1 single-pass Plain8 GEMV + fused `rot_out == 128` Hadamard (`kK` == 2048 or 4096):
+// 1 block owns 128 output rows across 16 waves (8 rows/wave, `blockDim = 512`), staging `a_i8` ONCE in wave
+// registers (`a_reg[kNVec]`, ZERO LDS reads inside the K-loop) and bursting 4 rows at a time in parallel.
+// Wrapping int32 sums are associative => 0-bit-diff vs Split-K `k_fitq_dense_plain8_m1_2row + splitk_p2`.
+template <bool kOutF32, uint32_t kK>
+__global__ __launch_bounds__(512, 2)
+void k_fitq_plain8_rot128_m1_reg(const int8_t* __restrict__ a_i8,
+                                 const float* __restrict__ amax_f32,
+                                 const int32_t* __restrict__ sum_a_i32,
+                                 const uint8_t* __restrict__ p8_u8,
+                                 const uint16_t* __restrict__ s_row_f16,
+                                 const uint32_t* __restrict__ out_signs_u32,
+                                 void* __restrict__ y_out,
+                                 uint32_t N,
+                                 uint32_t ld_out) {
+    static_assert(kK == 2048u || kK == 4096u, "kK must be 2048 or 4096");
+    constexpr uint32_t kNVec = (kK >> 4) / 32u; // 4 for K=2048, 8 for K=4096
+    const uint32_t row0 = blockIdx.x * 128u;
+    if (row0 >= N) return;
+
+    __shared__ float s_y[128] __attribute__((aligned(16)));
+
+    const uint32_t wave = threadIdx.x >> 5; // 0..15
+    const uint32_t lane = threadIdx.x & 31u;
+
+    const uint4* a_glob = reinterpret_cast<const uint4*>(a_i8);
+    uint4 a_reg[kNVec];
+    #pragma unroll
+    for (uint32_t s = 0u; s < kNVec; ++s) {
+        a_reg[s] = a_glob[s * 32u + lane];
+    }
+
+    const float tok_s = (amax_f32[0] / 127.0f) * (1.0f / 256.0f);
+    const float bias  = static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[0]);
+    const uint32_t r_base = row0 + wave * 8u;
+    const uint64_t K64    = static_cast<uint64_t>(kK);
+
+    #pragma unroll
+    for (uint32_t dr0 = 0u; dr0 < 8u; dr0 += 4u) {
+        const uint32_t r0 = r_base + dr0;
+        const uint4* w0 = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r0 + 0u) * K64);
+        const uint4* w1 = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r0 + 1u) * K64);
+        const uint4* w2 = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r0 + 2u) * K64);
+        const uint4* w3 = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r0 + 3u) * K64);
+
+        int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        #pragma unroll
+        for (uint32_t s = 0u; s < kNVec; ++s) {
+            const uint32_t idx = s * 32u + lane;
+            const uint4 wv0 = w0[idx];
+            const uint4 wv1 = w1[idx];
+            const uint4 wv2 = w2[idx];
+            const uint4 wv3 = w3[idx];
+            const uint4 av  = a_reg[s];
+            c0 = fitq_sudot4(av.x, wv0.x, c0);
+            c1 = fitq_sudot4(av.x, wv1.x, c1);
+            c2 = fitq_sudot4(av.x, wv2.x, c2);
+            c3 = fitq_sudot4(av.x, wv3.x, c3);
+            c0 = fitq_sudot4(av.y, wv0.y, c0);
+            c1 = fitq_sudot4(av.y, wv1.y, c1);
+            c2 = fitq_sudot4(av.y, wv2.y, c2);
+            c3 = fitq_sudot4(av.y, wv3.y, c3);
+            c0 = fitq_sudot4(av.z, wv0.z, c0);
+            c1 = fitq_sudot4(av.z, wv1.z, c1);
+            c2 = fitq_sudot4(av.z, wv2.z, c2);
+            c3 = fitq_sudot4(av.z, wv3.z, c3);
+            c0 = fitq_sudot4(av.w, wv0.w, c0);
+            c1 = fitq_sudot4(av.w, wv1.w, c1);
+            c2 = fitq_sudot4(av.w, wv2.w, c2);
+            c3 = fitq_sudot4(av.w, wv3.w, c3);
+        }
+        const float sr0 = (lane == 0u) ? __half2float(__ushort_as_half(s_row_f16[r0 + 0u])) : 0.0f;
+        const float sr1 = (lane == 0u) ? __half2float(__ushort_as_half(s_row_f16[r0 + 1u])) : 0.0f;
+        const float sr2 = (lane == 0u) ? __half2float(__ushort_as_half(s_row_f16[r0 + 2u])) : 0.0f;
+        const float sr3 = (lane == 0u) ? __half2float(__ushort_as_half(s_row_f16[r0 + 3u])) : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            c0 += __shfl_xor(c0, off);
+            c1 += __shfl_xor(c1, off);
+            c2 += __shfl_xor(c2, off);
+            c3 += __shfl_xor(c3, off);
+        }
+        if (lane == 0u) {
+            const uint32_t sy_off = wave * 8u + dr0;
+            s_y[sy_off + 0u] = (256.0f * static_cast<float>(c0) - bias) * tok_s * sr0;
+            s_y[sy_off + 1u] = (256.0f * static_cast<float>(c1) - bias) * tok_s * sr1;
+            s_y[sy_off + 2u] = (256.0f * static_cast<float>(c2) - bias) * tok_s * sr2;
+            s_y[sy_off + 3u] = (256.0f * static_cast<float>(c3) - bias) * tok_s * sr3;
+        }
+    }
+    lds_barrier();
+
+    if (wave == 0u) {
+        wave32_hadamard_lds_128_strict(s_y, lane, 128u);
+        const uint32_t col4 = lane * 4u;
+        const uint32_t osw  = out_signs_u32[(row0 + col4) >> 5] >> (col4 & 31u);
+        if constexpr (kOutF32) {
+            float* dst = static_cast<float*>(y_out) + row0 + col4;
+            float4 v4;
+            v4.x = s_y[col4 + 0u] * fitq_sign_bit(osw, 0u);
+            v4.y = s_y[col4 + 1u] * fitq_sign_bit(osw, 1u);
+            v4.z = s_y[col4 + 2u] * fitq_sign_bit(osw, 2u);
+            v4.w = s_y[col4 + 3u] * fitq_sign_bit(osw, 3u);
+            if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+                *reinterpret_cast<float4*>(dst) = v4;
+            } else {
+                dst[0] = v4.x; dst[1] = v4.y; dst[2] = v4.z; dst[3] = v4.w;
+            }
+        } else {
+            uint16_t* dst = static_cast<uint16_t*>(y_out) + row0 + col4;
+            const uint32_t b0 = static_cast<uint32_t>(f2bf_rne(s_y[col4 + 0u] * fitq_sign_bit(osw, 0u)));
+            const uint32_t b1 = static_cast<uint32_t>(f2bf_rne(s_y[col4 + 1u] * fitq_sign_bit(osw, 1u)));
+            const uint32_t b2 = static_cast<uint32_t>(f2bf_rne(s_y[col4 + 2u] * fitq_sign_bit(osw, 2u)));
+            const uint32_t b3 = static_cast<uint32_t>(f2bf_rne(s_y[col4 + 3u] * fitq_sign_bit(osw, 3u)));
+            if ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+                *reinterpret_cast<uint2*>(dst) = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+            } else {
+                dst[0] = static_cast<uint16_t>(b0); dst[1] = static_cast<uint16_t>(b1);
+                dst[2] = static_cast<uint16_t>(b2); dst[3] = static_cast<uint16_t>(b3);
+            }
+        }
+    }
+    (void)ld_out;
+}
+
 // Fused 4-projection Plain8 GEMV (`wq[3072] | wk[1024] | wv[1024] | gate_r[3456]` = 8576 rows, K=2304):
 // Runs ALL 4 matrices concurrently across all 64 CUs (`1072` blocks, ZERO Split-K, 2x unrolled M=1 fast path)!
 __global__ __launch_bounds__(256, 2)
@@ -4984,6 +5109,42 @@ void launch_fitq_dense_a8_simt(void* stream,
         }
     }
     const uint32_t nb = (p.N + 127u) / 128u;
+    // Register-resident single-pass M == 1 Plain8 GEMV + fused `rot_out == 128` Hadamard
+    // (`MAGNETO_FITQ_PLAIN8_M1_FUSED_ROT128`, default ON for `N >= 4096` / `K in {2048, 4096}`).
+    static const bool kP8M1Rot128Fused = fitq_env_flag_default_on("MAGNETO_FITQ_PLAIN8_M1_FUSED_ROT128");
+    static const uint32_t kP8M1FusedMinNb = []() -> uint32_t {
+        const char* v = std::getenv("MAGNETO_FITQ_PLAIN8_M1_FUSED_MIN_NB");
+        if (v == nullptr || v[0] == '\0') return 32u;
+        const unsigned long x = std::strtoul(v, nullptr, 10);
+        return x > 0ul ? static_cast<uint32_t>(x) : 32u;
+    }();
+    const int         sp_ov_chk        = g_p8_rot128_sp_override.load(std::memory_order_relaxed);
+    const bool        use_m1_reg_rot128 = (sp_ov_chk == 1) || (sp_ov_chk < 0 && kP8M1Rot128Fused);
+    if (use_m1_reg_rot128 &&
+        p.kind == FitqStorageKind::Plain8 && p.rot_out == 128u &&
+        p.M == 1u && (p.N & 127u) == 0u && nb >= kP8M1FusedMinNb && (p.K == 2048u || p.K == 4096u) &&
+        out_signs_u32 != nullptr) {
+        const uint32_t gx_reg = avoid_2048_wave_stall(nb, 1u, 512u);
+        auto launch_reg = [&]<bool OutF32, uint32_t kK>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_rot128_m1_reg<OutF32, kK>),
+                               dim3(gx_reg), dim3(512), 0, s,
+                               static_cast<const int8_t*>(a_i8),
+                               static_cast<const float*>(amax_f32),
+                               static_cast<const int32_t*>(sum_a_i32),
+                               static_cast<const uint8_t*>(w_payload),
+                               static_cast<const uint16_t*>(s_row_f16),
+                               static_cast<const uint32_t*>(out_signs_u32),
+                               y_out, p.N, ld_out);
+        };
+        if (p.K == 2048u) {
+            if (p.out_is_f32) launch_reg.template operator()<true, 2048u>();
+            else              launch_reg.template operator()<false, 2048u>();
+        } else {
+            if (p.out_is_f32) launch_reg.template operator()<true, 4096u>();
+            else              launch_reg.template operator()<false, 4096u>();
+        }
+        return;
+    }
     // Optional single-pass Plain8 GEMV + fused `rot_out == 128` Hadamard (`MAGNETO_FITQ_P8_ROT128_SP=1`; default
     // off = Split-K, which saturates all 64 CUs better for c=1 +0.6 tok/s). Cached env with relaxed atomic override.
     static const bool kP8Rot128SpEnv = []() {

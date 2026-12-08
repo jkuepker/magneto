@@ -3582,14 +3582,14 @@ __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict
 
 // Whole-tile SIMT `w2` path (`1 <= rows <= 4`, `H % 128 == 0 && I % 128 == 0`, `128 <= I <= kFitqSimtKCapW2`).
 // Contains exactly 2 `lds_barrier()`s, both outside any divergent branch.
-template <uint32_t kRows, uint32_t D>
+template <uint32_t kRows, uint32_t D, bool kAtomicF32 = false>
 __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict__ mid_a8,
                                                        const float* __restrict__ mid_amax,
                                                        const int32_t* __restrict__ mid_suma,
                                                        const uint32_t* __restrict__ exp_st,
                                                        const uint16_t* __restrict__ w2_srow_f16,
                                                        const uint32_t* __restrict__ w2_osigns_u32,
-                                                       uint16_t* __restrict__ y_pair_bf16_out,
+                                                       void* __restrict__ out_ptr,
                                                        FitqSimtLdsW2& sh,
                                                        uint32_t e,
                                                        uint32_t ct,
@@ -3599,7 +3599,9 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
                                                        uint32_t H,
                                                        uint32_t I,
                                                        uint32_t n0,
-                                                       uint32_t rot_out) {
+                                                       uint32_t rot_out,
+                                                       const int32_t* __restrict__ src_pair_i32 = nullptr,
+                                                       uint32_t topk = 8u) {
     const uint32_t tid    = threadIdx.x;
     const uint32_t wave   = tid >> 5;
     const uint32_t lane   = tid & 31u;
@@ -3653,28 +3655,46 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
         const uint32_t r_sub = wave;
         const uint32_t os_stride = (H + 31u) >> 5;
         const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
-        const bool vec_store = ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
 
         wave32_hadamard_lds_128_strict(sh.y[r_sub], lane, rot_out);
         const uint32_t col4 = lane * 4u;
-        uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
-        if (vec_store) {
-            uint32_t o[4];
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                float v = sh.y[r_sub][col4 + i];
-                if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
-                o[i] = static_cast<uint32_t>(f2bf_rne(v));
+        if constexpr (kAtomicF32) {
+            const int32_t sp = src_pair_i32[p0 + r_sub];
+            if (sp >= 0) {
+                const uint32_t tok = (topk == 8u) ? (static_cast<uint32_t>(sp) >> 3) : (static_cast<uint32_t>(sp) / topk);
+                float* dst_f = static_cast<float*>(out_ptr) + static_cast<uint64_t>(tok) * H + n0 + col4;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = n0 + col4 + i;
+                    if (g_col < H) {
+                        float v = sh.y[r_sub][col4 + i];
+                        if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                        atomicAdd(dst_f + i, v);
+                    }
+                }
             }
-            *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
         } else {
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t g_col = n0 + col4 + i;
-                if (g_col < H) {
+            uint16_t* y_pair_bf16_out = static_cast<uint16_t*>(out_ptr);
+            const bool vec_store = ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
+            uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
+            if (vec_store) {
+                uint32_t o[4];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
                     float v = sh.y[r_sub][col4 + i];
-                    if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
-                    dst[i] = f2bf_rne(v);
+                    if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
+                    o[i] = static_cast<uint32_t>(f2bf_rne(v));
+                }
+                *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = n0 + col4 + i;
+                    if (g_col < H) {
+                        float v = sh.y[r_sub][col4 + i];
+                        if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                        dst[i] = f2bf_rne(v);
+                    }
                 }
             }
         }
@@ -3815,10 +3835,18 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
     // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
     if (fitq_bm16_w13_simt_eligible(simt_max_rows, H, I, rows)) {
         if (split_simt != 0u) return; // handled by `k_fitq_moe_w13_het_simt_bm16_tiled` (same grid, back-to-back)
-        fitq_bm16_w13_simt_tile<kFitqSimtMaxRows, 4u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
-                                w13_slab + desc.payload_offset_u32, w13_srow_f16, w13_osigns_u32,
-                                mid_bf16_out, sh.simt, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
-                                gate_cap, up_cap, act);
+        if (rows == 1u) {
+            fitq_bm16_w13_simt_tile<1u, 4u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
+                                            w13_slab + desc.payload_offset_u32, w13_srow_f16, w13_osigns_u32,
+                                            mid_bf16_out, sh.simt, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
+                                            gate_cap, up_cap, act);
+        } else {
+            fitq_bm16_w13_simt_tile<kFitqSimtMaxRows, 4u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32,
+                                                          wts_sorted_f32, w13_slab + desc.payload_offset_u32,
+                                                          w13_srow_f16, w13_osigns_u32, mid_bf16_out, sh.simt, e, ct,
+                                                          desc.unit, p0, rows, H, I, n0, rot_out, gate_cap, up_cap,
+                                                          act);
+        }
         return;
     }
 
@@ -3921,6 +3949,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
 }
 
 // Dedicated low-VGPR split-SIMT `w2` kernel, see `k_fitq_moe_w13_het_simt_bm16_tiled` (rings: 8 / 4 / 4 tiles).
+template <bool kAtomicF32 = false>
 __global__ __launch_bounds__(256, 4)
 void k_fitq_moe_w2_het_simt_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                        const float* __restrict__ mid_amax,
@@ -3930,13 +3959,15 @@ void k_fitq_moe_w2_het_simt_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                        const FitqExpertDesc* __restrict__ descs,
                                        const uint16_t* __restrict__ w2_srow_f16,
                                        const uint32_t* __restrict__ w2_osigns_u32,
-                                       uint16_t* __restrict__ y_pair_bf16_out,
+                                       void* __restrict__ out_ptr,
                                        const uint32_t* __restrict__ num_tiles_u32,
                                        const uint32_t* __restrict__ tile_desc_u32,
                                        uint32_t H,
                                        uint32_t I,
                                        uint32_t rot_out,
-                                       uint32_t simt_max_rows) {
+                                       uint32_t simt_max_rows,
+                                       const int32_t* __restrict__ src_pair_i32 = nullptr,
+                                       uint32_t topk = 8u) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -3964,18 +3995,21 @@ void k_fitq_moe_w2_het_simt_bm16_tiled(const int8_t* __restrict__ mid_a8,
     __shared__ FitqSimtLdsW2 sh;
     const uint32_t* exp_st = w2_slab + desc.payload_offset_u32;
     if (rows == 1u) {
-        fitq_bm16_w2_simt_tile<1u, 8u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
-                                       y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out);
+        fitq_bm16_w2_simt_tile<1u, 8u, kAtomicF32>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
+                                                   out_ptr, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
+                                                   src_pair_i32, topk);
     } else if (rows == 2u) {
-        fitq_bm16_w2_simt_tile<2u, 4u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
-                                       y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out);
+        fitq_bm16_w2_simt_tile<2u, 4u, kAtomicF32>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
+                                                   out_ptr, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
+                                                   src_pair_i32, topk);
     } else {
-        fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 4u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
-                                                     y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0,
-                                                     rot_out);
+        fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 4u, kAtomicF32>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16,
+                                                                 w2_osigns_u32, out_ptr, sh, e, ct, desc.unit, p0,
+                                                                 rows, H, I, n0, rot_out, src_pair_i32, topk);
     }
 }
 
+template <bool kAtomicF32 = false>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
@@ -3985,14 +4019,16 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                           const FitqExpertDesc* __restrict__ descs,
                                           const uint16_t* __restrict__ w2_srow_f16,
                                           const uint32_t* __restrict__ w2_osigns_u32,
-                                          uint16_t* __restrict__ y_pair_bf16_out,
+                                          void* __restrict__ out_ptr,
                                           const uint32_t* __restrict__ num_tiles_u32,
                                           const uint32_t* __restrict__ tile_desc_u32,
                                           uint32_t H,
                                           uint32_t I,
                                           uint32_t rot_out,
                                           uint32_t simt_max_rows,
-                                          uint32_t split_simt) {
+                                          uint32_t split_simt,
+                                          const int32_t* __restrict__ src_pair_i32 = nullptr,
+                                          uint32_t topk = 8u) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -4035,9 +4071,17 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
     // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
     if (fitq_bm16_w2_simt_eligible(simt_max_rows, H, I, rows)) {
         if (split_simt != 0u) return; // handled by `k_fitq_moe_w2_het_simt_bm16_tiled` (same grid, back-to-back)
-        fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 8u>(mid_a8, mid_amax, mid_suma, w2_slab + desc.payload_offset_u32,
-                               w2_srow_f16, w2_osigns_u32, y_pair_bf16_out, sh.simt, e, ct, desc.unit,
-                               p0, rows, H, I, n0, rot_out);
+        if (rows == 1u) {
+            fitq_bm16_w2_simt_tile<1u, 8u, kAtomicF32>(mid_a8, mid_amax, mid_suma, w2_slab + desc.payload_offset_u32,
+                                                       w2_srow_f16, w2_osigns_u32, out_ptr, sh.simt, e, ct, desc.unit,
+                                                       p0, rows, H, I, n0, rot_out, src_pair_i32, topk);
+        } else {
+            fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 8u, kAtomicF32>(mid_a8, mid_amax, mid_suma,
+                                                                     w2_slab + desc.payload_offset_u32, w2_srow_f16,
+                                                                     w2_osigns_u32, out_ptr, sh.simt, e, ct,
+                                                                     desc.unit, p0, rows, H, I, n0, rot_out,
+                                                                     src_pair_i32, topk);
+        }
         return;
     }
 
@@ -4071,7 +4115,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
     const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
 
     // 8-byte (4 x BF16) vector stores need `H % 4 == 0` (implied by `aligned`) and an 8-byte aligned base.
-    const bool vec_store = aligned && ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
+    const bool vec_store = !kAtomicF32 && aligned && ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u);
 
     // Hoist this lane's 8 token scales / biases (rows `k_half*8 + j`) into registers once.
     float ts_r[8];
@@ -4099,24 +4143,41 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
         if (r_sub < rows) {
             wave32_hadamard_lds_128_strict(sh.epi[r_sub], lane, rot_out);
             const uint32_t col4 = lane * 4u;
-            uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
-            if (vec_store) {
-                uint32_t o[4];
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    float v = sh.epi[r_sub][col4 + i];
-                    if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
-                    o[i] = static_cast<uint32_t>(f2bf_rne(v));
+            if constexpr (kAtomicF32) {
+                const int32_t sp = src_pair_i32[p0 + r_sub];
+                if (sp >= 0) {
+                    const uint32_t tok = (topk == 8u) ? (static_cast<uint32_t>(sp) >> 3) : (static_cast<uint32_t>(sp) / topk);
+                    float* dst_f = static_cast<float*>(out_ptr) + static_cast<uint64_t>(tok) * H + n0 + col4;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const uint32_t g_col = n0 + col4 + i;
+                        if (aligned || g_col < H) {
+                            float v = sh.epi[r_sub][col4 + i];
+                            if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                            atomicAdd(dst_f + i, v);
+                        }
+                    }
                 }
-                *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
             } else {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    const uint32_t g_col = n0 + col4 + i;
-                    if (g_col < H) {
+                uint16_t* dst = static_cast<uint16_t*>(out_ptr) + static_cast<uint64_t>(p0 + r_sub) * H + n0 + col4;
+                if (vec_store) {
+                    uint32_t o[4];
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
                         float v = sh.epi[r_sub][col4 + i];
-                        if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
-                        dst[i] = f2bf_rne(v);
+                        if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
+                        o[i] = static_cast<uint32_t>(f2bf_rne(v));
+                    }
+                    *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+                } else {
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const uint32_t g_col = n0 + col4 + i;
+                        if (g_col < H) {
+                            float v = sh.epi[r_sub][col4 + i];
+                            if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                            dst[i] = f2bf_rne(v);
+                        }
                     }
                 }
             }
@@ -4609,7 +4670,7 @@ void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i
     }
 }
 
-template <int kMinBlocks>
+template <int kMinBlocks, bool kAtomicF32 = false>
 __global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
@@ -4619,12 +4680,14 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                                           const FitqExpertDesc* __restrict__ descs,
                                           const uint16_t* __restrict__ w2_srow_f16,
                                           const uint32_t* __restrict__ w2_osigns_u32,
-                                          uint16_t* __restrict__ y_pair_bf16_out,
+                                          void* __restrict__ out_ptr,
                                           const uint32_t* __restrict__ num_tiles_u32,
                                           const uint32_t* __restrict__ tile_desc_u32,
                                           uint32_t H,
                                           uint32_t I,
-                                          uint32_t rot_out) {
+                                          uint32_t rot_out,
+                                          const int32_t* __restrict__ src_pair_i32 = nullptr,
+                                          uint32_t topk = 8u) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -4692,7 +4755,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
     const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
 
     // 8-byte (4 x BF16) vector stores need `H % 4 == 0` (implied by `aligned`) and an 8-byte aligned base.
-    const bool vec_store = aligned && ((reinterpret_cast<uintptr_t>(y_pair_bf16_out) & 7u) == 0u);
+    const bool vec_store = !kAtomicF32 && aligned && ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u);
 
     lds_barrier();
     #pragma unroll
@@ -4720,24 +4783,41 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
             if (r_loc < rows) {
                 wave32_hadamard_lds_128_strict(sh.epi[r_sub], lane, rot_out);
                 const uint32_t col4 = lane * 4u;
-                uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(p0 + r_loc) * H + n0 + col4;
-                if (vec_store) {
-                    uint32_t o[4];
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < 4u; ++i) {
-                        float v = sh.epi[r_sub][col4 + i];
-                        if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
-                        o[i] = static_cast<uint32_t>(f2bf_rne(v));
+                if constexpr (kAtomicF32) {
+                    const int32_t sp = src_pair_i32[p0 + r_loc];
+                    if (sp >= 0) {
+                        const uint32_t tok = (topk == 8u) ? (static_cast<uint32_t>(sp) >> 3) : (static_cast<uint32_t>(sp) / topk);
+                        float* dst_f = static_cast<float*>(out_ptr) + static_cast<uint64_t>(tok) * H + n0 + col4;
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const uint32_t g_col = n0 + col4 + i;
+                            if (aligned || g_col < H) {
+                                float v = sh.epi[r_sub][col4 + i];
+                                if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                                atomicAdd(dst_f + i, v);
+                            }
+                        }
                     }
-                    *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
                 } else {
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < 4u; ++i) {
-                        const uint32_t g_col = n0 + col4 + i;
-                        if (g_col < H) {
+                    uint16_t* dst = static_cast<uint16_t*>(out_ptr) + static_cast<uint64_t>(p0 + r_loc) * H + n0 + col4;
+                    if (vec_store) {
+                        uint32_t o[4];
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 4u; ++i) {
                             float v = sh.epi[r_sub][col4 + i];
-                            if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
-                            dst[i] = f2bf_rne(v);
+                            if (rot_out > 1u) v *= fitq_sign_at(os_e, n0 + col4 + i);
+                            o[i] = static_cast<uint32_t>(f2bf_rne(v));
+                        }
+                        *reinterpret_cast<uint2*>(dst) = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+                    } else {
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const uint32_t g_col = n0 + col4 + i;
+                            if (g_col < H) {
+                                float v = sh.epi[r_sub][col4 + i];
+                                if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                                dst[i] = f2bf_rne(v);
+                            }
                         }
                     }
                 }
@@ -6095,6 +6175,93 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                                        total_pairs, p.inter_size, w2_rot_in);
 }
 
+template <bool kAtomicF32>
+void fitq_launch_moe_w2_tiled_impl(void* stream,
+                                   const void* mid_a8,
+                                   const void* mid_amax,
+                                   const void* mid_suma,
+                                   const void* off_i32,
+                                   const void* w2_slab_u32,
+                                   const FitqExpertDesc* w2_descs_dev,
+                                   const void* w2_srow_f16,
+                                   const void* w2_osigns_u32,
+                                   const void* src_pair_i32,
+                                   void* tile_ws,
+                                   void* out_ptr,
+                                   uint32_t total_pairs,
+                                   uint32_t max_rows_per_expert,
+                                   const FitqMoeParams& p) {
+    if (total_pairs == 0u || max_rows_per_expert == 0u || p.num_experts == 0u || tile_ws == nullptr) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    uint32_t* num_tiles_u32  = static_cast<uint32_t*>(tile_ws);
+    uint32_t* tile_desc_u32  = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tile_ws) + 256u);
+    const uint32_t gx = (p.hidden_size + 127u) / 128u;
+    const auto* sp_ptr = static_cast<const int32_t*>(src_pair_i32);
+    if (max_rows_per_expert <= 16u) {
+        hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
+                           static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
+                           p.num_experts, 16u);
+        const uint32_t max_tiles = std::min(total_pairs, p.num_experts);
+        const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
+        const uint32_t simt_rows = fitq_bm16_simt_max_rows();
+        const uint32_t split     = (simt_rows != 0u && fitq_bm16_split_simt_enabled()) ? 1u : 0u;
+        if (split != 0u) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_simt_bm16_tiled<kAtomicF32>),
+                               dim3(gx, gy), dim3(256), 0, s,
+                               static_cast<const int8_t*>(mid_a8),
+                               static_cast<const float*>(mid_amax),
+                               static_cast<const int32_t*>(mid_suma),
+                               static_cast<const int32_t*>(off_i32),
+                               static_cast<const uint32_t*>(w2_slab_u32),
+                               w2_descs_dev,
+                               static_cast<const uint16_t*>(w2_srow_f16),
+                               static_cast<const uint32_t*>(w2_osigns_u32),
+                               out_ptr,
+                               static_cast<const uint32_t*>(num_tiles_u32),
+                               static_cast<const uint32_t*>(tile_desc_u32),
+                               p.hidden_size, p.inter_size, p.rot_out, simt_rows, sp_ptr, p.topk);
+        }
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm16_tiled<kAtomicF32>),
+                           dim3(gx, gy), dim3(256), 0, s,
+                           static_cast<const int8_t*>(mid_a8),
+                           static_cast<const float*>(mid_amax),
+                           static_cast<const int32_t*>(mid_suma),
+                           static_cast<const int32_t*>(off_i32),
+                           static_cast<const uint32_t*>(w2_slab_u32),
+                           w2_descs_dev,
+                           static_cast<const uint16_t*>(w2_srow_f16),
+                           static_cast<const uint32_t*>(w2_osigns_u32),
+                           out_ptr,
+                           static_cast<const uint32_t*>(num_tiles_u32),
+                           static_cast<const uint32_t*>(tile_desc_u32),
+                           p.hidden_size, p.inter_size, p.rot_out, simt_rows, split, sp_ptr, p.topk);
+    } else {
+        hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
+                           static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
+                           p.num_experts, 64u);
+        const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
+        const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
+        auto run_w2 = [&]<int MinB>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB, kAtomicF32>),
+                               dim3(gx, gy), dim3(256), 0, s,
+                               static_cast<const int8_t*>(mid_a8),
+                               static_cast<const float*>(mid_amax),
+                               static_cast<const int32_t*>(mid_suma),
+                               static_cast<const int32_t*>(off_i32),
+                               static_cast<const uint32_t*>(w2_slab_u32),
+                               w2_descs_dev,
+                               static_cast<const uint16_t*>(w2_srow_f16),
+                               static_cast<const uint32_t*>(w2_osigns_u32),
+                               out_ptr,
+                               static_cast<const uint32_t*>(num_tiles_u32),
+                               static_cast<const uint32_t*>(tile_desc_u32),
+                               p.hidden_size, p.inter_size, p.rot_out, sp_ptr, p.topk);
+        };
+        if (fitq_moe_bm64_1x8_enabled()) run_w2.template operator()<3>();
+        else                             run_w2.template operator()<2>();
+    }
+}
+
 void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                                           const void* mid_a8,
                                           const void* mid_amax,
@@ -6109,74 +6276,29 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                                           uint32_t total_pairs,
                                           uint32_t max_rows_per_expert,
                                           const FitqMoeParams& p) {
-    if (total_pairs == 0u || max_rows_per_expert == 0u || p.num_experts == 0u || tile_ws == nullptr) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    uint32_t* num_tiles_u32  = static_cast<uint32_t*>(tile_ws);
-    uint32_t* tile_desc_u32  = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tile_ws) + 256u);
-    const uint32_t gx = (p.hidden_size + 127u) / 128u;
-    if (max_rows_per_expert <= 16u) {
-        hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
-                           static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
-                           p.num_experts, 16u);
-        const uint32_t max_tiles = std::min(total_pairs, p.num_experts);
-        const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        const uint32_t simt_rows = fitq_bm16_simt_max_rows();
-        const uint32_t split     = (simt_rows != 0u && fitq_bm16_split_simt_enabled()) ? 1u : 0u;
-        if (split != 0u) {
-            hipLaunchKernelGGL(k_fitq_moe_w2_het_simt_bm16_tiled,
-                               dim3(gx, gy), dim3(256), 0, s,
-                               static_cast<const int8_t*>(mid_a8),
-                               static_cast<const float*>(mid_amax),
-                               static_cast<const int32_t*>(mid_suma),
-                               static_cast<const int32_t*>(off_i32),
-                               static_cast<const uint32_t*>(w2_slab_u32),
-                               w2_descs_dev,
-                               static_cast<const uint16_t*>(w2_srow_f16),
-                               static_cast<const uint32_t*>(w2_osigns_u32),
-                               static_cast<uint16_t*>(y_pair_bf16_out),
-                               static_cast<const uint32_t*>(num_tiles_u32),
-                               static_cast<const uint32_t*>(tile_desc_u32),
-                               p.hidden_size, p.inter_size, p.rot_out, simt_rows);
-        }
-        hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm16_tiled,
-                           dim3(gx, gy), dim3(256), 0, s,
-                           static_cast<const int8_t*>(mid_a8),
-                           static_cast<const float*>(mid_amax),
-                           static_cast<const int32_t*>(mid_suma),
-                           static_cast<const int32_t*>(off_i32),
-                           static_cast<const uint32_t*>(w2_slab_u32),
-                           w2_descs_dev,
-                           static_cast<const uint16_t*>(w2_srow_f16),
-                           static_cast<const uint32_t*>(w2_osigns_u32),
-                           static_cast<uint16_t*>(y_pair_bf16_out),
-                           static_cast<const uint32_t*>(num_tiles_u32),
-                           static_cast<const uint32_t*>(tile_desc_u32),
-                           p.hidden_size, p.inter_size, p.rot_out, simt_rows, split);
-    } else {
-        hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
-                           static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
-                           p.num_experts, 64u);
-        const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
-        const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        auto run_w2 = [&]<int MinB>() {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB>),
-                           dim3(gx, gy), dim3(256), 0, s,
-                           static_cast<const int8_t*>(mid_a8),
-                           static_cast<const float*>(mid_amax),
-                           static_cast<const int32_t*>(mid_suma),
-                           static_cast<const int32_t*>(off_i32),
-                           static_cast<const uint32_t*>(w2_slab_u32),
-                           w2_descs_dev,
-                           static_cast<const uint16_t*>(w2_srow_f16),
-                           static_cast<const uint32_t*>(w2_osigns_u32),
-                           static_cast<uint16_t*>(y_pair_bf16_out),
-                           static_cast<const uint32_t*>(num_tiles_u32),
-                           static_cast<const uint32_t*>(tile_desc_u32),
-                           p.hidden_size, p.inter_size, p.rot_out);
-        };
-        if (fitq_moe_bm64_1x8_enabled()) run_w2.template operator()<3>();
-        else                             run_w2.template operator()<2>();
-    }
+    fitq_launch_moe_w2_tiled_impl<false>(stream, mid_a8, mid_amax, mid_suma, off_i32, w2_slab_u32, w2_descs_dev,
+                                         w2_srow_f16, w2_osigns_u32, nullptr, tile_ws, y_pair_bf16_out, total_pairs,
+                                         max_rows_per_expert, p);
+}
+
+void launch_fitq_moe_w2_het_a8_wmma_atomic_tiled(void* stream,
+                                                 const void* mid_a8,
+                                                 const void* mid_amax,
+                                                 const void* mid_suma,
+                                                 const void* off_i32,
+                                                 const void* w2_slab_u32,
+                                                 const FitqExpertDesc* w2_descs_dev,
+                                                 const void* w2_srow_f16,
+                                                 const void* w2_osigns_u32,
+                                                 const void* src_pair_i32,
+                                                 void* tile_ws,
+                                                 void* out_f32,
+                                                 uint32_t total_pairs,
+                                                 uint32_t max_rows_per_expert,
+                                                 const FitqMoeParams& p) {
+    fitq_launch_moe_w2_tiled_impl<true>(stream, mid_a8, mid_amax, mid_suma, off_i32, w2_slab_u32, w2_descs_dev,
+                                        w2_srow_f16, w2_osigns_u32, src_pair_i32, tile_ws, out_f32, total_pairs,
+                                        max_rows_per_expert, p);
 }
 
 // ============================================================================

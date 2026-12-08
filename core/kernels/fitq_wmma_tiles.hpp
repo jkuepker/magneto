@@ -65,4 +65,21 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                                           uint32_t max_rows_per_expert,
                                           const FitqMoeParams& p);
 
+// Direct-atomic FP32 variant of `w2` (`out_f32 [T, H]` must be zeroed by caller; skips `ypair` + scatter_combine).
+void launch_fitq_moe_w2_het_a8_wmma_atomic_tiled(void* stream,
+                                                 const void* mid_a8,
+                                                 const void* mid_amax,
+                                                 const void* mid_suma,
+                                                 const void* off_i32,
+                                                 const void* w2_slab_u32,
+                                                 const FitqExpertDesc* w2_descs_dev,
+                                                 const void* w2_srow_f16,
+                                                 const void* w2_osigns_u32,
+                                                 const void* src_pair_i32,
+                                                 void* tile_ws,
+                                                 void* out_f32,
+                                                 uint32_t total_pairs,
+                                                 uint32_t max_rows_per_expert,
+                                                 const FitqMoeParams& p);
+
 } // namespace magneto::kernels
