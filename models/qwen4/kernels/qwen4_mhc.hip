@@ -25,8 +25,9 @@
 //     (`0` switches to hi-only).
 //     Fused WMMA (H == 2048, lowrank <= 256, 16 B aligned views): k_hc_norm_down_wmma_f (norm + split + W_down WMMA +
 //     silu, inj fused) -> k_hc_up_mix_wmma_f (W_up WMMA + sigmoid * hn mean); only r_inv [T, 4] and d [T, lowrank]
-//     F32 touch memory. For T >= 64 (MAGNETO_Q4_MHC_BM64, default 1) the same two kernels run with 64-token blocks
-//     (k_hc_norm_down_wmma_f_bm64 / k_hc_up_mix_wmma_f_bm64: every W tile feeds 4 token tiles; bitwise equal outputs).
+//     F32 touch memory. For T >= 32 (MAGNETO_Q4_MHC_BM32, default 1; MAGNETO_Q4_MHC_BM64=0 also disables) the same two kernels
+//     run with 32-token blocks (k_hc_norm_down_wmma_f_bm32 / k_hc_up_mix_wmma_f_bm32: every W tile feeds 2 token
+//     tiles; bitwise equal outputs).
 //     T == 1 decode (Class X, fused norm + down): MAGNETO_Q4_HC_T1_MULTI (default 1) = 4 weight rows per block
 //     (k_hc_norm_down_x_i8_t1_multi, bit-identical per row to k_hc_norm_down_x_i8_t1). Otherwise hipBLASLt: two BF16 -> F32 GEMMs per projection into ONE F32 buffer (alpha = 1;
 //     beta = 0, then 1) with SIMT elementwise glue (norm + split [+ inj], silu + split, sigmoid * hn mean epilogue).
@@ -1879,14 +1880,16 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// BM = 64 variants (MAGNETO_Q4_MHC_BM64, default ON, T >= 64). One block owns 64 tokens (4 WMMA M tiles), so every
-// W tile (W_down 16 x K, W_up 16 x r) fetched from global memory and staged through wave-private LDS feeds 4 token
-// tiles (4x fewer W loads / stages than kFBM = 16). Per-accumulator WMMA sequence, hn / d hi-lo split, r_inv, silu,
-// sigmoid and every fold are the kFBM = 16 kernels' arithmetic verbatim => d, x_out, r_inv AND inj are bitwise equal
-// to the kFBM = 16 kernels (MAGNETO_Q4_MHC_BM64=0 vs 1 needs no tolerance).
+// BM = 32 variants (MAGNETO_Q4_MHC_BM32, default ON, T >= 32; MAGNETO_Q4_MHC_BM64=0 is honored as a disable alias).
+// One block owns 32 tokens (2 WMMA M tiles), so every W tile (W_down 16 x K, W_up 16 x r) fetched from global memory
+// and staged through wave-private LDS feeds 2 token tiles (2x fewer W loads / stages than kFBM = 16) while the
+// per-wave accumulators stay at 4 (down) / 6 (up) v8f32 and one token per staging thread keeps every live range
+// short (zero spills). Per-accumulator WMMA sequence, hn / d hi-lo split, r_inv, silu, sigmoid and every fold are
+// the kFBM = 16 kernels' arithmetic verbatim => d, x_out, r_inv AND inj are bitwise equal to the kFBM = 16 kernels
+// (MAGNETO_Q4_MHC_BM32=0 vs 1 needs no tolerance).
 // ---------------------------------------------------------------------------------------------------------
-constexpr uint32_t kBM64 = 64u;  // tokens per block (4 WMMA M tiles)
-constexpr uint32_t kBK64 = 64u;  // K (down) / r (up) chunk staged per barrier pair
+constexpr uint32_t kBM32 = 32u;  // tokens per block (2 WMMA M tiles)
+constexpr uint32_t kBKC  = 64u;  // K (down) / r (up) chunk staged per barrier pair
 
 // Wave-private 16 x 32 W tile ([r][c ^ ((r >> 2) & 3)], 4 uint4 per row = one 64 B row segment per 4 lanes), staged from
 // two uint4 per lane (rows sub_r and sub_r + 8), fenced on both sides (WAR / RAW). Conflict-free for the 16-row
@@ -1926,64 +1929,60 @@ __device__ __forceinline__ void hn_split8(uint4 hv, uint4 nw, float r, bool ok, 
     }
 }
 
-// One 32-wide K half (hf = 0 / 1) of the 64-wide chunk: 2 K-steps x 4 M tiles x (hi, lo) x (W tile 0, W tile 1).
-// Activation fragments are streamed one M tile at a time (read once, reused by both W tiles); every accumulator sees
-// K ascending with (hi, lo) per 16-wide step, exactly the kFBM = 16 sequence. M tiles past the ragged tail are skipped
-// on a wave-uniform condition (their tokens are all zero / never stored).
-__device__ __forceinline__ void down64_half(v8f32 (&acc0)[4], v8f32 (&acc1)[4], bool has1, v8bf16 wa0, v8bf16 wa1,
-                                            v8bf16 wb0, v8bf16 wb1, const uint4 (&shi)[kBM64][8],
-                                            const uint4 (&slo)[kBM64][8], uint32_t hf, uint32_t l_idx,
-                                            uint32_t h_hlf, uint32_t m_valid) {
+// One W tile's 32-wide K half (hf = 0 / 1 of the 64-wide chunk) against both token tiles (M tiles 0 / 1): 2 K-steps x
+// (hi, lo). Only ONE W fragment and one (hi, lo) activation fragment pair are live at a time (the W tile stays in
+// wave-private LDS, fragments are read per K-step); every accumulator sees K ascending with (hi, lo) per 16-wide step,
+// exactly the kFBM = 16 sequence. M tile 1 is skipped on a wave-uniform condition when the block's tokens end inside
+// M tile 0 (tail tokens are zero / never stored); M tile 0 always holds token 0 (m_valid >= 1).
+__device__ __forceinline__ void down32_tile(v8f32& a0, v8f32& a1, const uint4 (&sw)[16][4],
+                                            const uint4 (&shi)[kBM32][8], const uint4 (&slo)[kBM32][8],
+                                            uint32_t hf, uint32_t l_idx, uint32_t h_hlf, uint32_t m_valid) {
 #pragma unroll
     for (uint32_t kk = 0u; kk < 2u; ++kk) {
-        v8bf16 wA = wa0;
-        v8bf16 wB = wb0;
-        if (kk == 1u) {
-            wA = wa1;
-            wB = wb1;
+        const v8bf16   wf = read_w2(sw, l_idx, kk * 2u + h_hlf);
+        const uint32_t c  = (hf * 4u + kk * 2u + h_hlf) ^ (l_idx & 7u);
+        {
+            const v8bf16 xh = u4_to_v8bf16(shi[l_idx][c]);
+            const v8bf16 xl = u4_to_v8bf16(slo[l_idx][c]);
+            a0              = wmma_bf16(wf, xh, a0);
+            a0              = wmma_bf16(wf, xl, a0);
         }
-        const uint32_t c = (hf * 4u + kk * 2u + h_hlf) ^ (l_idx & 7u);
-#pragma unroll
-        for (uint32_t m = 0u; m < 4u; ++m) {
-            if (m * 16u < m_valid) {  // wave-uniform
-                const v8bf16 xh = u4_to_v8bf16(shi[m * 16u + l_idx][c]);
-                const v8bf16 xl = u4_to_v8bf16(slo[m * 16u + l_idx][c]);
-                acc0[m]         = wmma_bf16(wA, xh, acc0[m]);
-                acc0[m]         = wmma_bf16(wA, xl, acc0[m]);
-                if (has1) {  // wave-uniform
-                    acc1[m] = wmma_bf16(wB, xh, acc1[m]);
-                    acc1[m] = wmma_bf16(wB, xl, acc1[m]);
-                }
-            }
+        if (16u < m_valid) {  // wave-uniform
+            const v8bf16 xh = u4_to_v8bf16(shi[16u + l_idx][c]);
+            const v8bf16 xl = u4_to_v8bf16(slo[16u + l_idx][c]);
+            a1              = wmma_bf16(wf, xh, a1);
+            a1              = wmma_bf16(wf, xl, a1);
         }
     }
 }
 
-// Kernel 1 (BM = 64): grid (ceil(T / 64))', block 256 -> 64 tokens. LDS 25,600 B (2 blocks / CU).
-//   pass 1: wave -> 32 (token, stream) rows, same per-row arithmetic as the kFBM = 16 kernel => r_inv bitwise equal.
+// Kernel 1 (BM = 32): grid (ceil(T / 32))', block 256 -> 32 tokens. LDS 16,896 B (3 blocks / CU).
+//   pass 1: wave -> 16 (token, stream) rows, same per-row arithmetic as the kFBM = 16 kernel => r_inv bitwise equal.
 //   pass 2: K = 8192 in 64-wide chunks (two per 128-wide kFBM = 16 chunk; the k0 loop is 128 wide with an unrolled
 //           parity pass p so the W_inj accumulators of "even" / "odd" 64-halves are compile-time registers).
-//           Thread (tm = tid >> 3, c8 = tid & 7) stages tokens tm and tm + 32 (one uint4 of h each, one shared norm_w
-//           uint4). Wave w owns W_down row tiles 16 w and 16 (w + 8); the 4 W groups (tile x 32-wide half) are
-//           loaded early (global latency hidden behind hn split + barrier / the first half's WMMAs), staged through
-//           wave-private LDS and kept as 4 A fragments per half; each fragment pair feeds all 4 token tiles.
+//           Thread (tm = tid >> 3, c8 = tid & 7) stages ONE token (one uint4 of h and of norm_w). Wave w owns the
+//           W_down row tiles 16 w and 16 (w + 8): per (W tile, 32-wide K half) the group is loaded one step ahead,
+//           staged through wave-private LDS and consumed one K-step fragment at a time by both token tiles.
 //   inj:    lane c8 of the kFBM = 16 kernel's 16-lane group covers K offsets 8 c8 (c8 < 8: first 64 of the 128 chunk,
 //           c8 >= 8: second 64). The even / odd 64-chains below are exactly those two half-groups' chains, merged by
 //           group8_sum(even) + group8_sum(odd) == group16_sum (the xor-8 step is a commutative add) => bit-equal inj.
-// VGPR: 8 x v8f32 acc (64) + 16 W-stage + 16 W frags + 16 inj + ~40 staging / addressing.
+// VGPR (peak, activation phase): 4 x v8f32 acc (32) + W group in flight (8) + W_inj (16) + hv / nw (8) + inj accumulators
+// (8) + hn F32 / hi / lo (16) + addressing ~ 100; WMMA phase ~ 32 + 8 + 8 + 8 + addressing ~ 70. Scalar named
+// accumulators only (no register arrays) so nothing can be promoted to scratch.
 template <bool kWithInj>
-__global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
+__global__ __launch_bounds__(kThreads, 2) void k_hc_norm_down_wmma_f_bm32(
     const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const uint16_t* __restrict__ w_down,
     const uint16_t* __restrict__ w_inj, float* __restrict__ r_inv, float* __restrict__ d, float* __restrict__ inj,
     uint32_t num_tokens, uint32_t lowrank, float eps) {
-    __shared__ float s_rinv[kBM64][4];      //  1,024 B
-    __shared__ uint4 s_hi[kBM64][8];        //  8,192 B  hn_hi chunk, [tm][c ^ (tm & 7)]
-    __shared__ uint4 s_lo[kBM64][8];        //  8,192 B  hn_lo chunk, [tm][c ^ (tm & 7)]
+    __shared__ float s_rinv[kBM32][4];      //    512 B
+    __shared__ uint4 s_hi[kBM32][8];        //  4,096 B  hn_hi chunk, [tm][c ^ (tm & 7)]
+    __shared__ uint4 s_lo[kBM32][8];        //  4,096 B  hn_lo chunk, [tm][c ^ (tm & 7)]
     __shared__ uint4 s_w[kWaves][16][4];    //  8,192 B  wave-private W_down 16 x 32 tiles
-    static_assert(sizeof(s_rinv) + sizeof(s_hi) + sizeof(s_lo) + sizeof(s_w) == 25600u, "bm64 down LDS footprint");
-    const uint32_t t0 = blockIdx.x * kBM64;
+    static_assert(sizeof(s_rinv) + sizeof(s_hi) + sizeof(s_lo) + sizeof(s_w) == 16896u, "bm32 down LDS footprint");
+    static_assert(kThreads == kBM32 * 8u, "one staging thread per (token, uint4 column)");
+    const uint32_t t0 = blockIdx.x * kBM32;
     if (t0 >= num_tokens) return;  // block-uniform (stall-avoidance padding), before any barrier
-    const uint32_t  m_valid = (num_tokens - t0) < kBM64 ? (num_tokens - t0) : kBM64;
+    const uint32_t  m_valid = (num_tokens - t0) < kBM32 ? (num_tokens - t0) : kBM32;
     const uint32_t  tid     = threadIdx.x;
     const uint32_t  lane    = tid & 31u;
     const uint32_t  wid     = tid >> 5;
@@ -1991,8 +1990,8 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
 
     // ---- pass 1: r_inv[t, s] = 1 / sqrt(mean_c h[t, s, c]^2 + eps) (kFBM = 16 arithmetic, verbatim) ----
 #pragma unroll 1
-    for (uint32_t q = 0u; q < 32u; ++q) {
-        const uint32_t g  = wid * 32u + q;
+    for (uint32_t q = 0u; q < 16u; ++q) {
+        const uint32_t g  = wid * 16u + q;
         const uint32_t tm = g >> 2;
         const uint32_t s  = g & 3u;
         float          r  = 0.0f;
@@ -2015,12 +2014,10 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
     }
     q4_lds_barrier();
 
-    // ---- pass 2: streamed 64-wide K chunks -> hn hi/lo (LDS) -> W_down WMMA for 4 token tiles ----
-    const uint32_t  tmA    = tid >> 3;  // staging token rows tmA and tmA + 32 (8 threads per row)
-    const uint32_t  tmB    = tmA + 32u;
+    // ---- pass 2: streamed 64-wide K chunks -> hn hi/lo (LDS) -> W_down WMMA for 2 token tiles ----
+    const uint32_t  tmA    = tid >> 3;  // staging token row (8 threads per row)
     const uint32_t  c8     = tid & 7u;  // staging uint4 column within the 64-wide chunk
     const bool      okA    = tmA < m_valid;
-    const bool      okB    = tmB < m_valid;
     const uint32_t  h_hlf  = lane >> 4;
     const uint32_t  l_idx  = lane & 15u;
     const uint32_t  sub_r  = lane >> 2;  // W staging: 8 rows x 64 B per load (rows sub_r, sub_r + 8)
@@ -2030,26 +2027,25 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
     const bool      has0   = r_t0 < lowrank;  // wave-uniform
     const bool      has1   = r_t1 < lowrank;  // wave-uniform; implies has0
     const uint16_t* hrowA  = hb + uint64_t(okA ? tmA : 0u) * kFK + c8 * 8u;
-    const uint16_t* hrowB  = hb + uint64_t(okB ? tmB : 0u) * kFK + c8 * 8u;
     const uint16_t* nwp    = norm_w + c8 * 8u;
     const uint16_t* wd0    = w_down + uint64_t(has0 ? (r_t0 + sub_r) : 0u) * kFK + sub_c * 8u;
     const uint16_t* wd1    = w_down + uint64_t(has1 ? (r_t1 + sub_r) : 0u) * kFK + sub_c * 8u;
     const uint4     z4     = make_uint4(0u, 0u, 0u, 0u);
-    const v8bf16    wz     = u4_to_v8bf16(z4);
     const v8f32     z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    v8f32           acc0[4] = {z8, z8, z8, z8};
-    v8f32           acc1[4] = {z8, z8, z8, z8};
-    [[maybe_unused]] float4 iaAe = make_float4(0.0f, 0.0f, 0.0f, 0.0f), iaAo = iaAe, iaBe = iaAe, iaBo = iaAe;
+    v8f32           acc0_0 = z8;  // W tile 0, token tile 0 / 1
+    v8f32           acc0_1 = z8;
+    v8f32           acc1_0 = z8;  // W tile 1, token tile 0 / 1
+    v8f32           acc1_1 = z8;
+    [[maybe_unused]] float4 iaE = make_float4(0.0f, 0.0f, 0.0f, 0.0f), iaO = iaE;
 
 #pragma unroll 1
-    for (uint32_t k0 = 0u; k0 < kFK; k0 += 2u * kBK64) {
+    for (uint32_t k0 = 0u; k0 < kFK; k0 += 2u * kBKC) {
 #pragma unroll
         for (uint32_t p = 0u; p < 2u; ++p) {  // p: even / odd 64-wide half of the 128-wide step (compile-time)
-            const uint32_t kb = k0 + p * kBK64;
-            // Activation-side loads first, then W groups (tile 0 / tile 1, K half 0): their latency hides behind the
-            // hn split and the block barrier. No private arrays anywhere (PRIV = 0).
+            const uint32_t kb = k0 + p * kBKC;
+            // Activation-side loads first, then the first W group (tile 0, K half 0): its latency hides behind the hn
+            // split and the block barrier. No private arrays anywhere (PRIV = 0).
             const uint4 hvA = okA ? *reinterpret_cast<const uint4*>(hrowA + kb) : z4;
-            const uint4 hvB = okB ? *reinterpret_cast<const uint4*>(hrowB + kb) : z4;
             const uint4 nw  = *reinterpret_cast<const uint4*>(nwp + kb);
             [[maybe_unused]] uint4 wi0 = z4, wi1 = z4, wi2 = z4, wi3 = z4;
             if constexpr (kWithInj) {
@@ -2059,77 +2055,55 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
                 wi2 = *reinterpret_cast<const uint4*>(wip + 2ull * kFK);
                 wi3 = *reinterpret_cast<const uint4*>(wip + 3ull * kFK);
             }
-            uint4 wa0 = z4, wa1 = z4;  // tile 0 group
-            uint4 wb0 = z4, wb1 = z4;  // tile 1 group
+            uint4 wa0 = z4, wa1 = z4;  // W group in flight (tile 0, K half 0)
             if (has0) {                // wave-uniform
                 wa0 = *reinterpret_cast<const uint4*>(wd0 + kb);
                 wa1 = *reinterpret_cast<const uint4*>(wd0 + kb + 8ull * kFK);
             }
-            if (has1) {  // wave-uniform
-                wb0 = *reinterpret_cast<const uint4*>(wd1 + kb);
-                wb1 = *reinterpret_cast<const uint4*>(wd1 + kb + 8ull * kFK);
-            }
 
-            const uint32_t sidx = kb >> 11;  // stream (kFH == 2048): chunk-uniform
-            uint4          hiA, loA, hiB, loB;
-            float4         xA0, xA1, xB0, xB1;
-            hn_split8(hvA, nw, s_rinv[tmA][sidx], okA, hiA, loA, xA0, xA1);
-            hn_split8(hvB, nw, s_rinv[tmB][sidx], okB, hiB, loB, xB0, xB1);
+            uint4  hiA, loA;
+            float4 xA0, xA1;
+            hn_split8(hvA, nw, s_rinv[tmA][kb >> 11], okA, hiA, loA, xA0, xA1);  // stream kb / kFH: chunk-uniform
             s_hi[tmA][c8 ^ (tmA & 7u)] = hiA;  // tail tokens stage zeros
             s_lo[tmA][c8 ^ (tmA & 7u)] = loA;
-            s_hi[tmB][c8 ^ (tmB & 7u)] = hiB;
-            s_lo[tmB][c8 ^ (tmB & 7u)] = loB;
             if constexpr (kWithInj) {
                 if (p == 0u) {
-                    iaAe.x = dot8(wi0, xA0, xA1, iaAe.x);
-                    iaAe.y = dot8(wi1, xA0, xA1, iaAe.y);
-                    iaAe.z = dot8(wi2, xA0, xA1, iaAe.z);
-                    iaAe.w = dot8(wi3, xA0, xA1, iaAe.w);
-                    iaBe.x = dot8(wi0, xB0, xB1, iaBe.x);
-                    iaBe.y = dot8(wi1, xB0, xB1, iaBe.y);
-                    iaBe.z = dot8(wi2, xB0, xB1, iaBe.z);
-                    iaBe.w = dot8(wi3, xB0, xB1, iaBe.w);
+                    iaE.x = dot8(wi0, xA0, xA1, iaE.x);
+                    iaE.y = dot8(wi1, xA0, xA1, iaE.y);
+                    iaE.z = dot8(wi2, xA0, xA1, iaE.z);
+                    iaE.w = dot8(wi3, xA0, xA1, iaE.w);
                 } else {
-                    iaAo.x = dot8(wi0, xA0, xA1, iaAo.x);
-                    iaAo.y = dot8(wi1, xA0, xA1, iaAo.y);
-                    iaAo.z = dot8(wi2, xA0, xA1, iaAo.z);
-                    iaAo.w = dot8(wi3, xA0, xA1, iaAo.w);
-                    iaBo.x = dot8(wi0, xB0, xB1, iaBo.x);
-                    iaBo.y = dot8(wi1, xB0, xB1, iaBo.y);
-                    iaBo.z = dot8(wi2, xB0, xB1, iaBo.z);
-                    iaBo.w = dot8(wi3, xB0, xB1, iaBo.w);
+                    iaO.x = dot8(wi0, xA0, xA1, iaO.x);
+                    iaO.y = dot8(wi1, xA0, xA1, iaO.y);
+                    iaO.z = dot8(wi2, xA0, xA1, iaO.z);
+                    iaO.w = dot8(wi3, xA0, xA1, iaO.w);
                 }
             }
             q4_lds_barrier();  // hn hi / lo chunk visible (block-uniform, outside every wave-conditional)
 
+            // W groups (tile, K half): (0,0) -> (1,0) -> (0,1) -> (1,1); each successor is loaded before the current
+            // group's WMMAs (has1 implies has0). Per accumulator the K order is half 0 then half 1, as in kFBM = 16.
             if (has0) {  // wave-uniform
-                v8bf16 wfA0 = wz, wfA1 = wz, wfB0 = wz, wfB1 = wz;
                 stage_w2(s_w[wid], sub_r, sub_c, wa0, wa1);
-                wfA0 = read_w2(s_w[wid], l_idx, h_hlf);
-                wfA1 = read_w2(s_w[wid], l_idx, 2u + h_hlf);
-                if (has1) {
-                    stage_w2(s_w[wid], sub_r, sub_c, wb0, wb1);
-                    wfB0 = read_w2(s_w[wid], l_idx, h_hlf);
-                    wfB1 = read_w2(s_w[wid], l_idx, 2u + h_hlf);
+                if (has1) {  // wave-uniform
+                    wa0 = *reinterpret_cast<const uint4*>(wd1 + kb);
+                    wa1 = *reinterpret_cast<const uint4*>(wd1 + kb + 8ull * kFK);
                 }
-                // K half 1 groups in flight during the half-0 WMMAs
+                down32_tile(acc0_0, acc0_1, s_w[wid], s_hi, s_lo, 0u, l_idx, h_hlf, m_valid);
+                if (has1) stage_w2(s_w[wid], sub_r, sub_c, wa0, wa1);
                 wa0 = *reinterpret_cast<const uint4*>(wd0 + kb + 32u);
                 wa1 = *reinterpret_cast<const uint4*>(wd0 + kb + 32u + 8ull * kFK);
-                if (has1) {
-                    wb0 = *reinterpret_cast<const uint4*>(wd1 + kb + 32u);
-                    wb1 = *reinterpret_cast<const uint4*>(wd1 + kb + 32u + 8ull * kFK);
-                }
-                down64_half(acc0, acc1, has1, wfA0, wfA1, wfB0, wfB1, s_hi, s_lo, 0u, l_idx, h_hlf, m_valid);
-
+                if (has1) down32_tile(acc1_0, acc1_1, s_w[wid], s_hi, s_lo, 0u, l_idx, h_hlf, m_valid);
                 stage_w2(s_w[wid], sub_r, sub_c, wa0, wa1);
-                wfA0 = read_w2(s_w[wid], l_idx, h_hlf);
-                wfA1 = read_w2(s_w[wid], l_idx, 2u + h_hlf);
-                if (has1) {
-                    stage_w2(s_w[wid], sub_r, sub_c, wb0, wb1);
-                    wfB0 = read_w2(s_w[wid], l_idx, h_hlf);
-                    wfB1 = read_w2(s_w[wid], l_idx, 2u + h_hlf);
+                if (has1) {  // wave-uniform
+                    wa0 = *reinterpret_cast<const uint4*>(wd1 + kb + 32u);
+                    wa1 = *reinterpret_cast<const uint4*>(wd1 + kb + 32u + 8ull * kFK);
                 }
-                down64_half(acc0, acc1, has1, wfA0, wfA1, wfB0, wfB1, s_hi, s_lo, 1u, l_idx, h_hlf, m_valid);
+                down32_tile(acc0_0, acc0_1, s_w[wid], s_hi, s_lo, 1u, l_idx, h_hlf, m_valid);
+                if (has1) {  // wave-uniform
+                    stage_w2(s_w[wid], sub_r, sub_c, wa0, wa1);
+                    down32_tile(acc1_0, acc1_1, s_w[wid], s_hi, s_lo, 1u, l_idx, h_hlf, m_valid);
+                }
             }
             q4_lds_barrier();  // every wave is done with s_hi / s_lo before the next chunk overwrites them
         }
@@ -2137,14 +2111,10 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
 
     if constexpr (kWithInj) {
         // Lanes c8 = 0..7 of an 8-lane group own one token: xor 1, 2, 4 never crosses the group (all 32 lanes shuffle).
-        const float a0 = group8_sum(iaAe.x) + group8_sum(iaAo.x);
-        const float a1 = group8_sum(iaAe.y) + group8_sum(iaAo.y);
-        const float a2 = group8_sum(iaAe.z) + group8_sum(iaAo.z);
-        const float a3 = group8_sum(iaAe.w) + group8_sum(iaAo.w);
-        const float b0 = group8_sum(iaBe.x) + group8_sum(iaBo.x);
-        const float b1 = group8_sum(iaBe.y) + group8_sum(iaBo.y);
-        const float b2 = group8_sum(iaBe.z) + group8_sum(iaBo.z);
-        const float b3 = group8_sum(iaBe.w) + group8_sum(iaBo.w);
+        const float a0 = group8_sum(iaE.x) + group8_sum(iaO.x);
+        const float a1 = group8_sum(iaE.y) + group8_sum(iaO.y);
+        const float a2 = group8_sum(iaE.z) + group8_sum(iaO.z);
+        const float a3 = group8_sum(iaE.w) + group8_sum(iaO.w);
         if (c8 == 0u && okA) {
             float* ip = inj + uint64_t(t0 + tmA) * 4u;
             ip[0] = 2.0f * sigmoid_f32(a0 * 0.25f);
@@ -2152,22 +2122,17 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_wmma_f_bm64(
             ip[2] = 2.0f * sigmoid_f32(a2 * 0.25f);
             ip[3] = 2.0f * sigmoid_f32(a3 * 0.25f);
         }
-        if (c8 == 0u && okB) {
-            float* ip = inj + uint64_t(t0 + tmB) * 4u;
-            ip[0] = 2.0f * sigmoid_f32(b0 * 0.25f);
-            ip[1] = 2.0f * sigmoid_f32(b1 * 0.25f);
-            ip[2] = 2.0f * sigmoid_f32(b2 * 0.25f);
-            ip[3] = 2.0f * sigmoid_f32(b3 * 0.25f);
-        }
     }
-#pragma unroll
-    for (uint32_t m = 0u; m < 4u; ++m) {
-        const uint32_t tok = m * 16u + l_idx;
-        if (tok < m_valid) {
-            float* drow = d + uint64_t(t0 + tok) * lowrank + h_hlf * 8u;
-            if (has0) store_silu8(drow + r_t0, acc0[m]);
-            if (has1) store_silu8(drow + r_t1, acc1[m]);
-        }
+    // Accumulator lane l owns token (16 m + l_idx) and the 8 contiguous W rows 8 h_hlf .. + 7 of the tile.
+    if (l_idx < m_valid) {
+        float* drow = d + uint64_t(t0 + l_idx) * lowrank + h_hlf * 8u;
+        if (has0) store_silu8(drow + r_t0, acc0_0);
+        if (has1) store_silu8(drow + r_t1, acc1_0);
+    }
+    if (16u + l_idx < m_valid) {
+        float* drow = d + uint64_t(t0 + 16u + l_idx) * lowrank + h_hlf * 8u;
+        if (has0) store_silu8(drow + r_t0, acc0_1);
+        if (has1) store_silu8(drow + r_t1, acc1_1);
     }
 }
 
@@ -2307,47 +2272,48 @@ __device__ __forceinline__ void fold_up8(v8f32& out, v8f32 u, uint4 hv, uint4 nw
     out[7] = fmaf(sigmoid_f32_fast(u[7]), (bf_hi(hv.w) * r) * (1.0f + bf_hi(nw.w)), out[7]);
 }
 
-// One 16-wide r K-step (uint4 column `col` of the 64-wide staged d chunk) for the 4 token tiles: u_hi / u_lo chains
-// stay separate (summed once per stream, as in the kFBM = 16 kernel). Ragged-tail M tiles are skipped wave-uniformly.
-__device__ __forceinline__ void up64_step(v8f32 (&uh)[4], v8f32 (&ul)[4], v8bf16 wf, const uint4 (&sdh)[kBM64][8],
-                                          const uint4 (&sdl)[kBM64][8], uint32_t col, uint32_t l_idx,
-                                          uint32_t m_valid) {
+// One 16-wide r K-step (uint4 column `col` of the 64-wide staged d chunk) for the 2 token tiles: u_hi / u_lo chains
+// stay separate (summed once per stream, as in the kFBM = 16 kernel). Token tile 1 is skipped wave-uniformly when the
+// block's tokens end inside tile 0 (m_valid >= 1, so tile 0 always holds token 0).
+__device__ __forceinline__ void up32_step(v8f32& uh0, v8f32& uh1, v8f32& ul0, v8f32& ul1, v8bf16 wf,
+                                          const uint4 (&sdh)[kBM32][8], const uint4 (&sdl)[kBM32][8], uint32_t col,
+                                          uint32_t l_idx, uint32_t m_valid) {
     const uint32_t c = col ^ (l_idx & 7u);
-#pragma unroll
-    for (uint32_t m = 0u; m < 4u; ++m) {
-        if (m * 16u < m_valid) {  // wave-uniform
-            uh[m] = wmma_bf16(wf, u4_to_v8bf16(sdh[m * 16u + l_idx][c]), uh[m]);
-            ul[m] = wmma_bf16(wf, u4_to_v8bf16(sdl[m * 16u + l_idx][c]), ul[m]);
-        }
+    uh0              = wmma_bf16(wf, u4_to_v8bf16(sdh[l_idx][c]), uh0);
+    ul0              = wmma_bf16(wf, u4_to_v8bf16(sdl[l_idx][c]), ul0);
+    if (16u < m_valid) {  // wave-uniform
+        uh1 = wmma_bf16(wf, u4_to_v8bf16(sdh[16u + l_idx][c]), uh1);
+        ul1 = wmma_bf16(wf, u4_to_v8bf16(sdl[16u + l_idx][c]), ul1);
     }
 }
 
-// Kernel 2 (BM = 64): grid (2048 / 128, (ceil(T / 64))'), block 256 -> 64 tokens x 128 hidden columns; wave w ->
-// columns c_base = 128 bx + 16 w. LDS 25,600 B. The d chunk [64 tokens][64 r] is split into d_hi / d_lo in LDS per
-// (stream, r-chunk) (2 block barriers per chunk; every trip count is a function of lowrank only => barrier-uniform),
-// so no 64 x 256 d tile has to live in LDS; per stream the wave accumulates u_hi / u_lo for the 4 token tiles
-// (8 x v8f32), then folds sigmoid(u_hi + u_lo) * hn into out[4] (4 x v8f32) -- 96 accumulator VGPRs. Each W_up 16 x 64
-// group is loaded once per (stream, chunk) for all 64 tokens (4x fewer W_up loads than kFBM = 16). lowrank % 16 == 0
-// and <= 256: chunks / halves / K-steps beyond lowrank are skipped wave-uniformly, d columns >= lowrank and tail
-// tokens stage zeros.
-__global__ __launch_bounds__(kThreads) void k_hc_up_mix_wmma_f_bm64(
+// Kernel 2 (BM = 32): grid (2048 / 128, (ceil(T / 32))'), block 256 -> 32 tokens x 128 hidden columns; wave w ->
+// columns c_base = 128 bx + 16 w. LDS 16,896 B. The d chunk [32 tokens][64 r] is split into d_hi / d_lo in LDS per
+// (stream, r-chunk) by ONE staging thread per (token, uint4 column) (2 block barriers per chunk; every trip count is a
+// function of lowrank only => barrier-uniform); per stream the wave accumulates u_hi / u_lo for the 2 token tiles
+// (4 x v8f32), then folds sigmoid(u_hi + u_lo) * hn into out0 / out1 -- 48 accumulator VGPRs in named scalars (no
+// register arrays). Each W_up 16 x 64 group is loaded once per (stream, chunk) for all 32 tokens (2x fewer W_up loads
+// than kFBM = 16); the second 32-wide half is loaded after the first is staged. lowrank % 16 == 0 and <= 256: chunks /
+// halves / K-steps beyond lowrank are skipped wave-uniformly, d columns >= lowrank and tail tokens stage zeros.
+// VGPR (peak): 48 acc + 8 hv + 4 nw + 8 W group + d staging (8) + fragments (12) + addressing ~ 100.
+__global__ __launch_bounds__(kThreads, 2) void k_hc_up_mix_wmma_f_bm32(
     const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const uint16_t* __restrict__ w_up,
     const float* __restrict__ r_inv, const float* __restrict__ d, uint16_t* __restrict__ x_out, uint32_t num_tokens,
     uint32_t lowrank) {
-    __shared__ float s_rinv[kBM64][4];      //  1,024 B
-    __shared__ uint4 s_dhi[kBM64][8];       //  8,192 B  d_hi chunk, [tm][c ^ (tm & 7)]
-    __shared__ uint4 s_dlo[kBM64][8];       //  8,192 B  d_lo chunk, [tm][c ^ (tm & 7)]
+    __shared__ float s_rinv[kBM32][4];      //    512 B
+    __shared__ uint4 s_dhi[kBM32][8];       //  4,096 B  d_hi chunk, [tm][c ^ (tm & 7)]
+    __shared__ uint4 s_dlo[kBM32][8];       //  4,096 B  d_lo chunk, [tm][c ^ (tm & 7)]
     __shared__ uint4 s_w[kWaves][16][4];    //  8,192 B  wave-private W_up 16 x 32 tiles
-    static_assert(sizeof(s_rinv) + sizeof(s_dhi) + sizeof(s_dlo) + sizeof(s_w) == 25600u, "bm64 up LDS footprint");
-    static_assert(kThreads == kBM64 * 4u, "s_rinv fill maps one thread per (token, stream)");
-    const uint32_t t0 = blockIdx.y * kBM64;
+    static_assert(sizeof(s_rinv) + sizeof(s_dhi) + sizeof(s_dlo) + sizeof(s_w) == 16896u, "bm32 up LDS footprint");
+    static_assert(kThreads == kBM32 * 8u, "one d-staging thread per (token, uint4 column)");
+    const uint32_t t0 = blockIdx.y * kBM32;
     if (t0 >= num_tokens) return;  // block-uniform (stall-avoidance padding), before the first barrier
-    const uint32_t m_valid = (num_tokens - t0) < kBM64 ? (num_tokens - t0) : kBM64;
+    const uint32_t m_valid = (num_tokens - t0) < kBM32 ? (num_tokens - t0) : kBM32;
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t wid     = tid >> 5;
 
-    {
+    if (tid < kBM32 * 4u) {  // block-uniform barrier-free fill; visible after the first barrier in the chunk loop
         const uint32_t tm = tid >> 2;
         const uint32_t s  = tid & 3u;
         s_rinv[tm][s]     = tm < m_valid ? r_inv[uint64_t(t0 + tm) * 4u + s] : 0.0f;
@@ -2361,49 +2327,45 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix_wmma_f_bm64(
     const uint64_t r8     = uint64_t(8u) * lowrank;
     const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
     const v8f32    z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    v8f32          out[4] = {z8, z8, z8, z8};
+    const uint32_t tm_s   = tid >> 3;  // d staging: token row and uint4 column of the 64-wide chunk
+    const uint32_t c8_s   = tid & 7u;
+    const bool     ok0    = l_idx < m_valid;           // token tile 0 / 1 lane validity
+    const bool     ok1    = (16u + l_idx) < m_valid;
+    v8f32          out0   = z8;
+    v8f32          out1   = z8;
 
 #pragma unroll 1
     for (uint32_t s = 0u; s < 4u; ++s) {
-        const uint32_t col = s * kFH;
-        uint4          hv[4];
-#pragma unroll
-        for (uint32_t m = 0u; m < 4u; ++m) {
-            const uint32_t tok = m * 16u + l_idx;
-            const bool     ok  = tok < m_valid;
-            hv[m] = ok ? *reinterpret_cast<const uint4*>(h + uint64_t(t0 + (ok ? tok : 0u)) * kFK + col + c_base +
-                                                         h_hlf * 8u)
-                       : z4;
-        }
+        const uint32_t  col = s * kFH;
+        const uint4     hv0 = ok0 ? *reinterpret_cast<const uint4*>(h + uint64_t(t0 + l_idx) * kFK + col + c_base +
+                                                                    h_hlf * 8u)
+                                  : z4;
+        const uint4     hv1 = ok1 ? *reinterpret_cast<const uint4*>(h + uint64_t(t0 + 16u + l_idx) * kFK + col +
+                                                                    c_base + h_hlf * 8u)
+                                  : z4;
         const uint4     nw   = *reinterpret_cast<const uint4*>(norm_w + col + c_base + h_hlf * 8u);
         const uint16_t* wrow = w_up + uint64_t(col + c_base + sub_r) * lowrank + sub_c * 8u;
-        v8f32           uh[4] = {z8, z8, z8, z8};
-        v8f32           ul[4] = {z8, z8, z8, z8};
+        v8f32           uh0  = z8;
+        v8f32           uh1  = z8;
+        v8f32           ul0  = z8;
+        v8f32           ul1  = z8;
 #pragma unroll 1
-        for (uint32_t rk = 0u; rk < lowrank; rk += kBK64) {
-            // W_up groups of this 64-wide chunk (32-wide halves x rows sub_r / sub_r + 8); latency hides behind the
-            // barrier + d staging below.
-            uint4          wh0a = z4, wh0b = z4, wh1a = z4, wh1b = z4;
-            const uint32_t rc0  = rk + sub_c * 8u;
+        for (uint32_t rk = 0u; rk < lowrank; rk += kBKC) {
+            // First W_up group of this chunk (K half 0 x rows sub_r / sub_r + 8); latency hides behind the barrier +
+            // d staging below.
+            uint4          wa = z4, wb = z4;
+            const uint32_t rc0 = rk + sub_c * 8u;
             if (rc0 < lowrank) {
-                wh0a = *reinterpret_cast<const uint4*>(wrow + rk);
-                wh0b = *reinterpret_cast<const uint4*>(wrow + r8 + rk);
-            }
-            if (rc0 + 32u < lowrank) {
-                wh1a = *reinterpret_cast<const uint4*>(wrow + rk + 32u);
-                wh1b = *reinterpret_cast<const uint4*>(wrow + r8 + rk + 32u);
+                wa = *reinterpret_cast<const uint4*>(wrow + rk);
+                wb = *reinterpret_cast<const uint4*>(wrow + r8 + rk);
             }
             q4_lds_barrier();  // WAR: every wave finished reading the previous chunk's s_dhi / s_dlo
-#pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-                const uint32_t e  = i * kThreads + tid;
-                const uint32_t tm = e >> 3;
-                const uint32_t c8 = e & 7u;
-                const uint32_t rc = rk + c8 * 8u;
+            {
+                const uint32_t rc = rk + c8_s * 8u;
                 float4         a  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 float4         b  = a;
-                if (tm < m_valid && rc < lowrank) {  // tail tokens / r >= lowrank stage zeros
-                    const float* dp = d + uint64_t(t0 + tm) * lowrank + rc;
+                if (tm_s < m_valid && rc < lowrank) {  // tail tokens / r >= lowrank stage zeros
+                    const float* dp = d + uint64_t(t0 + tm_s) * lowrank + rc;
                     a               = *reinterpret_cast<const float4*>(dp);
                     b               = *reinterpret_cast<const float4*>(dp + 4u);
                 }
@@ -2412,49 +2374,61 @@ __global__ __launch_bounds__(kThreads) void k_hc_up_mix_wmma_f_bm64(
                                             bf_pack2(a.z - bf_lo(hi.y), a.w - bf_hi(hi.y)),
                                             bf_pack2(b.x - bf_lo(hi.z), b.y - bf_hi(hi.z)),
                                             bf_pack2(b.z - bf_lo(hi.w), b.w - bf_hi(hi.w)));
-                s_dhi[tm][c8 ^ (tm & 7u)] = hi;
-                s_dlo[tm][c8 ^ (tm & 7u)] = lo;
+                s_dhi[tm_s][c8_s ^ (tm_s & 7u)] = hi;
+                s_dlo[tm_s][c8_s ^ (tm_s & 7u)] = lo;
             }
             q4_lds_barrier();  // RAW: s_dhi / s_dlo (and s_rinv on the first trip) visible; no wave-conditional barrier
 
             // ---- K half 0 (r = rk .. rk + 31); rk < lowrank here, so K-step 0 (16 wide) is always complete ----
-            stage_w2(s_w[wid], sub_r, sub_c, wh0a, wh0b);
-            up64_step(uh, ul, read_w2(s_w[wid], l_idx, h_hlf), s_dhi, s_dlo, h_hlf, l_idx, m_valid);
+            stage_w2(s_w[wid], sub_r, sub_c, wa, wb);
+            wa = z4;
+            wb = z4;
+            if (rc0 + 32u < lowrank) {  // K half 1 group in flight during the half-0 WMMAs
+                wa = *reinterpret_cast<const uint4*>(wrow + rk + 32u);
+                wb = *reinterpret_cast<const uint4*>(wrow + r8 + rk + 32u);
+            }
+            up32_step(uh0, uh1, ul0, ul1, read_w2(s_w[wid], l_idx, h_hlf), s_dhi, s_dlo, h_hlf, l_idx, m_valid);
             if (rk + 16u < lowrank) {  // wave-uniform
-                up64_step(uh, ul, read_w2(s_w[wid], l_idx, 2u + h_hlf), s_dhi, s_dlo, 2u + h_hlf, l_idx, m_valid);
+                up32_step(uh0, uh1, ul0, ul1, read_w2(s_w[wid], l_idx, 2u + h_hlf), s_dhi, s_dlo, 2u + h_hlf, l_idx,
+                          m_valid);
             }
             // ---- K half 1 (r = rk + 32 .. rk + 63) ----
             if (rk + 32u < lowrank) {  // wave-uniform
-                stage_w2(s_w[wid], sub_r, sub_c, wh1a, wh1b);
-                up64_step(uh, ul, read_w2(s_w[wid], l_idx, h_hlf), s_dhi, s_dlo, 4u + h_hlf, l_idx, m_valid);
+                stage_w2(s_w[wid], sub_r, sub_c, wa, wb);
+                up32_step(uh0, uh1, ul0, ul1, read_w2(s_w[wid], l_idx, h_hlf), s_dhi, s_dlo, 4u + h_hlf, l_idx,
+                          m_valid);
                 if (rk + 48u < lowrank) {  // wave-uniform
-                    up64_step(uh, ul, read_w2(s_w[wid], l_idx, 2u + h_hlf), s_dhi, s_dlo, 6u + h_hlf, l_idx, m_valid);
+                    up32_step(uh0, uh1, ul0, ul1, read_w2(s_w[wid], l_idx, 2u + h_hlf), s_dhi, s_dlo, 6u + h_hlf,
+                              l_idx, m_valid);
                 }
             }
         }
         // u[j] = (W_up d)[token, s * H + c_base + 8 h_hlf + j]; hn rebuilt with kernel 1's exact arithmetic.
-#pragma unroll
-        for (uint32_t m = 0u; m < 4u; ++m) {
-            fold_up8(out[m], uh[m] + ul[m], hv[m], nw, s_rinv[m * 16u + l_idx][s]);
-        }
+        fold_up8(out0, uh0 + ul0, hv0, nw, s_rinv[l_idx][s]);
+        fold_up8(out1, uh1 + ul1, hv1, nw, s_rinv[16u + l_idx][s]);
     }
-#pragma unroll
-    for (uint32_t m = 0u; m < 4u; ++m) {
-        const uint32_t tok = m * 16u + l_idx;
-        if (tok < m_valid) {
-            *reinterpret_cast<uint4*>(x_out + uint64_t(t0 + tok) * kFH + c_base + h_hlf * 8u) =
-                make_uint4(bf_pack2(out[m][0] * 0.25f, out[m][1] * 0.25f), bf_pack2(out[m][2] * 0.25f, out[m][3] * 0.25f),
-                           bf_pack2(out[m][4] * 0.25f, out[m][5] * 0.25f), bf_pack2(out[m][6] * 0.25f, out[m][7] * 0.25f));
-        }
+    if (ok0) {
+        *reinterpret_cast<uint4*>(x_out + uint64_t(t0 + l_idx) * kFH + c_base + h_hlf * 8u) =
+            make_uint4(bf_pack2(out0[0] * 0.25f, out0[1] * 0.25f), bf_pack2(out0[2] * 0.25f, out0[3] * 0.25f),
+                       bf_pack2(out0[4] * 0.25f, out0[5] * 0.25f), bf_pack2(out0[6] * 0.25f, out0[7] * 0.25f));
+    }
+    if (ok1) {
+        *reinterpret_cast<uint4*>(x_out + uint64_t(t0 + 16u + l_idx) * kFH + c_base + h_hlf * 8u) =
+            make_uint4(bf_pack2(out1[0] * 0.25f, out1[1] * 0.25f), bf_pack2(out1[2] * 0.25f, out1[3] * 0.25f),
+                       bf_pack2(out1[4] * 0.25f, out1[5] * 0.25f), bf_pack2(out1[6] * 0.25f, out1[7] * 0.25f));
     }
 }
 
-// MAGNETO_Q4_MHC_BM64 (default 1): BM = 64 token tiles for the fused Class F kernels when T >= kBM64 (0 = kFBM = 16).
-// Read once (first call) and cached: the launches stay HipGraph-invariant.
-bool mhc_bm64_enabled() noexcept {
+// MAGNETO_Q4_MHC_BM32 (default 1; "0" disables): BM = 32 token tiles for the fused Class F kernels when T >= kBM32
+// (0 = kFBM = 16). The earlier BM = 64 switch MAGNETO_Q4_MHC_BM64 == "0" is honored as a disable alias. Read once (first
+// call) and cached: the launches stay HipGraph-invariant.
+bool mhc_bm32_enabled() noexcept {
     static const bool enabled = []() {
-        const char* e = std::getenv("MAGNETO_Q4_MHC_BM64");
-        return !(e != nullptr && std::string_view(e) == "0");
+        const char* e32 = std::getenv("MAGNETO_Q4_MHC_BM32");
+        const char* e64 = std::getenv("MAGNETO_Q4_MHC_BM64");
+        const bool  off32 = e32 != nullptr && std::string_view(e32) == "0";
+        const bool  off64 = e64 != nullptr && std::string_view(e64) == "0";
+        return !(off32 || off64);
     }();
     return enabled;
 }
@@ -2478,27 +2452,27 @@ Status hc_collapse_f_wmma(HipStream& stream, const HcWeights& w, const DeviceVie
     uint16_t* const xo   = static_cast<uint16_t*>(x_out.dev_ptr);
     const uint32_t  n_m  = (num_tokens + kFBM - 1u) / kFBM;
 
-    if (num_tokens >= kBM64 && mhc_bm64_enabled()) {
-        // BM = 64: ceil(T / 64) blocks of 8 waves (T = 4096: 64 blocks = 512 waves); up grid (16, gy) with gy padded out
-        // of the 2048 * k +- 64 wave windows (T = 4096: 16 x 64 x 8 = 8192 -> gy 65). Padding blocks exit before barriers.
-        const uint32_t n_m64 = (num_tokens + kBM64 - 1u) / kBM64;
-        const uint32_t g1    = detail::moe_grid_avoid_stall(1u, n_m64, kWaves);
+    if (num_tokens >= kBM32 && mhc_bm32_enabled()) {
+        // BM = 32: ceil(T / 32) blocks of 8 waves (T = 4096: 128 blocks = 1024 waves); up grid (16, gy) with gy padded out
+        // of the 2048 * k +- 64 wave windows (T = 4096: 16 x 128 x 8 = 16384 -> gy 129). Padding blocks exit before barriers.
+        const uint32_t n_m32 = (num_tokens + kBM32 - 1u) / kBM32;
+        const uint32_t g1    = detail::moe_grid_avoid_stall(1u, n_m32, kWaves);
         if (inj_out != nullptr) {
-            hipLaunchKernelGGL((k_hc_norm_down_wmma_f_bm64<true>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_f_bm32<true>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
                                static_cast<const uint16_t*>(w.w_inj.dev_ptr), rinv, dws,
                                static_cast<float*>(inj_out->dev_ptr), num_tokens, R, eps);
         } else {
-            hipLaunchKernelGGL((k_hc_norm_down_wmma_f_bm64<false>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_f_bm32<false>), dim3(g1), dim3(kThreads), 0, st, hp, nwp, wdp,
                                static_cast<const uint16_t*>(nullptr), rinv, dws, static_cast<float*>(nullptr),
                                num_tokens, R, eps);
         }
-        Status s64 = hip_err(hipGetLastError(), "hc_collapse_f(norm_down_wmma_bm64)");
-        if (!s64.ok()) return s64;
-        const uint32_t gx64 = kFH / kFBC;
-        const uint32_t gy64 = detail::moe_grid_avoid_stall(gx64, n_m64, kWaves);
-        hipLaunchKernelGGL(k_hc_up_mix_wmma_f_bm64, dim3(gx64, gy64), dim3(kThreads), 0, st, hp, nwp, wup,
+        Status s32 = hip_err(hipGetLastError(), "hc_collapse_f(norm_down_wmma_bm32)");
+        if (!s32.ok()) return s32;
+        const uint32_t gx32 = kFH / kFBC;
+        const uint32_t gy32 = detail::moe_grid_avoid_stall(gx32, n_m32, kWaves);
+        hipLaunchKernelGGL(k_hc_up_mix_wmma_f_bm32, dim3(gx32, gy32), dim3(kThreads), 0, st, hp, nwp, wup,
                            static_cast<const float*>(rinv), static_cast<const float*>(dws), xo, num_tokens, R);
-        return hip_err(hipGetLastError(), "hc_collapse_f(up_mix_wmma_bm64)");
+        return hip_err(hipGetLastError(), "hc_collapse_f(up_mix_wmma_bm32)");
     }
 
     // T = 4096: 256 tiles x 8 = 2048 waves -> padded to 265 blocks (2120 waves).
