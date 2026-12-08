@@ -793,6 +793,11 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped(
 //     4x uint32_t LDS stores instead of 32-way uncoalesced loads + 8x uint16_t LDS stores).
 //   - kSelWinOpt = 64 (stride 68, reduced LDS bank conflicts, 256-thread branchless refill, global sel fallback
 //     only when skipped entries push offset >= 64).
+//   - Windows are refilled lazily: wave 0 keeps s_wbase[q] and publishes s_refill_mask (queries whose idx - wbase >
+//     kSelWinOpt - kBK with entries left past the window); refill() is skipped entirely when the mask is 0. Reads
+//     past the window fall back to global sel, so arbitrary / duplicate / short lists stay exact.
+//   - Wave 0 merge advances by 8 (then 4) keys when all hitting lanes hold contiguous aligned ascending keys and every
+//     other lane is >= step ahead; such a run inside one page needs a single page-table lookup.
 //   - Power-of-2 bit-shift/mask page lookup in Wave 0 merge.
 //   - Hoisted loop-invariant Q row pointer + prefetched Q loads overlapped with B1 / WMMA, uint4 s_mask loads,
 //     and wave-uniform corr != 1.0f rescale skip.
@@ -870,6 +875,8 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
     __shared__ int32_t  s_last[kBQ];
     __shared__ int32_t  s_cnt[kBQ];
     __shared__ int32_t  s_qpos[kBQ];
+    __shared__ int32_t  s_wbase[kBQ];      // per-query base index of the s_sel_buf window (multiple of 4)
+    __shared__ uint32_t s_refill_mask;     // bit q: query q's window must be refilled before the next merge
     __shared__ uint32_t s_nkeys;
 
     const uint32_t tid   = threadIdx.x;
@@ -905,18 +912,24 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
 
     if (tid < kBQ) {
         const bool ok_q = (tid < nrows) && (slot >= 0) && (tok_slot[t0 + tid] == slot) && (tok_pos[t0 + tid] >= 0);
-        s_cnt[tid]  = ok_q ? max(0, sel_count[t0 + tid]) : 0;
-        s_qpos[tid] = ok_q ? tok_pos[t0 + tid] : -1;
-        s_idx[tid]  = 0;
-        s_last[tid] = -1;
+        s_cnt[tid]   = ok_q ? max(0, sel_count[t0 + tid]) : 0;
+        s_qpos[tid]  = ok_q ? tok_pos[t0 + tid] : -1;
+        s_idx[tid]   = 0;
+        s_last[tid]  = -1;
+        s_wbase[tid] = 0;
     }
 
     const bool sel_vec = ((reinterpret_cast<uintptr_t>(sel) & 15u) == 0u) && ((sel_stride & 3u) == 0u);
-    auto refill = [&]() {
-        const uint32_t qq   = tid >> 4;
+    // Refills the 64-entry window of every query whose bit is set in `rmask` (new base = s_idx & ~3). Must be called
+    // by all 256 threads with a block-uniform rmask, after the barrier that publishes s_idx / s_cnt.
+    auto refill = [&](uint32_t rmask) {
+        const uint32_t qq = tid >> 4;
+        if (((rmask >> qq) & 1u) == 0u) return;
         const uint32_t j    = tid & 15u;
         const uint32_t ucnt = uint32_t(s_cnt[qq]);
-        const uint32_t e0   = (uint32_t(s_idx[qq]) & ~3u) + 4u * j;
+        const uint32_t wb   = uint32_t(s_idx[qq]) & ~3u;
+        const uint32_t e0   = wb + 4u * j;
+        if (j == 0u) s_wbase[qq] = int32_t(wb);
         int4           val  = make_int4(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
         if (e0 < ucnt) {
             const int32_t* row = sel + uint64_t(t0 + qq) * sel_stride;
@@ -932,7 +945,7 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
         *reinterpret_cast<int4*>(&s_sel_buf[qq * kSelStrideOpt + 4u * j]) = val;
     };
     q4_lds_barrier();
-    refill();
+    refill(0xFFFFu);
     q4_lds_barrier();
 
     const uint32_t  qr       = lane & 15u;
@@ -942,6 +955,7 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
     const bool      pt_pow2  = (page_tokens & (page_tokens - 1u)) == 0u;
     const uint32_t  pt_shift = pt_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int32_t>(page_tokens)) - 1) : 0u;
     const uint32_t  pt_mask  = page_tokens - 1u;
+    constexpr uint64_t kRowBytes = uint64_t(kHd) * 2u;
 
     v8f32 o_acc[16];
 #pragma unroll
@@ -959,7 +973,7 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
             const int32_t  qlim  = q_act ? s_qpos[lane] : -1;
             uint32_t       idx   = q_act ? uint32_t(s_idx[lane]) : 0u;
             int32_t        last  = q_act ? s_last[lane] : -1;
-            const uint32_t wbase = idx & ~3u;
+            const uint32_t wbase = q_act ? uint32_t(s_wbase[lane]) : 0u;  // <= idx; window = [wbase, wbase + 64)
             const int32_t* wbuf  = &s_sel_buf[(lane & 15u) * kSelStrideOpt];
             const int32_t* tselq = sel + uint64_t(t0 + (q_act ? lane : 0u)) * sel_stride;
             auto sel_at = [&](uint32_t i) -> int32_t {
@@ -978,6 +992,8 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
             int32_t  my_key  = -1;
             uint32_t my_mask = 0u;
             uint32_t r       = 0u;
+            uint64_t my_off  = kNoRow;  // set directly for lanes covered by a contiguous in-page run
+            bool     my_have = false;
             while (r < kBK) {
                 int32_t kmin = nk;
                 kmin = min(kmin, __shfl_xor(kmin, 1, 32));
@@ -989,6 +1005,8 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
                 const bool     hit  = (nk == kmin);
                 const uint32_t mask = static_cast<uint32_t>(__ballot(hit)) & 0xFFFFu;
                 uint32_t       step = 1u;
+                // Contiguous-run fast advance (exact): every hitting lane has kmin .. kmin + step - 1 as its next
+                // `step` list entries (and they are causal), every other lane is >= step keys ahead.
                 if ((kmin & 3) == 0 && r + 4u <= kBK && kmin < 0x7FFFFFFC) {
                     bool ok;
                     if (hit) {
@@ -997,7 +1015,38 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
                     } else {
                         ok = (uint32_t(nk) - uint32_t(kmin)) >= 4u;
                     }
-                    if (static_cast<uint32_t>(__ballot(!ok)) == 0u) step = 4u;
+                    if (static_cast<uint32_t>(__ballot(!ok)) == 0u) {
+                        step = 4u;
+                        if ((kmin & 7) == 0 && r + 8u <= kBK && kmin < 0x7FFFFFF8) {
+                            bool ok8;
+                            if (hit) {
+                                ok8 = (idx + 7u < ucnt) && (kmin + 7 <= qlim) && (sel_at(idx + 4u) == kmin + 4) &&
+                                      (sel_at(idx + 5u) == kmin + 5) && (sel_at(idx + 6u) == kmin + 6) &&
+                                      (sel_at(idx + 7u) == kmin + 7);
+                            } else {
+                                ok8 = (uint32_t(nk) - uint32_t(kmin)) >= 8u;
+                            }
+                            if (static_cast<uint32_t>(__ballot(!ok8)) == 0u) step = 8u;
+                        }
+                    }
+                }
+                if (step > 1u) {
+                    // One page-table lookup for the whole run when it stays inside one page (kmin is wave-uniform).
+                    const uint32_t upos = uint32_t(kmin);
+                    const uint32_t row0 = pt_pow2 ? (upos & pt_mask) : (upos % page_tokens);
+                    if (row0 + step <= page_tokens) {  // wave-uniform
+                        const uint32_t p_idx = pt_pow2 ? (upos >> pt_shift) : (upos / page_tokens);
+                        const bool     p_ok  = p_idx < max_pages;
+                        const int32_t  page =
+                            p_ok ? page_table[uint64_t(uint32_t(slot)) * max_pages + p_idx] : 0;  // uniform address
+                        if (lane - r < step) {
+                            if (p_ok) {
+                                my_off = uint64_t(page) * page_stride +
+                                         (uint64_t(row0 + (lane - r)) * nkv + kvh) * kRowBytes;
+                            }
+                            my_have = true;
+                        }
+                    }
                 }
                 if (lane - r < step) {
                     my_key  = kmin + int32_t(lane - r);
@@ -1012,12 +1061,16 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
             }
             uint64_t off = kNoRow;
             if (lane < r && my_key >= 0) {
-                const uint32_t upos  = uint32_t(my_key);
-                const uint32_t p_idx = pt_pow2 ? (upos >> pt_shift) : (upos / page_tokens);
-                if (p_idx < max_pages) {
-                    const int32_t  page = page_table[uint64_t(uint32_t(slot)) * max_pages + p_idx];
-                    const uint32_t row  = pt_pow2 ? (upos & pt_mask) : (upos % page_tokens);
-                    off = uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * (kHd * 2u);
+                if (my_have) {
+                    off = my_off;
+                } else {
+                    const uint32_t upos  = uint32_t(my_key);
+                    const uint32_t p_idx = pt_pow2 ? (upos >> pt_shift) : (upos / page_tokens);
+                    if (p_idx < max_pages) {
+                        const int32_t  page = page_table[uint64_t(uint32_t(slot)) * max_pages + p_idx];
+                        const uint32_t row  = pt_pow2 ? (upos & pt_mask) : (upos % page_tokens);
+                        off = uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * kRowBytes;
+                    }
                 }
             }
             s_kptr[lane] = off;
@@ -1026,14 +1079,24 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_opt(
                 s_idx[lane]  = int32_t(idx);
                 s_last[lane] = last;
             }
-            if (lane == 0u) s_nkeys = r;
+            // Queries whose next tile could run past their 64-entry window (idx - wbase > 64 - 32) while entries
+            // remain beyond the window get refilled (base = idx & ~3); everyone else keeps the current window.
+            const bool need = q_act && (idx - wbase > kSelWinOpt - kBK) && (wbase + kSelWinOpt < ucnt);
+            const uint32_t rm = static_cast<uint32_t>(__ballot(need)) & 0xFFFFu;
+            if (lane == 0u) {
+                s_nkeys       = r;
+                s_refill_mask = rm;
+            }
         }
         q4_lds_barrier();  // B0
         const uint32_t n_keys = s_nkeys;
         if (n_keys == 0u) break;
 
         stage_k_grouped(s_k, k_cache, s_kptr, w, lane);
-        refill();
+        {
+            const uint32_t rmask = s_refill_mask;  // block-uniform (written by wave 0 before B0)
+            if (rmask != 0u) refill(rmask);
+        }
         uint4 qu_cur = q_in ? *reinterpret_cast<const uint4*>(qrow + hh * 8u) : make_uint4(0u, 0u, 0u, 0u);
         q4_lds_barrier();  // B1
 
