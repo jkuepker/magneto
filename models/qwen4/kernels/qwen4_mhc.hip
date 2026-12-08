@@ -40,6 +40,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -185,6 +186,13 @@ __device__ __forceinline__ float dot8_i8(uint2 wv, float4 x0, float4 x1, float a
     a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 8)),   x1.y, a);
     a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 16)),  x1.z, a);
     a = fmaf(static_cast<float>(static_cast<int8_t>(w1 >> 24)),  x1.w, a);
+    return a;
+}
+
+// 16 INT8 (uint4) . 16 F32 (four float4), ascending fmaf chain into `a`.
+__device__ __forceinline__ float dot16_i8(uint4 wv, float4 x0, float4 x1, float4 x2, float4 x3, float a) {
+    a = dot8_i8(make_uint2(wv.x, wv.y), x0, x1, a);
+    a = dot8_i8(make_uint2(wv.z, wv.w), x2, x3, a);
     return a;
 }
 
@@ -788,6 +796,167 @@ __global__ __launch_bounds__(kThreads) void k_hc_norm_down_x_i8_t1_multi(
     }
 }
 
+// High-BW uint4 (16B) T == 1 fused RMSNorm + hc_down (+ optional inj) for S == 4, H == 2048, K == 8192:
+// 2 rows/block -> 128 blocks = 2 blocks/CU for R=256 (130 blocks with inj, stall-free); 16 KiB LDS holds h[4][2048]
+// BF16; coalesced uint4 (16B) int8 weight loads (256 * 16B = 4096B per stride, 2 strides for K=8192) with 2-stage
+// register prefetch; exact FP32 accumulation; supports both inj != nullptr and inj == nullptr; PRIV=0.
+__global__ __launch_bounds__(kThreads) void k_hc_norm_down_x_i8_t1_vec16(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, float* __restrict__ hnw,
+    const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj,
+    uint32_t lowrank, uint32_t rows, float eps) {
+    __shared__ uint4 s_h[4u][256u];     // 16,384 B: h[4][2048] BF16
+    __shared__ float s_rms[4u][kWaves]; //    128 B
+    __shared__ float s_inv[4u];         //     16 B
+    __shared__ float s_red[2u][kWaves]; //     64 B
+
+    const uint32_t row0 = blockIdx.x * 2u;
+    if (row0 >= rows) return;  // block-uniform, before any barrier
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t r1     = row0 + 1u;
+    const bool     has_r1 = r1 < rows;
+
+    // Load h into 16 KiB LDS (coalesced 16B loads).
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        s_h[s][tid] = *reinterpret_cast<const uint4*>(h + (s * 256u + tid) * 8u);
+    }
+    q4_lds_barrier();
+
+    // Phase 1: exact zero-centered RMSNorm inv_rms[0..3].
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        float           ss = 0.0f;
+        const uint16_t* hs = reinterpret_cast<const uint16_t*>(&s_h[s][0]);
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const float v = bf2f(hs[k * 256u + tid]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss = wave32_sum(ss);
+        if (lane == 0u) s_rms[s][wave] = ss;
+    }
+    q4_lds_barrier();
+    if (tid < 4u) {
+        float sum = s_rms[tid][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves; ++w) sum += s_rms[tid][w];
+        s_inv[tid] = 1.0f / sqrtf(sum / 2048.0f + eps);
+    }
+    q4_lds_barrier();
+
+    // Phase 2: stream hn from LDS + norm_w against 2-stage register-prefetched uint4 weights.
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    float       a0 = 0.0f;
+    float       a1 = 0.0f;
+    if (row0 < lowrank) {
+        // lowrank is even (multiple of 8), so row0 < lowrank implies r1 < lowrank.
+        const int8_t* wi0    = w_down_i8 + uint64_t(row0) * 8192u + tid * 16u;
+        const int8_t* wi1    = w_down_i8 + uint64_t(r1) * 8192u + tid * 16u;
+        uint4         w0_cur = *reinterpret_cast<const uint4*>(wi0);
+        uint4         w1_cur = has_r1 ? *reinterpret_cast<const uint4*>(wi1) : z4;
+#pragma unroll
+        for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+            uint4 w0_nxt = z4;
+            uint4 w1_nxt = z4;
+            if (k16 == 0u) {
+                w0_nxt = *reinterpret_cast<const uint4*>(wi0 + 4096u);
+                if (has_r1) w1_nxt = *reinterpret_cast<const uint4*>(wi1 + 4096u);
+            }
+            const uint32_t c     = k16 * 4096u + tid * 16u;
+            const uint32_t s     = k16 * 2u + (tid >> 7);
+            const uint32_t idx8  = (tid & 127u) * 2u;
+            const float    inv_r = s_inv[s];
+            const uint4    hv0   = s_h[s][idx8];
+            const uint4    hv1   = s_h[s][idx8 + 1u];
+            const uint4    nw0   = *reinterpret_cast<const uint4*>(norm_w + c);
+            const uint4    nw1   = *reinterpret_cast<const uint4*>(norm_w + c + 8u);
+            const float4   x0    = make_float4((bf_lo(hv0.x) * inv_r) * (1.0f + bf_lo(nw0.x)),
+                                               (bf_hi(hv0.x) * inv_r) * (1.0f + bf_hi(nw0.x)),
+                                               (bf_lo(hv0.y) * inv_r) * (1.0f + bf_lo(nw0.y)),
+                                               (bf_hi(hv0.y) * inv_r) * (1.0f + bf_hi(nw0.y)));
+            const float4   x1    = make_float4((bf_lo(hv0.z) * inv_r) * (1.0f + bf_lo(nw0.z)),
+                                               (bf_hi(hv0.z) * inv_r) * (1.0f + bf_hi(nw0.z)),
+                                               (bf_lo(hv0.w) * inv_r) * (1.0f + bf_lo(nw0.w)),
+                                               (bf_hi(hv0.w) * inv_r) * (1.0f + bf_hi(nw0.w)));
+            const float4   x2    = make_float4((bf_lo(hv1.x) * inv_r) * (1.0f + bf_lo(nw1.x)),
+                                               (bf_hi(hv1.x) * inv_r) * (1.0f + bf_hi(nw1.x)),
+                                               (bf_lo(hv1.y) * inv_r) * (1.0f + bf_lo(nw1.y)),
+                                               (bf_hi(hv1.y) * inv_r) * (1.0f + bf_hi(nw1.y)));
+            const float4   x3    = make_float4((bf_lo(hv1.z) * inv_r) * (1.0f + bf_lo(nw1.z)),
+                                               (bf_hi(hv1.z) * inv_r) * (1.0f + bf_hi(nw1.z)),
+                                               (bf_lo(hv1.w) * inv_r) * (1.0f + bf_lo(nw1.w)),
+                                               (bf_hi(hv1.w) * inv_r) * (1.0f + bf_hi(nw1.w)));
+            if (blockIdx.x == 0u) {
+                *reinterpret_cast<float4*>(hnw + c)       = x0;
+                *reinterpret_cast<float4*>(hnw + c + 4u)  = x1;
+                *reinterpret_cast<float4*>(hnw + c + 8u)  = x2;
+                *reinterpret_cast<float4*>(hnw + c + 12u) = x3;
+            }
+            a0 = dot16_i8(w0_cur, x0, x1, x2, x3, a0);
+            if (has_r1) a1 = dot16_i8(w1_cur, x0, x1, x2, x3, a1);
+            w0_cur = w0_nxt;
+            w1_cur = w1_nxt;
+        }
+    } else if (inj != nullptr) {
+        const uint16_t* wb0    = w_inj + uint64_t(row0 - lowrank) * 8192u + tid * 8u;
+        const uint16_t* wb1    = w_inj + uint64_t(r1 - lowrank) * 8192u + tid * 8u;
+        uint4           w0_cur = *reinterpret_cast<const uint4*>(wb0);
+        uint4           w1_cur = has_r1 ? *reinterpret_cast<const uint4*>(wb1) : z4;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint4 w0_nxt = z4;
+            uint4 w1_nxt = z4;
+            if (j + 1u < 4u) {
+                w0_nxt = *reinterpret_cast<const uint4*>(wb0 + (j + 1u) * 2048u);
+                if (has_r1) w1_nxt = *reinterpret_cast<const uint4*>(wb1 + (j + 1u) * 2048u);
+            }
+            const uint4  hv    = s_h[j][tid];
+            const uint4  nw    = *reinterpret_cast<const uint4*>(norm_w + (j * 256u + tid) * 8u);
+            const float  inv_r = s_inv[j];
+            const float4 x0    = make_float4((bf_lo(hv.x) * inv_r) * (1.0f + bf_lo(nw.x)),
+                                             (bf_hi(hv.x) * inv_r) * (1.0f + bf_hi(nw.x)),
+                                             (bf_lo(hv.y) * inv_r) * (1.0f + bf_lo(nw.y)),
+                                             (bf_hi(hv.y) * inv_r) * (1.0f + bf_hi(nw.y)));
+            const float4 x1    = make_float4((bf_lo(hv.z) * inv_r) * (1.0f + bf_lo(nw.z)),
+                                             (bf_hi(hv.z) * inv_r) * (1.0f + bf_hi(nw.z)),
+                                             (bf_lo(hv.w) * inv_r) * (1.0f + bf_lo(nw.w)),
+                                             (bf_hi(hv.w) * inv_r) * (1.0f + bf_hi(nw.w)));
+            a0 = dot8(w0_cur, x0, x1, a0);
+            if (has_r1) a1 = dot8(w1_cur, x0, x1, a1);
+            w0_cur = w0_nxt;
+            w1_cur = w1_nxt;
+        }
+    }
+
+    a0 = wave32_sum(a0);
+    a1 = wave32_sum(a1);
+    if (lane == 0u) {
+        s_red[0][wave] = a0;
+        s_red[1][wave] = a1;
+    }
+    const float sc0 = (tid == 0u && row0 < lowrank) ? w_down_s[row0] : 0.0f;
+    const float sc1 = (tid == 1u && has_r1 && r1 < lowrank) ? w_down_s[r1] : 0.0f;
+    q4_lds_barrier();
+    if (tid < 2u) {
+        const uint32_t r = row0 + tid;
+        if (r < rows) {
+            float sum = s_red[tid][0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += s_red[tid][w];
+            const float sc = (tid == 0u) ? sc0 : sc1;
+            if (r < lowrank) {
+                dws[r] = silu_f32((sum * sc) / 4.0f);
+            } else if (inj != nullptr) {
+                inj[r - lowrank] = 2.0f * sigmoid_f32(sum / 4.0f);
+            }
+        }
+    }
+}
+
 constexpr uint32_t kXUpCols = 2u;
 
 // Low-VGPR streaming Class X up+mix for T == 1: keeps only 2 streams of W_up in flight (cur + nxt prefetch)
@@ -838,6 +1007,76 @@ __global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x_t1(const float* __re
         uint16_t* xo = x_out + d0;
         xo[0] = f2bf_rne(acc0 / float(NS));
         if (has_d1) xo[1] = f2bf_rne(acc1 / float(NS));
+    }
+}
+
+// High-BW uint4 (16B) T == 1 up+mix: dws[256] staged in 1 KiB LDS; 128 blocks = 2 blocks/CU for H=2048 (8 waves x 2
+// columns/wave; each 16-lane half-wave owns one column and 16B-aligned uint4 int8 weight chunks -> 512 contiguous bytes
+// per wave load) with 2-stage register prefetch over s = 0..NS-1. Exact 0-bit-diff vs k_hc_up_mix_x_i8_t1 /
+// k_hc_up_mix_x_i8 via group16_sum(p_even + p_odd). PRIV=0.
+template <uint32_t NS>
+__global__ __launch_bounds__(kThreads) void k_hc_up_mix_x_i8_t1_vec16(const float* __restrict__ hn,
+                                                                      const float* __restrict__ dws,
+                                                                      const int8_t* __restrict__ w_up_i8,
+                                                                      const float* __restrict__ w_up_s,
+                                                                      uint16_t* __restrict__ x_out, uint32_t hidden,
+                                                                      uint32_t lowrank) {
+    __shared__ float s_dws[256u];  // 1 KiB LDS
+    const uint32_t   tid = threadIdx.x;
+    if (tid < lowrank) s_dws[tid] = dws[tid];
+    q4_lds_barrier();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t sub  = lane & 15u;
+    const uint32_t half = lane >> 4;
+    const uint32_t d    = (blockIdx.x * kWaves + wid) * 2u + half;
+    if (d >= hidden) return;  // half-wave uniform; barrier already passed
+
+    const uint32_t c      = sub * 16u;
+    const bool     active = c < lowrank;
+    float4         x0     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4         x1     = x0;
+    float4         x2     = x0;
+    float4         x3     = x0;
+    if (active) {
+        x0 = *reinterpret_cast<const float4*>(s_dws + c);
+        x1 = *reinterpret_cast<const float4*>(s_dws + c + 4u);
+        x2 = *reinterpret_cast<const float4*>(s_dws + c + 8u);
+        x3 = *reinterpret_cast<const float4*>(s_dws + c + 12u);
+    }
+
+    const int8_t*  w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+    const uint64_t s_stride = uint64_t(hidden) * lowrank;
+    uint4          w_cur    = active ? *reinterpret_cast<const uint4*>(w_base) : make_uint4(0u, 0u, 0u, 0u);
+    float          ws_s[NS]{};
+    float          hn_s[NS]{};
+    if (sub == 0u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < NS; ++s) {
+            const uint64_t off = uint64_t(s) * hidden + d;
+            ws_s[s]            = w_up_s[off];
+            hn_s[s]            = hn[off];
+        }
+    }
+
+    float acc = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < NS; ++s) {
+        uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
+        if (s + 1u < NS && active) {
+            w_nxt = *reinterpret_cast<const uint4*>(w_base + uint64_t(s + 1u) * s_stride);
+        }
+        const float p0 = dot8_i8(make_uint2(w_cur.x, w_cur.y), x0, x1, 0.0f);
+        const float p1 = dot8_i8(make_uint2(w_cur.z, w_cur.w), x2, x3, 0.0f);
+        const float dp = group16_sum(p0 + p1);
+        if (sub == 0u) {
+            acc = fmaf(sigmoid_f32(dp * ws_s[s]), hn_s[s], acc);
+        }
+        w_cur = w_nxt;
+    }
+    if (sub == 0u) {
+        x_out[d] = f2bf_rne(acc / float(NS));
     }
 }
 
@@ -1198,14 +1437,34 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
     }
 }
 
+std::atomic<int> g_hc_t1_vec16_override{-1};
+std::atomic<int> g_hc_i8_wmma_hilo_override{-1};
+
+// MAGNETO_Q4_HC_T1_VEC16 (default 1): uint4 (16B) coalesced mHC T == 1 norm+down and up+mix kernels (0 = legacy/multi).
+bool hc_t1_vec16_enabled() noexcept {
+    const int ov = g_hc_t1_vec16_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_T1_VEC16");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
 template <uint32_t NS>
 void launch_up_mix_x_i8(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out,
                         uint32_t T) {
+    const auto* wui = static_cast<const int8_t*>(w.w_up_i8.dev_ptr);
+    const auto* wus = static_cast<const float*>(w.w_up_s.dev_ptr);
+    if (T == 1u && w.lowrank <= 256u && (w.lowrank & 15u) == 0u && aligned16(w.w_up_i8) && hc_t1_vec16_enabled()) {
+        const uint32_t gx = detail::moe_grid_avoid_stall(1u, (w.hidden + 2u * kWaves - 1u) / (2u * kWaves), kWaves);
+        hipLaunchKernelGGL((k_hc_up_mix_x_i8_t1_vec16<NS>), dim3(gx), dim3(kThreads), 0, st, hn, dws, wui, wus, x_out,
+                           w.hidden, w.lowrank);
+        return;
+    }
     const uint32_t tg  = (T + kXTokens - 1u) / kXTokens;
     const uint32_t per = kUpWaves * kXUpCols;
     const uint32_t gx  = detail::moe_grid_avoid_stall(tg, (w.hidden + per - 1u) / per, kUpWaves);
-    const auto*    wui = static_cast<const int8_t*>(w.w_up_i8.dev_ptr);
-    const auto*    wus = static_cast<const float*>(w.w_up_s.dev_ptr);
     if (T == 1u) {
         hipLaunchKernelGGL((k_hc_up_mix_x_i8_t1<NS>), dim3(gx), dim3(kUpThreads), 0, st, hn, dws, wui, wus, x_out,
                            w.hidden, w.lowrank);
@@ -1288,7 +1547,14 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     // ---- Class X (strict SIMT): multi-wave K-split down(+inj), register-resident / T=1 streaming W_up ----
     const uint32_t nit       = static_cast<uint32_t>((K + 2047u) / 2048u);
     const bool     down_fast = nit <= 8u;
-    if (use_fused_t1 && hc_t1_multi_enabled()) {
+    if (use_fused_t1 && aligned16(w.w_down_i8) && hc_t1_vec16_enabled()) {
+        // 2 rows per block: 256 rows -> 128 blocks = 1024 waves (2 blocks/CU); 260 rows -> 130 blocks = 1040 waves.
+        const uint32_t g1 = detail::moe_grid_avoid_stall(1u, (rows + 1u) / 2u, kWaves);
+        hipLaunchKernelGGL(k_hc_norm_down_x_i8_t1_vec16, dim3(g1), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(h.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                           hnw, static_cast<const int8_t*>(w.w_down_i8.dev_ptr),
+                           static_cast<const float*>(w.w_down_s.dev_ptr), wi, dws, inj, R, rows, eps);
+    } else if (use_fused_t1 && hc_t1_multi_enabled()) {
         // 4 rows per block: 260 rows -> 65 blocks = 520 waves (clear of the 2048-wave window; padding is a no-op).
         const uint32_t g1 = detail::moe_grid_avoid_stall(1u, (rows + kT1Rows - 1u) / kT1Rows, kWaves);
         hipLaunchKernelGGL(k_hc_norm_down_x_i8_t1_multi, dim3(g1), dim3(kThreads), 0, st,
@@ -2812,6 +3078,8 @@ bool hc_i8_wmma_enabled() noexcept {
 }
 
 bool hc_i8_wmma_hilo_enabled() noexcept {
+    const int ov = g_hc_i8_wmma_hilo_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
     static const bool enabled = []() {
         const char* e = std::getenv("MAGNETO_Q4_HC_I8_WMMA_HILO");
         return !(e != nullptr && std::string_view(e) == "0");
@@ -3072,6 +3340,14 @@ Status embed_rows_impl(HipStream& stream, const DeviceView& table, const DeviceV
 }
 
 } // namespace
+
+void hc_set_t1_vec16_override_for_test(int mode) {
+    g_hc_t1_vec16_override.store(mode, std::memory_order_relaxed);
+}
+
+void hc_set_i8_wmma_hilo_override_for_test(int mode) {
+    g_hc_i8_wmma_hilo_override.store(mode, std::memory_order_relaxed);
+}
 
 Status launch_embed_gather(HipStream& stream, const DeviceView& table, const DeviceView& token_ids,
                            const DeviceView& x_out, uint32_t num_tokens, uint32_t hidden) {

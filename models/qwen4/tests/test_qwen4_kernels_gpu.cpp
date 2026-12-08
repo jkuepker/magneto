@@ -64,6 +64,12 @@ namespace magneto::kernels {
 void fitq_set_p8_rot128_sp_override_for_test(int mode);
 } // namespace magneto::kernels
 
+namespace magneto::qwen4 {
+void hc_set_t1_vec16_override_for_test(int mode);
+void hc_set_i8_wmma_hilo_override_for_test(int mode);
+void shared_set_t1_opt_override_for_test(int mode);
+} // namespace magneto::qwen4
+
 using namespace magneto;
 using namespace magneto::qwen4;
 
@@ -748,6 +754,7 @@ void test_mhc() {
 
 void test_mhc_i8() {
     std::printf("[2b] mHC INT8 shadow quantize + Class X rows_exact + hc_write_vec8 parity\n");
+    hc_set_t1_vec16_override_for_test(0);
     Rng r(202);
     const size_t H = 2048, HC = 4, LR = 256, N = HC * H;
     const auto nw_b = rand_bf16(r, N, 0.5), wd_b = rand_bf16(r, LR * N, 0.3), wu_b = rand_bf16(r, N * LR, 0.3),
@@ -862,6 +869,7 @@ void test_mhc_i8() {
         check_bits("hc_write_vec8 vs scalar BF16", rv.data(), rs.data(), Tw * N * 2);
         check_bits("hc_write_vec8 vs scalar F32", rvf.data(), rsf.data(), Tw * N * 2);
     }
+    hc_set_t1_vec16_override_for_test(-1);
 }
 
 // ============================================================================
@@ -5969,6 +5977,7 @@ void test_fitq_bm16_simt_and_t6_wmma_6i_property() {
 
 void test_mhc_fused_t1_6i_property() {
     std::printf("[6i-4] Fused T=1 mHC RMSNorm+hc_down 0-bit-diff vs T=2 rows_exact (hn, dws, inj, x_out)\n");
+    hc_set_t1_vec16_override_for_test(0);
     Rng r(0x6904ULL);
     const uint32_t H = 2048u, HC = 4u, LR = 256u, N = HC * H;
     auto dnw = dup(rand_bf16(r, N, 0.5)), dwd = dup(rand_bf16(r, size_t(LR) * N, 0.3)),
@@ -6004,6 +6013,7 @@ void test_mhc_fused_t1_6i_property() {
         check_bits(("hc_fused_t1 xm t=" + std::to_string(t)).c_str(), dl<uint16_t>(dxm1.view(), H).data(),
                    &xm2[size_t(t) * H], size_t(H) * 2u);
     }
+    hc_set_t1_vec16_override_for_test(-1);
 }
 
 void test_fitq_hs_6j_property() {
@@ -6313,6 +6323,7 @@ void test_fitq_moe_bm64_and_dense_1x8_6j_property() {
 
 void test_mhc_bm64_and_t1_multi_6j_property() {
     std::printf("[6j-3] mHC Class F (T=64, 71, 256 -> BM64) & T=1 260-row i8 (t1_multi) parity\n");
+    hc_set_t1_vec16_override_for_test(0);
     Rng r(0x6A03ULL);
     const size_t H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H;
     const auto nw_b = uni_bf16(r, N, -0.5, 1.0);
@@ -6422,6 +6433,7 @@ void test_mhc_bm64_and_t1_multi_6j_property() {
             CHECK(rq <= 2e-3 && rmq <= 2e-3 && rbf <= 1.5e-2 && ri <= 1e-5);
         }
     }
+    hc_set_t1_vec16_override_for_test(-1);
 }
 
 void test_gdn_chunk_wmma3_6j_property() {
@@ -6828,6 +6840,267 @@ void test_fitq_signin_dedup_and_reuse_quant_6j_property() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_mhc_t1_vec16_and_wmma_hilo_6k_property() {
+    std::printf("[6k-4] mHC T=1 uint4 vec16 (with & without inj, rel_l2 < 1e-6) & i8 WMMA hilo=0 vs 1 (T=16)\n");
+    Rng r(0x6B04ULL);
+    const size_t H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H;
+    const auto nw_b = uni_bf16(r, N, -0.5, 1.0);
+    const auto wd_b = rand_bf16(r, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    const auto wu_b = rand_bf16(r, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
+    const auto wi_b = rand_bf16(r, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    auto dnw = dup(nw_b), dwd = dup(wd_b), dwu = dup(wu_b), dwi = dup(wi_b);
+    auto dwd_i8 = dalloc(LR * N), dwd_s = dalloc(LR * 4), dwu_i8 = dalloc(N * LR), dwu_s = dalloc(N * 4);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), uint32_t(LR), uint32_t(N)));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), uint32_t(N), uint32_t(LR)));
+    sync();
+
+    HcWeights hw{dnw.view(), dwd.view(), dwu.view(), dwi.view(),
+                 dwd_i8.view(), dwd_s.view(), dwu_i8.view(), dwu_s.view(),
+                 uint32_t(H), uint32_t(HC), uint32_t(LR)};
+    const auto nwd = dec(nw_b);
+    std::vector<float> wdf(wd_b.size()), wuf(wu_b.size()), wif(wi_b.size());
+    for (size_t i = 0; i < wd_b.size(); ++i) wdf[i] = b2f(wd_b[i]);
+    for (size_t i = 0; i < wu_b.size(); ++i) wuf[i] = b2f(wu_b[i]);
+    for (size_t i = 0; i < wi_b.size(); ++i) wif[i] = b2f(wi_b[i]);
+
+    auto quant_dequant_rows = [](const std::vector<float>& src, size_t rows, size_t cols) {
+        std::vector<float> out(rows * cols, 0.0f);
+        for (size_t row = 0; row < rows; ++row) {
+            float amax = 0.0f;
+            for (size_t c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[row * cols + c]));
+            const float scale = amax / 127.0f;
+            const float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (size_t c = 0; c < cols; ++c) {
+                int q = static_cast<int>(std::nearbyint(src[row * cols + c] * inv));
+                q     = std::max(-127, std::min(127, q));
+                out[row * cols + c] = static_cast<float>(q) * scale;
+            }
+        }
+        return out;
+    };
+    const auto wdf_q = quant_dequant_rows(wdf, LR, N);
+    const auto wuf_q = quant_dequant_rows(wuf, N, LR);
+
+    // Part A: T=1 MAGNETO_Q4_HC_T1_VEC16=1 vs VEC16=0 reference (with & without inj) + FP64 reference.
+    {
+        auto ws = dalloc(hc_workspace_bytes(1u, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        for (uint32_t sample = 0u; sample < 4u; ++sample) {
+            const auto h1 = rand_bf16(r, N, 1.5);
+            auto dh1 = dup(h1);
+            auto dx_ref = dalloc(H * 2u), dinj_ref = dalloc(HC * 4u), dxm_ref = dalloc(H * 2u);
+            auto dx_vec = dalloc(H * 2u), dinj_vec = dalloc(HC * 4u), dxm_vec = dalloc(H * 2u);
+
+            hc_set_t1_vec16_override_for_test(0);
+            CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx_ref.view(), dinj_ref.view(), ws.view(), 1u));
+            CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm_ref.view(), ws.view(), 1u));
+
+            hc_set_t1_vec16_override_for_test(1);
+            CHECK_OK(launch_hc_read(*gpu.st, hw, dh1.view(), dx_vec.view(), dinj_vec.view(), ws.view(), 1u));
+            CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh1.view(), dxm_vec.view(), ws.view(), 1u));
+            sync();
+
+            const auto xr  = dl<uint16_t>(dx_ref.view(), H), xmr = dl<uint16_t>(dxm_ref.view(), H);
+            const auto xv  = dl<uint16_t>(dx_vec.view(), H), xmv = dl<uint16_t>(dxm_vec.view(), H);
+            const auto ir  = dl<float>(dinj_ref.view(), HC), iv  = dl<float>(dinj_vec.view(), HC);
+
+            std::vector<double> xr_q, injr_q;
+            hc_reference(1u, H, HC, LR, h1, nwd, wdf_q, wuf_q, wif, xr_q, injr_q);
+
+            std::vector<float> fxr(H), fxv(H), fxmr(H), fxmv(H);
+            int max_ulp_x = 0, max_ulp_xm = 0;
+            for (size_t i = 0; i < H; ++i) {
+                fxr[i]  = b2f(xr[i]);
+                fxv[i]  = b2f(xv[i]);
+                fxmr[i] = b2f(xmr[i]);
+                fxmv[i] = b2f(xmv[i]);
+                max_ulp_x  = std::max(max_ulp_x, ulp_dist(xv[i], xr[i]));
+                max_ulp_xm = std::max(max_ulp_xm, ulp_dist(xmv[i], xmr[i]));
+            }
+            const double rl2_x_ref   = rel_l2(fxv.data(), fxr.data(), H);
+            const double rl2_xm_ref  = rel_l2(fxmv.data(), fxmr.data(), H);
+            const double rl2_inj_ref = rel_l2(iv.data(), ir.data(), HC);
+            const double rl2_inj_fp  = rel_l2(iv.data(), injr_q.data(), HC);
+            const double rl2_x_fp    = rel_l2(fxv.data(), xr_q.data(), H);
+            const double rl2_xm_fp   = rel_l2(fxmv.data(), xr_q.data(), H);
+            // F32 inj is < 1e-6 (exact dot8); BF16 x_out has <= 1 BF16 ULP tie flips vs vec16=0 and ~1e-3 vs unrounded FP64.
+            CHECK(rl2_inj_ref < 1e-6 && rl2_inj_fp < 1e-6);
+            CHECK(max_ulp_x <= 1 && max_ulp_xm <= 1);
+            CHECK(rl2_x_ref <= 5e-4 && rl2_xm_ref <= 5e-4);
+            CHECK(rl2_x_fp <= 2e-3 && rl2_xm_fp <= 2e-3);
+            std::printf("  ok   hc_t1_vec16 s=%u rl2(vs vec16=0): read_x=%.2e(ulp=%d) mixer_x=%.2e(ulp=%d) inj=%.2e\n",
+                        sample, rl2_x_ref, max_ulp_x, rl2_xm_ref, max_ulp_xm, rl2_inj_ref);
+        }
+        hc_set_t1_vec16_override_for_test(-1);
+    }
+
+    // Part B: MAGNETO_Q4_HC_I8_WMMA_HILO=0 vs =1 at T=16 vs Class X reference.
+    {
+        const uint32_t T = 16u;
+        const auto hT = rand_bf16(r, size_t(T) * N, 1.5);
+        auto dhT = dup(hT);
+        auto ws_x = dalloc(hc_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        auto ws_f = dalloc(hc_class_f_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        auto dx_x = dalloc(size_t(T) * H * 2u), dinj_x = dalloc(size_t(T) * HC * 4u), dxm_x = dalloc(size_t(T) * H * 2u);
+        auto dx_h1 = dalloc(size_t(T) * H * 2u), dinj_h1 = dalloc(size_t(T) * HC * 4u), dxm_h1 = dalloc(size_t(T) * H * 2u);
+        auto dx_h0 = dalloc(size_t(T) * H * 2u), dinj_h0 = dalloc(size_t(T) * HC * 4u), dxm_h0 = dalloc(size_t(T) * H * 2u);
+
+        HipBlasLtContext& bl = gpu.dev->blaslt();
+        CHECK_OK(launch_hc_read(*gpu.st, hw, dhT.view(), dx_x.view(), dinj_x.view(), ws_x.view(), T));
+        CHECK_OK(launch_hc_mixer(*gpu.st, hw, dhT.view(), dxm_x.view(), ws_x.view(), T));
+
+        hc_set_i8_wmma_hilo_override_for_test(1);
+        CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw, dhT.view(), dx_h1.view(), dinj_h1.view(), ws_f.view(), T));
+        CHECK_OK(launch_hc_mixer_f(*gpu.st, bl, hw, dhT.view(), dxm_h1.view(), ws_f.view(), T));
+
+        hc_set_i8_wmma_hilo_override_for_test(0);
+        CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw, dhT.view(), dx_h0.view(), dinj_h0.view(), ws_f.view(), T));
+        CHECK_OK(launch_hc_mixer_f(*gpu.st, bl, hw, dhT.view(), dxm_h0.view(), ws_f.view(), T));
+        sync();
+        hc_set_i8_wmma_hilo_override_for_test(-1);
+
+        const auto xx  = dl<uint16_t>(dx_x.view(), size_t(T) * H),  xmx = dl<uint16_t>(dxm_x.view(), size_t(T) * H);
+        const auto xh1 = dl<uint16_t>(dx_h1.view(), size_t(T) * H), xmh1 = dl<uint16_t>(dxm_h1.view(), size_t(T) * H);
+        const auto xh0 = dl<uint16_t>(dx_h0.view(), size_t(T) * H), xmh0 = dl<uint16_t>(dxm_h0.view(), size_t(T) * H);
+        const auto ix  = dl<float>(dinj_x.view(), size_t(T) * HC);
+        const auto ih1 = dl<float>(dinj_h1.view(), size_t(T) * HC);
+        const auto ih0 = dl<float>(dinj_h0.view(), size_t(T) * HC);
+
+        auto rel_bf = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = static_cast<double>(b2f(a[i])) - static_cast<double>(b2f(b[i]));
+                const double r = static_cast<double>(b2f(b[i]));
+                num += d * d;
+                den += r * r;
+            }
+            return std::sqrt(num / std::max(den, 1e-12));
+        };
+        const double r1_x  = rel_bf(xh1, xx),  r1_xm = rel_bf(xmh1, xmx);
+        const double r0_x  = rel_bf(xh0, xx),  r0_xm = rel_bf(xmh0, xmx);
+        const double r1_i  = rel_l2(ih1.data(), ix.data(), ix.size());
+        const double r0_i  = rel_l2(ih0.data(), ix.data(), ix.size());
+        CHECK(r1_x <= 2e-3 && r1_xm <= 2e-3 && r1_i <= 1e-4);
+        CHECK(r0_x <= 1e-2 && r0_xm <= 1e-2 && r0_i <= 1e-4);
+        CHECK(std::memcmp(xh0.data(), xh1.data(), size_t(T) * H * 2u) != 0);
+        std::printf("  ok   hc_i8_wmma T=16 hilo=1 rl2(%.3e/%.3e) vs hilo=0 rl2(%.3e/%.3e)\n", r1_x, r1_xm, r0_x, r0_xm);
+    }
+}
+
+void test_moe_shared_t1_opt_6k_property() {
+    std::printf("[6k-5] MoE shared expert T=1 opt (I in {256, 512}, BF16 & F32, 0-bit-diff vs T=1 ref)\n");
+    Rng r(0x6B05ULL);
+    const size_t H = kQ4Hidden;
+    const auto gi = rand_bf16(r, H, 0.05);
+    auto dgi = dup(gi);
+    const auto gid = dec(gi);
+
+    for (const size_t I : {size_t(256), size_t(512)}) {
+        const auto gw = rand_bf16(r, I * H, 0.05), uw = rand_bf16(r, I * H, 0.05), dw = rand_bf16(r, H * I, 0.1);
+        auto dgw = dup(gw), duw = dup(uw), ddw = dup(dw);
+        MoeSharedExpert sh{};
+        sh.gate_w   = dgw.view();
+        sh.up_w     = duw.view();
+        sh.down_w   = ddw.view();
+        sh.gate_inp = dgi.view();
+        sh.hidden   = static_cast<uint32_t>(H);
+        sh.inter    = static_cast<uint32_t>(I);
+
+        const auto gwd = dec(gw), uwd = dec(uw), dwd = dec(dw);
+        const auto x   = rand_bf16(r, H, 1.0);
+        std::vector<float> routed(H);
+        for (auto& v : routed) v = static_cast<float>(r.gauss() * 0.5);
+        auto dx = dup(x), drt = dup(routed);
+
+        // Independent FP64 CPU reference for T=1.
+        std::vector<double> mid(I), shared_ref(H);
+        double gate = 0.0;
+        for (size_t c = 0; c < H; ++c) gate += gid[c] * static_cast<double>(b2f(x[c]));
+        gate = sigm(gate);
+        for (size_t n = 0; n < I; ++n) {
+            double g = 0.0, u = 0.0;
+            for (size_t c = 0; c < H; ++c) {
+                const double xv = static_cast<double>(b2f(x[c]));
+                g += gwd[n * H + c] * xv;
+                u += uwd[n * H + c] * xv;
+            }
+            mid[n] = rb(silu(g) * u);
+        }
+        for (size_t h = 0; h < H; ++h) {
+            double acc = 0.0;
+            for (size_t n = 0; n < I; ++n) acc += dwd[h * I + n] * mid[n];
+            shared_ref[h] = gate * acc;
+        }
+
+        auto ws = dalloc(moe_shared_workspace_bytes(1u, static_cast<uint32_t>(I), static_cast<uint32_t>(H)));
+        for (const bool with_routed : {false, true}) {
+            const DeviceView rt_v = with_routed ? drt.view() : DeviceView{};
+            // F32 output: T1_OPT=0 vs T1_OPT=1 (0-bit-diff) + FP64 check.
+            {
+                auto o_ref = dalloc(H * 4u), o_opt = dalloc(H * 4u);
+                shared_set_t1_opt_override_for_test(0);
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rt_v, o_ref.view(), Q4DType::F32, ws.view(), 1u));
+                shared_set_t1_opt_override_for_test(1);
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rt_v, o_opt.view(), Q4DType::F32, ws.view(), 1u));
+                sync();
+                const auto href = dl<float>(o_ref.view(), H), hopt = dl<float>(o_opt.view(), H);
+                const std::string tag = "shared_t1_opt I=" + std::to_string(I) + " F32" +
+                                        (with_routed ? " +routed" : " no_routed");
+                check_bits(tag.c_str(), hopt.data(), href.data(), H * 4u);
+                CHECK(rel_l2(hopt.data(), href.data(), H) < 1e-6);
+                Acc af(tag.c_str());
+                for (size_t c = 0; c < H; ++c) {
+                    const double rval = (with_routed ? static_cast<double>(routed[c]) : 0.0) + shared_ref[c];
+                    af.f32(hopt[c], rval, c, 1e-4, 2e-5);
+                }
+                af.finish();
+            }
+            // BF16 output: T1_OPT=0 vs T1_OPT=1 (0-bit-diff) + FP64 check.
+            {
+                auto o_ref = dalloc(H * 2u), o_opt = dalloc(H * 2u);
+                shared_set_t1_opt_override_for_test(0);
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rt_v, o_ref.view(), Q4DType::BF16, ws.view(), 1u));
+                shared_set_t1_opt_override_for_test(1);
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dx.view(), sh, rt_v, o_opt.view(), Q4DType::BF16, ws.view(), 1u));
+                sync();
+                const auto href = dl<uint16_t>(o_ref.view(), H), hopt = dl<uint16_t>(o_opt.view(), H);
+                const std::string tag = "shared_t1_opt I=" + std::to_string(I) + " BF16" +
+                                        (with_routed ? " +routed" : " no_routed");
+                check_bits(tag.c_str(), hopt.data(), href.data(), H * 2u);
+                Acc ab(tag.c_str());
+                for (size_t c = 0; c < H; ++c) {
+                    const double rval = (with_routed ? static_cast<double>(routed[c]) : 0.0) + shared_ref[c];
+                    ab.bf(hopt[c], rval, c, 3e-3);
+                }
+                ab.finish();
+            }
+        }
+        // rows_exact: T=1 (T1_OPT=1) == row t of T=4 launch (0-bit-diff).
+        {
+            const uint32_t T4 = 4u;
+            const auto x4 = rand_bf16(r, T4 * H, 1.0);
+            std::vector<float> rt4(T4 * H);
+            for (auto& v : rt4) v = static_cast<float>(r.gauss());
+            auto dx4 = dup(x4), drt4 = dup(rt4);
+            auto ws4 = dalloc(moe_shared_workspace_bytes(T4, static_cast<uint32_t>(I), static_cast<uint32_t>(H)));
+            auto o4  = dalloc(T4 * H * 4u);
+            shared_set_t1_opt_override_for_test(1);
+            CHECK_OK(launch_moe_shared_combine(*gpu.st, dx4.view(), sh, drt4.view(), o4.view(), Q4DType::F32, ws4.view(), T4));
+            sync();
+            const auto full = dl<float>(o4.view(), T4 * H);
+            auto o1 = dalloc(H * 4u);
+            for (const uint32_t t : {0u, 3u}) {
+                CHECK_OK(launch_moe_shared_combine(*gpu.st, dx4.view(t * H * 2u, H * 2u), sh,
+                                                   drt4.view(t * H * 4u, H * 4u), o1.view(), Q4DType::F32, ws.view(), 1u));
+                sync();
+                const auto h1 = dl<float>(o1.view(), H);
+                const std::string tag = "shared_t1_opt rows_exact I=" + std::to_string(I) + " t=" + std::to_string(t);
+                check_bits(tag.c_str(), h1.data(), &full[size_t(t) * H], H * 4u);
+            }
+        }
+    }
+    shared_set_t1_opt_override_for_test(-1);
+}
+
 } // namespace
 
 int main() {
@@ -6916,6 +7189,8 @@ int main() {
     test_gdn_chunk_wmma3_6j_property();
     test_fitq_plain8_rot128_sp_6j_property();
     test_fitq_signin_dedup_and_reuse_quant_6j_property();
+    test_mhc_t1_vec16_and_wmma_hilo_6k_property();
+    test_moe_shared_t1_opt_6k_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
