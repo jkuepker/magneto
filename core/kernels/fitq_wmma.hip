@@ -4444,7 +4444,10 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w13(uint32_t ct,
 
 // Tile-indexed BM = 64 `w13` + `SiTU` (8 N-waves x 16 cols, 4 M-tiles per wave): 64 acc VGPRs, `PRIV=0`.
 // Same 16 KiB LDS union as `bm32_tiled` (`x[2][64][80]` = 10 KiB overlaid with the 16 KiB `epi.{g,u}[16][128]`).
-__global__ __launch_bounds__(256, 2)
+// `kMinBlocks` (`MAGNETO_FITQ_MOE_BM64_1X8`: 3 when ON, 2 when OFF) is the `__launch_bounds__` min-WGs/CU hint. The LDS
+// union is 16 KiB, so 3 WGs/CU fit in LDS; the final active strip skips its trailing (block-uniform) `lds_barrier()`.
+template <int kMinBlocks>
+__global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
                                            const int32_t* __restrict__ suma_sorted_i32,
@@ -4600,11 +4603,14 @@ void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i
                 }
             }
         }
-        lds_barrier();
+        // `rows` is block-uniform. Barrier only protects the next strip's overwrite of `sh.epi`: skip it after the
+        // final active strip (`strip == 3` implies `(strip + 1) * 16 = 64 >= rows`, so it never fires there either).
+        if ((strip + 1u) * 16u < rows) lds_barrier();
     }
 }
 
-__global__ __launch_bounds__(256, 2)
+template <int kMinBlocks>
+__global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
                                           const int32_t* __restrict__ mid_suma,
@@ -4737,7 +4743,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                 }
             }
         }
-        lds_barrier();
+        if ((strip + 1u) * 16u < rows) lds_barrier(); // block-uniform; see the `w13` kernel
     }
 }
 
@@ -5481,6 +5487,16 @@ bool fitq_bm16_split_simt_enabled() noexcept {
     return enabled;
 }
 
+// `MAGNETO_FITQ_MOE_BM64_1X8` (default ON; `0` = A/B baseline): selects the `__launch_bounds__(256, 3)` (ON) vs
+// `(256, 2)` (OFF) instantiation of the `BM = 64` tile-indexed het MoE kernels. Host-only kernel selection => HipGraph safe.
+bool fitq_moe_bm64_1x8_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_MOE_BM64_1X8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
 // `MAGNETO_FITQ_DENSE_1X8` (default ON; `0` disables): 1 x 8 wave layout for the `BM = 128` dense GEMM.
 // Read once on the host and only selects which kernel is launched => HipGraph-capture safe.
 bool fitq_dense_1x8_enabled() noexcept {
@@ -6029,7 +6045,9 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm64_tiled,
+        const auto w13_kern = fitq_moe_bm64_1x8_enabled() ? &k_fitq_moe_w13_het_a8_wmma_bm64_tiled<3>
+                                                          : &k_fitq_moe_w13_het_a8_wmma_bm64_tiled<2>;
+        hipLaunchKernelGGL(w13_kern,
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
@@ -6138,7 +6156,9 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm64_tiled,
+        const auto w2_kern = fitq_moe_bm64_1x8_enabled() ? &k_fitq_moe_w2_het_a8_wmma_bm64_tiled<3>
+                                                         : &k_fitq_moe_w2_het_a8_wmma_bm64_tiled<2>;
+        hipLaunchKernelGGL(w2_kern,
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
                            static_cast<const float*>(mid_amax),
