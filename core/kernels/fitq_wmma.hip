@@ -3316,6 +3316,20 @@ inline constexpr uint32_t kFitqSimtMaxRows = 4u;
 inline constexpr uint32_t kFitqSimtKCapW13 = 2304u; // max hidden size H (K of w13)  => 4 x 2304 B = 9 KiB
 inline constexpr uint32_t kFitqSimtKCapW2  = 1536u; // max inter size I  (K of w2)   => 4 x 1536 B = 6 KiB
 
+// Block-uniform eligibility of a `bm16_tiled` (expert, row-tile) block for the SIMT path. The SAME predicate gates the
+// split SIMT kernels (run iff true) and the WMMA kernels (skip iff true while split-SIMT is enabled), so exactly one
+// of the two back-to-back launches processes every block (fixed upper-bound grid, HipGraph-safe).
+__device__ __forceinline__ bool fitq_bm16_w13_simt_eligible(uint32_t simt_max_rows, uint32_t H, uint32_t I,
+                                                            uint32_t rows) {
+    return simt_max_rows != 0u && (((H | I) & 127u) == 0u) && H >= 128u && H <= kFitqSimtKCapW13 &&
+           rows <= min(simt_max_rows, kFitqSimtMaxRows);
+}
+__device__ __forceinline__ bool fitq_bm16_w2_simt_eligible(uint32_t simt_max_rows, uint32_t H, uint32_t I,
+                                                           uint32_t rows) {
+    return simt_max_rows != 0u && (((H | I) & 127u) == 0u) && I >= 128u && I <= kFitqSimtKCapW2 &&
+           rows <= min(simt_max_rows, kFitqSimtMaxRows);
+}
+
 struct FitqSimtLdsW13 {
     alignas(16) int8_t a[kFitqSimtMaxRows][kFitqSimtKCapW13];
     float g[kFitqSimtMaxRows][128];
@@ -3349,7 +3363,7 @@ __device__ __forceinline__ void fitq_simt_stage_a(int8_t* __restrict__ sh_a,
 // `w13` K-loop: gate + up weight tiles of 16 output rows, `D`-deep register ring over the 16-wide K tiles.
 // `H % 128 == 0` (=> `nt_k % 8 == 0 >= 8 >= D`) is guaranteed by the caller, so the `ks` unroll (and thus the ring
 // slot `ks % D`) is compile-time and no K-bound checks are needed. `g[4]` / `u[4]` are only indexed by constants.
-template <int CT, uint32_t D>
+template <int CT, uint32_t D, uint32_t kRows>
 __device__ __forceinline__ void fitq_simt_w13_kloop(const int8_t* __restrict__ sh_a,
                                                     const uint32_t* __restrict__ exp_st,
                                                     uint32_t H,
@@ -3358,8 +3372,8 @@ __device__ __forceinline__ void fitq_simt_w13_kloop(const int8_t* __restrict__ s
                                                     uint32_t lane,
                                                     uint32_t k_half,
                                                     uint32_t rows,
-                                                    int32_t (&g)[4],
-                                                    int32_t (&u)[4]) {
+                                                    int32_t (&g)[kRows],
+                                                    int32_t (&u)[kRows]) {
     constexpr uint64_t kW = FitqTraits<CT>::kW;
     const uint32_t nt_k   = H >> 4;
     const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
@@ -3389,8 +3403,8 @@ __device__ __forceinline__ void fitq_simt_w13_kloop(const int8_t* __restrict__ s
             }
             const uint32_t koff = t * 16u + (k_half << 3);
             #pragma unroll
-            for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
-                if (r < rows) {
+            for (uint32_t r = 0u; r < kRows; ++r) {
+                if (kRows < kFitqSimtMaxRows || r < rows) { // `kRows < max` => `rows == kRows` exactly (no guard)
                     const uint2 a = *reinterpret_cast<const uint2*>(sh_a + r * kFitqSimtKCapW13 + koff);
                     g[r] = fitq_sudot4(a.y, bg.y, fitq_sudot4(a.x, bg.x, g[r]));
                     u[r] = fitq_sudot4(a.y, bu.y, fitq_sudot4(a.x, bu.x, u[r]));
@@ -3401,7 +3415,7 @@ __device__ __forceinline__ void fitq_simt_w13_kloop(const int8_t* __restrict__ s
 }
 
 // `w2` K-loop: one weight tile of 16 output rows (`row_w .. row_w + 15`), `D`-deep register ring over K = I.
-template <int CT, uint32_t D>
+template <int CT, uint32_t D, uint32_t kRows>
 __device__ __forceinline__ void fitq_simt_w2_kloop(const int8_t* __restrict__ sh_a,
                                                    const uint32_t* __restrict__ exp_st,
                                                    uint32_t I,
@@ -3409,7 +3423,7 @@ __device__ __forceinline__ void fitq_simt_w2_kloop(const int8_t* __restrict__ sh
                                                    uint32_t lane,
                                                    uint32_t k_half,
                                                    uint32_t rows,
-                                                   int32_t (&acc)[4]) {
+                                                   int32_t (&acc)[kRows]) {
     constexpr uint64_t kW = FitqTraits<CT>::kW;
     const uint32_t nt_k   = I >> 4;
     const auto lmap       = make_fitq_tile_lane_map<CT>(lane);
@@ -3434,8 +3448,8 @@ __device__ __forceinline__ void fitq_simt_w2_kloop(const int8_t* __restrict__ sh
             }
             const uint32_t koff = t * 16u + (k_half << 3);
             #pragma unroll
-            for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
-                if (r < rows) {
+            for (uint32_t r = 0u; r < kRows; ++r) {
+                if (kRows < kFitqSimtMaxRows || r < rows) {
                     const uint2 a = *reinterpret_cast<const uint2*>(sh_a + r * kFitqSimtKCapW2 + koff);
                     acc[r] = fitq_sudot4(a.y, b.y, fitq_sudot4(a.x, b.x, acc[r]));
                 }
@@ -3446,6 +3460,7 @@ __device__ __forceinline__ void fitq_simt_w2_kloop(const int8_t* __restrict__ sh
 
 // Whole-tile SIMT `w13` path (`1 <= rows <= 4`, `H % 128 == 0 && I % 128 == 0`, `128 <= H <= kFitqSimtKCapW13`).
 // MUST be entered block-uniformly: it contains exactly 2 `lds_barrier()`s, both outside any divergent branch.
+template <uint32_t kRows, uint32_t D>
 __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict__ a_sorted_i8,
                                                         const float* __restrict__ amax_sorted_f32,
                                                         const int32_t* __restrict__ suma_sorted_i32,
@@ -3478,23 +3493,25 @@ __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict
     fitq_simt_stage_a(&sh.a[0][0], kFitqSimtKCapW13, a_sorted_i8, p0, rows, H, tid);
     lds_barrier();
 
-    int32_t g[4] = {0, 0, 0, 0};
-    int32_t u[4] = {0, 0, 0, 0};
+    int32_t g[kRows];
+    int32_t u[kRows];
+    #pragma unroll
+    for (uint32_t r = 0u; r < kRows; ++r) { g[r] = 0; u[r] = 0; }
     const int8_t* sh_a = &sh.a[0][0];
     switch (ct) {
-        case 0u: fitq_simt_w13_kloop<0, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 1u: fitq_simt_w13_kloop<1, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 2u: fitq_simt_w13_kloop<2, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 3u: fitq_simt_w13_kloop<3, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 4u: fitq_simt_w13_kloop<4, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 5u: fitq_simt_w13_kloop<5, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
-        case 6u: fitq_simt_w13_kloop<6, 4u>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 0u: fitq_simt_w13_kloop<0, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 1u: fitq_simt_w13_kloop<1, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 2u: fitq_simt_w13_kloop<2, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 3u: fitq_simt_w13_kloop<3, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 4u: fitq_simt_w13_kloop<4, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 5u: fitq_simt_w13_kloop<5, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
+        case 6u: fitq_simt_w13_kloop<6, D, kRows>(sh_a, exp_st, H, I, row_w, lane, k_half, rows, g, u); break;
         default: break;
     }
 
     // Combine the two K halves (lane l and l + 16): wrapping int32 add == the WMMA's exact int32 accumulation.
     #pragma unroll
-    for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+    for (uint32_t r = 0u; r < kRows; ++r) {
         g[r] += __shfl_xor(g[r], 16);
         u[r] += __shfl_xor(u[r], 16);
     }
@@ -3508,8 +3525,8 @@ __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict
     if (k_half == 0u) {
         const uint32_t c_loc = wave * 16u + l_idx;
         #pragma unroll
-        for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
-            if (r < rows) {
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            if (kRows < kFitqSimtMaxRows || r < rows) {
                 const float ts = (amax_sorted_f32[p0 + r] / 127.0f) * unit * (1.0f / 256.0f);
                 const float tb = static_cast<float>(kC256) * static_cast<float>(suma_sorted_i32[p0 + r]);
                 sh.g[r][c_loc] = (256.0f * static_cast<float>(g[r]) - tb) * ts * sg_val;
@@ -3520,7 +3537,7 @@ __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict
     lds_barrier();
 
     // `rows <= 4` => only waves 0..3 own a row (wave-uniform condition, no barrier inside).
-    if (wave < rows) {
+    if (wave < kRows && (kRows < kFitqSimtMaxRows || wave < rows)) {
         const uint32_t r_sub = wave;
         const uint32_t os_stride = (N2 + 31u) >> 5;
         const uint32_t* os_e = (rot_out > 1u) ? (w13_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
@@ -3565,6 +3582,7 @@ __device__ __forceinline__ void fitq_bm16_w13_simt_tile(const int8_t* __restrict
 
 // Whole-tile SIMT `w2` path (`1 <= rows <= 4`, `H % 128 == 0 && I % 128 == 0`, `128 <= I <= kFitqSimtKCapW2`).
 // Contains exactly 2 `lds_barrier()`s, both outside any divergent branch.
+template <uint32_t kRows, uint32_t D>
 __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict__ mid_a8,
                                                        const float* __restrict__ mid_amax,
                                                        const int32_t* __restrict__ mid_suma,
@@ -3592,21 +3610,23 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
     fitq_simt_stage_a(&sh.a[0][0], kFitqSimtKCapW2, mid_a8, p0, rows, I, tid);
     lds_barrier();
 
-    int32_t acc[4] = {0, 0, 0, 0};
+    int32_t acc[kRows];
+    #pragma unroll
+    for (uint32_t r = 0u; r < kRows; ++r) acc[r] = 0;
     const int8_t* sh_a = &sh.a[0][0];
     switch (ct) {
-        case 0u: fitq_simt_w2_kloop<0, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 1u: fitq_simt_w2_kloop<1, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 2u: fitq_simt_w2_kloop<2, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 3u: fitq_simt_w2_kloop<3, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 4u: fitq_simt_w2_kloop<4, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 5u: fitq_simt_w2_kloop<5, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
-        case 6u: fitq_simt_w2_kloop<6, 8u>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 0u: fitq_simt_w2_kloop<0, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 1u: fitq_simt_w2_kloop<1, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 2u: fitq_simt_w2_kloop<2, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 3u: fitq_simt_w2_kloop<3, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 4u: fitq_simt_w2_kloop<4, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 5u: fitq_simt_w2_kloop<5, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
+        case 6u: fitq_simt_w2_kloop<6, D, kRows>(sh_a, exp_st, I, row_w, lane, k_half, rows, acc); break;
         default: break;
     }
 
     #pragma unroll
-    for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
+    for (uint32_t r = 0u; r < kRows; ++r) {
         acc[r] += __shfl_xor(acc[r], 16);
     }
 
@@ -3618,8 +3638,8 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
     if (k_half == 0u) {
         const uint32_t c_loc = wave * 16u + l_idx;
         #pragma unroll
-        for (uint32_t r = 0u; r < kFitqSimtMaxRows; ++r) {
-            if (r < rows) {
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            if (kRows < kFitqSimtMaxRows || r < rows) {
                 const float ts = (mid_amax[p0 + r] / 127.0f) * unit * (1.0f / 256.0f);
                 const float tb = static_cast<float>(kC256) * static_cast<float>(mid_suma[p0 + r]);
                 const float centered = 256.0f * static_cast<float>(acc[r]) - tb;
@@ -3629,7 +3649,7 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
     }
     lds_barrier();
 
-    if (wave < rows) {
+    if (wave < kRows && (kRows < kFitqSimtMaxRows || wave < rows)) {
         const uint32_t r_sub = wave;
         const uint32_t os_stride = (H + 31u) >> 5;
         const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
@@ -3661,6 +3681,72 @@ __device__ __forceinline__ void fitq_bm16_w2_simt_tile(const int8_t* __restrict_
     }
 }
 
+// Dedicated low-VGPR split-SIMT `w13` kernel (`MAGNETO_FITQ_BM16_SPLIT_SIMT`): launched back-to-back with
+// `k_fitq_moe_w13_het_a8_wmma_bm16_tiled` on the SAME fixed upper-bound grid; each kernel early-exits for the
+// complementary row range (same `fitq_bm16_w13_simt_eligible` predicate), so HipGraph capture sees a static topology.
+// Row specialization: `rows == 1` (`kRows = 1`, no inner-row loop, 4-tile ring), `rows == 2` (`kRows = 2`, 2-tile ring),
+// `rows 3..4` (`kRows = 4` guarded, 2-tile ring). All early exits precede the first `lds_barrier()` and are block-uniform.
+__global__ __launch_bounds__(256, 4)
+void k_fitq_moe_w13_het_simt_bm16_tiled(const int8_t* __restrict__ a_sorted_i8,
+                                        const float* __restrict__ amax_sorted_f32,
+                                        const int32_t* __restrict__ suma_sorted_i32,
+                                        const float* __restrict__ wts_sorted_f32,
+                                        const int32_t* __restrict__ off_i32,
+                                        const uint32_t* __restrict__ w13_slab,
+                                        const FitqExpertDesc* __restrict__ descs,
+                                        const uint16_t* __restrict__ w13_srow_f16,
+                                        const uint32_t* __restrict__ w13_osigns_u32,
+                                        uint16_t* __restrict__ mid_bf16_out,
+                                        const uint32_t* __restrict__ num_tiles_u32,
+                                        const uint32_t* __restrict__ tile_desc_u32,
+                                        uint32_t H,
+                                        uint32_t I,
+                                        uint32_t rot_out,
+                                        float gate_cap,
+                                        float up_cap,
+                                        uint32_t act,
+                                        uint32_t simt_max_rows) {
+    const uint32_t tidx = blockIdx.y;
+    if (tidx >= *num_tiles_u32) return;
+
+    constexpr uint32_t BM = 16u;
+    constexpr uint32_t BN = 128u;
+
+    const uint32_t td    = tile_desc_u32[tidx];
+    const uint32_t e     = td >> 16;
+    const uint32_t m_off = td & 0xFFFFu;
+    const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
+    const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
+    if (s0 + m_off >= s1) return;
+
+    const uint32_t n0 = blockIdx.x * BN;
+    if (n0 >= I) return;
+
+    const FitqExpertDesc desc = descs[e];
+    const uint32_t ct = desc.code_type;
+    if (ct >= 7u) return;
+
+    const uint32_t rows = min(BM, s1 - (s0 + m_off));
+    const uint32_t p0   = s0 + m_off;
+    if (!fitq_bm16_w13_simt_eligible(simt_max_rows, H, I, rows)) return; // WMMA kernel owns this block
+
+    __shared__ FitqSimtLdsW13 sh;
+    const uint32_t* exp_st = w13_slab + desc.payload_offset_u32;
+    if (rows == 1u) {
+        fitq_bm16_w13_simt_tile<1u, 4u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32, exp_st,
+                                        w13_srow_f16, w13_osigns_u32, mid_bf16_out, sh, e, ct, desc.unit, p0, rows,
+                                        H, I, n0, rot_out, gate_cap, up_cap, act);
+    } else if (rows == 2u) {
+        fitq_bm16_w13_simt_tile<2u, 2u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32, exp_st,
+                                        w13_srow_f16, w13_osigns_u32, mid_bf16_out, sh, e, ct, desc.unit, p0, rows,
+                                        H, I, n0, rot_out, gate_cap, up_cap, act);
+    } else {
+        fitq_bm16_w13_simt_tile<kFitqSimtMaxRows, 2u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
+                                                      exp_st, w13_srow_f16, w13_osigns_u32, mid_bf16_out, sh, e, ct,
+                                                      desc.unit, p0, rows, H, I, n0, rot_out, gate_cap, up_cap, act);
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
@@ -3680,7 +3766,8 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
                                            float gate_cap,
                                            float up_cap,
                                            uint32_t act,
-                                           uint32_t simt_max_rows) {
+                                           uint32_t simt_max_rows,
+                                           uint32_t split_simt) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -3726,9 +3813,9 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
     __shared__ float s_wt[BM];
 
     // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
-    if (simt_max_rows != 0u && (((H | I) & 127u) == 0u) && H >= 128u && H <= kFitqSimtKCapW13 &&
-        rows <= min(simt_max_rows, kFitqSimtMaxRows)) {
-        fitq_bm16_w13_simt_tile(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
+    if (fitq_bm16_w13_simt_eligible(simt_max_rows, H, I, rows)) {
+        if (split_simt != 0u) return; // handled by `k_fitq_moe_w13_het_simt_bm16_tiled` (same grid, back-to-back)
+        fitq_bm16_w13_simt_tile<kFitqSimtMaxRows, 4u>(a_sorted_i8, amax_sorted_f32, suma_sorted_i32, wts_sorted_f32,
                                 w13_slab + desc.payload_offset_u32, w13_srow_f16, w13_osigns_u32,
                                 mid_bf16_out, sh.simt, e, ct, desc.unit, p0, rows, H, I, n0, rot_out,
                                 gate_cap, up_cap, act);
@@ -3833,6 +3920,62 @@ void k_fitq_moe_w13_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ a_sorted_i
     }
 }
 
+// Dedicated low-VGPR split-SIMT `w2` kernel, see `k_fitq_moe_w13_het_simt_bm16_tiled` (rings: 8 / 4 / 4 tiles).
+__global__ __launch_bounds__(256, 4)
+void k_fitq_moe_w2_het_simt_bm16_tiled(const int8_t* __restrict__ mid_a8,
+                                       const float* __restrict__ mid_amax,
+                                       const int32_t* __restrict__ mid_suma,
+                                       const int32_t* __restrict__ off_i32,
+                                       const uint32_t* __restrict__ w2_slab,
+                                       const FitqExpertDesc* __restrict__ descs,
+                                       const uint16_t* __restrict__ w2_srow_f16,
+                                       const uint32_t* __restrict__ w2_osigns_u32,
+                                       uint16_t* __restrict__ y_pair_bf16_out,
+                                       const uint32_t* __restrict__ num_tiles_u32,
+                                       const uint32_t* __restrict__ tile_desc_u32,
+                                       uint32_t H,
+                                       uint32_t I,
+                                       uint32_t rot_out,
+                                       uint32_t simt_max_rows) {
+    const uint32_t tidx = blockIdx.y;
+    if (tidx >= *num_tiles_u32) return;
+
+    constexpr uint32_t BM = 16u;
+    constexpr uint32_t BN = 128u;
+
+    const uint32_t td    = tile_desc_u32[tidx];
+    const uint32_t e     = td >> 16;
+    const uint32_t m_off = td & 0xFFFFu;
+    const uint32_t s0    = static_cast<uint32_t>(off_i32[e]);
+    const uint32_t s1    = static_cast<uint32_t>(off_i32[e + 1u]);
+    if (s0 + m_off >= s1) return;
+
+    const uint32_t n0 = blockIdx.x * BN;
+    if (n0 >= H) return;
+
+    const FitqExpertDesc desc = descs[e];
+    const uint32_t ct = desc.code_type;
+    if (ct >= 7u) return;
+
+    const uint32_t rows = min(BM, s1 - (s0 + m_off));
+    const uint32_t p0   = s0 + m_off;
+    if (!fitq_bm16_w2_simt_eligible(simt_max_rows, H, I, rows)) return; // WMMA kernel owns this block
+
+    __shared__ FitqSimtLdsW2 sh;
+    const uint32_t* exp_st = w2_slab + desc.payload_offset_u32;
+    if (rows == 1u) {
+        fitq_bm16_w2_simt_tile<1u, 8u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
+                                       y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out);
+    } else if (rows == 2u) {
+        fitq_bm16_w2_simt_tile<2u, 4u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
+                                       y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0, rot_out);
+    } else {
+        fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 4u>(mid_a8, mid_amax, mid_suma, exp_st, w2_srow_f16, w2_osigns_u32,
+                                                     y_pair_bf16_out, sh, e, ct, desc.unit, p0, rows, H, I, n0,
+                                                     rot_out);
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
@@ -3848,7 +3991,8 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
                                           uint32_t H,
                                           uint32_t I,
                                           uint32_t rot_out,
-                                          uint32_t simt_max_rows) {
+                                          uint32_t simt_max_rows,
+                                          uint32_t split_simt) {
     const uint32_t tidx = blockIdx.y;
     if (tidx >= *num_tiles_u32) return;
 
@@ -3889,9 +4033,9 @@ void k_fitq_moe_w2_het_a8_wmma_bm16_tiled(const int8_t* __restrict__ mid_a8,
     __shared__ float s_tok_bias[BM];
 
     // Block-uniform low-row SIMT fast path (`simt_max_rows == 0` disables it => `rows >= 1` never qualifies).
-    if (simt_max_rows != 0u && (((H | I) & 127u) == 0u) && I >= 128u && I <= kFitqSimtKCapW2 &&
-        rows <= min(simt_max_rows, kFitqSimtMaxRows)) {
-        fitq_bm16_w2_simt_tile(mid_a8, mid_amax, mid_suma, w2_slab + desc.payload_offset_u32,
+    if (fitq_bm16_w2_simt_eligible(simt_max_rows, H, I, rows)) {
+        if (split_simt != 0u) return; // handled by `k_fitq_moe_w2_het_simt_bm16_tiled` (same grid, back-to-back)
+        fitq_bm16_w2_simt_tile<kFitqSimtMaxRows, 8u>(mid_a8, mid_amax, mid_suma, w2_slab + desc.payload_offset_u32,
                                w2_srow_f16, w2_osigns_u32, y_pair_bf16_out, sh.simt, e, ct, desc.unit,
                                p0, rows, H, I, n0, rot_out);
         return;
@@ -4300,7 +4444,10 @@ __device__ __forceinline__ void fitq_dispatch_bm64_w13(uint32_t ct,
 
 // Tile-indexed BM = 64 `w13` + `SiTU` (8 N-waves x 16 cols, 4 M-tiles per wave): 64 acc VGPRs, `PRIV=0`.
 // Same 16 KiB LDS union as `bm32_tiled` (`x[2][64][80]` = 10 KiB overlaid with the 16 KiB `epi.{g,u}[16][128]`).
-__global__ __launch_bounds__(256, 2)
+// `kMinBlocks` (`MAGNETO_FITQ_MOE_BM64_1X8`: 3 when ON, 2 when OFF) is the `__launch_bounds__` min-WGs/CU hint. The LDS
+// union is 16 KiB, so 3 WGs/CU fit in LDS; the final active strip skips its trailing (block-uniform) `lds_barrier()`.
+template <int kMinBlocks>
+__global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i8,
                                            const float* __restrict__ amax_sorted_f32,
                                            const int32_t* __restrict__ suma_sorted_i32,
@@ -4456,11 +4603,14 @@ void k_fitq_moe_w13_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ a_sorted_i
                 }
             }
         }
-        lds_barrier();
+        // `rows` is block-uniform. Barrier only protects the next strip's overwrite of `sh.epi`: skip it after the
+        // final active strip (`strip == 3` implies `(strip + 1) * 16 = 64 >= rows`, so it never fires there either).
+        if ((strip + 1u) * 16u < rows) lds_barrier();
     }
 }
 
-__global__ __launch_bounds__(256, 2)
+template <int kMinBlocks>
+__global__ __launch_bounds__(256, kMinBlocks)
 void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                                           const float* __restrict__ mid_amax,
                                           const int32_t* __restrict__ mid_suma,
@@ -4593,7 +4743,7 @@ void k_fitq_moe_w2_het_a8_wmma_bm64_tiled(const int8_t* __restrict__ mid_a8,
                 }
             }
         }
-        lds_barrier();
+        if ((strip + 1u) * 16u < rows) lds_barrier(); // block-uniform; see the `w13` kernel
     }
 }
 
@@ -5326,6 +5476,27 @@ uint32_t fitq_bm16_simt_max_rows() noexcept {
     return v;
 }
 
+// `MAGNETO_FITQ_BM16_SPLIT_SIMT` (default ON; `0` = inline SIMT inside the WMMA kernel): launch the dedicated low-VGPR
+// SIMT kernels back-to-back with the WMMA kernels (each early-exits for the complementary rows). Read once on the host
+// and only selects kernel args / an extra launch on the same fixed grid => HipGraph-capture safe.
+bool fitq_bm16_split_simt_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_BM16_SPLIT_SIMT");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
+// `MAGNETO_FITQ_MOE_BM64_1X8` (default ON; `0` = A/B baseline): selects the `__launch_bounds__(256, 3)` (ON) vs
+// `(256, 2)` (OFF) instantiation of the `BM = 64` tile-indexed het MoE kernels. Host-only kernel selection => HipGraph safe.
+bool fitq_moe_bm64_1x8_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_MOE_BM64_1X8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+
 // `MAGNETO_FITQ_DENSE_1X8` (default ON; `0` disables): 1 x 8 wave layout for the `BM = 128` dense GEMM.
 // Read once on the host and only selects which kernel is launched => HipGraph-capture safe.
 bool fitq_dense_1x8_enabled() noexcept {
@@ -5826,6 +5997,27 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 16u);
         const uint32_t max_tiles = std::min(total_pairs, p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
+        const uint32_t simt_rows = fitq_bm16_simt_max_rows();
+        const uint32_t split     = (simt_rows != 0u && fitq_bm16_split_simt_enabled()) ? 1u : 0u;
+        if (split != 0u) {
+            hipLaunchKernelGGL(k_fitq_moe_w13_het_simt_bm16_tiled,
+                               dim3(gx, gy), dim3(256), 0, s,
+                               static_cast<const int8_t*>(a_sorted_i8),
+                               static_cast<const float*>(amax_sorted_f32),
+                               static_cast<const int32_t*>(suma_sorted_i32),
+                               static_cast<const float*>(wts_sorted_f32),
+                               static_cast<const int32_t*>(off_i32),
+                               static_cast<const uint32_t*>(w13_slab_u32),
+                               w13_descs_dev,
+                               static_cast<const uint16_t*>(w13_srow_f16),
+                               static_cast<const uint32_t*>(w13_osigns_u32),
+                               static_cast<uint16_t*>(mid_bf16_tmp),
+                               static_cast<const uint32_t*>(num_tiles_u32),
+                               static_cast<const uint32_t*>(tile_desc_u32),
+                               p.hidden_size, p.inter_size,
+                               p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation),
+                               simt_rows);
+        }
         hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm16_tiled,
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
@@ -5842,7 +6034,7 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size,
                            p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation),
-                           fitq_bm16_simt_max_rows());
+                           simt_rows, split);
     } else if (fitq_w13_bm64_enabled() &&
                (p.num_rows >= 1024u ||
                 static_cast<uint64_t>(total_pairs) >= static_cast<uint64_t>(p.num_experts) * 32ULL)) {
@@ -5853,7 +6045,8 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_wmma_bm64_tiled,
+        auto run_w13 = [&]<int MinB>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w13_het_a8_wmma_bm64_tiled<MinB>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(a_sorted_i8),
                            static_cast<const float*>(amax_sorted_f32),
@@ -5869,6 +6062,9 @@ void launch_fitq_moe_w13_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size,
                            p.rot_out, p.gate_cap, p.up_cap, static_cast<uint32_t>(p.activation));
+        };
+        if (fitq_moe_bm64_1x8_enabled()) run_w13.template operator()<3>();
+        else                             run_w13.template operator()<2>();
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
@@ -5924,6 +6120,24 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            p.num_experts, 16u);
         const uint32_t max_tiles = std::min(total_pairs, p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
+        const uint32_t simt_rows = fitq_bm16_simt_max_rows();
+        const uint32_t split     = (simt_rows != 0u && fitq_bm16_split_simt_enabled()) ? 1u : 0u;
+        if (split != 0u) {
+            hipLaunchKernelGGL(k_fitq_moe_w2_het_simt_bm16_tiled,
+                               dim3(gx, gy), dim3(256), 0, s,
+                               static_cast<const int8_t*>(mid_a8),
+                               static_cast<const float*>(mid_amax),
+                               static_cast<const int32_t*>(mid_suma),
+                               static_cast<const int32_t*>(off_i32),
+                               static_cast<const uint32_t*>(w2_slab_u32),
+                               w2_descs_dev,
+                               static_cast<const uint16_t*>(w2_srow_f16),
+                               static_cast<const uint32_t*>(w2_osigns_u32),
+                               static_cast<uint16_t*>(y_pair_bf16_out),
+                               static_cast<const uint32_t*>(num_tiles_u32),
+                               static_cast<const uint32_t*>(tile_desc_u32),
+                               p.hidden_size, p.inter_size, p.rot_out, simt_rows);
+        }
         hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm16_tiled,
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
@@ -5937,14 +6151,15 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            static_cast<uint16_t*>(y_pair_bf16_out),
                            static_cast<const uint32_t*>(num_tiles_u32),
                            static_cast<const uint32_t*>(tile_desc_u32),
-                           p.hidden_size, p.inter_size, p.rot_out, fitq_bm16_simt_max_rows());
+                           p.hidden_size, p.inter_size, p.rot_out, simt_rows, split);
     } else {
         hipLaunchKernelGGL(k_fitq_moe_build_tiles, dim3(1), dim3(256), 0, s,
                            static_cast<const int32_t*>(off_i32), tile_desc_u32, num_tiles_u32,
                            p.num_experts, 64u);
         const uint32_t max_tiles = std::min(total_pairs, (total_pairs + 63u) / 64u + p.num_experts);
         const uint32_t gy = fitq_avoid_2048_stall_gz(gx, 1u, max_tiles, 8u);
-        hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_wmma_bm64_tiled,
+        auto run_w2 = [&]<int MinB>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_moe_w2_het_a8_wmma_bm64_tiled<MinB>),
                            dim3(gx, gy), dim3(256), 0, s,
                            static_cast<const int8_t*>(mid_a8),
                            static_cast<const float*>(mid_amax),
@@ -5958,6 +6173,9 @@ void launch_fitq_moe_w2_het_a8_wmma_tiled(void* stream,
                            static_cast<const uint32_t*>(num_tiles_u32),
                            static_cast<const uint32_t*>(tile_desc_u32),
                            p.hidden_size, p.inter_size, p.rot_out);
+        };
+        if (fitq_moe_bm64_1x8_enabled()) run_w2.template operator()<3>();
+        else                             run_w2.template operator()<2>();
     }
 }
 
