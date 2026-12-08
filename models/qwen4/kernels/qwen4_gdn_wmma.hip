@@ -1051,12 +1051,13 @@ bool gdn_prep_opt_enabled() noexcept {
     return enabled;
 }
 
-// MAGNETO_Q4_GDN_PREP_WMMA_LP (default 1): wmma3 (hi + lo BF16) L / P in k_gdn_chunk_prep_opt; 0 = exact FP32 SIMT.
+// MAGNETO_Q4_GDN_PREP_WMMA_LP (default 0): exact FP32 SIMT L/P passes G1-Q tiny parity + peak prefill speed;
+// set to "1" to opt into experimental wmma3 (hi + lo BF16) L / P in k_gdn_chunk_prep_opt.
 // Read once (first call) and cached: the launch is HipGraph-invariant.
 bool gdn_prep_wmma_lp_enabled() noexcept {
     static const bool enabled = []() {
         const char* e = std::getenv("MAGNETO_Q4_GDN_PREP_WMMA_LP");
-        return !(e != nullptr && std::string_view(e) == "0");
+        return e != nullptr && std::string_view(e) == "1";
     }();
     return enabled;
 }

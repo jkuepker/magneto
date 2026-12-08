@@ -4777,9 +4777,12 @@ void launch_fitq_dense_a8_simt(void* stream,
         }
     }
     const uint32_t nb = (p.N + 127u) / 128u;
-    // Single-pass Plain8 GEMV + fused `rot_out == 128` Hadamard (`M <= 4`, `nb >= 64` -> full 64-CU saturation,
-    // 1x DRAM weight read across `M`, `K <= 4096`). Cached env with relaxed atomic test override.
-    static const bool kP8Rot128SpEnv = fitq_env_flag_default_on("MAGNETO_FITQ_P8_ROT128_SP");
+    // Optional single-pass Plain8 GEMV + fused `rot_out == 128` Hadamard (`MAGNETO_FITQ_P8_ROT128_SP=1`; default
+    // off = Split-K, which saturates all 64 CUs better for c=1 +0.6 tok/s). Cached env with relaxed atomic override.
+    static const bool kP8Rot128SpEnv = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_P8_ROT128_SP");
+        return v != nullptr && v[0] == '1';
+    }();
     const int         sp_ov          = g_p8_rot128_sp_override.load(std::memory_order_relaxed);
     const bool        p8_rot128_sp   = (sp_ov < 0) ? kP8Rot128SpEnv : (sp_ov != 0);
     if (p8_rot128_sp &&

@@ -1215,15 +1215,15 @@ void hs_launch_screen_t(hipStream_t s, uint32_t nb, const HsScreenArgs& a) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen<MT, NI>), dim3(nb), dim3(256), 0, s, a);
 }
 
-// Minimum active token rows for the WMMA screen (`MAGNETO_FITQ_HS_WMMA_MIN_M`, default 5; > 16 disables it).
+// Minimum active token rows for the WMMA screen (`MAGNETO_FITQ_HS_WMMA_MIN_M`, default 4; > 16 disables it).
 // Read once (function-local static): HipGraph-safe, no host sync.
 uint32_t hs_wmma_min_m() noexcept {
     static const uint32_t v = []() -> uint32_t {
         const char* e = std::getenv("MAGNETO_FITQ_HS_WMMA_MIN_M");
-        if (e == nullptr || *e == '\0') return 5u;
+        if (e == nullptr || *e == '\0') return 4u;
         char* end = nullptr;
         const unsigned long x = std::strtoul(e, &end, 10);
-        if (end == e) return 5u;
+        if (end == e) return 4u;
         return (x > 1000ul) ? 1000u : static_cast<uint32_t>(x);
     }();
     return v;
