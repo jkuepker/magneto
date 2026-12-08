@@ -22,6 +22,7 @@
 #include <string_view>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace magneto::qwen4 {
@@ -645,10 +646,27 @@ const char* payload_part(FitqStorageKind k) {
 }
 
 struct LinRes {
-    const Qwen4FitqPlanEntry* e   = nullptr;
-    const FitqTensorRecord*   rec = nullptr;
+    const Qwen4FitqPlanEntry* e                   = nullptr;
+    const FitqTensorRecord*   rec                 = nullptr;
     FitqSlice                 sl;
     Handle                    payload, s_row, sign_in, out_signs;
+    bool                      skip_sign_in_upload = false;
+};
+
+struct SignInKey {
+    std::string name;
+    uint64_t    src_off = 0;
+    uint64_t    bytes   = 0;
+    bool        operator==(const SignInKey&) const noexcept = default;
+};
+
+struct SignInKeyHash {
+    size_t operator()(const SignInKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.name);
+        h ^= std::hash<uint64_t>{}(k.src_off) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(k.bytes) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
 };
 
 struct MoeRes {
@@ -771,6 +789,7 @@ Status load_rank(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLo
     SlabPlanner alloc;
     std::vector<LinRes> lins;
     lins.reserve(plan.entries.size());
+    std::unordered_map<SignInKey, Handle, SignInKeyHash> sign_in_dedup;
     for (const Qwen4FitqPlanEntry& e : plan.entries) {
         LinRes lr;
         lr.e   = &e;
@@ -781,7 +800,20 @@ Status load_rank(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLo
         if (auto s = fitq_slice(g, e.split, e.windows, tp, rank, &lr.sl); !s.ok()) return err(s.code, e.name + ": " + s.message);
         lr.payload = alloc.reserve(lr.sl.payload_bytes());
         lr.s_row   = alloc.reserve(lr.sl.s_row_bytes());
-        lr.sign_in = alloc.reserve(lr.sl.sign_in_bytes());
+        if (lr.rec->has_sign_in && !lr.rec->sign_in.empty() &&
+            lr.sl.sign_in.size() == 1 &&
+            (lr.sl.sign_in[0].runs == 1 || lr.sl.sign_in[0].src_stride == lr.sl.sign_in[0].run_bytes)) {
+            const SignInKey key{lr.rec->sign_in, lr.sl.sign_in[0].src_off, lr.sl.sign_in[0].total_bytes()};
+            auto [it, inserted] = sign_in_dedup.emplace(key, Handle{});
+            if (inserted) {
+                it->second = alloc.reserve(lr.sl.sign_in_bytes());
+            } else {
+                lr.skip_sign_in_upload = true;
+            }
+            lr.sign_in = it->second;
+        } else {
+            lr.sign_in = alloc.reserve(lr.sl.sign_in_bytes());
+        }
         lr.out_signs = alloc.reserve(lr.sl.out_signs_bytes());
         lins.push_back(std::move(lr));
     }
@@ -818,7 +850,7 @@ Status load_rank(const Qwen4Config& cfg, const FitqFile& file, const Qwen4FitqLo
         const DeviceView osg = SlabPlanner::resolve(slabs, lr.out_signs);
         if (auto s = upload_part(rec, "out_signs", lr.sl.out_signs, osg); !s.ok()) return s;
         const DeviceView sin = SlabPlanner::resolve(slabs, lr.sign_in);
-        if (!lr.sl.sign_in.empty()) {
+        if (!lr.sl.sign_in.empty() && !lr.skip_sign_in_upload) {
             const FitqTensorRecord* sr = file.find_tensor(rec.sign_in);
             if (sr == nullptr) return err(ErrorCode::FormatError, rec.name + ": sign_in vanished");
             if (auto s = upload_part(*sr, "bits", lr.sl.sign_in, sin); !s.ok()) return s;
