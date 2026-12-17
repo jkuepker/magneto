@@ -10745,6 +10745,7 @@ void test_hc_int8_w32_12_8_property() {
 #include "test_p25_w1_tree.inc"
 #include "test_p25_w2_fitq.inc"
 #include "test_p25_w3_mhc_p2p.inc"
+#include "test_p26_calib.inc"
 
 } // namespace
 
@@ -11008,6 +11009,7 @@ int main() {
     magneto::k_p2p::p2p_set_hc_norm_p25_override_for_test(-1);
     qwen4_dflash_set_kern_p25_override_for_test(-1);
     run_p25_w3_mhc_p2p_tests();
+    test_p26_calib_property();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

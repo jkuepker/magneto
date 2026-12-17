@@ -630,6 +630,10 @@ public:
     // drained (sync_all) before returning. Shapes that exceed max_tokens are skipped. Not counted in steps_*.
     Status prewarm_graphs();
 
+    // ---------------- [P26] offline Hessian calibration ----------------
+    Status enable_hessian_calib();
+    Status dump_hessians(const std::string& out_dir);
+
     // ---------------- logits / sampling (host merge across TP ranks) ----------------
     Status fetch_logits();                                                   // downloads the last result's rows
     Status greedy(std::span<int32_t> out_ids);                               // argmax per row, lowest id on ties
@@ -973,6 +977,7 @@ private:
     Status build_fitq_gdn_qkvz(uint32_t r);
     void   start_ple_pool();
     void   stop_ple_pool() noexcept;
+    Status record_hessian_calib(uint32_t layer, const Qwen4LayerExec& ex);
     // Runs `fn(ctx, i)` for i in [0, num_tasks) across the PLE pool + the calling thread (inline when the pool is
     // empty or num_tasks <= 1). Raw fn-pointer + context (never std::function): zero heap allocations per dispatch.
     using PleTaskFn = void (*)(void* ctx, uint32_t task);
@@ -1006,6 +1011,8 @@ private:
     DeviceView                              dflash_taps_, dflash_tmp_;
     // [P25] per-rank persistent tree scratch (`RankWs::tree_ik`), allocated once at startup when the QSA indexer exists.
     std::array<std::unique_ptr<DeviceArena>, kQ4MaxTpRanks> tree_arena_{};
+    struct Qwen4HessianCalib;
+    std::unique_ptr<Qwen4HessianCalib>      hessian_calib_;
     std::unique_ptr<Qwen4StatePool>         pool_;
     std::unordered_map<HipGraphKey, PairedGraph, HipGraphKeyHash> graphs_;
     std::unordered_map<HipGraphKey, uint32_t, HipGraphKeyHash>    graph_seen_;

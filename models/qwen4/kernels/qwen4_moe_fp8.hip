@@ -2006,4 +2006,12 @@ Status launch_moe_shared_scale_add(HipStream& stream, const DeviceView& routed_f
     return hip_err(hipGetLastError(), "launch_moe_shared_scale_add");
 }
 
+void moe_routed_ws_offs_and_mid(uint32_t num_tokens, uint32_t topk, uint32_t inter, uint32_t hidden,
+                                uint64_t* off_offs, uint64_t* off_sorted, uint64_t* off_mid) noexcept {
+    const auto L = moe_routed_ws_layout(num_tokens, topk, inter, hidden);
+    if (off_offs != nullptr) *off_offs = L.meta + uint64_t(kQ4MoeMetaOffs) * 4u;
+    if (off_sorted != nullptr) *off_sorted = L.sorted;
+    if (off_mid != nullptr) *off_mid = L.mid;
+}
+
 } // namespace magneto::qwen4

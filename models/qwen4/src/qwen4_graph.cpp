@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -3065,6 +3067,9 @@ Status Qwen4Graph::run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerE
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_compute(r, lay(r), ex); });
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_reduce(r, ex); });
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_moe_compute(r, lay(r), ex); });
+    if (s.ok() && !mtp && hessian_calib_ != nullptr && !ex.recurrent) {
+        s = record_hessian_calib(index, ex);
+    }
     if (s.ok() && !defer_mlp_write) s = sync_sp_h_inj(ex.num_tokens);
     if (s.ok()) {
         if (defer_mlp_write) tl_hc_fuse.permit_owner = this;  // read (and cleared again) by phase_moe_reduce
@@ -6436,6 +6441,210 @@ Status Qwen4Graph::sample_row(uint32_t row, const SamplingParams& p, uint64_t* r
         }
     }
     *out_id = ix[n - 1u];
+    return Status::Ok();
+}
+
+// ============================================================================
+// [P26] Offline Hessian Calibration (FP8 reference MoE -> Q4HS binary dumps)
+// ============================================================================
+struct Qwen4Graph::Qwen4HessianCalib {
+    struct RankStorage {
+        uint32_t     layer_begin = 0;
+        uint32_t     layer_count = 0;
+        DeviceBuffer h_in_buf;
+        DeviceBuffer h_down_buf;
+        DeviceBuffer counts_buf;
+        DeviceBuffer mid_peer_buf;
+    };
+    uint32_t                 inter_full = 0;
+    std::array<RankStorage, kQ4MaxTpRanks> ranks{};
+    std::vector<uint64_t>    total_tokens;
+    uint64_t                 h_in_layer_bytes   = 0;
+    uint64_t                 h_down_layer_bytes = 0;
+    uint64_t                 counts_layer_bytes = 0;
+};
+
+Status Qwen4Graph::enable_hessian_calib() {
+    if (poisoned_) return poisoned_err();
+    if (cfg_.is_fitq || cfg_.is_exl3) {
+        return unsupported("enable_hessian_calib requires the FP8 reference checkpoint (not EXL3 / FITQ)");
+    }
+    if (opts_.use_hip_graphs) {
+        return bad("enable_hessian_calib requires use_hip_graphs == false");
+    }
+    if (opts_.tp != 1u && opts_.tp != 2u) {
+        return bad("enable_hessian_calib requires tp == 1 or 2");
+    }
+    if (hessian_calib_ != nullptr) return Status::Ok();
+
+    const uint32_t L = cfg_.num_hidden_layers;
+    const uint32_t E = cfg_.num_experts;
+    const uint32_t I_full = cfg_.moe_intermediate_size;
+    if (L == 0u || E == 0u || H_ == 0u || I_full == 0u) {
+        return bad("enable_hessian_calib: invalid MoE geometry");
+    }
+    if (moe_inter_local_ * opts_.tp != I_full) {
+        return bad("enable_hessian_calib: moe_inter_local * tp != moe_intermediate_size");
+    }
+
+    auto cal = std::make_unique<Qwen4HessianCalib>();
+    cal->inter_full         = I_full;
+    cal->h_in_layer_bytes   = uint64_t(H_) * H_ * sizeof(float);
+    cal->h_down_layer_bytes = uint64_t(E) * I_full * I_full * sizeof(float);
+    cal->counts_layer_bytes = uint64_t(E) * sizeof(uint64_t);
+    cal->total_tokens.assign(L, 0u);
+
+    const uint32_t split = (opts_.tp == 2u) ? (L / 2u) : L;
+    const uint64_t peer_mid_bytes =
+        q4_align256(uint64_t(opts_.max_tokens) * moe_topk_ * moe_inter_local_ * sizeof(uint16_t));
+
+    for (uint32_t r = 0u; r < opts_.tp; ++r) {
+        auto& rs       = cal->ranks[r];
+        rs.layer_begin = (r == 0u) ? 0u : split;
+        rs.layer_count = (r == 0u) ? split : (L - split);
+        if (rs.layer_count == 0u) continue;
+        Q4_TRY(devices_[r]->set_current());
+        Q4_TRY(devices_[r]->alloc_device(uint64_t(rs.layer_count) * cal->h_in_layer_bytes, &rs.h_in_buf));
+        Q4_TRY(devices_[r]->alloc_device(uint64_t(rs.layer_count) * cal->h_down_layer_bytes, &rs.h_down_buf));
+        Q4_TRY(devices_[r]->alloc_device(uint64_t(rs.layer_count) * cal->counts_layer_bytes, &rs.counts_buf));
+        Q4_TRY(stream(r).memset_async(rs.h_in_buf.view(), 0, rs.h_in_buf.size()));
+        Q4_TRY(stream(r).memset_async(rs.h_down_buf.view(), 0, rs.h_down_buf.size()));
+        Q4_TRY(stream(r).memset_async(rs.counts_buf.view(), 0, rs.counts_buf.size()));
+        if (opts_.tp == 2u) {
+            Q4_TRY(devices_[r]->alloc_device(peer_mid_bytes, &rs.mid_peer_buf));
+        }
+    }
+    Q4_TRY(sync_all());
+    hessian_calib_ = std::move(cal);
+    return Status::Ok();
+}
+
+Status Qwen4Graph::record_hessian_calib(uint32_t layer, const Qwen4LayerExec& ex) {
+    if (hessian_calib_ == nullptr) return Status::Ok();
+    const uint32_t T = ex.num_tokens;
+    if (T == 0u) return Status::Ok();
+    if (T > kQ4MoeChunkTokens) {
+        return bad("record_hessian_calib: num_tokens exceeds kQ4MoeChunkTokens (2048); set prefill_chunk <= 2048");
+    }
+    if (layer >= cfg_.num_hidden_layers) return bad("record_hessian_calib: layer out of range");
+
+    Q4_TRY(sync_all());
+
+    const uint32_t owner =
+        (opts_.tp == 2u && layer >= hessian_calib_->ranks[1].layer_begin) ? 1u : 0u;
+    const auto&    rs  = hessian_calib_->ranks[owner];
+    const uint32_t loc = layer - rs.layer_begin;
+    Q4_TRY(devices_[owner]->set_current());
+
+    const DeviceView h_in_view =
+        rs.h_in_buf.view(uint64_t(loc) * hessian_calib_->h_in_layer_bytes, hessian_calib_->h_in_layer_bytes);
+    const DeviceView x_view = rows_of(ws_[owner].x, T, uint64_t(H_) * 2u);
+    Q4_TRY(launch_q4_calib_gram_bf16(stream(owner), x_view, h_in_view, T, H_));
+
+    uint64_t off_offs = 0u, off_sorted = 0u, off_mid = 0u;
+    moe_routed_ws_offs_and_mid(T, moe_topk_, moe_inter_local_, H_, &off_offs, &off_sorted, &off_mid);
+    const uint64_t   pairs        = uint64_t(T) * moe_topk_;
+    const uint64_t   mid_bytes    = pairs * moe_inter_local_ * sizeof(uint16_t);
+    const uint64_t   offs_bytes   = uint64_t(cfg_.num_experts + 1u) * sizeof(uint32_t);
+    const uint64_t   sorted_bytes = pairs * sizeof(uint32_t);
+    const DeviceView offs_view    = ws_[owner].m_routed_ws.slice(off_offs, offs_bytes);
+    const DeviceView sorted_view  = ws_[owner].m_routed_ws.slice(off_sorted, sorted_bytes);
+
+    DeviceView mid0, mid1;
+    if (opts_.tp == 1u) {
+        mid0 = ws_[0].m_routed_ws.slice(off_mid, mid_bytes);
+    } else {
+        const uint32_t peer = 1u - owner;
+        Q4_TRY(stream(owner).copy_peer_async(ws_[peer].m_routed_ws.slice(off_mid, mid_bytes),
+                                             devices_[peer]->caps().device_id,
+                                             rs.mid_peer_buf.view(0, mid_bytes),
+                                             devices_[owner]->caps().device_id,
+                                             mid_bytes));
+        if (owner == 0u) {
+            mid0 = ws_[0].m_routed_ws.slice(off_mid, mid_bytes);
+            mid1 = rs.mid_peer_buf.view(0, mid_bytes);
+        } else {
+            mid0 = rs.mid_peer_buf.view(0, mid_bytes);
+            mid1 = ws_[1].m_routed_ws.slice(off_mid, mid_bytes);
+        }
+    }
+
+    const DeviceView h_dn_view =
+        rs.h_down_buf.view(uint64_t(loc) * hessian_calib_->h_down_layer_bytes, hessian_calib_->h_down_layer_bytes);
+    const DeviceView cnt_view =
+        rs.counts_buf.view(uint64_t(loc) * hessian_calib_->counts_layer_bytes, hessian_calib_->counts_layer_bytes);
+    Q4_TRY(launch_q4_calib_moe_down_gram_bf16(stream(owner), mid0, mid1, offs_view, sorted_view, h_dn_view, cnt_view,
+                                               cfg_.num_experts, moe_inter_local_));
+    Q4_TRY(stream(owner).synchronize());
+    hessian_calib_->total_tokens[layer] += T;
+    return Status::Ok();
+}
+
+Status Qwen4Graph::dump_hessians(const std::string& out_dir) {
+    if (hessian_calib_ == nullptr) {
+        return bad("dump_hessians: enable_hessian_calib() was not called");
+    }
+    Q4_TRY(sync_all());
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        return Status::Err(ErrorCode::IoError, "dump_hessians: create_directories failed: " + ec.message());
+    }
+
+    const uint32_t L = cfg_.num_hidden_layers;
+    const uint32_t E = cfg_.num_experts;
+    const uint32_t I_full = hessian_calib_->inter_full;
+    std::vector<uint64_t> counts(E);
+    std::vector<float>    h_in(uint64_t(H_) * H_);
+    std::vector<float>    h_down(uint64_t(E) * I_full * I_full);
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        const uint32_t owner =
+            (opts_.tp == 2u && l >= hessian_calib_->ranks[1].layer_begin) ? 1u : 0u;
+        const auto&    rs  = hessian_calib_->ranks[owner];
+        const uint32_t loc = l - rs.layer_begin;
+        Q4_TRY(devices_[owner]->set_current());
+        Q4_TRY(stream(owner).download_sync(
+            rs.counts_buf.view(uint64_t(loc) * hessian_calib_->counts_layer_bytes, hessian_calib_->counts_layer_bytes),
+            counts.data(), counts.size() * sizeof(uint64_t)));
+        Q4_TRY(stream(owner).download_sync(
+            rs.h_in_buf.view(uint64_t(loc) * hessian_calib_->h_in_layer_bytes, hessian_calib_->h_in_layer_bytes),
+            h_in.data(), h_in.size() * sizeof(float)));
+        Q4_TRY(stream(owner).download_sync(
+            rs.h_down_buf.view(uint64_t(loc) * hessian_calib_->h_down_layer_bytes, hessian_calib_->h_down_layer_bytes),
+            h_down.data(), h_down.size() * sizeof(float)));
+
+        for (float v : h_in) {
+            if (!std::isfinite(v)) return Status::Err(ErrorCode::HipError, "dump_hessians: non-finite H_in");
+        }
+        for (float v : h_down) {
+            if (!std::isfinite(v)) return Status::Err(ErrorCode::HipError, "dump_hessians: non-finite H_down");
+        }
+
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "hessian_L%02u.bin", l);
+        const std::string path = (std::filesystem::path(out_dir) / fname).string();
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return Status::Err(ErrorCode::IoError, "dump_hessians: failed to open " + path);
+
+        const uint32_t hdr[5] = {1u, l, H_, E, I_full};
+        const uint64_t tot    = hessian_calib_->total_tokens[l];
+        ofs.write("Q4HS", 4);
+        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(&tot), sizeof(tot));
+        ofs.write(reinterpret_cast<const char*>(counts.data()), static_cast<std::streamsize>(counts.size() * sizeof(uint64_t)));
+        ofs.write(reinterpret_cast<const char*>(h_in.data()), static_cast<std::streamsize>(h_in.size() * sizeof(float)));
+        ofs.write(reinterpret_cast<const char*>(h_down.data()), static_cast<std::streamsize>(h_down.size() * sizeof(float)));
+        if (!ofs.good()) return Status::Err(ErrorCode::IoError, "dump_hessians: write error on " + path);
+
+        auto sorted_cnt = counts;
+        std::sort(sorted_cnt.begin(), sorted_cnt.end());
+        std::fprintf(stderr, "[calib-hessian] L%02u: tokens=%llu counts(min/med/max)=%llu/%llu/%llu -> %s\n",
+                     l, static_cast<unsigned long long>(tot),
+                     static_cast<unsigned long long>(sorted_cnt.front()),
+                     static_cast<unsigned long long>(sorted_cnt[E / 2u]),
+                     static_cast<unsigned long long>(sorted_cnt.back()), path.c_str());
+    }
     return Status::Ok();
 }
 

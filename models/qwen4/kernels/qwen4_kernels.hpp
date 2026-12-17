@@ -1160,6 +1160,18 @@ Status launch_moe_fp8_routed(HipStream& stream, const DeviceView& x, const Devic
                              const DeviceView& workspace, uint32_t num_tokens, uint32_t topk = kQ4MoeTopk,
                              bool rows_exact = true, bool prebucketed = false);
 
+// [P26] Offline calibration helpers (qwen4_moe_fp8.hip + qwen4_calib.hip): byte offsets into `m_routed_ws` and
+// BF16 Gram accumulation kernels for gate/up (`H_in`) and routed `down_proj` (`H_down`).
+void   moe_routed_ws_offs_and_mid(uint32_t num_tokens, uint32_t topk, uint32_t inter, uint32_t hidden,
+                                  uint64_t* off_offs, uint64_t* off_sorted, uint64_t* off_mid) noexcept;
+Status launch_q4_calib_gram_bf16(HipStream& stream, const DeviceView& x_bf16, const DeviceView& out_h_f32,
+                                 uint32_t rows, uint32_t dim);
+Status launch_q4_calib_moe_down_gram_bf16(HipStream& stream, const DeviceView& mid0_bf16,
+                                          const DeviceView& mid1_bf16, const DeviceView& offs_u32,
+                                          const DeviceView& sorted_u32, const DeviceView& out_h_f32,
+                                          const DeviceView& out_counts_u64, uint32_t num_experts,
+                                          uint32_t inter_local);
+
 struct MoeSharedExpert {
     DeviceView gate_w;    // BF16 [I, H]
     DeviceView up_w;      // BF16 [I, H]

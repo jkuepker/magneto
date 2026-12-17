@@ -51,6 +51,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain, repeat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +60,7 @@ if HERE not in sys.path:
 import pack_exl3_int8 as px  # noqa: E402  (codebook, tile maps, bit readers, Hadamard, exact Viterbi)
 
 np = px.np  # optional
+_H128_F32 = px.H128.astype(np.float32) if np is not None else None
 
 KB = 3
 NW = 8 * KB  # 24 uint32 words / tile
@@ -71,6 +73,7 @@ DEFAULT_SRC_EXL3 = "/data/models/magneto/qwen4/Qwen4-35B-A3B-EXL3-INT8-4bpw"
 DEFAULT_SRC_FP8 = "/data/models/magneto/qwen4/Qwen4-35B-A3B-FP8"
 HIP_SRC = os.path.join(HERE, "pack_exl3_moe_gpu.hip")
 ABI_VERSION = 2
+EXPERT_BASE_RE = re.compile(r"^(?P<layer>.+?)\.mlp\.experts\.(?P<e>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)$")
 EXPERT_RE = re.compile(r"^(?P<base>(?P<layer>.+?)\.mlp\.experts\.(?P<e>\d+)\.(?P<proj>gate_proj|up_proj|down_proj))"
                        r"\.(?P<leaf>trellis|suh|svh|mul1|mul24|exl3_int8)$")
 LAYER_NUM_RE = re.compile(r"(?:^|\.)layers\.(\d+)$")
@@ -791,8 +794,452 @@ def make_packers(args, lib=None):
     return [MockPacker(d) for d in devs]
 
 
+def had_rows_f32(m):
+    """Fast float32 block-128 Hadamard along axis 0 (K) of a [K, N] matrix."""
+    k, n = m.shape
+    a = np.asarray(m, dtype=np.float32)
+    return np.matmul(_H128_F32, a.reshape(k // 128, 128, n)).reshape(k, n)
+
+
+def had_cols_f32(m):
+    """Fast float32 block-128 Hadamard along axis 1 (N) of a [K, N] matrix."""
+    k, n = m.shape
+    a = np.asarray(m, dtype=np.float32)
+    return (a.reshape(k, n // 128, 128) @ _H128_F32).reshape(k, n)
+
+
+def had_mat_sym_np(m):
+    """Apply symmetric block-128 Hadamard along BOTH axes of a square matrix [K, K] and symmetrize."""
+    ht = px.had_cols(px.had_rows(np.asarray(m, dtype=np.float64)))
+    return 0.5 * (ht + ht.T)
+
+
+def had_mat_sym_f32(m_f32):
+    """Fast float32 symmetric block-128 Hadamard along BOTH axes of [K, K] and symmetrize."""
+    ht = had_cols_f32(had_rows_f32(m_f32))
+    return 0.5 * (ht + ht.T)
+
+
+def load_hessian_bin(path, rare_expert_min=256):
+    """Load Q4HS v1 file dumped by `magneto-bench calib-hessian` -> normalized H_in and smoothed H_down[E]."""
+    if np is None:
+        raise RuntimeError("load_hessian_bin requires NumPy")
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        if magic != b"Q4HS":
+            raise ValueError("%s: bad magic %r (expected b'Q4HS')" % (path, magic))
+        ver, layer, hidden, num_experts, inter = struct.unpack("<5I", f.read(20))
+        if ver != 1:
+            raise ValueError("%s: unsupported Q4HS version %d" % (path, ver))
+        (total_tokens,) = struct.unpack("<Q", f.read(8))
+        counts = np.frombuffer(f.read(num_experts * 8), dtype="<u8").astype(np.float64).copy()
+        h_in_raw = np.frombuffer(f.read(hidden * hidden * 4), dtype="<f4").reshape(hidden, hidden).astype(np.float64)
+        h_down_raw = np.frombuffer(f.read(num_experts * inter * inter * 4), dtype="<f4").reshape(
+            num_experts, inter, inter).astype(np.float64)
+    if not (np.isfinite(h_in_raw).all() and np.isfinite(h_down_raw).all()):
+        raise ValueError("%s: non-finite entries in Q4HS Hessian" % path)
+
+    h_in = h_in_raw / max(float(total_tokens), 1.0)
+    h_in = 0.5 * (h_in + h_in.T)
+
+    tot_exp_toks = float(np.sum(counts))
+    h_down_mean = np.sum(h_down_raw, axis=0) / max(tot_exp_toks, 1.0)
+    h_down_mean = 0.5 * (h_down_mean + h_down_mean.T)
+
+    h_down = np.empty_like(h_down_raw)
+    rmin = max(float(rare_expert_min), 1.0)
+    for e in range(num_experts):
+        c = float(counts[e])
+        if c <= 0.0:
+            he = h_down_mean.copy()
+        elif c < float(rare_expert_min):
+            alpha = c / rmin
+            he = alpha * (h_down_raw[e] / c) + (1.0 - alpha) * h_down_mean
+        else:
+            he = h_down_raw[e] / c
+        h_down[e] = 0.5 * (he + he.T)
+
+    return {"layer": layer, "hidden": hidden, "num_experts": num_experts, "inter": inter,
+            "total_tokens": int(total_tokens), "counts": counts.astype(np.uint64),
+            "H_in": h_in, "H_down": h_down, "H_down_mean": h_down_mean}
+
+
+def sinkhorn_suh_svh_np(w_eff, name, seed=0, gain=1.0, iters=5):
+    """Sinkhorn row/col equilibration + deterministic +-1 signs on BOTH suh & svh, F16-rounded."""
+    k, n = w_eff.shape
+    a = np.asarray(w_eff, dtype=np.float64).copy()
+    du = np.ones(k, dtype=np.float64)
+    dv = np.ones(n, dtype=np.float64)
+    for _ in range(iters):
+        r = np.sqrt(np.mean(a * a, axis=1))
+        r = np.where(np.isfinite(r) & (r > 1e-8), r, 1.0)
+        a /= r[:, None]
+        du *= r
+        c = np.sqrt(np.mean(a * a, axis=0))
+        c = np.where(np.isfinite(c) & (c > 1e-8), c, 1.0)
+        a /= c[None, :]
+        dv *= c
+    rms_a = float(np.sqrt(np.mean(a * a)))
+    if not math.isfinite(rms_a) or rms_a <= 1e-12:
+        rms_a = px.SIGMA_CB
+    dv *= (rms_a / px.SIGMA_CB) * gain
+
+    su = np.array(suh_signs(k, tensor_seed(name + ".suh", seed)), dtype=np.float64) * du
+    sv = np.array(suh_signs(n, tensor_seed(name + ".svh", seed)), dtype=np.float64) * dv
+
+    def to_f16_safe(v):
+        v = np.where(np.isfinite(v) & (np.abs(v) > 1e-7), v, 1.0)
+        v = np.clip(v, -65504.0, 65504.0).astype(np.float16).astype(np.float64)
+        v = np.where(v == 0.0, 1.0, v)
+        return v
+
+    return to_f16_safe(su), to_f16_safe(sv)
+
+
+def compute_suh_svh_np(plan, base, info, w_hf, mode, seed, scale_gain):
+    """HF [N, K] -> (suh [K], svh [N], W_t [K, N], W_eff [K, N]) in FP64 with F16-representable scales."""
+    w_eff = np.asarray(w_hf, dtype=np.float64).T
+    k, n = w_eff.shape
+    if mode == "legacy":
+        suh, svh, w_t = transform_np(w_hf, base, seed, scale_gain)
+        return suh, svh, w_t, w_eff
+    if mode == "from-4bpw":
+        _, _, r_suh = plan.names[info["leaves"]["suh"]][1].read(info["leaves"]["suh"])
+        _, _, r_svh = plan.names[info["leaves"]["svh"]][1].read(info["leaves"]["svh"])
+        suh = np.frombuffer(r_suh, dtype=np.float16).astype(np.float64).copy()
+        svh = np.frombuffer(r_svh, dtype=np.float16).astype(np.float64).copy()
+        if scale_gain != 1.0:
+            svh = np.clip(svh * float(scale_gain), -65504.0, 65504.0).astype(np.float16).astype(np.float64)
+        suh = np.where(np.isfinite(suh) & (suh != 0.0), suh, 1.0)
+        svh = np.where(np.isfinite(svh) & (svh != 0.0), svh, 1.0)
+    elif mode == "fresh-equil":
+        suh, svh = sinkhorn_suh_svh_np(w_eff, base, seed, scale_gain)
+    else:
+        raise ValueError("unknown --suh-svh-mode: " + str(mode))
+    w_norm = (w_eff / svh[None, :]) / suh[:, None]
+    w_t = px.had_cols(px.had_rows(w_norm))
+    return suh, svh, w_t, w_eff
+
+
+def cholesky_block16_U(h_tilde, damp=0.01):
+    """Damped Cholesky -> strict upper-triangular block-16 feedback matrix U (float32 [K, K]).
+    Uses float32 BLAS when `h_tilde` is float32 with automatic float64 fallback on LinAlgError."""
+    k = h_tilde.shape[0]
+    kt = k // 16
+    mean_diag = max(float(np.mean(np.diag(h_tilde))), 1e-12)
+    use_f32 = (h_tilde.dtype == np.float32)
+    l_chol = None
+    if use_f32:
+        idx = np.arange(k)
+        for attempt in range(9):
+            d = np.float32(float(damp) * (2.0 ** attempt) * mean_diag)
+            ht_reg = h_tilde.copy()
+            ht_reg[idx, idx] += d
+            try:
+                l_chol = np.linalg.cholesky(ht_reg)
+                break
+            except np.linalg.LinAlgError:
+                continue
+    if l_chol is None:
+        h64 = np.asarray(h_tilde, dtype=np.float64)
+        eye = np.eye(k, dtype=np.float64)
+        for attempt in range(9):
+            d = float(damp) * (2.0 ** attempt) * mean_diag
+            try:
+                l_chol = np.linalg.cholesky(h64 + d * eye)
+                break
+            except np.linalg.LinAlgError:
+                continue
+    if l_chol is None:
+        raise np.linalg.LinAlgError("cholesky_block16_U failed even after 256x damp escalation")
+    u_f32 = np.zeros((k, k), dtype=np.float32)
+    for b in range(kt - 1):
+        r0, r1 = 16 * b, 16 * (b + 1)
+        l_bb_t = l_chol[r0:r1, r0:r1].T
+        rhs = l_chol[r1:, r0:r1].T
+        u_f32[r0:r1, r1:] = np.linalg.solve(l_bb_t, rhs).astype(np.float32, copy=False)
+    return u_f32
+
+
+def refine_svh_and_loss_f32(w_eff_f32, w_t_hat_f32, suh_f32, svh_f64, h_mat_f32, do_refine=True, compute_h_loss=True):
+    """Vectorized float32 BLAS svh refinement + optional fused Hessian loss.
+    When `compute_h_loss=False`, skips `H @ w_eff` while producing bit-identical `svh_new`."""
+    _, n = w_eff_f32.shape
+    y_raw = suh_f32[:, None] * had_rows_f32(had_cols_f32(w_t_hat_f32))
+    if compute_h_loss:
+        hw = h_mat_f32 @ np.concatenate([y_raw, w_eff_f32], axis=1)
+        hy = hw[:, :n]
+        hwe = hw[:, n:]
+        ref_col = np.sum(hwe * w_eff_f32, axis=0, dtype=np.float64)
+    else:
+        hy = h_mat_f32 @ y_raw
+        ref_col = None
+    den = np.sum(hy * y_raw, axis=0, dtype=np.float64)
+    num = np.sum(hy * w_eff_f32, axis=0, dtype=np.float64)
+    svh_new = np.asarray(svh_f64, dtype=np.float64).copy()
+    if do_refine:
+        abs_old = np.maximum(np.abs(svh_new), 1e-7)
+        sgn = np.where(svh_new < 0.0, -1.0, 1.0)
+        valid = np.isfinite(den) & (den > 1e-30) & np.isfinite(num)
+        safe_den = np.where(valid, den, 1.0)
+        s_cand = np.where(valid, num / safe_den, 0.0)
+        mag = np.clip(np.abs(s_cand), 0.5 * abs_old, 2.0 * abs_old)
+        same_sgn = (s_cand * sgn) > 0.0
+        s_raw = np.where(same_sgn, np.copysign(mag, s_cand), svh_new)
+        s_try = np.clip(s_raw, -65504.0, 65504.0).astype(np.float16).astype(np.float64)
+        ok_try = valid & (s_cand != 0.0) & np.isfinite(s_try) & (s_try != 0.0) & (s_try != svh_new)
+        q_old = svh_new * svh_new * den - 2.0 * svh_new * num
+        q_new = s_try * s_try * den - 2.0 * s_try * num
+        svh_new = np.where(ok_try & (q_new < q_old), s_try, svh_new)
+    if not compute_h_loss:
+        return svh_new, None, None
+    h_err = float(np.sum(np.maximum(svh_new * svh_new * den - 2.0 * svh_new * num + ref_col, 0.0)))
+    h_ref = float(np.sum(ref_col))
+    return svh_new, h_err, h_ref
+
+
+def refine_svh_columns_np(w_eff, w_t_hat, suh, svh, h_mat):
+    """Closed-form per-column F16 refinement of svh minimizing tr((W_hat - W_eff)^T H (W_hat - W_eff))."""
+    svh_new, _, _ = refine_svh_and_loss_f32(
+        np.asarray(w_eff, dtype=np.float32),
+        np.asarray(w_t_hat, dtype=np.float32),
+        np.asarray(suh, dtype=np.float32),
+        svh,
+        np.asarray(h_mat, dtype=np.float32),
+        do_refine=True,
+    )
+    return svh_new
+
+
+def pack_layer_ldlq(plan, layer, packers, args):
+    """Pipelined 3-stage calibrated Block-16 LDLQ + F16 svh refinement overlapping CPU prep/post with dual GPUs."""
+    lid = plan.layers[layer]["id"]
+    h_path = os.path.join(args.hessian_dir, "hessian_L%02d.bin" % lid)
+    if not os.path.isfile(h_path):
+        raise FileNotFoundError("missing Hessian file %s for layer %s" % (h_path, layer))
+    hess = load_hessian_bin(h_path, args.rare_expert_min)
+    h_in_f32 = hess["H_in"].astype(np.float32)
+    h_down_f32 = hess["H_down"].astype(np.float32)
+
+    bases = sorted(plan.layers[layer]["bases"].items())
+    # Group by (proj, K, N) so every GPU batch shares uniform [16, N] tile geometry across blocks b = KT-1..0
+    grouped = []
+    gu = [(b, info) for b, info in bases if info["K"] >= info["N"]]
+    dn = [(b, info) for b, info in bases if info["K"] < info["N"]]
+    gu_chunk = 128
+    dn_chunk = 128
+    for grp, csz in ((gu, gu_chunk), (dn, dn_chunk)):
+        for off in range(0, len(grp), csz):
+            grouped.append(grp[off:off + csz])
+
+    sk_arr = np.array(px.STATE_K, dtype=np.int64)
+    sn_arr = np.array(px.STATE_N, dtype=np.int64)
+    lut_f32 = np.asarray(LUT_X, dtype=np.float32)
+
+    prep_q = queue.Queue(maxsize=1)
+    post_q = queue.Queue(maxsize=2)
+    abort_ev = threading.Event()
+    _ABORT = object()
+    results, errors, lock = {}, [], threading.Lock()
+
+    def fail(msg):
+        with lock:
+            errors.append(msg)
+        abort_ev.set()
+
+    def q_put(q, item):
+        while not abort_ev.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def q_get(q):
+        while not abort_ev.is_set():
+            try:
+                return q.get(timeout=0.2)
+            except queue.Empty:
+                pass
+        return _ABORT
+
+    nw_prep = max(1, int(args.ldlq_workers))
+    nw_post = max(4, nw_prep - 2)
+    nw_gpu_prop = 4
+    do_ref = bool(args.svh_refine)
+    want_h_loss = bool(getattr(args, "log_h_loss", 1))
+
+    def prep_stage():
+        try:
+            with ThreadPoolExecutor(max_workers=nw_prep) as ex:
+                for chunk in grouped:
+                    if abort_ev.is_set():
+                        return
+                    k0, n0 = chunk[0][1]["K"], chunk[0][1]["N"]
+
+                    def prep_one(item):
+                        base, info = item
+                        if info["K"] != k0 or info["N"] != n0:
+                            raise ValueError("mixed shape inside chunk: %s" % base)
+                        em = EXPERT_BASE_RE.match(base)
+                        if em is None:
+                            raise ValueError("unrecognized expert base name: " + base)
+                        eid = int(em.group("e"))
+                        proj = em.group("proj")
+                        h_f32 = h_down_f32[eid] if proj == "down_proj" else h_in_f32
+                        w_hf = load_fp8_matrix(plan, info)
+                        suh, svh, w_t, w_eff = compute_suh_svh_np(
+                            plan, base, info, w_hf, args.suh_svh_mode, args.seed, args.scale_gain)
+                        suh_f32 = np.asarray(suh, dtype=np.float32)
+                        h_tilde = had_mat_sym_f32((suh_f32[:, None] * h_f32) * suh_f32[None, :])
+                        u_f32 = cholesky_block16_U(h_tilde, args.ldlq_damp)
+                        return (base, info, w_eff.astype(np.float32), suh, suh_f32, svh,
+                                w_t.astype(np.float32), h_f32, u_f32)
+
+                    prepped = list(ex.map(prep_one, chunk))
+                    w_orig = np.stack([p[6] for p in prepped], axis=0)
+                    meta = [(p[0], p[1], p[2], p[3], p[4], p[5], p[7]) for p in prepped]
+                    u_list = [p[8] for p in prepped]
+                    del prepped
+                    if not q_put(prep_q, (k0, n0, meta, w_orig, u_list)):
+                        return
+            for _ in packers:
+                if not q_put(prep_q, None):
+                    return
+        except Exception as exc:  # noqa: BLE001
+            fail("prep stage: %s" % exc)
+
+    def gpu_worker(pk):
+        try:
+            with ThreadPoolExecutor(max_workers=nw_gpu_prop) as ex_prop:
+                while True:
+                    pkt = q_get(prep_q)
+                    if pkt is _ABORT or pkt is None:
+                        return
+                    k0, n0, meta, w_orig, u_list = pkt
+                    m = len(meta)
+                    kt, nt = k0 // 16, n0 // 16
+                    w_cur = w_orig.copy()
+                    w_t_hat = np.empty_like(w_orig)
+                    words_out = np.empty((m, kt, nt, NW), dtype=np.uint32)
+                    states_out = np.empty((m, kt, nt, STEPS), dtype=np.uint16)
+
+                    step_span = max(1, (m + nw_gpu_prop - 1) // nw_gpu_prop)
+                    spans = [(s, min(m, s + step_span)) for s in range(0, m, step_span)]
+
+                    for b in range(kt - 1, -1, -1):
+                        if abort_ev.is_set():
+                            return
+                        r0, r1 = 16 * b, 16 * (b + 1)
+                        blk_4d = w_cur[:, r0:r1, :].reshape(m, 16, nt, 16).transpose(0, 2, 1, 3)
+                        tg_b = np.ascontiguousarray(blk_4d[:, :, sk_arr, sn_arr]).reshape(m * nt, STEPS)
+                        wb, sb, _ = pk.pack(tg_b)
+                        words_out[:, b, :, :] = wb.reshape(m, nt, NW)
+                        sb_3d = sb.reshape(m, nt, STEPS)
+                        states_out[:, b, :, :] = sb_3d
+
+                        blk_hat_4d = np.empty((m, nt, 16, 16), dtype=np.float32)
+                        blk_hat_4d[:, :, sk_arr, sn_arr] = lut_f32[sb_3d]
+                        blk_hat = blk_hat_4d.transpose(0, 2, 1, 3).reshape(m, 16, n0)
+                        w_t_hat[:, r0:r1, :] = blk_hat
+
+                        if b > 0:
+                            e_blk = w_orig[:, r0:r1, :] - blk_hat
+
+                            def prop_span(sp):
+                                a0, a1 = sp
+                                for idx in range(a0, a1):
+                                    w_cur[idx, :r0, :] += u_list[idx][:r0, r0:r1] @ e_blk[idx]
+
+                            if len(spans) == 1:
+                                prop_span(spans[0])
+                            else:
+                                list(ex_prop.map(prop_span, spans))
+
+                    del u_list, w_cur
+                    if not q_put(post_q, (meta, w_orig, w_t_hat, words_out, states_out)):
+                        return
+        except Exception as exc:  # noqa: BLE001
+            fail("%s LDLQ packer: %s" % (pk.name, exc))
+
+    def post_stage():
+        try:
+            with ThreadPoolExecutor(max_workers=nw_post) as ex_post:
+                while True:
+                    pkt = q_get(post_q)
+                    if pkt is _ABORT or pkt is None:
+                        return
+                    meta, w_orig, w_t_hat, words_out, states_out = pkt
+                    m = len(meta)
+
+                    def post_one(idx):
+                        base, info, w_eff_f32, suh, suh_f32, svh, h_f32 = meta[idx]
+                        svh_new, h_err, h_ref = refine_svh_and_loss_f32(
+                            w_eff_f32, w_t_hat[idx], suh_f32, svh, h_f32,
+                            do_refine=do_ref, compute_h_loss=want_h_loss)
+                        diff_t = w_t_hat[idx] - w_orig[idx]
+                        sq_t = float(np.sum(diff_t * diff_t, dtype=np.float64))
+                        nrm_t = float(np.sum(w_orig[idx] * w_orig[idx], dtype=np.float64))
+                        rec = {
+                            "words": words_out[idx].reshape(-1, NW),
+                            "states": states_out[idx].reshape(-1, STEPS),
+                            "sqerr": sq_t, "nrm": nrm_t,
+                            "suh": list(suh), "svh": list(svh_new),
+                            "K": info["K"], "N": info["N"],
+                        }
+                        if h_err is not None and h_ref is not None:
+                            rec["h_err"] = h_err
+                            rec["h_ref"] = h_ref
+                        return (base, rec)
+
+                    chunk_res = list(ex_post.map(post_one, range(m)))
+                    with lock:
+                        for base, rec in chunk_res:
+                            results[base] = rec
+        except Exception as exc:  # noqa: BLE001
+            fail("post stage: %s" % exc)
+
+    prep_th = threading.Thread(target=prep_stage, daemon=True)
+    gpu_ths = [threading.Thread(target=gpu_worker, args=(pk,), daemon=True) for pk in packers]
+    post_th = threading.Thread(target=post_stage, daemon=True)
+    prep_th.start()
+    for th in gpu_ths:
+        th.start()
+    post_th.start()
+
+    prep_th.join()
+    for th in gpu_ths:
+        th.join()
+    if not abort_ev.is_set():
+        q_put(post_q, None)
+    post_th.join()
+
+    if errors:
+        raise RuntimeError("layer %s failed:\n  %s" % (layer, "\n  ".join(errors[:8])))
+    if len(results) != len(plan.layers[layer]["bases"]):
+        raise RuntimeError("layer %s: %d / %d matrices packed" % (layer, len(results), len(plan.layers[layer]["bases"])))
+    return results
+
+
 def pack_layer(plan, layer, packers, args):
     """Repacks every routed expert of `layer` across the packers (one worker thread each). Returns {base: result} + stats."""
+    if getattr(args, "hessian_dir", None):
+        return pack_layer_ldlq(plan, layer, packers, args)
+    eval_h = None
+    eval_h_dir = getattr(args, "eval_hessian_dir", None)
+    if eval_h_dir:
+        lid = plan.layers[layer]["id"]
+        hp = os.path.join(eval_h_dir, "hessian_L%02d.bin" % lid)
+        if os.path.isfile(hp):
+            eval_h = load_hessian_bin(hp, getattr(args, "rare_expert_min", 256))
+    eval_h_in_f32 = eval_h["H_in"].astype(np.float32) if eval_h is not None else None
+    eval_h_dn_f32 = eval_h["H_down"].astype(np.float32) if eval_h is not None else None
+    sk_e = np.array(px.STATE_K, dtype=np.int64) if eval_h is not None else None
+    sn_e = np.array(px.STATE_N, dtype=np.int64) if eval_h is not None else None
+    lut_e32 = np.asarray(LUT_X, dtype=np.float32) if eval_h is not None else None
+    mode = getattr(args, "suh_svh_mode", "legacy")
+    gain = getattr(args, "scale_gain", args.svh_gain)
     jobs = queue.Queue()
     for base, info in plan.layers[layer]["bases"].items():
         jobs.put((base, info))
@@ -807,12 +1254,28 @@ def pack_layer(plan, layer, packers, args):
                 except queue.Empty:
                     break
                 try:
-                    suh, svh, tg, nrm = prepare_matrix(plan, base, info, args.seed, args.svh_gain)
+                    if mode == "legacy" and eval_h is None:
+                        suh, svh, tg, nrm = prepare_matrix(plan, base, info, args.seed, gain)
+                        w_eff = h_mat = None
+                    else:
+                        w_hf = load_fp8_matrix(plan, info)
+                        suh_a, svh_a, w_t, w_eff = compute_suh_svh_np(plan, base, info, w_hf, mode, args.seed, gain)
+                        suh, svh = list(suh_a), list(svh_a)
+                        tg = gather_tiles_np(w_t).astype(np.float32)
+                        nrm = float(np.sum(tg.astype(np.float64) ** 2))
+                        if eval_h is not None:
+                            em = EXPERT_BASE_RE.match(base)
+                            if em is None:
+                                raise ValueError("unrecognized expert base name: " + base)
+                            eid = int(em.group("e"))
+                            h_mat = eval_h_dn_f32[eid] if em.group("proj") == "down_proj" else eval_h_in_f32
+                        else:
+                            h_mat = None
                 except Exception as exc:  # noqa: BLE001 -- reported below, aborts the conversion
                     with lock:
                         errors.append("%s: %s" % (base, exc))
                     return
-                batch.append((base, info, suh, svh, tg, nrm))
+                batch.append((base, info, suh, svh, tg, nrm, w_eff, h_mat))
                 tiles += len(tg)
             if not batch:
                 return
@@ -826,13 +1289,31 @@ def pack_layer(plan, layer, packers, args):
                     errors.append("%s packer: %s" % (pk.name, exc))
                 return
             o = 0
-            for base, info, suh, svh, tg, nrm in batch:
+            eval_jobs = []
+            for base, info, suh, svh, tg, nrm, w_eff, h_mat in batch:
                 n = len(tg)
                 r = {"words": words[o:o + n], "states": states[o:o + n], "sqerr": float(sum(float(v) for v in sq[o:o + n])),
                      "nrm": nrm, "suh": suh, "svh": svh, "K": info["K"], "N": info["N"]}
+                if eval_h is not None and w_eff is not None and h_mat is not None:
+                    eval_jobs.append((r, r["states"], info["K"], info["N"], suh, svh, w_eff, h_mat))
                 o += n
                 with lock:
                     results[base] = r
+            if eval_jobs:
+                def run_eval(ej):
+                    r, st_raw, k, n_c, suh_l, svh_l, we, hm = ej
+                    st_arr = np.asarray(st_raw, dtype=np.int64)
+                    kt, nt = k // 16, n_c // 16
+                    wt_4d = np.empty((kt, nt, 16, 16), dtype=np.float32)
+                    wt_4d[:, :, sk_e, sn_e] = lut_e32[st_arr.reshape(kt, nt, STEPS)]
+                    w_th = wt_4d.transpose(0, 2, 1, 3).reshape(k, n_c)
+                    _, he, hr = refine_svh_and_loss_f32(
+                        we.astype(np.float32), w_th, np.asarray(suh_l, dtype=np.float32), svh_l, hm, do_refine=False)
+                    r["h_err"] = he
+                    r["h_ref"] = hr
+
+                with ThreadPoolExecutor(max_workers=max(1, int(args.ldlq_workers))) as ex_ev:
+                    list(ex_ev.map(run_eval, eval_jobs))
 
     ths = [threading.Thread(target=worker, args=(pk,), daemon=True) for pk in packers]
     for th in ths:
@@ -876,8 +1357,8 @@ def convert(args, packers=None):
     src, out = os.path.abspath(args.src_exl3_4bpw), os.path.abspath(args.out_dir)
     if src == out:
         raise ValueError("--out-dir must differ from --src-exl3-4bpw")
-    if os.path.isdir(out) and os.listdir(out) and not args.overwrite:
-        raise ValueError("--out-dir %s is not empty (pass --overwrite)" % out)
+    if os.path.isdir(out) and os.listdir(out) and not (args.overwrite or getattr(args, "resume", False)):
+        raise ValueError("--out-dir %s is not empty (pass --overwrite or --resume)" % out)
     plan = build_plan(src, args.src_fp8, parse_int_set(args.keep_4bpw_layers), args.mtp,
                       parse_int_set(args.layers) if args.layers else None)
     rep = [L for L, v in plan.layers.items() if v["repack"]]
@@ -929,9 +1410,29 @@ def convert(args, packers=None):
     # 3) repacked layers, one at a time (bounded host RAM)
     stats = {}
     for L in rep:
+        fn = "model-moe3-%s.safetensors" % layer_tag(L)
+        out_shard_path = os.path.join(out, fn)
+        if getattr(args, "resume", False) and os.path.isfile(out_shard_path):
+            h_ex = StHeader(out_shard_path)
+            want_names = {b + leaf for b in plan.layers[L]["bases"] for leaf in (".trellis", ".suh", ".svh")}
+            if set(h_ex.tensors.keys()) == want_names:
+                ok_shapes = True
+                for b, binfo in plan.layers[L]["bases"].items():
+                    tinfo = h_ex.tensors.get(b + ".trellis")
+                    if not tinfo or tinfo["dtype"] != "I16" or tinfo["shape"] != [
+                        binfo["K"] // 16, binfo["N"] // 16, I16_PER_TILE
+                    ]:
+                        ok_shapes = False
+                        break
+                if ok_shapes:
+                    for tname in h_ex.tensors:
+                        weight_map[tname] = fn
+                    stats[L] = {"matrices": len(plan.layers[L]["bases"]), "resumed": True, "shard": fn}
+                    log("  %s: resumed verbatim (%d tensors) -> %s" % (layer_tag(L), len(h_ex.tensors), fn))
+                    continue
         t0 = time.time()
         res = pack_layer(plan, L, packers, args)
-        entries, sq, nrm, tiles = [], 0.0, 0.0, 0
+        entries, sq, nrm, h_err, h_ref, tiles = [], 0.0, 0.0, 0.0, 0.0, 0
         for base in sorted(res):
             r = res[base]
             k, n = r["K"], r["N"]
@@ -940,16 +1441,22 @@ def convert(args, packers=None):
             entries.append((base + ".svh", "F16", [n], struct.pack("<%de" % n, *r["svh"])))
             sq += r["sqerr"]
             nrm += r["nrm"]
+            h_err += r.get("h_err", 0.0)
+            h_ref += r.get("h_ref", 0.0)
             tiles += (k // 16) * (n // 16)
-        fn = "model-moe3-%s.safetensors" % layer_tag(L)
-        write_safetensors(os.path.join(out, fn), entries, {"format": "pt", "magneto_moe_bits": str(KB)})
+        write_safetensors(out_shard_path, entries, {"format": "pt", "magneto_moe_bits": str(KB)})
         for e in entries:
             weight_map[e[0]] = fn
         rel = math.sqrt(sq / nrm) if nrm > 0 else 0.0
+        rel_h = math.sqrt(h_err / h_ref) if h_ref > 0 else None
         dt = time.time() - t0
-        stats[L] = {"matrices": len(res), "tiles": tiles, "rel_l2_trellis": rel, "seconds": dt, "shard": fn}
-        log("  %s: %d matrices, %d tiles, rel_l2(trellis domain) = %.4f, %.1fs (%.0f tiles/s) -> %s" %
-            (layer_tag(L), len(res), tiles, rel, dt, tiles / max(dt, 1e-9), fn))
+        st_rec = {"matrices": len(res), "tiles": tiles, "rel_l2_trellis": rel, "seconds": dt, "shard": fn}
+        if rel_h is not None:
+            st_rec["rel_h_loss"] = rel_h
+        stats[L] = st_rec
+        h_msg = (" rel_h_loss = %.4f" % rel_h) if rel_h is not None else ""
+        log("  %s: %d matrices, %d tiles, rel_l2(trellis) = %.4f%s, %.1fs (%.0f tiles/s) -> %s" %
+            (layer_tag(L), len(res), tiles, rel, h_msg, dt, tiles / max(dt, 1e-9), fn))
         del res
 
     # 4) index + configs
@@ -1308,7 +1815,7 @@ def unit_convert(rnd):
         args = argparse.Namespace(src_exl3_4bpw=exl, src_fp8=fp8, out_dir=out, keep_4bpw_layers="1", mtp="keep", layers=None,
                                   devices="0,1", packer="mock", so_path=None, build_so=False, hipcc="hipcc",
                                   offload_arch="gfx1201", batch_tiles=300, seed=11, svh_gain=1.0, link_mode="copy",
-                                  overwrite=False, plan_only=False)
+                                  overwrite=False, resume=False, plan_only=False)
         packers = [MockPacker(0), MockPacker(1)]
         res = convert(args, packers)
         plan = res["plan"]
@@ -1387,6 +1894,14 @@ def unit_convert(rnd):
             raise AssertionError("non-empty --out-dir accepted without --overwrite")
         except ValueError:
             pass
+        # --resume reuses valid existing model-moe3-L*.safetensors with 0 packer calls
+        args_res = argparse.Namespace(**vars(args))
+        args_res.overwrite, args_res.resume = False, True
+        res_packers = [MockPacker(0), MockPacker(1)]
+        convert(args_res, res_packers)
+        assert sum(p.calls for p in res_packers) == 0, [p.calls for p in res_packers]
+        with open(os.path.join(out, "model.safetensors.index.json")) as f:
+            assert json.load(f)["weight_map"] == wm
         args2 = argparse.Namespace(**vars(args))
         args2.out_dir, args2.plan_only, args2.mtp, args2.keep_4bpw_layers = os.path.join(root, "out2"), True, "repack", "0-2"
         plan2 = convert(args2, packers)["plan"]
@@ -1396,6 +1911,133 @@ def unit_convert(rnd):
         "svh F16), --keep-4bpw-layers / --mtp keep, side shards + optional/ + tokenizer copied, index == shards, configs "
         "(magneto_moe_bits, tensor_storage, bits avg), decoded expert cos %.3f vs FP8 dequant (%.1fs)" %
         (n_same, n_new, cos, time.time() - t0))
+
+
+def unit_ldlq_and_calib(rnd):
+    if np is None:
+        _ok("LDLQ + Q4HS unit tests skipped (no NumPy)")
+        return
+    t0 = time.time()
+    rng = np.random.default_rng(12345)
+
+    # 1. Non-unit signed (suh, svh) exact inverse roundtrip (< 1e-12)
+    k, n = 256, 128
+    w_eff = rng.standard_normal((k, n)) * 0.03
+    suh, svh = sinkhorn_suh_svh_np(w_eff, "unit.signed", seed=7, gain=0.92)
+    assert any(v < 0 for v in suh) and any(v > 0 for v in suh)
+    assert any(v < 0 for v in svh) and any(v > 0 for v in svh)
+    w_t = px.had_cols(px.had_rows((w_eff / svh[None, :]) / suh[:, None]))
+    w_rec = suh[:, None] * px.had_rows(px.had_cols(w_t)) * svh[None, :]
+    err = float(np.max(np.abs(w_rec - w_eff)))
+    assert err < 1e-12, err
+
+    # 2. Q4HS v1 binary read/write + rare-expert shrinkage
+    e_cnt, i_dim = 8, 64
+    h_in_true = rng.standard_normal((k, k)).astype(np.float32)
+    h_in_sym = (h_in_true @ h_in_true.T)
+    counts = np.array([1000, 0, 64, 512, 200, 300, 10, 400], dtype=np.uint64)
+    h_dn = np.zeros((e_cnt, i_dim, i_dim), dtype=np.float32)
+    for e in range(e_cnt):
+        if counts[e] > 0:
+            a = rng.standard_normal((int(counts[e]), i_dim)).astype(np.float32)
+            h_dn[e] = a.T @ a
+    with tempfile.TemporaryDirectory(prefix="pack_qwen4_ldlq_") as td:
+        hp = os.path.join(td, "hessian_L00.bin")
+        with open(hp, "wb") as f:
+            f.write(b"Q4HS")
+            f.write(struct.pack("<5I", 1, 0, k, e_cnt, i_dim))
+            f.write(struct.pack("<Q", 500))
+            f.write(counts.astype("<u8").tobytes())
+            f.write(h_in_sym.astype("<f4").tobytes())
+            f.write(h_dn.astype("<f4").tobytes())
+        loaded = load_hessian_bin(hp, rare_expert_min=256)
+        assert loaded["layer"] == 0 and loaded["hidden"] == k and loaded["inter"] == i_dim
+        assert np.allclose(loaded["H_down"][1], loaded["H_down_mean"], rtol=1e-5, atol=1e-6)
+        alpha = 64.0 / 256.0
+        want_e2 = alpha * (h_dn[2].astype(np.float64) / 64.0) + (1.0 - alpha) * loaded["H_down_mean"]
+        want_e2 = 0.5 * (want_e2 + want_e2.T)
+        assert np.allclose(loaded["H_down"][2], want_e2, rtol=1e-5, atol=1e-6)
+
+    # 3. Block-16 LDLQ strictly beats unweighted Viterbi on correlated ill-conditioned Hessian, + U^T D U identity + svh refine
+    x_cal = (rng.standard_normal((512, 32)) @ rng.standard_normal((32, k))) * 2.5 + rng.standard_normal((512, k)) * 0.25
+    h_ill = (x_cal.T @ x_cal) / 512.0
+    h_ill = 0.5 * (h_ill + h_ill.T)
+    w_hf = rng.standard_normal((n, k)) * 0.04
+    w_eff2 = w_hf.T
+    suh2, svh2 = sinkhorn_suh_svh_np(w_eff2, "unit.ill", seed=9, gain=1.0)
+    w_t2 = px.had_cols(px.had_rows((w_eff2 / svh2[None, :]) / suh2[:, None]))
+
+    # Verify algebraic identity: H_tilde_reg == U_full^T @ D @ U_full + float32 vs float64 Cholesky parity
+    h_tilde = had_mat_sym_np((suh2[:, None] * h_ill) * suh2[None, :])
+    h_tilde_f32 = had_mat_sym_f32((suh2.astype(np.float32)[:, None] * h_ill.astype(np.float32)) * suh2.astype(np.float32)[None, :])
+    u_f64 = cholesky_block16_U(h_tilde, damp=0.01)
+    u_f32 = cholesky_block16_U(h_tilde_f32, damp=0.01)
+    u_rel = float(np.linalg.norm(u_f32 - u_f64) / max(float(np.linalg.norm(u_f64)), 1e-12))
+    assert u_rel < 1e-3, u_rel
+    h_reg = h_tilde_f32.astype(np.float64) + 0.01 * max(float(np.mean(np.diag(h_tilde_f32))), 1e-12) * np.eye(k, dtype=np.float64)
+    l_chk = np.linalg.cholesky(h_reg)
+    u_full = u_f32.astype(np.float64) + np.eye(k, dtype=np.float64)
+    d_blk = np.zeros((k, k), dtype=np.float64)
+    for b in range(k // 16):
+        r0, r1 = 16 * b, 16 * (b + 1)
+        d_blk[r0:r1, r0:r1] = l_chk[r0:r1, r0:r1] @ l_chk[r0:r1, r0:r1].T
+    chol_rel = float(np.linalg.norm(u_full.T @ d_blk @ u_full - h_reg) / max(float(np.linalg.norm(h_reg)), 1e-12))
+    assert chol_rel < 1e-4, chol_rel
+
+    # Unweighted baseline (NumPy Viterbi)
+    pk = NumpyPacker()
+    tg_unw = gather_tiles_np(w_t2).astype(np.float32)
+    _, st_unw, _ = pk.pack(tg_unw)
+    kt, nt = k // 16, n // 16
+    sk_a, sn_a = np.array(px.STATE_K), np.array(px.STATE_N)
+    lut_f64 = np.asarray(LUT_X, dtype=np.float64)
+    w_unw_4d = np.empty((kt, nt, 16, 16), dtype=np.float64)
+    w_unw_4d[:, :, sk_a, sn_a] = lut_f64[st_unw.reshape(kt, nt, STEPS)]
+    w_unw_eff = suh2[:, None] * px.had_rows(px.had_cols(w_unw_4d.transpose(0, 2, 1, 3).reshape(k, n))) * svh2[None, :]
+    d_unw = w_unw_eff - w_eff2
+    loss_unw = float(np.sum(d_unw * (h_ill @ d_unw)))
+
+    # Block-16 LDLQ
+    w_orig = w_t2.astype(np.float32)
+    w_cur = w_orig.copy()
+    w_hat = np.empty_like(w_orig)
+    lut_f32 = np.asarray(LUT_X, dtype=np.float32)
+    for b in range(kt - 1, -1, -1):
+        r0, r1 = 16 * b, 16 * (b + 1)
+        blk_4d = w_cur[r0:r1, :].reshape(16, nt, 16).transpose(1, 0, 2)
+        tg_b = np.ascontiguousarray(blk_4d[:, sk_a, sn_a]).reshape(nt, STEPS)
+        _, sb, _ = pk.pack(tg_b)
+        bhat_4d = np.empty((nt, 16, 16), dtype=np.float32)
+        bhat_4d[:, sk_a, sn_a] = lut_f32[sb]
+        bhat = bhat_4d.transpose(1, 0, 2).reshape(16, n)
+        w_hat[r0:r1, :] = bhat
+        if b > 0:
+            w_cur[:r0, :] += u_f32[:r0, r0:r1] @ (w_orig[r0:r1, :] - bhat)
+
+    w_ldlq_eff = suh2[:, None] * px.had_rows(px.had_cols(w_hat.astype(np.float64))) * svh2[None, :]
+    d_ldlq = w_ldlq_eff - w_eff2
+    loss_ldlq = float(np.sum(d_ldlq * (h_ill @ d_ldlq)))
+    assert loss_ldlq < 0.75 * loss_unw, (loss_ldlq, loss_unw)
+
+    # svh post-refinement strictly <= pre-refinement loss per column and globally (within FP32 sgemm tie tol)
+    svh_ref = refine_svh_columns_np(w_eff2, w_hat.astype(np.float64), suh2, svh2, h_ill)
+    w_ref_eff = suh2[:, None] * px.had_rows(px.had_cols(w_hat.astype(np.float64))) * svh_ref[None, :]
+    d_ref = w_ref_eff - w_eff2
+    loss_ref = float(np.sum(d_ref * (h_ill @ d_ref)))
+    assert loss_ref <= loss_ldlq + 1e-5 * max(1.0, loss_ldlq), (loss_ref, loss_ldlq)
+    for c in range(n):
+        e0 = float(d_ldlq[:, c] @ (h_ill @ d_ldlq[:, c]))
+        e1 = float(d_ref[:, c] @ (h_ill @ d_ref[:, c]))
+        assert e1 <= e0 + 1e-5 * max(1.0, e0), (c, e1, e0)
+
+    # Verify compute_h_loss=False yields bit-identical svh_new while skipping H @ w_eff
+    svh_chk_false, he_none, hr_none = refine_svh_and_loss_f32(
+        w_eff2.astype(np.float32), w_hat, suh2.astype(np.float32), svh2, h_ill.astype(np.float32),
+        do_refine=True, compute_h_loss=False)
+    assert he_none is None and hr_none is None and np.array_equal(svh_ref, svh_chk_false)
+
+    _ok("Block-16 LDLQ + signed (suh, svh) + Q4HS shrinkage + svh refine: cond~1e4 H-loss %.3e -> %.3e -> %.3e "
+        "(-%.1f%%) (%.1fs)" % (loss_unw, loss_ldlq, loss_ref, 100.0 * (1.0 - loss_ref / loss_unw), time.time() - t0))
 
 
 def unit_backends():
@@ -1422,6 +2064,7 @@ def dry_run_unit(args):
     unit_transform(rnd)
     unit_viterbi(rnd, args.quality_tiles, args.compare_4096)
     unit_convert(rnd)
+    unit_ldlq_and_calib(rnd)
     unit_backends()
     log("DRY-RUN UNIT PASSED (%.1fs)" % (time.time() - t0))
     return 0
@@ -1445,9 +2088,22 @@ def main(argv=None):
     ap.add_argument("--batch-tiles", type=int, default=65536, help="tiles per packer call (host RAM ~ 1 KiB / tile)")
     ap.add_argument("--seed", type=int, default=0, help="suh seed (per tensor: sha256(seed, name))")
     ap.add_argument("--svh-gain", type=float, default=1.0, help="svh = rms / sigma_cb * gain")
+    ap.add_argument("--hessian-dir", default=None, help="Q4HS hessian directory (enables calibrated Block-16 LDLQ)")
+    ap.add_argument("--eval-hessian-dir", default=None, help="optional Q4HS dir to log rel_h_loss in unweighted runs")
+    ap.add_argument("--suh-svh-mode", choices=("from-4bpw", "fresh-equil", "legacy"), default=None,
+                    help="default: from-4bpw with --hessian-dir, else legacy")
+    ap.add_argument("--ldlq-damp", type=float, default=0.01, help="Hessian Cholesky relative diagonal damp")
+    ap.add_argument("--rare-expert-min", type=int, default=256, help="shrinkage threshold toward layer mean H_down")
+    ap.add_argument("--scale-gain", type=float, default=1.0, help="multiplier applied to scale (<1 widens W_t)")
+    ap.add_argument("--svh-refine", type=int, choices=(0, 1), default=None,
+                    help="post-LDLQ F16 column svh refinement (default: 1 with --hessian-dir, else 0)")
+    ap.add_argument("--log-h-loss", type=int, choices=(0, 1), default=1,
+                    help="compute and log rel_h_loss (0 skips H @ w_eff matmul while keeping svh refine bit-identical)")
+    ap.add_argument("--ldlq-workers", type=int, default=10, help="CPU threads per GPU worker for LDLQ prep")
     ap.add_argument("--link-mode", choices=("copy", "hardlink", "symlink"), default="copy",
                     help="how unchanged files / shards are placed in --out-dir")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="reuse verified existing model-moe3-L*.safetensors in --out-dir")
     ap.add_argument("--plan-only", action="store_true", help="print the plan and exit")
     ap.add_argument("--dry-run-unit", action="store_true", help="CPU unit tests (no GPU, no checkpoints)")
     ap.add_argument("--quality-tiles", type=int, default=4, help="--dry-run-unit: tiles checked against the 65,536-state optimum")
@@ -1455,6 +2111,10 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true", help="GPU smoke test of libpack_exl3_moe.so")
     ap.add_argument("--smoke-tiles", type=int, default=4096)
     args = ap.parse_args(argv)
+    if args.suh_svh_mode is None:
+        args.suh_svh_mode = "from-4bpw" if args.hessian_dir else "legacy"
+    if args.svh_refine is None:
+        args.svh_refine = 1 if args.hessian_dir else 0
     if args.dry_run_unit:
         return dry_run_unit(args)
     if args.smoke:

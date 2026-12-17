@@ -1089,12 +1089,18 @@ struct BenchCli {
     uint32_t              top_k = 20;
     std::string           tiny_dir;
     std::string           json_out;
+    // [P26] calib-hessian
+    std::string           calib_tokens_path;
+    std::string           calib_out_dir;
+    uint32_t              calib_seq_len  = 2048;
+    uint32_t              calib_max_seqs = 250;
 };
 
 bool is_subcommand(const std::string& s) {
     return s == "info" || s == "tiny-check" || s == "qwen4-check" || s == "golden-dump" ||
            s == "decode-bench" || s == "prefill-bench" || s == "parity-check" ||
-           s == "speed" || s == "g0" || s == "fitq-check" || s == "fitq-bench";
+           s == "speed" || s == "g0" || s == "fitq-check" || s == "fitq-bench" ||
+           s == "calib-hessian";
 }
 
 void print_usage() {
@@ -1106,6 +1112,7 @@ void print_usage() {
         << "  tiny-check      Run Gate G1 `inkling2-tiny` FP32/BF16/chunked/decode parity check\n"
         << "  qwen4-check     Gate G1-Q `qwen4-tiny` per-layer / logits / prefill==decode check (`--tiny-dir`, `--tp`)\n"
         << "  golden-dump     Dump teacher-forced `prompt_logprobs` JSON for `tools/verify_golden.py`\n"
+        << "  calib-hessian   Accumulate FP32 Qwen4 MoE Hessians (`Q4HS` files) from `--calib-tokens`\n"
         << "  decode-bench    Decode tok/s sweep (`--contexts 128,1024,4096,16384,32768 --batch 1,4,16`)\n"
         << "  prefill-bench   Prefill tok/s & TTFT sweep (`--contexts 1024,4096,16384,32768`)\n"
         << "  parity-check    Assert 100% bitwise T=0 `spec=off == spec=dflash` token-ID parity\n"
@@ -1336,6 +1343,14 @@ BenchCli parse_cli(int argc, char** argv) {
             c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
         } else if (a == "--json-out") {
             c.json_out = need(i, "--json-out");
+        } else if (a == "--calib-tokens") {
+            c.calib_tokens_path = need(i, "--calib-tokens");
+        } else if (a == "--out-dir") {
+            c.calib_out_dir = need(i, "--out-dir");
+        } else if (a == "--seq-len") {
+            c.calib_seq_len = static_cast<uint32_t>(std::stoul(need(i, "--seq-len")));
+        } else if (a == "--max-seqs") {
+            c.calib_max_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-seqs")));
         } else {
             throw std::invalid_argument("Unknown flag: " + a);
         }
@@ -1930,6 +1945,117 @@ int run_qwen4_check_mode(const BenchCli&) {
 }
 
 #endif  // MAGNETO_BENCH_HAS_QWEN4_GRAPH
+
+#if MAGNETO_BENCH_HAS_QWEN4_GRAPH
+int run_calib_hessian_mode(const BenchCli& cli) {
+    using magneto::Status;
+    if (cli.engine_cfg.model_path.empty() || cli.calib_tokens_path.empty() || cli.calib_out_dir.empty()) {
+        std::cerr << "calib-hessian requires --model <FP8_DIR> --calib-tokens <file.bin> --out-dir <dir>\n";
+        return 2;
+    }
+    if (cli.calib_seq_len == 0u || cli.calib_seq_len > 2048u) {
+        std::cerr << "calib-hessian requires 1 <= --seq-len <= 2048\n";
+        return 2;
+    }
+
+    std::ifstream ifs(cli.calib_tokens_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        std::cerr << "calib-hessian: cannot open " << cli.calib_tokens_path << "\n";
+        return 2;
+    }
+    const std::streamsize file_bytes = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    const uint64_t seq_bytes = uint64_t(cli.calib_seq_len) * sizeof(int32_t);
+    const uint32_t avail_seqs = static_cast<uint32_t>(static_cast<uint64_t>(file_bytes) / seq_bytes);
+    const uint32_t num_seqs   = std::min(cli.calib_max_seqs, avail_seqs);
+    if (num_seqs == 0u) {
+        std::cerr << "calib-hessian: zero complete sequences in " << cli.calib_tokens_path << "\n";
+        return 2;
+    }
+    std::vector<int32_t> all_tokens(uint64_t(num_seqs) * cli.calib_seq_len);
+    if (!ifs.read(reinterpret_cast<char*>(all_tokens.data()), static_cast<std::streamsize>(all_tokens.size() * sizeof(int32_t)))) {
+        std::cerr << "calib-hessian: failed reading " << cli.calib_tokens_path << "\n";
+        return 2;
+    }
+
+    magneto::qwen4::Qwen4GraphOptions opts;
+    opts.model_dir          = cli.engine_cfg.model_path;
+    opts.tp                 = cli.engine_cfg.tp_size == 2u ? 2u : 1u;
+    opts.device_ids[0]      = cli.engine_cfg.device_id;
+    opts.device_ids[1]      = cli.engine_cfg.tp_peer_device_id >= 0 ? cli.engine_cfg.tp_peer_device_id
+                                                                    : cli.engine_cfg.device_id + 1;
+    opts.max_slots          = 1;
+    opts.max_seqs_per_step  = 1;
+    opts.max_model_len      = ((cli.calib_seq_len + 64u + 255u) / 256u) * 256u;
+    opts.max_tokens         = cli.calib_seq_len;
+    opts.num_kv_pages       = 32;  // reserve VRAM for the ~5.4 GiB/card Hessian accumulators
+    opts.use_hip_graphs     = false;
+    opts.enable_snapshots   = false;
+    opts.spec_rows          = 0;
+    opts.p2p_spin_limit     = opts.tp == 2u ? (1ULL << 31) : 0ULL;
+
+    std::unique_ptr<magneto::qwen4::Qwen4Graph> graph;
+    if (Status s = magneto::qwen4::Qwen4Graph::create(opts, {}, &graph); !s.ok()) {
+        std::cerr << "calib-hessian: Qwen4Graph::create failed: " << s.message << "\n";
+        return 4;
+    }
+    if (Status s = graph->enable_hessian_calib(); !s.ok()) {
+        std::cerr << "calib-hessian: enable_hessian_calib failed: " << s.message << "\n";
+        return 4;
+    }
+    uint32_t slot = 0;
+    if (Status s = graph->state_pool().acquire_any_slot(&slot); !s.ok()) {
+        std::cerr << "calib-hessian: acquire_any_slot failed: " << s.message << "\n";
+        return 4;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::cout << "[calib-hessian] running " << num_seqs << " sequences x " << cli.calib_seq_len
+              << " tokens (" << (uint64_t(num_seqs) * cli.calib_seq_len) << " total) on tp=" << opts.tp << "\n";
+
+    for (uint32_t si = 0; si < num_seqs; ++si) {
+        if (Status s = graph->state_pool().reset_slot(slot); !s.ok()) {
+            std::cerr << "calib-hessian: reset_slot failed: " << s.message << "\n";
+            return 4;
+        }
+        magneto::qwen4::Qwen4SeqInput seq;
+        seq.slot        = slot;
+        seq.tokens      = std::span<const int32_t>(all_tokens.data() + uint64_t(si) * cli.calib_seq_len, cli.calib_seq_len);
+        seq.pos0        = 0;
+        seq.want_logits = false;
+        seq.all_logits  = false;
+
+        magneto::qwen4::Qwen4ForwardRequest req;
+        req.seqs        = std::span<const magneto::qwen4::Qwen4SeqInput>(&seq, 1);
+        req.force_eager = true;
+
+        magneto::qwen4::Qwen4ForwardResult res;
+        if (Status s = graph->forward_tokens(req, &res); !s.ok()) {
+            std::cerr << "calib-hessian: forward_tokens failed on seq " << si << ": " << s.message << "\n";
+            return 4;
+        }
+        if (((si + 1u) % 25u) == 0u || si + 1u == num_seqs) {
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  seq " << (si + 1u) << " / " << num_seqs << " (" << std::fixed << std::setprecision(1)
+                      << dt << "s elapsed)\n";
+        }
+    }
+
+    if (Status s = graph->dump_hessians(cli.calib_out_dir); !s.ok()) {
+        std::cerr << "calib-hessian: dump_hessians failed: " << s.message << "\n";
+        return 4;
+    }
+    const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "calib-hessian DONE (" << num_seqs << " seqs in " << std::fixed << std::setprecision(1)
+              << total_s << "s) -> " << cli.calib_out_dir << "\n";
+    return 0;
+}
+#else
+int run_calib_hessian_mode(const BenchCli&) {
+    std::cerr << "calib-hessian requires Qwen4Graph access\n";
+    return 4;
+}
+#endif
 
 // ============================================================================
 // Subcommand 3: `golden-dump` (Exact Schema for `tools/verify_golden.py`)
@@ -2615,6 +2741,9 @@ int main(int argc, char** argv) {
         }
         if (cli.mode == "qwen4-check" || (cli.mode == "tiny-check" && tiny_check_targets_qwen4(cli))) {
             return run_qwen4_check_mode(cli);
+        }
+        if (cli.mode == "calib-hessian") {
+            return run_calib_hessian_mode(cli);
         }
         if (cli.mode == "tiny-check") {
             return run_tiny_check_mode(cli);
