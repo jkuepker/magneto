@@ -112,6 +112,17 @@ Status launch_zero_centered_rmsnorm_f32(HipStream& stream, const DeviceView& x, 
 Status launch_gated_rmsnorm_bf16(HipStream& stream, const DeviceView& x, const DeviceView& z,
                                  const DeviceView& w, const DeviceView& y, uint32_t num_groups,
                                  uint32_t group_size = kQ4GdnHeadDim, float eps = kQ4RmsEps);
+bool q4_gated_rms_hadq_w14_enabled() noexcept;
+Status launch_gated_rmsnorm_had_quant_w14(HipStream& stream, const DeviceView& x, const DeviceView& z,
+                                          const DeviceView& w, const DeviceView& suh_f16, const DeviceView& dense_ws,
+                                          uint32_t T, uint32_t nv, float eps, uint64_t a_i8_off,
+                                          uint64_t a_scale_off, uint64_t done_off, uint64_t done_bytes);
+void q4_set_gdn_rms_fitq_p17_override_for_test(int mode);
+bool q4_gdn_rms_fitq_p17_enabled() noexcept;
+Status launch_q4_gdn_gated_rmsnorm_fitq_quant_p17(HipStream& stream, const DeviceView& o, const DeviceView& z,
+                                                  const DeviceView& norm_w, const DeviceView& sign_in_u32,
+                                                  const DeviceView& a_i8_out, const DeviceView& amax_out,
+                                                  const DeviceView& suma_out, uint32_t T, uint32_t nv, float eps);
 
 // Greedy argmax of F32 logits [num_rows, vocab_local] -> out_ids I32 [num_rows] (rank-local column index),
 // out_vals F32 [num_rows] (the winning value). NaN is treated as -inf (never beats a finite value), ties pick
@@ -147,6 +158,153 @@ Status launch_q4_multi_linear_bf16(HipStream& stream, const DeviceView& x, const
 // 2 * N blocks of 256 threads). Deterministic fixed wave-ascending reduction -> rows_exact (0-bit-diff across T).
 Status launch_q4_gdn_ab_bf16(HipStream& stream, const DeviceView& x, const DeviceView& w_a, const DeviceView& w_b,
                              const DeviceView& y_a, const DeviceView& y_b, uint32_t T, uint32_t N, uint32_t K);
+bool q4_gdn_ab_hadq_w14_enabled() noexcept;
+Status launch_q4_gdn_ab_had_quant_w14(HipStream& stream, const DeviceView& x, const DeviceView& w_a,
+                                      const DeviceView& w_b, const DeviceView& suh_f16, const DeviceView& y_a,
+                                      const DeviceView& y_b, const DeviceView& dense_ws, uint32_t T, uint32_t N,
+                                      uint32_t K, uint64_t a_i8_off, uint64_t a_scale_off, uint64_t done_off,
+                                      uint64_t done_bytes);
+
+// [P13-W3] rows_exact split-K BF16-WMMA MoE router: y[m, n] (F32) = x[m, k] @ w[n, k]^T for m <= 16, n % 16 == 0
+// (production n = 256 experts), k == 2048 (kQ4Hidden), x / w BF16, 16 B aligned. ONE launch, grid n / 16 blocks of
+// split_k in {4, 8} waves (default 8): wave w owns K slice [w * k / split_k, (w + 1) * k / split_k), streams its weight
+// row slice (4 x 16 B contiguous per lane per 64-K group, the matching x slice as the B operand, all loads issued before
+// the first WMMA) through v_wmma_f32_16x16x16_bf16 into ONE FP32 accumulator chain, and the split_k partials are merged
+// in ascending wave order through LDS (zero atomics, zero workspace). Padded token columns are zero B operands, so row t
+// of an m-row launch is 0-bit-diff vs the same row alone and vs any other m (M = 1 == 4 == 8 == 16). FP32 accumulation
+// of exact BF16 products: ~1e-6 relative vs an FP64 reference (differs from the hipBLASLt / GEMV router in the last
+// ulps only). The launcher is unconditional; callers select it with q4_router_wmma_enabled().
+Status launch_q4_router_bf16_wmma(HipStream& stream, const DeviceView& x, const DeviceView& w, const DeviceView& y_f32,
+                                  uint32_t m, uint32_t n = 256u, uint32_t k = kQ4Hidden, uint32_t split_k = 8u);
+// MAGNETO_Q4_ROUTER_WMMA (default 0; "1" enables; read once and cached).
+bool q4_router_wmma_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void q4_router_set_wmma_override_for_test(int mode);
+
+// [P14-W2] rows_exact split-K SIMT MoE router (IEEE-strict, qwen4_router.hip): y[m, n] (F32) = x[m, k] @ w[n, k]^T for
+// 1 <= m <= 16, n % 4 == 0 (n <= 65536), k == 2048; x / w BF16 16 B aligned, y 4 B aligned. ONE launch, grid n / 4 blocks
+// (+ stall-window padding) of 256 threads: wave w owns K slice [256 w, 256 w + 256), lane 8 e + kl owns expert n0 + e and
+// 32 K of the slice; per (token, expert) one exact FP32 fmaf chain (BF16 products are exact) -> 8-lane butterfly -> the 8
+// wave partials summed ascending through LDS. Row t is 0-bit-diff for every m (rows_exact); |y - dense GEMV| ~ 1e-6
+// relative (a different fixed FP32 order than launch_dense_gemv_bf16 / launch_q4_multi_linear_bf16). Graph-capturable.
+Status launch_q4_router_bf16_fast(HipStream& stream, const DeviceView& x, const DeviceView& w, const DeviceView& y_f32,
+                                  uint32_t m, uint32_t n = 256u, uint32_t k = kQ4Hidden);
+// MAGNETO_Q4_ROUTER_FAST (default 0; "1" enables; read once and cached). The launcher above is unconditional: router
+// callers (Qwen4Graph::router_bf16) select it with this knob.
+bool q4_router_fast_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void q4_router_set_fast_override_for_test(int mode);
+
+// [P14-W2] Same contract as launch_moe_topk_softmax restricted to num_experts == 256, 1 <= topk <= 8: one wave per token
+// row (4 rows per block). ids AND weights are bit-identical to launch_moe_topk_softmax for every input, including ties
+// (lowest expert id first), NaN / +-inf logits (the reference's -1 ids / sentinel weights are reproduced) and both
+// norm_topk_prob settings. Graph-capturable.
+Status launch_q4_topk_softmax_fast(HipStream& stream, const DeviceView& logits, const DeviceView& topk_ids,
+                                   const DeviceView& topk_w, uint32_t num_tokens, uint32_t num_experts = kQ4MoeMaxExperts,
+                                   uint32_t topk = kQ4MoeTopk, bool norm_topk_prob = true);
+// [P15-W2] MAGNETO_Q4_TOPK_FAST (default 1; "0" disables; read once and cached): selects launch_q4_topk_softmax_fast for
+// E == 256, topk <= 8 independently of MAGNETO_Q4_ROUTER_FAST (whose non-exact router changes logits). The launcher above
+// is unconditional and bit-identical to launch_moe_topk_softmax, so enabling it never changes ids / weights.
+bool q4_topk_fast_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void q4_topk_set_fast_override_for_test(int mode);
+
+// [P15-W2] High-CU split-K SIMT router with the EXACT IEEE-FP32 K-summation order of dense_gemv_bf16_p12_kernel
+// (launch_dense_gemv_bf16 / the rows_exact linear_bf16 router fallback, F32 out): logits are 0-bit-diff vs that GEMV for
+// every input (incl. signed zeros, inf / NaN propagation), at any m. y[m, n] (F32) = x[m, k] @ w[n, k]^T for 1 <= m <= 16,
+// n % 4 == 0 (n <= 65536), k == 2048; x / w BF16 16 B aligned, y 4 B aligned. ONE launch, grid n / 4 blocks (64 WGs at
+// n = 256, + stall-window padding) of 8 waves: wave w computes the w-th term (8-element chunk 32 w + l, plain multiply +
+// 7 fmaf) of every dense lane chain l, the terms are replayed from 0.0f in ascending w through LDS, then the dense xor 1..16
+// butterfly. rows_exact (row t of an m-row launch == the row alone). Graph-capturable.
+Status launch_q4_router_bf16_exact_fast(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                        const DeviceView& y_f32, uint32_t m, uint32_t n = 256u, uint32_t k = kQ4Hidden);
+// MAGNETO_Q4_ROUTER_EXACT_FAST (default 1; "0" disables; read once and cached). The launcher is unconditional; router
+// callers (Qwen4Graph::router_bf16) may select it with this knob ONLY in place of the rows_exact dense-GEMV fallback
+// (linear_bf16 rows_exact = true -> launch_dense_gemv_bf16: identical logits), in <= 16-row chunks; the !rows_exact
+// fallback is hipBLASLt (different order).
+bool q4_router_exact_fast_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void q4_router_set_exact_fast_override_for_test(int mode);
+
+// [P16-W2] Fused exact router + top-k / softmax, ONE launch (replaces launch_q4_router_bf16_exact_fast +
+// launch_q4_topk_softmax_fast for m <= 16): logits = launch_q4_router_bf16_exact_fast's (0-bit-diff vs the rows_exact dense
+// GEMV), ids / weights = launch_q4_topk_softmax_fast's (== launch_moe_topk_softmax, ties / NaN / inf included). Supported:
+// 1 <= m <= 16, n == 256 (experts), k == 2048, 1 <= topk <= 8; x / w 16 B aligned, logits / ids / weights 4 B aligned.
+// `logits_f32` ([m, 256] F32) is REQUIRED -- not optional: it is the staging buffer the last-finishing workgroup reads back
+// for the top-k tail; afterwards it holds the exact logits (callers that do not need them may pass any scratch of that size,
+// e.g. the existing router logits buffer). Implementation: last-block ticket (static __device__ counter, reset by the last
+// block; agent-scope relaxed atomics, no acquire fence / global_inv). ONE in-flight fused launch per device (not safe for two
+// concurrent streams on the same device). Graph-capturable.
+Status launch_q4_router_topk_bf16_exact(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                        const DeviceView& logits_f32, const DeviceView& topk_ids,
+                                        const DeviceView& topk_w, uint32_t m, uint32_t n = 256u, uint32_t k = kQ4Hidden,
+                                        uint32_t topk = kQ4MoeTopk, bool norm_topk_prob = true);
+// MAGNETO_Q4_ROUTER_TOPK_FUSED (default 1; "0" disables; read once and cached). Callers (Qwen4Graph) select the fused
+// launcher with this knob together with q4_router_exact_fast_enabled() && q4_topk_fast_enabled()-equivalent conditions.
+bool q4_router_topk_fused_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void q4_router_set_topk_fused_override_for_test(int mode);
+
+// [P19-W2] MAGNETO_Q4_GDN_SUBCHUNK_P19 (qwen4_gdn_wmma.hip; default 1, "0" disables): the GDN chunk64 prefill's default sub-chunk size for
+// long single-sequence prefills is 1024 tokens instead of 512 when neither MAGNETO_Q4_GDN_PREFILL_SUBCHUNK nor the sub-chunk test override
+// picks one (falls back to 512 when the workspace cannot hold a 1024-token slice + the carry buffer). Outputs / final S are bit-identical
+// for every sub-chunk size. Read once on the host (never inside a graph). Test hook: -1 = env / default (on), 0 = off, other = on.
+// `qwen4_gdn_prefill_subchunk_for_test()` = the sub-chunk size in effect right now (override / env / P19 default; 0 = no sub-chunking).
+void     qwen4_gdn_set_subchunk_p19_override_for_test(int mode);
+uint32_t qwen4_gdn_prefill_subchunk_for_test() noexcept;
+
+// [P16-W15] 64-WG fused BF16-WMMA router + top-k/softmax (`rows_exact`, M = 1..16, E = 256, K = 2048, 1 <= topk <= 8).
+// Uses a caller-provided persistent self-resetting workspace (`q4_router_wmma_fused_w15_ws_bytes()` bytes, zeroed at init).
+void     q4_router_set_wmma_fused_w15_override_for_test(int mode);
+bool     q4_router_wmma_fused_w15_enabled() noexcept;
+uint64_t q4_router_wmma_fused_w15_launches_for_test() noexcept;
+uint64_t q4_router_wmma_fused_w15_ws_bytes() noexcept;
+Status   launch_q4_router_topk_bf16_wmma_w15(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                             const DeviceView& lg, const DeviceView& ids, const DeviceView& wts,
+                                             const DeviceView& wmma_ws, uint32_t m, uint32_t n = 256u,
+                                             uint32_t k = kQ4Hidden, uint32_t topk = kQ4MoeTopk, bool renorm = true);
+
+// [P16-W2] MAGNETO_Q4_HC_PREFILL_1PASS (default 0; "1" enables the 1-pass RMSNorm-linearity down + bm64 up sequence;
+// default 0 = two-kernel P9C f16_bm64 down + f16 up sequence, whose up kernel is bm64 or bm32 per MAGNETO_Q4_HC_UP_BM64;
+// read once and cached):
+// Class F prefill (hc_collapse_f_wmma, T >= 256 or the f16 override) takes the single-pass RMSNorm-linearity down kernel
+// (ONE pass over h: per-stream sum(h^2) + direct BF16 WMMA of h * (1 + w); r_inv applied per stream to the accumulators) and the
+// BM = 64 direct-BF16 up + mix kernel. Test hook: -1 = env / default, 0 = off, non-zero = on.
+bool q4_hc_prefill_1pass_enabled() noexcept;
+void hc_set_prefill_1pass_override_for_test(int mode);
+
+// [P16-W6] MAGNETO_Q4_HC_UP_BM64 (default 1; "0" disables; read once and cached): in the legacy two-kernel prefill sequence
+// (f16 WMMA enabled, !q4_hc_prefill_1pass_enabled()) the up + mix launch is k_hc_up_mix_wmma_f16_bm64 (64-token tile) instead of
+// k_hc_up_mix_wmma_f16_bm32. The down kernel and its r_inv / d outputs are unchanged. Test hook: -1 = env / default,
+// 0 = off, non-zero = on.
+bool q4_hc_up_bm64_enabled() noexcept;
+void hc_set_up_bm64_override_for_test(int mode);
+
+// [P16-W7] MAGNETO_Q4_HC_PREFILL_W7 (default 1; "0" = the Wave 6 k_hc_norm_down_wmma_f16_bm64 + k_hc_up_mix_wmma_f16_bm64 / bm32 pair;
+// read once and cached): in the legacy two-kernel prefill sequence (hc_collapse_f_wmma with f16 WMMA enabled and
+// !q4_hc_prefill_1pass_enabled(); hc == 4, H == 2048, lowrank % 16 == 0 && <= 256) the down + up launches are
+// k_hc_norm_down_wmma_f16_bm32_w7 (BM = 32 tokens, grid ceil(T / 32) = 128 blocks at T = 4096 => 2 WG / CU, 32 accumulator VGPRs,
+// W_down straight into registers, double-buffered activation staging, ONE block barrier per 64-wide K chunk) and
+// k_hc_up_mix_wmma_f16_bm32_w7 (d staged once for all four streams behind ONE block barrier, W_up straight into registers).
+// Same r_inv / d / inj / x layouts and the same chunk-scaled FP16 recipe: x / d agree with Wave 6 to FP16 chunk-scaling
+// rounding, r_inv / inj to FP32 rounding; deterministic. Test hook: -1 = env / default, 0 = Wave 6, non-zero = W7; any explicit
+// 0 / 1 also lowers the fused-WMMA minimum token count to 64 (like hc_set_prefill_1pass_override_for_test; production T < 256
+// stays on hipBLASLt).
+bool q4_hc_prefill_w7_enabled() noexcept;
+void hc_set_prefill_w7_override_for_test(int mode);
+
+// [P16-W7] MAGNETO_Q4_HC_MT_WMMA (default 0, opt-in; "1" enables; read once and cached): rows_exact decode mHC at M = T = 5..16 (hc == 4,
+// H == 2048, lowrank == 256, per-row INT8 shadows, 16 B aligned views) when neither the explicit WMMA-exact mode
+// (MAGNETO_Q4_HC_WMMA_EXACT = 1 / 2) nor the native int8_w32 path (MAGNETO_Q4_HC_INT8_DIRECT) applies: the Class X collapse /
+// write + collapse / read-from-hn run an EXACT (hi, lo) BF16 WMMA sequence on the INT8 shadows (W_down read once for all <= 16
+// tokens by a Split-K = 8 WMMA down: k_hc_down_x_i8_mt_wmma_p1 (+ the exact SIMT-order W_inj dots, direct to inj) ->
+// k_hc_down_x_i8_mt_wmma_p2 (ascending split sum + scale + silu), then k_hc_up_mix_x_i8_mt_wmma). NO atomic counter / done slice
+// (launch_hc_read_from_hn on TP = 2 never zeroes one). M = 1..4 and M >= 17 are untouched (SIMT vec16 path). The reduction order
+// is independent of M and of the token column (inactive token columns are masked to zero), so a row of an M = 5..16 launch is
+// 0-bit-diff vs the same row in any other M in 5..16 launch; inj is 0-bit-diff vs the SIMT path; dws / x differ from the SIMT
+// path only by FP32 reassociation (rel_l2 << 2e-3). Test hook: -1 = env / default, 0 = off, non-zero = on.
+bool q4_hc_mt_wmma_enabled() noexcept;
+void hc_set_mt_wmma_override_for_test(int mode);
 
 // Fast-math BF16-WMMA dense linear for !rows_exact medium batches M in [9, 16], N <= 4096, K % 128 == 0.
 // N >= 1024 && (N & 31) == 0 runs a single-launch block-local 4-way K-split (workspace unused).
@@ -174,17 +332,81 @@ struct HcWeights {
     uint32_t   hidden  = kQ4Hidden;
     uint32_t   hc      = kQ4HcCount;
     uint32_t   lowrank = kQ4HcLowrank;
+    // [12-8] Optional NATIVE EXL3-INT8 `int8_w32` mix weights: group-32 symmetric INT8 with one F16 scale per 32
+    // consecutive columns of a row, `w[r, c] = f16(scale[r, c / 32]) * q[r, c]` (the checkpoint bytes of
+    // `<module>.int8_w32` / `.int8_w32_scales`, or `launch_hc_quantize_w32` output). When all four are valid and the
+    // geometry is the production one (`hc_w32_supported`), Class X (decode / verify / MTP, any T) runs the `sudot4`
+    // kernels on them and ignores the per-row shadows above; Class F (prefill) keeps reading the BF16 tensors.
+    // Appended AFTER `lowrank` with default initializers so positional `HcWeights{...}` initializers stay valid.
+    DeviceView w_down_q  = {};  // I8   [lowrank, hc * H]
+    DeviceView w_down_qs = {};  // F16  [lowrank, hc * H / 32]
+    DeviceView w_up_q    = {};  // I8   [hc * H, lowrank]
+    DeviceView w_up_qs   = {};  // F16  [hc * H, lowrank / 32]
 };
 
 // Startup per-row symmetric INT8 quantization (`rows x cols` BF16 -> `rows x cols` I8 + `rows` F32 scales).
 Status launch_hc_quantize_i8(HipStream& stream, const DeviceView& w_bf16, const DeviceView& w_i8,
                              const DeviceView& w_scale_f32, uint32_t rows, uint32_t cols);
 
-// Scratch for the Class X launch_hc_read / launch_hc_mixer: hn F32 [T, hc*H] + d F32 [T, lowrank + hc].
-constexpr uint64_t hc_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,
-                                      uint32_t lowrank = kQ4HcLowrank) noexcept {
+// ---- [12-8] Native `int8_w32` (group-32 INT8 + F16 scales) mHC mix weights -----------------------------------
+// `int8_w32` group size: columns per F16 scale (== `kExl3Int8GroupSize` of the EXL3 loader).
+inline constexpr uint32_t kQ4HcW32Group = 32;
+
+// Startup group-32 symmetric INT8 quantization of a BF16 matrix (MAGNETO_Q4_HC_QUANT_Q8=1; `cols % 32 == 0`,
+// 16 B aligned views): per 32 consecutive columns of a row, the GGML `Q8_0` form of
+// `pack_exl3_int8.py::f16_to_q8_0` (IEEE RNE for the F16 scale):
+//   d = f16_rne(amax / 127),  q[i] = clamp(rint(w[i] * (1 / f32(d))), -127, 127)   (d == 0 -> q = 0).
+// `w_q` I8 [rows, cols], `w_scale_f16` F16 [rows, cols / 32]. LOSSY vs the BF16 source (opt-in only).
+Status launch_hc_quantize_w32(HipStream& stream, const DeviceView& w_bf16, const DeviceView& w_q,
+                              const DeviceView& w_scale_f16, uint32_t rows, uint32_t cols);
+
+// MAGNETO_Q4_HC_INT8_DIRECT (default 1): run Class X on the native `int8_w32` tensors of an `HcWeights` that carries
+// them. `0` ignores them (per-row INT8 shadow / BF16 kernels, exactly the pre-[12-8] dispatch). Read once and cached;
+// the launch sequence is a pure function of the static config (HipGraph-invariant).
+bool hc_int8_direct_enabled() noexcept;
+
+// MAGNETO_Q4_HC_QUANT_Q8 (default 0, opt-in): the graph quantizes the F16 / BF16 mHC mix weights that have NO native
+// `int8_w32` tensor (v3, EXL3-INT8 layers 0..19, MTP) to `int8_w32` at load (`launch_hc_quantize_w32`) so the whole
+// model runs the native kernels. LOSSY: changes logits; the default keeps those modules bit-identical.
+bool hc_quant_q8_enabled() noexcept;
+
+// True when Class X will run the native `int8_w32` kernels for `w`: MAGNETO_Q4_HC_INT8_DIRECT on, all four native
+// views present / large enough / 16 B aligned, hc == 4, hidden == 2048, lowrank == 256, 16 B aligned `norm_w` (and
+// `w_inj` when `with_inj`). Otherwise Class X uses the per-row shadows / BF16 tensors as before.
+bool hc_w32_supported(const HcWeights& w, bool with_inj) noexcept;
+
+// Scratch of the native path, appended to the Class X scratch: the RMSNorm output quantized to 16 bit per 32-column
+// group -- hq U8 [T, hc*H / 32, 64] (per group: 32 high bytes (signed), then 32 low bytes (unsigned)) and
+// ha F32 [T, hc*H / 32] (the group's quantization step, hn ~= ha * (256 * hi + lo)).
+constexpr uint64_t hc_w32_scratch_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden,
+                                        uint32_t hc = kQ4HcCount) noexcept {
+    const uint64_t k = uint64_t(hc) * hidden;
+    return q4_align256(uint64_t(num_tokens) * k * 2u) +
+           q4_align256(uint64_t(num_tokens) * ((k + kQ4HcW32Group - 1u) / kQ4HcW32Group) * 4u);
+}
+
+// Byte offset of that scratch inside the Class X workspace == the pre-[12-8] Class X scratch size:
+// hn F32 [T, hc*H] + d F32 [T, lowrank + hc].
+constexpr uint64_t hc_w32_scratch_offset(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,
+                                         uint32_t lowrank = kQ4HcLowrank) noexcept {
     return q4_align256(uint64_t(num_tokens) * hc * hidden * 4u) +
            q4_align256(uint64_t(num_tokens) * (lowrank + hc) * 4u);
+}
+
+// [P14-W2] Bytes of the WMMA-exact p1 "done" counter slice (U32 [64], one per row tile; <= 17 used) carried by every
+// mHC workspace (Class X: after the split-K partials inside the w32 scratch; Class F-i8: after them inside the u region).
+// The norm launch that precedes p1 zeroes it and the elected p1 blocks reset their entry, so it needs no host init and
+// there is no device-global state: concurrent launches with distinct workspaces are independent.
+inline constexpr uint64_t kQ4HcDoneBytes = 256;
+
+// Scratch for the Class X launch_hc_read / launch_hc_mixer: hn F32 [T, hc*H] + d F32 [T, lowrank + hc]
+// (+ [12-8] the native int8_w32 activation scratch; the hn / d offsets are unchanged) + [P14-W2] kQ4HcDoneBytes of
+// slack covering the done slice. At the production geometry this is ~50 KiB / token, still below
+// hc_class_f_workspace_bytes() (~66 KiB / token).
+constexpr uint64_t hc_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,
+                                      uint32_t lowrank = kQ4HcLowrank) noexcept {
+    return hc_w32_scratch_offset(num_tokens, hidden, hc, lowrank) + hc_w32_scratch_bytes(num_tokens, hidden, hc) +
+           kQ4HcDoneBytes;
 }
 
 // h[t, s, :] = x[t, :] for every stream s.  x BF16 [T, H] -> h BF16 [T, hc, H].
@@ -219,6 +441,236 @@ Status launch_hc_write(HipStream& stream, const DeviceView& h, const DeviceView&
 // Exit collapse `hyper_connection_mixer` (use_combine=False): the read half without `inj`.
 Status launch_hc_mixer(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                        const DeviceView& workspace, uint32_t num_tokens, float eps = kQ4RmsEps);
+
+// ---- [12-3] / [12-7] Fused hc_write + hc_read (Class X decode / verify, num_tokens <= 16) ----------------------
+// Bit-identical (h, inj, x_out: 0-bit-diff) to
+//     launch_hc_write(stream, h, y, y_dtype, inj, T, w.hidden, w.hc);    // h += inj * y with the PREVIOUS gains
+//     launch_hc_read(stream, w, h, x_out, inj, workspace, T, eps);      // collapse of the updated h, NEW gains -> inj
+// with the write + RMSNorm work shared. MAGNETO_Q4_HC_FUSE_WRITE_NORM selects how:
+//   1 (default, [12-7]): `k_hc_write_norm_x` -- one block per (stream, token) writes h in place and emits hn F32, i.e.
+//       the write and the norm statistics are computed exactly ONCE -- followed by the unfused vec16 down and
+//       up + mix kernels. 3 launches at any T (unfused: 3 at T == 1 with a heavier down kernel, 4 at T >= 2).
+//   2 ([12-3] legacy, A/B only -- measured LOSS at T = 8): `k_hc_write_norm_down_x_i8` (all 130 down blocks re-derive
+//       bf16(h + inj * y) + norm from the read-only live buffers and stage them) and the vec16 up + mix kernel, which
+//       also commits the staged residual / gains over `h` / `inj`. 2 launches.
+//   0: the unfused sequence above.
+// `inj` is in/out. Fused only when `hc_write_read_supported()`; otherwise the call runs the unfused sequence above,
+// so it is always valid where that sequence is. Launches only (HipGraph-capture safe). `y` must not alias `workspace`.
+// [12-8] When `hc_w32_supported(w, true)` the fused call is the NATIVE int8_w32 sequence instead (any knob value but
+// 0): `k_hc_norm_w32_x` (write in place + RMSNorm + 16-bit activation quantization, once) -> `k_hc_down_w32` ->
+// `k_hc_up_mix_w32`, bit-identical to launch_hc_write + the native launch_hc_read.
+inline constexpr uint32_t kQ4HcWriteReadMaxTokens = 16;
+
+// Class X scratch (hc_workspace_bytes) + staging (mode 2 only): h' BF16 [T, hc*H] + inj' F32 [T, hc].
+constexpr uint64_t hc_write_read_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden,
+                                                 uint32_t hc = kQ4HcCount, uint32_t lowrank = kQ4HcLowrank) noexcept {
+    return hc_workspace_bytes(num_tokens, hidden, hc, lowrank) +
+           q4_align256(uint64_t(num_tokens) * hc * hidden * 2u) + q4_align256(uint64_t(num_tokens) * hc * 4u);
+}
+
+// MAGNETO_Q4_HC_FUSE_WRITE_NORM != 0 (default 1 = [12-7] split; 2 = [12-3] legacy; read once and cached).
+bool hc_fuse_write_norm_enabled() noexcept;
+
+// ---- [P13-W3] rows_exact single-read split-K WMMA mHC (Class X T in [1, 16] + Class F-i8 T in [9, 16]) -----------
+// MAGNETO_Q4_HC_WMMA_EXACT (default "0" since [P14b] = the pre-P13 SIMT vec16 Class X dispatch and the 4-split Class F-i8
+// kernels; "1" / "2" opt in, see the modes below; read once and cached). On: for the production geometry (hc == 4, H == 2048, lowrank == 256, per-row INT8
+// shadows present, 16 B aligned h / norm_w / x_out / shadows) launch_hc_read / launch_hc_mixer at ANY T (16-token
+// groups, one weight pass per group; T <= 16 is a single pass), launch_hc_write_read (T <= 16) and launch_hc_read_f /
+// launch_hc_mixer_f (Class F-i8, T in [9, 16]) all run ONE kernel sequence on an F32 hn:
+//   p1: grid (lowrank / 16 [+ 1 inj tile], 16 K-splits) x 4 waves -- the 2 MiB W_down shadow is read exactly once for ALL
+//       T = 1..16 (each lane streams 4 x 16 B of its weight row, activations are split hi + lo BF16 in registers, no
+//       LDS in the main loop); p2: ascending 16-split reduction + scale + silu (+ inj gains); up + mix: W_up WMMA
+//       (weights preloaded before the dws LDS stage), sigmoid * hn, ascending stream mean.
+// The K-reduction order (8 WMMA K-steps per wave -> 4 waves ascending -> 16 splits ascending; up: 16 K-steps, 4
+// streams ascending) depends on neither T nor the token's column, and padded token columns are zero, so row t of a
+// T-row launch is 0-bit-diff vs the same row alone (T == 1 runs the SAME kernels, never a separate T == 1 order), and
+// Class X == Class F-i8 for the same row. Not bit-identical to the SIMT vec16 / BF16 paths (different, fixed order).
+// MAGNETO_Q4_HC_I8_WMMA_HILO=0 (hi-only BF16 activations) now applies to this rows_exact decode path too (default 1).
+// Modes of MAGNETO_Q4_HC_WMMA_EXACT (read once and cached):
+//   unset / "0" / other (DEFAULT since [P14b], mode 0): off -- SIMT vec16 Class X (T == 1: fused norm + down
+//       k_hc_norm_down_x_i8_t1_vec16 or write_norm -> k_hc_down_x_i8_t1_vec16; T >= 2: k_hc_down_x_i8_vec16_mt (4 rows /
+//       WG) + k_hc_up_mix_x_i8_mt_vec16), 4-split Class F-i8; rows_exact across ALL T (T == 1 == row t of T >= 2) and
+//       faster than mode 2 at T = 2..16. [P14-W2]'s default mode 2 broke [hc_t1_6j] and T = 0 spec parity.
+//   "1" (mode 1, opt-in): every T (the P13-W3 sequence; T == 1 runs the same WMMA kernels => rows_exact across ALL T).
+//   "2" (mode 2, opt-in): T >= 2 only; T == 1 keeps the fused SIMT path. CAUTION: a T == 1 row is then NOT
+//       bit-identical to the same row inside a T >= 2 launch (SIMT vs WMMA order) -- never use with spec decoding.
+// [P14-W2] The split-K reduction (former p2) is fused into p1: the last block of a row tile (16 splits x every 16-token
+// group), elected by an atomic counter in a kQ4HcDoneBytes slice of the caller's `workspace` (zeroed by the preceding
+// norm launch, reset by the elected block; no device globals), sums the 16 partials in ascending split order for every
+// token and applies the scale + EXACT silu_f32 (dws) / 2 * sigmoid_f32 (inj); up + mix uses the exact sigmoid_f32 too.
+// Launches on different streams are independent as long as they use different workspaces.
+bool hc_wmma_exact_enabled() noexcept;
+// True when the dispatch above applies to this call (hc_wmma_exact_enabled() && geometry / alignment; any T in
+// [1, 65535] in mode 1, T in [2, 65535] in mode 2, never in the default mode 0, for launch_hc_read / launch_hc_mixer;
+// callers with their own T bounds add them).
+bool hc_wmma_exact_supported(const HcWeights& w, const DeviceView& h, const DeviceView& x_out, uint32_t num_tokens,
+                             bool with_inj) noexcept;
+// ---- [P14] pairing an external "write + norm" launch (k_p2p::launch_p2p_allreduce_hc_write_norm: h += inj * y in place,
+// hn F32 [T, hc*H] at workspace + 0, zeroes `done_buf` if non-null) with the post-norm collapse ----
+// True iff the shadow Class X path applies (!native int8_w32) and: 1 <= T <= 32, H == 2048, hc == 4, lowrank == 256, valid
+// norm_w / w_down_i8 / w_down_s / w_up_i8 / w_up_s / w_inj views, h / norm_w / x_out 16 B aligned.
+bool hc_p2p_write_norm_supported(const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                                 uint32_t num_tokens) noexcept;
+// Byte offset inside the mHC workspace (>= hc_workspace_bytes) of the WMMA-exact U32 done[kQ4HcDoneBytes / 4] counter
+// slice: pass workspace.dev_ptr + this as the norm launch's done_buf (must be zero when the collapse starts; only read
+// when the WMMA-exact path is active, harmless otherwise).
+uint64_t hc_wmma_done_offset_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden, uint32_t hc = kQ4HcCount,
+                                   uint32_t lowrank = kQ4HcLowrank) noexcept;
+// Post-norm half of hc_collapse (read with inj): hn already at workspace + 0 -> down (+ new gains into inj_out) -> up + mix
+// into x_out, the same launches as the unfused collapse of the same mode (WMMA-exact sequence when
+// hc_wmma_exact_supported, else the SIMT vec16 / mt kernels), so with a bitwise-equal hn the result is 0-bit-diff vs
+// launch_hc_read. Requires hc_p2p_write_norm_supported-style geometry; workspace >= hc_workspace_bytes(T).
+Status launch_hc_read_from_hn(HipStream& stream, const HcWeights& w, const DeviceView& x_out, const DeviceView& inj_out,
+                              const DeviceView& workspace, uint32_t num_tokens);
+// In-place-free norm only: hn = hc_norm(h) via k_hc_norm_w32_x (0-bit-diff vs the norm launch_hc_read runs for this
+// geometry) written at workspace + 0, plus the done-slice zeroing. Reference producer for launch_hc_read_from_hn.
+Status launch_hc_norm_w32_x(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& workspace,
+                            uint32_t num_tokens, float eps = kQ4RmsEps);
+// Test hook: -1 = env / default (mode 0), 0 = off, 2 = T >= 2 only, any other non-zero = every T (mode 1).
+void hc_set_wmma_exact_override_for_test(int mode);
+
+// ---- [P15-W2] MAGNETO_Q4_HC_MT8 (default 1; "0" = the pre-P15 mt kernels; read once and cached) ------------------------
+// Inside the default (mode 0) SIMT vec16 mtile Class X dispatch (hc == 4, H == 2048, lowrank % 4 == 0, per-row INT8
+// shadows, 16 B aligned views; MAGNETO_Q4_HC_T1_VEC16 / MAGNETO_Q4_HC_X_MTILE on):
+//   - launch_hc_read / launch_hc_mixer at T = 2..16 run k_hc_norm_down_x_i8_mt_vec16 (below) + up + mix: 2 launches
+//     instead of norm + down + up + mix;
+//   - every T >= 2 down (also the fused write + read and launch_hc_read_from_hn) runs k_hc_down_x_i8_mt8_vec16 (W_down
+//     register-resident for the whole 16-token group, 2-token register batches + a 1 remainder, 2 KiB LDS);
+//   - T >= 2 up + mix runs k_hc_up_mix_x_i8_mt_lds4_vec16 (W_up register-resident for the group, ONE 4 KiB dws stage of
+//     4 tokens with register prefetch of the next stage, instead of a 16 KiB stage of all 16 tokens).
+// Every per-(row, token) instruction / reduction order is that of the mode-0 kernels, so x / inj / hn / d are 0-bit-diff
+// vs MAGNETO_Q4_HC_MT8=0 and rows_exact (T == 1 == row t of T >= 2) holds.
+// NOTE [P15-W2b]: at T <= 16 MAGNETO_Q4_HC_MT_OPT (below, default 1) takes precedence for the down (T >= 2) and up + mix
+// launches; MT8=0 alone only restores the pre-P15 kernels there together with MAGNETO_Q4_HC_MT_OPT=0.
+bool hc_mt8_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void hc_set_mt8_override_for_test(int mode);
+
+// ---- [P15-W2b] MAGNETO_Q4_HC_MT_OPT (default 1; "0" = the stage-1 P15-W2 kernels above; read once and cached) ----------
+// Occupancy / latency rework of the Class X SIMT vec16 decode kernels (mode-0 dispatch, hc == 4, H == 2048, per-row INT8
+// shadows, 16 B aligned views), T <= 16 only:
+//   - T = 2..16 down (launch_down_x_i8: the fused write + read, launch_hc_read_from_hn, and launch_hc_read /
+//     launch_hc_mixer whenever the fused norm + down is not taken) runs k_hc_down_x_i8_opt_vec16: activation-stationary
+//     (hn of a 2-token tile register-resident, W_down rows streamed with a 1-row register prefetch, so the INT8 -> F32
+//     weight conversion is shared by the tile's tokens), grid (lowrank / rpb [+ 1 W_inj block], ceil(T / 2)) with rpb in
+//     {16, 8, 4, 2} picked from T so the grid has >= ~128 workgroups (was 65 x 1 for every T <= 16);
+//   - T = 1..16 up + mix runs k_hc_up_mix_x_i8_rd4_vec16: 4-wave workgroups of 8 hidden columns x a 4-token tile, grid
+//     (H / 8, ceil(T / 4)) (was 128 x 1), every global operand (W_up, scales, hn, dws) issued up front, dws read straight
+//     from global (no LDS stage, no barrier; replaces k_hc_up_mix_x_i8_mt_lds4_vec16 and, at T == 1,
+//     k_hc_up_mix_x_i8_t1_vec16 whose W_up stream loads were serialized behind its dws LDS stage);
+//   - the fused write + read's k_hc_write_norm_x issues its norm_w load before the write instead of after the 2nd barrier.
+// Per (row, token) every instruction / reduction order is that of the stage-1 kernels, so x / inj / hn / d / h are
+// 0-bit-diff vs MAGNETO_Q4_HC_MT_OPT=0 and rows_exact (T == 1 == row t of T >= 2) holds.
+bool hc_mt_opt_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off (stage-1 baseline), non-zero = on.
+void hc_set_mt_opt_override_for_test(int mode);
+
+// ---- [P16-W6] MAGNETO_Q4_HC_MT_WIDE (default 1; "0" = the MT_OPT kernels above; read once and cached) --------------------
+// Within the MT_OPT dispatch (T = 5..16 only, hc == 4, H == 2048, lowrank % 4 == 0, 16 B aligned views): the down
+// (launch_down_x_i8) runs k_hc_down_x_i8_wide_vec16 (weight-stationary: kR W_down rows register-resident for an 8-token group, so
+// W_down is read once for T <= 8 and twice for T <= 16 instead of ceil(T / 2) times) and the up + mix runs
+// k_hc_up_mix_x_i8_rd16_vec16 (one workgroup column sweep over all <= 16 tokens, W_up read once). "0" falls back to
+// k_hc_down_x_i8_opt_vec16 / k_hc_up_mix_x_i8_rd4_vec16. Per (row, token) every instruction / reduction order is that of the
+// MT_OPT kernels => x / inj / hn / d 0-bit-diff vs MT_WIDE = 0 and rows_exact (T == 1 == row t of T >= 2) holds.
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+bool q4_hc_mt_wide_enabled() noexcept;
+void hc_set_mt_wide_override_for_test(int mode);
+// [P16-W15] MAGNETO_Q4_HC_DEC_W15 (default 1; "0" disables): T=2..16 single-read 64-WG down + pre-unpacked up_mix.
+void     qwen4_hc_set_dec_w15_override_for_test(int mode);
+bool     q4_hc_dec_w15_enabled() noexcept;
+uint64_t qwen4_hc_dec_w15_launches_for_test() noexcept;
+uint64_t qwen4_hc_dec_w15_down_launches_for_test() noexcept;
+uint64_t qwen4_hc_dec_w15_up_launches_for_test() noexcept;
+void     qwen4_hc_reset_dec_w15_launches_for_test() noexcept;
+// [P17-W3] BM=16 INT8 WMMA mHC decode/verify (T = 5..16) and W16 prefill mHC prefetch overrides (-1=env, 0=off, 1=on).
+void     q4_set_hc_dec_wmma_p17_override_for_test(int mode);
+void     q4_set_hc_pf_w3_p17_override_for_test(int mode);
+// ---- [P17-W1] MAGNETO_Q4_HC_DU_64WG_P17 (default 1; "0" disables; read once and cached) ----------------------------------------
+// ONE 64-workgroup co-resident launch (k_hc_du_64wg_p17) for the Class X decode / verify collapse at T = 1..16 (hc == 4, H == 2048,
+// lowrank == 256, per-row INT8 shadows): [write h += inj * y in place +] RMSNorm -> W_down (+ W_inj) -> silu / sigmoid -> W_up ->
+// stream mean, with an agent-scope (L2-only) self-resetting grid barrier between the phases (see qwen4_mhc.hip). h, hn, dws, inj and
+// x_out are 0-bit-diff vs the separate launches (rows_exact, T == 1 == row t of T >= 2); the HC weights are streamed nontemporal.
+// launch_hc_read / launch_hc_mixer / launch_hc_write_read / launch_hc_read_from_hn take it automatically where the default mode-0
+// SIMT vec16 dispatch would run (not under WMMA-exact / MT_WMMA / native int8_w32, not with MAGNETO_Q4_HC_{T1_VEC16,X_MTILE,MT_OPT,
+// MT_WIDE,DEC_W10} off) and the device can hold 64 WGs co-resident; otherwise the old sequence runs unchanged. Enqueue-only, the
+// launch sequence is a pure function of the static config (HipGraph invariant; the barrier word idles at 0 after every launch).
+// REQUIRES: no other kernel that fills every CU may run concurrently with it on the same device (64 WGs must be co-resident).
+bool     q4_hc_du_64wg_p17_enabled() noexcept;
+void     qwen4_hc_set_du_64wg_p17_override_for_test(int mode);  // -1 = env / default (on), 0 = off, non-zero = on
+uint64_t qwen4_hc_du_64wg_p17_launches_for_test() noexcept;     // host enqueues of k_hc_du_64wg_p17 (a captured graph counts once)
+void     qwen4_hc_reset_du_64wg_p17_launches_for_test() noexcept;
+// True when launch_hc_du_64wg_p17 accepts the call (knob on, geometry / alignment / knobs of the dispatch above, device residency).
+// `y` == nullptr: plain collapse (`h` read-only; `inj` may be null = mixer); else h += inj * y first (inj in / out, required).
+// `h` empty (dev_ptr == nullptr, `y` == nullptr): hn is already at workspace + 0 (TP=2 P2P write + norm), inj required.
+bool hc_du_64wg_p17_supported(const HcWeights& w, const DeviceView& h, const DeviceView* y, Q4DType y_dtype,
+                              const DeviceView* inj, const DeviceView& x_out, const DeviceView& workspace,
+                              uint32_t num_tokens) noexcept;
+// Runs the fused launch directly (InvalidArgument when !hc_du_64wg_p17_supported). Workspace = hc_workspace_bytes(T) (hn at +0, d
+// after it, the barrier word in the last 8 B of the kQ4HcDoneBytes slice at hc_wmma_done_offset_bytes(T)).
+Status launch_hc_du_64wg_p17(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView* y, Q4DType y_dtype,
+                             const DeviceView* inj, const DeviceView& x_out, const DeviceView& workspace,
+                             uint32_t num_tokens, float eps = kQ4RmsEps);
+// ---- [P17-W1] MAGNETO_Q4_PF_HC_SP_P17 (default 1; "0" disables; read once and cached): sequence-parallel prefill HC ----------------
+// Row-slice entry points of the Class F INT8 WMMA collapse (launch_hc_read_f / launch_hc_mixer_f / launch_hc_write_read_f): TP=2 ranks
+// each run the collapse on HALF of the M prefill tokens (rows [row_off, row_off + row_cnt) of the FULL-M tensors) and exchange the BF16
+// result rows with launch_p2p_exchange_rows_bf16 (core/kernels/p2p_allreduce.hpp), outside any HipGraph (prefill is eager).
+// `h`, `x_out`, `inj_out`, `y` are the FULL [full_tokens, ...] buffers (only the slice is read / written); `workspace` is
+// hc_class_f_workspace_bytes(row_cnt). Rows are 0-bit-diff vs the full-M launch (the BM = 32 / 64 tile variant is keyed on
+// `full_tokens`, row_off % 64 == 0 keeps every tile identical, row_cnt >= kQ4HcSpMinRows keeps the same fused W16 dispatch).
+// Unsupported calls (knob off, geometry, W16 off, alignment / size rules) return InvalidArgument without enqueuing anything.
+inline constexpr uint32_t kQ4HcSpMinRows  = 256;  // smallest slice that still takes the fused Class F dispatch of a full launch
+inline constexpr uint32_t kQ4HcSpRowAlign = 64;   // row_off granularity (the largest tile BM)
+bool q4_pf_hc_sp_p17_enabled() noexcept;
+void qwen4_set_pf_hc_sp_p17_override_for_test(int mode);  // -1 = env / default (on), 0 = off, non-zero = on
+// Balanced split of `full_tokens` for rank 0 / 1: rank 0 = rows [0, m0), rank 1 = rows [m0, full) with m0 = full / 2 rounded UP to
+// kQ4HcSpRowAlign. Returns false (outputs still set) when either slice is shorter than kQ4HcSpMinRows.
+inline bool q4_hc_sp_split(uint32_t full_tokens, uint32_t rank, uint32_t* row_off, uint32_t* row_cnt) noexcept {
+    const uint32_t m0 = ((full_tokens / 2u + kQ4HcSpRowAlign - 1u) / kQ4HcSpRowAlign) * kQ4HcSpRowAlign;
+    *row_off          = (rank == 0u) ? 0u : (m0 < full_tokens ? m0 : full_tokens);
+    *row_cnt          = (rank == 0u) ? (m0 < full_tokens ? m0 : full_tokens) : (full_tokens > m0 ? full_tokens - m0 : 0u);
+    return m0 >= kQ4HcSpMinRows && full_tokens > m0 && full_tokens - m0 >= kQ4HcSpMinRows;
+}
+bool hc_sp_rows_supported_p17(const HcWeights& w, uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt) noexcept;
+// read (inj_out != nullptr: new gains -> inj_out rows) / mixer (inj_out == nullptr) on the slice.
+Status launch_hc_read_f_rows_p17(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                 const DeviceView& x_out, const DeviceView* inj_out, const DeviceView& workspace,
+                                 uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt, float eps = kQ4RmsEps);
+// write (h += inj * y, y BF16 / F32 [full_tokens, H]) + read on the slice; inj rows in / out.
+Status launch_hc_write_read_f_rows_p17(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                       const DeviceView& y, Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                                       const DeviceView& workspace, uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt,
+                                       float eps = kQ4RmsEps);
+// [P16-W16] MAGNETO_Q4_HC_PREFILL_I8_W16 (default 1; "0" disables): 383-TOPS INT8 WMMA Class F mHC prefill.
+void     qwen4_hc_set_prefill_i8_w16_override_for_test(int mode);
+bool     q4_hc_prefill_i8_w16_enabled() noexcept;
+uint64_t qwen4_hc_prefill_i8_w16_launches_for_test() noexcept;
+void     qwen4_hc_reset_w16_launches_for_test() noexcept;
+// Fused k_hc_norm_w32_x + k_hc_down_x_i8_vec16_mt<4> (one launch; independent of MAGNETO_Q4_HC_MT8, but returns
+// InvalidArgument unless hc_norm_down_mt_supported, which also requires MAGNETO_Q4_HC_T1_VEC16 / MAGNETO_Q4_HC_X_MTILE on,
+// i.e. the dispatch whose order it reproduces): hn = hc_norm(h) F32 at workspace + 0
+// (bit-identical to launch_hc_norm_w32_x), d = silu((W_down_i8 hn) * s / 4) F32 [T, lowrank] at workspace +
+// align256(T * hc * H * 4) (the hc_read d slot), and, when inj_out is non-empty, inj = 2 sigmoid((W_inj hn) / 4) F32
+// [T, 4] -- all 0-bit-diff vs the unfused pair and vs the T == 1 fused kernel for the same row. Every workgroup computes
+// the exact inv_rms of the group's (token, stream) rows one wave per row (the 256-thread k_rmsnorm order replayed by
+// 8 virtual threads per lane: no LDS, no barrier), then forms hn on the fly from 16 B residual loads; 2.3 KiB LDS.
+// Requires hc_norm_down_mt_supported (1 <= T <= 16) and workspace >= hc_workspace_bytes(T).
+bool hc_norm_down_mt_supported(const HcWeights& w, const DeviceView& h, uint32_t num_tokens) noexcept;
+Status launch_hc_norm_down_x_i8_mt(HipStream& stream, const HcWeights& w, const DeviceView& h,
+                                   const DeviceView& inj_out, const DeviceView& workspace, uint32_t num_tokens,
+                                   float eps = kQ4RmsEps);
+
+// True when launch_hc_write_read takes the fused path: knob on, 1 <= T <= 16, hc == 4, H == 2048, lowrank % 16 == 0
+// (<= 256), INT8 shadows present, 16 B aligned views, workspace >= hc_write_read_workspace_bytes(), and the unfused
+// Class X dispatch would run the vec16-order kernels (MAGNETO_Q4_HC_T1_VEC16 != 0; T >= 2: MAGNETO_Q4_HC_X_MTILE != 0)
+// OR the [P13-W3] WMMA sequence (hc_wmma_exact_supported(): then the vec16 / mtile knobs are irrelevant, mode 2 behaves
+// like mode 1 and the fused call is write_norm -> WMMA down (p1 + p2) -> WMMA up + mix, 0-bit-diff vs the unfused pair).
+bool hc_write_read_supported(const HcWeights& w, const DeviceView& h, const DeviceView& y, Q4DType y_dtype,
+                             const DeviceView& inj, const DeviceView& x_out, const DeviceView& workspace,
+                             uint32_t num_tokens) noexcept;
+
+Status launch_hc_write_read(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& y,
+                            Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                            const DeviceView& workspace, uint32_t num_tokens, float eps = kQ4RmsEps);
 
 // ---- Class F (prefill, rows_exact == false): hipBLASLt hi/lo split GEMMs ------------------------------------
 // hn is split into hn_hi = bf16(hn), hn_lo = bf16(hn - hi); z = hi . W^T + lo . W^T as two BF16 -> F32 GEMMs into the
@@ -257,7 +709,7 @@ constexpr HcClassFLayout hc_class_f_layout(uint32_t num_tokens, uint32_t hidden 
     off += q4_align256(tl * 2u);
     l.dlo = off;
     off += q4_align256(tl * 2u);
-    l.total = off;
+    l.total = off + kQ4HcDoneBytes;  // [P14-W2] slack for the WMMA-exact done slice (placed inside the u region)
     return l;
 }
 constexpr uint64_t hc_class_f_workspace_bytes(uint32_t num_tokens, uint32_t hidden = kQ4Hidden,
@@ -270,6 +722,13 @@ constexpr uint64_t hc_class_f_workspace_bytes(uint32_t num_tokens, uint32_t hidd
 Status launch_hc_read_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
                         const DeviceView& x_out, const DeviceView& inj_out, const DeviceView& workspace,
                         uint32_t num_tokens, float eps = kQ4RmsEps);
+bool q4_hc_write_down_w14_enabled() noexcept;
+bool hc_write_read_f_supported(const HcWeights& w, const DeviceView& h, const DeviceView& y, Q4DType y_dtype,
+                               const DeviceView& inj, const DeviceView& x_out, const DeviceView& workspace,
+                               uint32_t num_tokens) noexcept;
+Status launch_hc_write_read_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                              const DeviceView& y, Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                              const DeviceView& workspace, uint32_t num_tokens, float eps = kQ4RmsEps);
 Status launch_hc_mixer_f(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
                          const DeviceView& x_out, const DeviceView& workspace, uint32_t num_tokens,
                          float eps = kQ4RmsEps);
@@ -311,6 +770,10 @@ struct GdnDims {
     uint32_t num_k_heads = 8;               // local Q/K heads (16 / tp)
     uint32_t num_v_heads = 16;              // local V heads (32 / tp)
     uint32_t head_dim    = kQ4GdnHeadDim;   // must be 128
+    // [P16-W13] true iff the q / k passed to launch_gdn_chunk64_prefill are repeat_interleave'd by nv / nk (what
+    // launch_gdn_conv_qk_beta_g produces), i.e. the rows of v-heads (r * j .. r * j + r - 1) are bit-identical. Enables the KV-head
+    // pair prep (MAGNETO_Q4_GDN_PREP_W13) when nv == 2 * nk. Leave false for arbitrary q / k.
+    bool     qk_repeated_by_ratio = false;
 
     constexpr uint32_t q_dim() const noexcept { return num_k_heads * head_dim; }
     constexpr uint32_t v_dim() const noexcept { return num_v_heads * head_dim; }
@@ -349,6 +812,54 @@ Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const G
                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out);
 
+// ---- [P14b] k_gdn_qk_norm fused into the recurrent step (decode / verify) -----------------------------------------
+// Conv half of launch_gdn_conv_qk_beta_g only: conv_out = silu(causal_depthwise_conv1d_k4(qkv_raw)) BF16 [T, C] written
+// to the head of `workspace` (>= gdn_conv_workspace_bytes), conv records updated exactly as there (same kernels).
+Status launch_gdn_conv_only(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                            const DeviceView& conv_w, const SlotStateView& conv_state, const DeviceView& workspace);
+// Recurrent step that reads the conv output directly: per token the 256-WG / 1-wave kernel computes the repeated q / k
+// heads' FP32 L2-norm (q * 1/sqrt(128)), v, beta = sigmoid_f32(b), g = -exp(A_log) * softplus_f32(a + dt_bias) with
+// k_gdn_qk_norm's expressions, so (state, o) are 0-bit-diff vs launch_gdn_conv_qk_beta_g + launch_gdn_recurrent_step on
+// the same conv_out, for any T / num_seqs (one launch, no F32 q / k / v / beta / g round trip). conv_out BF16 [T, C]
+// (8 B aligned), a_raw / b_raw BF16 [T, nv], A_log / dt_bias BF16 [nv]; state / o_out as launch_gdn_recurrent_step.
+// The launcher is unconditional; callers select it with q4_gdn_fuse_qknorm_enabled(). Graph-capturable.
+Status launch_gdn_recurrent_step_from_conv(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                           const DeviceView& conv_out, const DeviceView& a_raw,
+                                           const DeviceView& b_raw, const DeviceView& A_log,
+                                           const DeviceView& dt_bias, const SlotStateView& state,
+                                           const DeviceView& o_out);
+// MAGNETO_Q4_GDN_FUSE_QKNORM (default 1; "0" disables; read once and cached).
+bool q4_gdn_fuse_qknorm_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void gdn_set_fuse_qknorm_override_for_test(int mode);
+
+// ---- [P15-W2] conv1d + qk-norm + recurrent step in ONE launch (decode / verify / MTP, <= 16 tokens) ----------------------
+// Same inputs / outputs / record semantics as launch_gdn_conv_qk_beta_g + launch_gdn_recurrent_step (conv records updated
+// at every tok_state_out[t] >= 0 with the rolling window, causal across t = 0 .. T-1 of each sequence; recurrent records
+// likewise; o BF16 [T, nv, 128]) and 0-bit-diff vs them (conv records, recurrent records, o) for any batch layout.
+// Fused (gdn_fused_mt_step_supported && q4_gdn_fuse_conv_mt_enabled()): grid (nk, num_seqs) x 16 waves; workgroup (hk, s)
+// owns every conv channel of k-head hk (race-free when seq_state_in == tok_state_out), stages the conv / qk-norm /
+// beta / g of all the sequence's tokens in 32 KiB LDS, then runs the 256-WG recurrent body with one wave per (v-head,
+// 16-column v tile), no barriers. Otherwise (knob off / unsupported shape) the call runs launch_gdn_conv_only +
+// launch_gdn_recurrent_step_from_conv with `workspace` (>= gdn_conv_workspace_bytes(T, dims); unused when fused), so it
+// is valid wherever those are. Graph-capturable (the path is a pure function of host shapes + the cached knob).
+bool gdn_fused_mt_step_supported(const Q4Batch& batch, const GdnDims& dims) noexcept;  // 1 <= T <= 16, nv / nk in {1, 2}
+Status launch_gdn_fused_mt_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
+                                const DeviceView& qkv_raw, const DeviceView& a_raw, const DeviceView& b_raw,
+                                const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                const DeviceView& workspace);
+// MAGNETO_Q4_GDN_FUSE_CONV_MT (default 1; "0" disables; read once and cached).
+bool q4_gdn_fuse_conv_mt_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void gdn_set_fuse_conv_mt_override_for_test(int mode);
+// [P16-W12] MAGNETO_Q4_GDN_STEP_W12 (default 1; "0" disables; read once and cached): the fused step above runs the
+// token-capacity-specialized kernel (LDS / prefetch sized for 1 / 4 / 8 / 16 tokens) and the prefill fused conv + qk-norm
+// prefetches the next token's raw row. 0-bit-diff vs the knob off.
+bool q4_gdn_step_w12_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void gdn_set_step_w12_override_for_test(int mode);
+
 // Scratch for launch_gdn_chunk64_prefill: W, U F32 [T, nv, 128] and P F32 [T, nv, 64] (row of token t inside its
 // sequence chunk, chunk-relative columns j), laid out back to back.
 constexpr uint64_t gdn_chunk64_workspace_bytes(uint32_t num_tokens, const GdnDims& d) noexcept {
@@ -365,6 +876,29 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
                                   const DeviceView& beta, const DeviceView& g,
                                   const SlotStateView& state, const DeviceView& o_out,
                                   const DeviceView& workspace);
+// [P16-W12] MAGNETO_Q4_GDN_SCAN_W12 (default 0; "1" enables -> k_gdn_chunk_scan_w12; default 0 -> k_gdn_chunk_scan<6u, true, true>; read once and cached):
+// FAST_PREFILL=4 + W8 scan stage on the 2-blocks / CU k_gdn_chunk_scan_w12 (0-bit-diff S / o).
+bool q4_gdn_scan_w12_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void gdn_set_scan_w12_override_for_test(int mode);
+// [P16-W13] MAGNETO_Q4_GDN_PREP_W13 (default 1; "0" disables -> k_gdn_chunk_prep_w10; read once and cached): the W10 prep stage runs
+// k_gdn_chunk_prep_w13_pair (one block per KV-head pair: K K^T / Q K^T and the K tile computed once for both heads) when
+// GdnDims::qk_repeated_by_ratio && nv == 2 * nk (0-bit-diff W / U / P / o / S vs the knob off); otherwise unchanged.
+bool q4_gdn_prep_w13_enabled() noexcept;
+// Test hook: -1 = env / default, 0 = off, non-zero = on.
+void gdn_set_prep_w13_override_for_test(int mode);
+// [P16-W15] MAGNETO_Q4_GDN_W15 (default 1; 0=off, 1=prep+scan, 2=prep, 3=scan).
+void     gdn_set_w15_override_for_test(int mode);
+int      qwen4_gdn_w15_mode_for_test() noexcept;
+uint64_t qwen4_gdn_w15_prep_launches_for_test();
+uint64_t qwen4_gdn_w15_scan_launches_for_test();
+void     qwen4_gdn_reset_w15_launches_for_test();
+// [P16-W16] MAGNETO_Q4_GDN_W16 (default 1; 0=off, 1=prep+scan, 2=prep, 3=scan): output-only 1x FP16 WMMA (0-bit-diff S).
+void     gdn_set_w16_override_for_test(int mode);
+int      qwen4_gdn_w16_mode_for_test() noexcept;
+uint64_t qwen4_gdn_w16_prep_launches_for_test();
+uint64_t qwen4_gdn_w16_scan_launches_for_test();
+void     qwen4_gdn_reset_w16_launches_for_test();
 
 // Single-pass one-wave-per-tile reference of the same math (slow; G0-Q test oracle, no workspace).
 Status launch_gdn_chunk64_prefill_ref(HipStream& stream, const Q4Batch& batch, const GdnDims& dims,
@@ -383,9 +917,20 @@ struct GqaDims {
     float    rope_theta   = kQ4RopeTheta;
 };
 
-// Paged BF16 KV: physical page p of `k`/`v` starts at `p * page_stride_bytes` and holds
+// Paged KV: physical page p of `k`/`v` starts at `p * page_stride_bytes` and holds
 // [page_tokens][kv_heads][head_dim]. Token position `pos` of slot `s` lives in physical page
 // page_table[s * max_pages + pos / page_tokens], row pos % page_tokens.
+//   kv_fp8 == false (default): K / V elements are BF16 (2 B); the scale fields below are unused (empty / 0).
+//   kv_fp8 == true : K / V elements are OCP E4M3 bytes (1 B, NaN-safe, |q| <= 448) with ONE F32 scale per
+//                    (physical page, token row, kv head): K ~= e4m3(k_q) * k_scales[...]. Scale layout (per kv layer):
+//                    [num_pages][scale_page_stride_bytes / 4]; entry (row * kv_heads + kvh) of page p lives at byte
+//                    p * scale_page_stride_bytes + (row * kv_heads + kvh) * 4. Attention math is unchanged: the
+//                    kernels dequantize into BF16 (RNE) and run the same BF16 WMMA / FP32-accumulate paths.
+//   kv_q8  == true : K / V elements are symmetric INT8 (1 B, two's complement, codes in [-127, 127]) with the SAME
+//                    1 B / element row layout and the SAME per-(page, row, kvh) F32 scale layout as kv_fp8:
+//                    K ~= int8_q * k_scales[...], scale = max(amax / 127, 1e-12). kv_fp8 && kv_q8 is invalid (the
+//                    launchers return InvalidArgument).
+// The new fields are appended last so existing aggregate initializers keep working.
 struct PagedKvView {
     DeviceView k;
     DeviceView v;
@@ -393,13 +938,25 @@ struct PagedKvView {
     uint32_t   page_tokens       = 256;
     DeviceView page_table;                  // I32 [num_slots, max_pages]
     uint32_t   max_pages         = 0;       // row stride of page_table (elements)
+    bool       kv_fp8            = false;   // OCP E4M3 K / V + per-(page, row, kvh) F32 scales
+    DeviceView k_scales;                    // F32 [num_pages][scale_page_stride_bytes / 4]  (kv_fp8 only)
+    DeviceView v_scales;                    // F32 [num_pages][scale_page_stride_bytes / 4]  (kv_fp8 only)
+    uint64_t   scale_page_stride_bytes = 0; // 256 B aligned; >= page_tokens * kv_heads * 4 (kv_fp8 / kv_q8 only)
+    bool       kv_q8             = false;   // symmetric INT8 K / V (same 1 B + F32 scale layout as kv_fp8); exclusive with kv_fp8
 };
 
 // qg BF16 [T, nq, 2*hd] -> q = q_norm(qg[..., :hd]) + RoPE, gate = qg[..., hd:]; k = k_norm(k_raw) + RoPE;
 // v = v_raw. q_norm/k_norm are zero-centered (group hd) and rounded to BF16 before RoPE; RoPE is NeoX
 // rotate_half on dims [0, rotary_dim) at tok_pos[t] (inv_freq = theta^(-2i/rotary_dim), FP32 cos/sin);
-// dims [rotary_dim, hd) pass through bit-unchanged. k, v are written into the paged cache.
+// dims [rotary_dim, hd) pass through bit-unchanged. k, v are written into the paged cache (kv.kv_fp8: quantized to
+// E4M3 with a per-(token, kv head) F32 scale = max(amax / 448, 1e-12), K and V separately; non-finite inputs never
+// produce an E4M3 NaN byte; kv.kv_q8: symmetric INT8 in [-127, 127] with scale = max(amax * (1 / 127), 1e-12),
+// non-finite inputs encode to 0).
 //   k_raw, v_raw BF16 [T, nkv, hd] -> q_out, gate_out BF16 [T, nq, hd].
+// [P14b] Vectorized (lane = 8 contiguous dims, 16 B loads / stores; 1-wave workgroups for T <= 16): qg, k_raw, v_raw,
+// q_norm_w, k_norm_w, q_out and gate_out must be 16 B aligned (InvalidArgument otherwise). The RMS sum of squares runs
+// in a different (fixed, row-local) FP32 order than before P14b, so q / K may differ from older builds by <= 1 BF16 ulp;
+// rows_exact (row t independent of T) is unchanged.
 Status launch_gqa_split_q_gate_rope(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                                     const DeviceView& qg, const DeviceView& k_raw, const DeviceView& v_raw,
                                     const DeviceView& q_norm_w, const DeviceView& k_norm_w,
@@ -446,6 +1003,14 @@ Status launch_gqa_paged_attn_gate_ref(HipStream& stream, const Q4Batch& batch, c
 Status launch_gqa_dense_attn_gate_ref(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                                       const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
                                       const DeviceView& out);
+// [P16-W15] MAGNETO_Q4_GQA_W15 (default 1; "0" disables): V-prefetch + log2 exp2f sparse prefill.
+void     qwen4_gqa_set_w15_override_for_test(int mode);
+uint64_t qwen4_gqa_w15_launches_for_test();
+void     qwen4_gqa_reset_w15_launches_for_test();
+// [P16-W16] MAGNETO_Q4_GQA_W16 (default 1; "0" disables): kBK=64 single-launch sparse + dense prefill.
+void     qwen4_gqa_set_w16_override_for_test(int mode);
+uint64_t qwen4_gqa_w16_launches_for_test();
+void     qwen4_gqa_reset_w16_launches_for_test();
 
 struct QsaDims {
     uint32_t num_heads   = kQ4QsaHeads;     // must be 4
@@ -485,6 +1050,17 @@ Status launch_qsa_index_and_select(HipStream& stream, const Q4Batch& batch, cons
                                    const DeviceView& scores, const DeviceView& sel_idx,
                                    const DeviceView& sel_count, uint32_t max_ctx_tokens = 0,
                                    float eps = kQ4RmsEps);
+// [P16-W16] Ex variant allowing skip_select (skips k_qsa_select* when ctx <= 2051 and dense GQA runs) + fused T<=16 update.
+Status launch_qsa_index_and_select_ex(HipStream& stream, const Q4Batch& batch, const QsaDims& dims,
+                                      const DeviceView& iqk_raw, const DeviceView& q_ln_w, const DeviceView& k_ln_w,
+                                      const QsaBuffers& bufs, const DeviceView& iq_out, const DeviceView& ik_out,
+                                      const DeviceView& scores, const DeviceView& sel_idx,
+                                      const DeviceView& sel_count, uint32_t max_ctx_tokens, float eps,
+                                      bool skip_select);
+bool     qsa_fuse_w16_enabled() noexcept;
+void     qsa_set_fuse_w16_override_for_test(int mode);
+uint64_t qsa_fuse_w16_launches_for_test();
+void     qsa_reset_fuse_w16_launches_for_test();
 
 // ============================================================================
 // 6. MoE: router, FP8 routed experts, BF16 shared expert (`qwen4_moe_fp8.hip`, §3.7)
@@ -633,6 +1209,82 @@ Status launch_moe_shared_act(HipStream& stream, const DeviceView& gate_f32, cons
 Status launch_moe_shared_scale_add(HipStream& stream, const DeviceView& routed_f32, const DeviceView& shared_f32,
                                    const DeviceView& sgate, const DeviceView& out, Q4DType out_dtype,
                                    uint32_t num_tokens, uint32_t hidden);
+
+// =====================================================================================================================
+// [P18-W2] Macro-fusions / launch consolidation for decode / verify (R = 1..8). Every knob: default ON, "0" disables, read ONCE per
+// process (HipGraph-invariant); the *_override_for_test hook wins (-1 env / default, 0 off, non-zero on; host-side only, never while
+// a captured graph that used the knob is alive). Every fused path is 0-bit-diff vs the unfused sequence it replaces (outputs, state).
+// =====================================================================================================================
+
+// ---- MAGNETO_Q4_GDN_AB_MT_P18: k_q4_gdn_ab_bf16 + the GDN step in ONE launch --------------------------------------------------
+// The gdn_in_a / gdn_in_b projections (x [T, 2048] BF16 @ w_a / w_b [nv, 2048]^T -> BF16 [T, nv], the aligned K == 2048 order of
+// launch_q4_gdn_ab_bf16: per 256-chunk bf_dot8_f4 -> wave32_sum, 8 chunk sums ascending, BF16 RNE) are computed inside the step
+// kernel by its otherwise idle waves, so no `a` / `b` buffers are written or read. Requires: knob on, `hidden == 2048`, x / w_a / w_b
+// 16 B aligned and large enough, plus (t1) num_tokens == num_seqs and nv / nk <= 4, or (mt) gdn_fused_mt_step_supported (1 <= T <= 16,
+// nv / nk in {1, 2}). The caller keeps its own dispatch order: T == num_seqs && q4_gdn_fused_t1_enabled() -> t1 launcher, else
+// q4_gdn_fuse_conv_mt_enabled() -> mt launcher; anything else (and unsupported shapes) keeps launch_q4_gdn_ab_bf16 + the old step.
+void     gdn_set_ab_mt_p18_override_for_test(int mode);
+bool     q4_gdn_ab_mt_p18_enabled() noexcept;
+uint64_t q4_gdn_ab_mt_p18_launches_for_test() noexcept;  // host enqueues of either fused launcher (a captured graph counts once)
+void     q4_gdn_ab_mt_p18_reset_launches_for_test() noexcept;
+bool gdn_ab_t1_step_p18_supported(const Q4Batch& batch, const GdnDims& dims, const DeviceView& x, const DeviceView& w_a,
+                                  const DeviceView& w_b, uint32_t hidden) noexcept;
+bool gdn_ab_mt_step_p18_supported(const Q4Batch& batch, const GdnDims& dims, const DeviceView& x, const DeviceView& w_a,
+                                  const DeviceView& w_b, uint32_t hidden) noexcept;
+// Same outputs as launch_q4_gdn_ab_bf16(x, w_a, w_b, a, b) + launch_gdn_fused_t1_step / launch_gdn_fused_mt_step(qkv_raw, a, b, ...).
+Status launch_gdn_ab_t1_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out);
+Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out);
+
+// ---- MAGNETO_Q4_ROUTER_P18: one-ticket router + top-k tail ------------------------------------------------------------------
+// launch_q4_router_topk_bf16_wmma_w15 runs this kernel automatically while the knob is on (identical arguments / workspace, so
+// qwen4_graph.cpp needs NO change); launch_q4_router_topk_p18 forces it. 0-bit-diff logits / ids / weights vs the w15 kernel.
+void     q4_router_set_p18_override_for_test(int mode);
+bool     q4_router_p18_enabled() noexcept;
+uint64_t q4_router_p18_launches_for_test() noexcept;
+Status   launch_q4_router_topk_p18(HipStream& stream, const DeviceView& x, const DeviceView& w, const DeviceView& lg,
+                                   const DeviceView& ids, const DeviceView& wts, const DeviceView& wmma_ws, uint32_t m,
+                                   uint32_t n = 256u, uint32_t k = kQ4Hidden, uint32_t topk = kQ4MoeTopk, bool renorm = true);
+
+// ---- MAGNETO_Q4_GQA_FUSE_P18: launch_gqa_split_q_gate_rope + the QSA update in ONE launch (T <= 16) --------------------------
+// Replaces launch_gqa_split_q_gate_rope + the norm_rope / compress / pending half of launch_qsa_index_and_select_ex (the W16 fused
+// update). `eps` is used for both the GQA q/k RMSNorm and the QSA indexer norm (the graph passes the same eps to both today).
+// launch_qsa_score_select_p18 is the score + select half of launch_qsa_index_and_select_ex (Ok without launching when
+// skip_select && max_ctx_tokens <= 2051, like the original).
+void     gqa_set_fuse_p18_override_for_test(int mode);
+bool     q4_gqa_fuse_p18_enabled() noexcept;
+uint64_t q4_gqa_fuse_p18_launches_for_test() noexcept;
+void     q4_gqa_fuse_p18_reset_launches_for_test() noexcept;
+bool     gqa_rope_qsa_update_p18_supported(const Q4Batch& batch) noexcept;
+Status launch_gqa_rope_qsa_update_p18(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& qg,
+                                      const DeviceView& k_raw, const DeviceView& v_raw, const DeviceView& q_norm_w,
+                                      const DeviceView& k_norm_w, const PagedKvView& kv, const DeviceView& q_out,
+                                      const DeviceView& gate_out, float eps, const QsaDims& qdims,
+                                      const DeviceView& iqk_raw, const DeviceView& idx_q_ln, const DeviceView& idx_k_ln,
+                                      const QsaBuffers& bufs, const DeviceView& iq_out, const DeviceView& ik_out);
+Status launch_qsa_score_select_p18(HipStream& stream, const Q4Batch& batch, const QsaBuffers& bufs, const DeviceView& iq_out,
+                                   const DeviceView& scores, const DeviceView& sel_idx, const DeviceView& sel_count,
+                                   uint32_t max_ctx_tokens, bool skip_select);
+
+// ---- MAGNETO_Q4_HC_DOWN_P18 / MAGNETO_Q4_HC_UP_P18: T = 5..8 decode / verify mHC down + up (inside launch_hc_read / launch_hc_mixer /
+// launch_hc_write_read / launch_hc_read_from_hn via their launch_down_x_i8 / launch_up_mix_x_i8 dispatch -- NO graph change) -----------
+// DOWN: k_hc_down_x_i8_wide_p18 = k_hc_down_x_i8_wide_vec16<4u> with the 4 W_inj rows moved from one 4-row tail workgroup into hc
+// single-row workgroups (68 WGs at lowrank = 256, one residency wave at __launch_bounds__(256, 2)); applies when the default W10
+// dispatch would run <4u> (T = 5..8, hc == 4, K = 8192, lowrank % 4 == 0, lowrank / 4 + hc <= 128; the opt-in W12 / W15 and the P17
+// WMMA down keep precedence). UP: k_hc_up_mix_x_i8_lds_p18 = k_hc_up_mix_x_i8_rd16_vec16_w10<true> with the dws tile staged in LDS
+// (T = 5..8, lowrank == 256, hidden % 16 == 0). Both 0-bit-diff vs the kernels they replace. Counters are host enqueue counts.
+void     q4_set_hc_down_p18_override_for_test(int mode);
+void     q4_set_hc_up_p18_override_for_test(int mode);
+bool     q4_hc_down_p18_enabled() noexcept;
+bool     q4_hc_up_p18_enabled() noexcept;
+uint64_t q4_hc_down_p18_launches_for_test() noexcept;
+uint64_t q4_hc_up_p18_launches_for_test() noexcept;
+void     q4_hc_p18_reset_launches_for_test() noexcept;
 
 namespace detail {
 

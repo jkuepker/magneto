@@ -76,6 +76,25 @@ struct Qwen4Config {
     // `.fitq` records (exact / plain8 / packed / int8row), never FP8 (`fp8_block` is forced to 0).
     bool is_fitq = false;
 
+    // True for EXL3 (`quantization_config.quant_method == "exl3"`): trellis-coded weights, never FP8
+    // (`fp8_block` is forced to 0). `exl3_codebook` is "mul1"; `exl3_bits` is the nominal average bpw (0 = unset).
+    bool        is_exl3 = false;
+    std::string exl3_codebook;
+    double      exl3_bits = 0.0;
+
+    // EXL3-INT8 (`quant_method == "exl3_int8"`, or a `mul24` codebook): `mul24` trellis codebook (scalar `.mul1`
+    // tensor == 0x00DCD12D) plus group-32 int8 tensors (`*.int8_w32` + `*.int8_w32_scales`) for `embed_tokens` and
+    // the upper-layer mHC mixes. NOMINAL trellis K (bits per weight) per module class; 0 = not stated. The loader
+    // never trusts these: the real K of every linear comes from its `.trellis` shape, the real codebook from the
+    // `.mul1` scalar (so `exl3_codebook == "mul1"` with 0x00DCD12D tensors still decodes as `mul24`).
+    //   exl3_k_trunk    : GDN, MoE (routed + shared), MTP fc, QSA `q_proj` / indexer   (EXL3-INT8 default 4)
+    //   exl3_k_attn_kvo : QSA `k_proj` / `v_proj` / `o_proj`                           (EXL3-INT8 default 6)
+    //   exl3_k_head     : `lm_head`                                                    (EXL3-INT8 default 6)
+    bool     exl3_int8       = false;
+    uint32_t exl3_k_trunk    = 0;
+    uint32_t exl3_k_attn_kvo = 0;
+    uint32_t exl3_k_head     = 0;
+
     // ---- derived ----
     uint32_t ple_num_heads() const noexcept { return (ngram_size > 1 ? ngram_size - 1 : 0) * heads_per_ngram; }
     uint32_t ple_row_dim() const noexcept { return ple_num_heads() ? ple_embed_dim / ple_num_heads() : 0; }
@@ -91,7 +110,18 @@ struct Qwen4Config {
 
     // Parses config.json text. Accepts a top-level object with `text_config`, or a bare text config.
     static Status parse(std::string_view json, Qwen4Config* out);
+    // `load_file` also merges a sibling `quantization_config.json` (same directory as `path`) when one exists.
     static Status load_file(const std::string& path, Qwen4Config* out);
+
+    // Merges an exllamav3-style `quantization_config.json` text into this config: the root object is the
+    // quantization config itself (`quant_method`, `codebook`, `bits`, `head_bits`, `tensor_storage`), or holds it
+    // under `"quantization_config"`. Only `quant_method` "exl3" / "exl3_int8" is acted on (anything else is a
+    // no-op); `exl3_int8` is sticky, and per-module `tensor_storage.<prefix>.bits_per_weight` refines `exl3_k_*`.
+    Status apply_quantization_config(std::string_view json);
+
+    // Nominal trellis K of the EXL3 linear `<prefix>` (module name; a trailing `.weight` / `.trellis` is ignored):
+    // `lm_head` -> `exl3_k_head`, `*.self_attn.{k,v,o}_proj` -> `exl3_k_attn_kvo`, anything else -> `exl3_k_trunk`.
+    uint32_t exl3_nominal_k_bits(std::string_view prefix) const noexcept;
 
     // FITQ v1.0: `header_json` is the canonical JSON header text of a `.fitq`; the HF config is
     // `meta.model.config` (top-level object with `text_config`). Sets `is_fitq`, forces `fp8_block = 0`.

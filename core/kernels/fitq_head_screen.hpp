@@ -11,8 +11,13 @@
 //             (Cauchy-Schwarz per segment + FP32 rounding slop) and the best approximate row (seed) per block
 //   seeds   : the per-block seeds are rescored EXACTLY -> `seed_best` (a true lower bound of the row maximum)
 //   pass 2  : every row with `!(u_r < seed_best)` becomes a candidate (cap 2048), rescored EXACTLY
-//   fallback: rows whose candidate list overflows (or with invalid `amax`) take an exact device-side full
-//             vocabulary argmax; every kernel early-exits when no row needs it (zero host syncs, HipGraph-safe).
+//   fallback: rows whose candidate list overflows (or with invalid `amax`) take an exact device-side vocabulary
+//             argmax; every kernel early-exits when no row needs it (zero host syncs, HipGraph-safe).
+//             [P17-W1] On overflow the fallback is PRUNED with the screen's own bounds: rows with `u_r < seed_best`
+//             (the very filter predicate, so still exact / 0-bit-diff) are skipped without reading their Plain8 row;
+//             only a row with no valid seed (invalid `amax`, no screen table) scans the whole vocabulary. A shard whose
+//             maximum sits in the bulk of the logit distribution (TP=2 rank 1) overflows the 2048 candidate cap on
+//             most calls; it now costs one `u` scan + the surviving rows instead of the full shard.
 //
 // Contract (all launchers are 100% HipGraph-safe: ZERO host syncs, fixed grids, device-side fallback):
 //   * `launch_fitq_plain8_hs_build` quantizes a Plain8 `[V, K]` unembed (`p8_u8`) into the 4-bit group-32

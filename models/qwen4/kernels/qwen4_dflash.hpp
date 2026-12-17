@@ -1,0 +1,200 @@
+#pragma once
+
+// models/qwen4/kernels/qwen4_dflash.hpp — [P22] DFlash2 draft-layer launch fusion (MAGNETO_Q4_DFLASH_FUSE_P22).
+//
+// PURE C++20 (ZERO <hip/...>): included by the device TU `qwen4_dflash_q8.hip` (which defines everything below), by the host TU
+// `qwen4_dflash.cpp` once the coordinator wires the fused launcher in, and by `models/qwen4/tests/test_p22_w3_mhc_dflash.inc`.
+// Streams are opaque `void*` (hipStream_t), exactly like `k_dflash_q8` / `k_dflash_p21`.
+//
+// !! NAME CLASH: `models/qwen4/src/qwen4_dflash.hpp` (the drafter + `k_dflash_q8` declarations) has the same file name. Host TUs in
+// `models/qwen4/src/` resolve a bare `#include "qwen4_dflash.hpp"` to the src header (same directory first), the tests put `src`
+// before `kernels` on the include path, and `apps/magneto-bench.cpp` puts `kernels` BEFORE `src` but includes the src header by
+// its explicit relative path. ALWAYS include THIS header by an explicit relative path: `#include "../kernels/qwen4_dflash.hpp"`.
+// Everything here lives in NEW names (`k_dflash_p22`, `*_p22_*`), so both headers can be included by one TU.
+//
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Audit (P22) of one DFlash2 draft step (`Qwen4DFlashDrafter::block_body`, Q8_0 / Q4_0 weights, every shipped fusion on), per layer:
+//   1 k_p21_kp_dyn_conv_q8 (attn conv kp + dyn_conv -> Q8_0)   2 q|k|v linear (k_q4_linear<8u>, N = 2560 -> 160 WGs)
+//   3 k_dflash_qk_rope_write_ring (q / k RMSNorm + NeoX RoPE + ring write, grid (20 heads, B))   4-5 block attention s1 + comb
+//   6 o_proj linear   7 dyn_conv_res_norm_q8   8 k_p21 (mlp conv kp + dyn_conv)   9 gate|up|swiglu(->q8)   10 down linear
+//   11 dyn_conv_res_norm_q8   => ~11 launches / layer, 5 layers, + embed + first rmsnorm_q8.
+// A consumer can join its producer's launch (without a grid barrier, i.e. without a cross-workgroup acquire = global_inv, which
+// the GINV = 0 gate forbids) only if every input of one of its outputs is produced inside the same workgroup:
+//   * o_proj -> res_norm, down -> res_norm, res_norm -> next kp linear, swiglu -> down, attention s1 -> combine: NOT fusable (a
+//     full-row / cross-split reduction over the producer's whole grid);
+//   * q|k|v linear -> q/k-norm + RoPE + ring write: FUSABLE -- the per-head RMSNorm needs exactly the 8 16-column tiles of ONE head;
+//     V heads need no norm at all. => launch_dflash_qkv_rope_ring_q8_p22 (2): -1 launch / layer = -5 / draft step (-10 chain2).
+//     !! PERF RISK (UNMEASURED -- A/B on tatooine BEFORE wiring): 26 WGs at the Qwen4 shape (18 q / k head WGs running 4 serial
+//     passes of 2 tiles, kW = 8, + 8 one-pass V WGs) where the unfused linear spreads the 2.6 MB of Q4_0 weights over 160 WGs. The
+//     q / k head WGs are the critical path (4 tile-passes vs 1); the saved launch gap + rope kernel (~3-5 us) may not cover it.
+//   * EVERY step's ingest (`Qwen4DFlashDrafter::ingest_body`, MAGNETO_Q4_DF_FUSE_P19 off = production): per layer k|v linear_q8
+//     (rows [q_dim, q_dim + 2 kvd), 32 WGs) + qk_rope_write_ring(has_q = false) = 10 launches, all reading the SAME a8_ of h_ctx_.
+//     Every layer's K head needs only its own 8 tiles => launch_dflash_ingest_kv_rope_ring_layers_q8_p22 (3): 10 -> 1 launch
+//     = -9 / step (50 WGs across 5 layers vs 32 per unfused linear: no parallelism loss), and kv_ingest_ is no longer written.
+//   => (2) + (3) = -14 launches / step (-19 with chain2's second block_body).
+//   * the only multi-kernel launcher behind these entry points (launch_dflash_block_attn_q8: s1 + comb) lives in
+//     `qwen4_dflash.hip`, outside the P22 file ownership; its combine needs every split of a head (cross-WG) anyway.
+// ---------------------------------------------------------------------------------------------------------------------------------
+//
+// (1) MAGNETO_Q4_DFLASH_FUSE_P22 (default 1; a value starting with '0' disables; read ONCE per process => HipGraph-invariant; test
+//     override wins). The CALLER gates on q4_dflash_fuse_p22_enabled() (like MAGNETO_Q4_DFLASH_FUSE_P21); the launcher itself
+//     always runs when its contract holds, and bumps the launch counter once per successful (host) enqueue (a captured graph counts
+//     once, replays never). No device-side counters / atomics / dirty state.
+//
+// (2) launch_dflash_qkv_rope_ring_q8_p22 == launch_linear_q{4,8}_0(a8, a_scales, w_qkv, .., qkv, M, N = (nq + 2 nkv) hd, K)
+//     followed by k_dflash::hip_launch_dflash_qk_rope_write_ring(qkv, q_norm, k_norm, q_out, kv_k, kv_v, M, pos0, nq, nkv, hd,
+//     ring_cap, has_q = true, eps, rope_theta, d_step_params), in ONE launch, bit for bit:
+//   * grid (nq + nkv q / k head WGs + nkv * 8 / kSlots one-pass V WGs [stall-padded], ceil(M / 16)), block 512 = 16 waves =
+//     kSlots (= 16 / kW) slots x kW split-K waves, kW = the unfused launcher's (Q8_0: 4; Q4_0: q4_waves(N, K), 8 at the Qwen4
+//     shape); every 16-column tile is computed with EXACTLY the unfused linear's per-tile arithmetic (textual copy of
+//     k_q4_linear<kW> / k_q8_linear, shared with the P21 kernel: same lane fragments, ascending per-wave K slices, explicit fmaf
+//     chain, wave-ordered LDS sum, RNE BF16) -> `qkv_out` when non-null (== the unfused linear's output);
+//   * V WGs write the BF16 bits straight to the ring slot (pos0 + m) % ring_cap (the unfused v copy); a q / k head WG keeps its
+//     16 x 128 tile in LDS and runs the textual copy of k_dflash_qk_rope_write_ring: x * x -> core wave_sum_f32 over the same 32-dim
+//     lane groups -> 0-seeded ascending
+//     4-wave total -> rsqrtf(tot / hd + eps), xn = x * inv * w, the NeoX half-split rotation with the same expf / logf / cosf /
+//     sinf expressions (IEEE-strict TU, contraction off, as core dflash_ops.hip), core f32_to_bf16.
+//   rows_exact: row m depends only on its own activation row and pos0 + m (a T-row launch == T one-row launches at pos0 + m).
+//   Contract (`p22_qkv_rope_supported`): M >= 1, head_dim == 128, nq >= 1, nkv >= 1, K % 512 == 0, ring_cap >= 1, w_bits 4 / 8;
+//   a8 / a_scales / w / w_scales 16 B aligned, q_out / kv rings / qkv_out 2 B aligned, q / k norm weights non-null. Violations
+//   return hipErrorInvalidValue WITHOUT launching (the caller keeps the unfused pair). Graph-capturable (pure kernel launch; the
+//   anchor position is read on device from `d_step_params` when non-null, exactly like the unfused rope kernel).
+//
+// Coordinator wiring (models/qwen4/src/qwen4_dflash.cpp, block_body; add `#include "../kernels/qwen4_dflash.hpp"`) -- replace
+//     if (q8_ && p21_ac) {
+//         if (!(st = lin8_at(L.qkv8, qkv_.dev_ptr(), p21_a8, p21_as)).ok()) return st;
+//     } else if (q8_) {
+//         if (!(st = lin8p(L.qkv8, c_.dev_ptr(), qkv_.dev_ptr(), fuse_ac)).ok()) return st;
+//     } else ...
+//     k_dflash::hip_launch_dflash_qk_rope_write_ring(hs, qkv_.dev_ptr(), L.q_norm.dev_ptr(), L.k_norm.dev_ptr(), q_rot_.dev_ptr(),
+//         kring, vring, B, anchor_pos, cfg_.num_q_heads, cfg_.num_kv_heads, hd, kKvRingCap, true, cfg_.rms_norm_eps,
+//         cfg_.rope_theta, dsp);
+// by
+//     const bool p22_qkv = q8_ && q4_dflash_fuse_p22_enabled() && L.qkv8.valid() && L.qkv8.cols == H && L.qkv8.rows == qkv_n &&
+//                          k_dflash_p22::p22_qkv_rope_supported(B, H, cfg_.num_q_heads, cfg_.num_kv_heads, hd, kKvRingCap,
+//                                                               L.qkv8.bits);
+//     if (p22_qkv) {
+//         if (!p21_ac && !fuse_ac && !(st = quant_act_q8(c_.dev_ptr(), B, H)).ok()) return st;   // == lin8p's quantize
+//         const void* qa  = p21_ac ? p21_a8 : a8_.dev_ptr();
+//         const void* qas = p21_ac ? p21_as : a8s_.dev_ptr();
+//         if (!(st = launch_err(k_dflash_p22::launch_dflash_qkv_rope_ring_q8_p22(
+//                   hs, qa, qas, L.qkv8.w.dev_ptr(), L.qkv8.s.dev_ptr(), L.qkv8.bits, L.q_norm.dev_ptr(), L.k_norm.dev_ptr(),
+//                   /*qkv_out=*/nullptr, q_rot_.dev_ptr(), kring, vring, B, H, cfg_.num_q_heads, cfg_.num_kv_heads, hd,
+//                   kKvRingCap, anchor_pos, cfg_.rms_norm_eps, cfg_.rope_theta, dsp),
+//               "dflash qkv + qk_rope + ring (p22)")).ok()) return st;
+//     } else {
+//         <the unchanged q|k|v linear branches + hip_launch_dflash_qk_rope_write_ring above>
+//     }
+// (qkv_ is read by nothing else in block_body; pass qkv_.dev_ptr() instead of nullptr if a later consumer ever needs it.)
+//
+// Coordinator wiring (models/qwen4/src/qwen4_dflash.cpp, ingest_body), right after the a8_ / a8s_ of h_ctx_ exist (the `fing`
+// rmsnorm_q8_w16 branch or `quant_act_q8(h_ctx_.dev_ptr(), chunk, H)`), BEFORE `const uint64_t slice_elems = ...`:
+//     if (q8_ && q4_dflash_fuse_p22_enabled() && cfg_.num_layers >= 1u && cfg_.num_layers <= k_dflash_p22::kP22MaxLayers &&
+//         k_dflash_p22::p22_qkv_rope_supported(chunk, H, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim, kKvRingCap,
+//                                              layers_[0].qkv8.bits)) {
+//         const uint32_t qkv_n = (cfg_.num_q_heads + 2u * cfg_.num_kv_heads) * cfg_.head_dim;
+//         k_dflash_p22::IngestKvLayersP22 il{};
+//         bool ok = true;
+//         for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+//             const Layer& L = layers_[l];
+//             ok = ok && L.qkv8.valid() && L.qkv8.bits == layers_[0].qkv8.bits && L.qkv8.cols == H && L.qkv8.rows == qkv_n;
+//             uint8_t* kring = slab + uint64_t(l) * 2u * plane_bytes_;
+//             il.w_qkv[l] = L.qkv8.w.dev_ptr();  il.w_qkv_scales_f16[l] = L.qkv8.s.dev_ptr();
+//             il.k_norm_w_bf16[l] = L.k_norm.dev_ptr();  il.kv_k_ring[l] = kring;  il.kv_v_ring[l] = kring + plane_bytes_;
+//         }
+//         if (ok) {
+//             return launch_err(k_dflash_p22::launch_dflash_ingest_kv_rope_ring_layers_q8_p22(
+//                                   hs, a8_.dev_ptr(), a8s_.dev_ptr(), layers_[0].qkv8.bits, il, cfg_.num_layers, chunk, H,
+//                                   cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim, kKvRingCap, pos0, cfg_.rms_norm_eps,
+//                                   cfg_.rope_theta, dsp),
+//                               "dflash ingest kv + k_rope + ring, all layers (p22)");
+//         }
+//     }
+//     <unchanged per-layer loop / P19 path>
+// (`dsp` is ingest's `d_step_ + 128` block, anchor_pos at its offset 0 == pos0, exactly what the unfused rope reads.)
+// ---------------------------------------------------------------------------------------------------------------------------------
+// [P23-W3] `MAGNETO_Q4_DFLASH_MEGA_P23` audit (launches of one draft round, Q4_0 drafter, every shipped fusion on, 5 layers):
+//   embed 1 + layer-0 rmsnorm_q8 1 + per layer {P21 attn kp+conv, P22 q|k|v+rope+ring, attention s1 (+ comb when splits > 1), o_proj,
+//   attn dyn_conv_res_norm_q8, P21 mlp kp+conv, gate|up|swiglu->q8, down, mlp dyn_conv_res_norm_q8} = 9..10 x 5 + selector
+//   projection + lm_head top-16 + selector (+ the P23 probe) ~= 55. Ingest: fc + hidden norm->q8 + P22 all-layer k|v ring = ~3.
+//   * o_proj -> res_norm, down -> res_norm, swiglu -> down, attention s1 -> comb: NOT fusable under GINV = 0 (each consumer row needs
+//     ALL output columns of a producer spread over 100+ workgroups => grid barrier / device-scope acquire => global_inv).
+//   * res_norm -> the P21 kp + conv of the next conv: IMPLEMENTED (k_dflash_p23, qwen4_dflash_q8.{hpp,hip} (3)) by REDUNDANT
+//     per-workgroup recompute: B <= 16 rows x H <= 2048 fit one workgroup, so every consumer workgroup re-derives residual +
+//     RMSNorm + Q8_0 into LDS with a textual copy of k_w15_dyn_conv_res_norm_q8's arithmetic and reduction order; 0-bit-diff;
+//     -9 launches per round (attention res_norm of every layer + MLP res_norm of layers 0..3). Layer 0's rmsnorm_q8 (different
+//     reduction shape) and the last layer's final norm (h_final_ feeds a non-Q8 selector projection) stay separate.
+//   * The unchanged GEMV tiling (k_q4_linear / k_q8_linear per-tile arithmetic) is what makes the drafter 0-bit-diff vs P22: a
+//     different split-K / wave tiling would change the FP32 accumulation order, so it was deliberately NOT retiled.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#include <cstdint>
+
+namespace magneto::qwen4 {
+
+// ---- (1) MAGNETO_Q4_DFLASH_FUSE_P22 (defined in qwen4_dflash_q8.hip) ----
+void     qwen4_dflash_set_fuse_p22_override_for_test(int mode);  // -1 = env / default, 0 = off, else on
+int      qwen4_dflash_get_fuse_p22_override_for_test() noexcept;  // -1 / 0 / 1
+bool     q4_dflash_fuse_p22_enabled() noexcept;
+uint64_t q4_dflash_fuse_p22_launches_for_test() noexcept;  // successful fused launches (process total, host enqueues)
+void     q4_dflash_reset_fuse_p22_launches_for_test() noexcept;
+
+namespace k_dflash_p22 {
+
+inline constexpr uint32_t kP22Group    = 32u;   // Q8_0 / Q4_0 group (k)
+inline constexpr uint32_t kP22MTile    = 16u;   // activation rows per M tile
+inline constexpr uint32_t kP22HeadDim  = 128u;  // the only head_dim of the fused kernel (Qwen4 DFlash2)
+inline constexpr uint32_t kP22Threads  = 512u;  // 16 waves per head workgroup
+
+constexpr uint32_t p22_pad_rows(uint32_t M) noexcept { return (M + kP22MTile - 1u) / kP22MTile * kP22MTile; }
+// Split-K wave count of the unfused Q4_0 linear (== `q4_waves` in qwen4_dflash.hip / k_dflash_p21::p21_q4_waves).
+constexpr uint32_t p22_q4_waves(uint32_t N, uint32_t K) noexcept {
+    return ((K / kP22Group) % 32u == 0u && (N / 16u) * 4u < 1024u) ? 8u : 4u;
+}
+// Stacked q | k | v rows of the fused projection.
+constexpr uint32_t p22_qkv_rows(uint32_t nq, uint32_t nkv, uint32_t head_dim) noexcept { return (nq + 2u * nkv) * head_dim; }
+// Shape contract of launch_dflash_qkv_rope_ring_q8_p22 (pointer checks are the launcher's).
+constexpr bool p22_qkv_rope_supported(uint32_t M, uint32_t K, uint32_t nq, uint32_t nkv, uint32_t head_dim, uint32_t ring_cap,
+                                      uint32_t w_bits) noexcept {
+    return M >= 1u && K != 0u && (K % 512u) == 0u && nq >= 1u && nkv >= 1u && nq <= 256u && nkv <= 256u &&
+           head_dim == kP22HeadDim && ring_cap >= 1u && (w_bits == 4u || w_bits == 8u);
+}
+
+// See (2) above. a8 / a_scales_f32: the Q8_0 activation of the projection input ([Mpad, K] int8 / [Mpad / 16][K / 32][16] f32);
+// w_qkv / w_qkv_scales_f16: the stacked [(nq + 2 nkv) hd, K] matrix (Q4_0: packed [N, K / 2] + tiled fp16 scales; Q8_0: int8
+// [N, K] + fp16 [N, K / 32]); q_out [M, nq hd] BF16; kv_k_ring / kv_v_ring [ring_cap, nkv hd] BF16; qkv_out (nullable) [M, N]
+// BF16. Returns hipGetLastError() (0 == hipSuccess, also for M == 0); bumps the P22 launch counter once per successful launch.
+int32_t launch_dflash_qkv_rope_ring_q8_p22(void* hip_stream, const void* a8, const void* a_scales_f32, const void* w_qkv,
+                                           const void* w_qkv_scales_f16, uint32_t w_bits, const void* q_norm_w_bf16,
+                                           const void* k_norm_w_bf16, void* qkv_out_bf16, void* q_out_bf16, void* kv_k_ring,
+                                           void* kv_v_ring, uint32_t M, uint32_t K, uint32_t num_q_heads,
+                                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t ring_cap, uint32_t pos0, float eps,
+                                           float rope_theta, const void* d_step_params);
+
+// ---- (3) multi-layer ingest: every layer's k | v projection + K-norm + RoPE + ring write in ONE launch ----
+inline constexpr uint32_t kP22MaxLayers = 8u;
+// Per layer l < num_layers (all non-null except kv_out_bf16): the layer's FULL stacked [(nq + 2 nkv) hd, K] q|k|v matrix (the
+// launcher offsets to row q_dim = nq * hd exactly like Qwen4DFlashDrafter::linear_q8: w + q_dim * row_bytes, s + q_dim * (K / 32)
+// * 2), its k_norm, its K / V rings, and an optional [M, 2 kvd] BF16 k | v output (== the unfused kv_ingest_ slice; nullptr = not
+// written, the production setting).
+struct IngestKvLayersP22 {
+    const void* w_qkv[kP22MaxLayers]            = {};
+    const void* w_qkv_scales_f16[kP22MaxLayers] = {};
+    const void* k_norm_w_bf16[kP22MaxLayers]    = {};
+    void*       kv_k_ring[kP22MaxLayers]        = {};
+    void*       kv_v_ring[kP22MaxLayers]        = {};
+    void*       kv_out_bf16[kP22MaxLayers]      = {};
+};
+// == for l in [0, num_layers): linear_q{4,8}_0(a8, a_scales, w_qkv[l] rows [q_dim, q_dim + 2 kvd), kv, M, N = 2 kvd, K) then
+//    k_dflash::hip_launch_dflash_qk_rope_write_ring(kv, q_norm (unused), k_norm[l], nullptr, kv_k_ring[l], kv_v_ring[l], M, pos0, nq,
+//    nkv, hd, ring_cap, has_q = false, eps, rope_theta, d_step_params), bit for bit. Same contract as (2) plus 1 <= num_layers <= 8;
+//    every layer uses the same w_bits. Grid: num_layers x (nkv K-head WGs + nkv * 8 / kSlots one-pass V WGs) = 5 x 10 = 50 WGs at the
+//    Qwen4 shape (the unfused per-layer linear is 32 WGs), x ceil(M / 16), stall-padded.
+int32_t launch_dflash_ingest_kv_rope_ring_layers_q8_p22(void* hip_stream, const void* a8, const void* a_scales_f32,
+                                                        uint32_t w_bits, const IngestKvLayersP22& layers, uint32_t num_layers,
+                                                        uint32_t M, uint32_t K, uint32_t num_q_heads, uint32_t num_kv_heads,
+                                                        uint32_t head_dim, uint32_t ring_cap, uint32_t pos0, float eps,
+                                                        float rope_theta, const void* d_step_params);
+
+} // namespace k_dflash_p22
+} // namespace magneto::qwen4

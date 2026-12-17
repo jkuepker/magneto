@@ -221,6 +221,16 @@ struct Qwen4FitqLoadPlan {
     uint64_t                        signs_claimed       = 0;
     uint64_t                        signs_unreferenced  = 0;
     uint64_t                        checkpoint_tensors  = 0;
+
+    // Plan entry of tensor `name` (nullptr if absent / host-only). The role tells how a tensor was stored: the
+    // shared-expert projections and every hyper-connection mixer tensor (`attn_/mlp_hyper_connection.*`,
+    // `hyper_connection_mixer.*`) are `Exact` (BF16, FITQ 5.00bpw) OR `Linear` (plain8 / packed, Launch80 v1.0.3);
+    // consumers must look in `Qwen4FitqDeviceWeights::exacts` or `::linears` accordingly.
+    const Qwen4FitqPlanEntry* find(const std::string& name) const {
+        for (const auto& e : entries)
+            if (e.name == name) return &e;
+        return nullptr;
+    }
 };
 
 // Pure CPU (reads only the FitqFile header records). `tp` in {1,2}.

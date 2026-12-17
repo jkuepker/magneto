@@ -34,6 +34,7 @@
 
 #include "qwen4/config.hpp"
 #include "qwen4/ple_host.hpp"
+#include "qwen4/weights_exl3.hpp"
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 
@@ -41,11 +42,14 @@
 #include "fitq_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
 #include "p2p_allreduce.hpp"
+#include "qwen4_gdn.hpp"      // [P25] tree descriptor + tree-mode launchers (pure C++)
 #include "qwen4_kernels.hpp"
 #include "qwen4_state.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -61,6 +65,298 @@ namespace magneto::qwen4 {
 
 inline constexpr uint32_t kQ4RecurrentMaxSegment = 8;  // per-sequence rows that take the exact recurrent path
 inline constexpr uint32_t kQ4GraphMaxRows        = 16; // largest captured step (decode R / batched B / verify)
+
+// ============================================================================
+// [P19-W4] Pure host policy helpers (no HIP; the CPU tests in `test_p19_w4_engine.inc` pin exactly these functions, and
+// `qwen4_graph.cpp` / `qwen4_engine.cpp` call them -- there is no second copy of the logic).
+// ============================================================================
+
+// P19 env-flag rule: unset / empty / anything but the exact string "0" => ON. Callers read the env ONCE (static / member).
+inline constexpr bool qwen4_p19_flag_on(const char* v) noexcept {
+    return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+}
+
+// ---- chain2 (R = 16) DFlash2 verify-depth policy ---------------------------------------------------------------------
+// Legacy (chain2 off): cap = min(15, block_size - 1), request default 7, `spec_k = clamp(min(req, cap), 1, cap)` -- the exact
+// pre-P19 line of `Qwen4Engine::init`. chain2 on: the verify window may grow past one drafter block, up to
+// min(chain2_cap, kQ4MaxSpecRows, kQ4GraphMaxRows - 1) rows of drafts; a request of 0 ("default") then means "the whole cap".
+// [P19-WIRE] `chain2_cap` is owned by the `p19-dflash-r16` drafter (qwen4_dflash.hpp); the Coordinator passes it through
+// `MAGNETO_P19_HAVE_CHAIN2` / `MAGNETO_P19_CHAIN2_CAP` in `qwen4_engine.cpp` (both undefined => chain2 off => legacy).
+inline constexpr uint32_t qwen4_p19_dflash_spec_k(uint32_t req_max_draft_k, uint32_t block_size, bool chain2_on,
+                                                  uint32_t chain2_cap) noexcept {
+    const uint32_t hw = kQ4MaxSpecRows < kQ4GraphMaxRows - 1u ? kQ4MaxSpecRows : kQ4GraphMaxRows - 1u;
+    uint32_t       cap = block_size > 1u ? block_size - 1u : 1u;
+    if (cap > hw) cap = hw;
+    if (chain2_on) {
+        const uint32_t c2 = chain2_cap < hw ? chain2_cap : hw;
+        if (c2 > cap) cap = c2;
+    }
+    const uint32_t req = req_max_draft_k == 0u ? (chain2_on ? cap : 7u) : req_max_draft_k;
+    const uint32_t k   = req < cap ? req : cap;
+    return k < 1u ? 1u : k;
+}
+
+// ---- tail suffix extension of a neural draft ---------------------------------------------------------------------------
+// The draft verified next step is [anchor, d_0 .. d_{m-1}]. When `m < cap` the remaining rows can be filled by prompt-lookup
+// on the *tail* of the virtual sequence V = hist ++ draft (hist = the slot's accepted history whose LAST token is the anchor;
+// draft = the neural ids): the last kQ4P19TailMinMatch tokens of V are searched backwards for an earlier occurrence, and the
+// tokens that followed it are proposed after d_{m-1}. Pure host code, no allocation (the caller passes a stack buffer).
+//   * Verified exactly like any draft (accept while target argmax == draft; emitted tokens are target tokens) => T = 0 parity.
+//   * Never matches across / drafts a stop token (the suffix must not contain one; the continuation is cut BEFORE the first).
+//   * `window` (> 0) bounds the backwards scan to occurrences ending in the last `window` tokens (0 = unlimited).
+//   * The most recent occurrence decides; continuation length <= min(cap, kMaxDraftTokens, tokens that really exist, match_len).
+inline constexpr uint32_t kQ4P19TailMinMatch    = 6u;
+inline constexpr uint32_t kQ4P19TailMaxMatchLen = 64u;
+inline constexpr uint32_t kQ4P19TailMaxOut      = 16u;  // == kMaxDraftTokens (include/magneto/spec.hpp)
+
+inline uint32_t qwen4_p19_tail_ext(std::span<const int32_t> hist, std::span<const int32_t> draft, uint32_t cap,
+                                   std::span<const int32_t> stop_ids, int32_t* out, size_t window = 0u,
+                                   uint32_t* match_len = nullptr) noexcept {
+    constexpr size_t G = kQ4P19TailMinMatch;
+    if (match_len != nullptr) *match_len = 0u;
+    const size_t N0 = hist.size(), N = N0 + draft.size();
+    if (out == nullptr || cap == 0u || N < G + 1u) return 0u;
+    const auto at = [&](size_t i) noexcept -> int32_t { return i < N0 ? hist[i] : draft[i - N0]; };
+    const auto is_stop = [&](int32_t t) noexcept {
+        for (const int32_t s : stop_ids) {
+            if (s == t) return true;
+        }
+        return false;
+    };
+    for (size_t i = N - G; i < N; ++i) {
+        if (is_stop(at(i))) return 0u;
+    }
+    const int32_t a1 = at(N - 1u), a2 = at(N - 2u);
+    // e = index of the LAST token of an earlier occurrence, e in [e_min, N - 2] (e >= G - 1 so the G-gram fits).
+    size_t e_min = G - 1u;
+    if (window != 0u && N > window + G) e_min = std::max<size_t>(e_min, N - 1u - window);
+    for (size_t e = N - 2u;; --e) {
+        if (at(e) == a1 && at(e - 1u) == a2) {  // trailing-bigram prefilter
+            bool eq = true;
+            for (size_t j = 2u; j < G && eq; ++j) eq = (at(e - j) == at(N - 1u - j));
+            if (eq) {
+                size_t L = G;  // backwards extension, never across a stop token
+                while (L < kQ4P19TailMaxMatchLen && L <= e && at(e - L) == at(N - 1u - L) && !is_stop(at(e - L))) ++L;
+                const size_t   avail = N - 1u - e;  // >= 1 real continuation tokens
+                const uint32_t n =
+                    uint32_t(std::min<size_t>({size_t(cap), size_t(kQ4P19TailMaxOut), avail, L}));
+                uint32_t w = 0u;
+                for (; w < n; ++w) {
+                    const int32_t t = at(e + 1u + w);
+                    if (is_stop(t)) break;
+                    out[w] = t;
+                }
+                if (match_len != nullptr) *match_len = uint32_t(L);
+                return w;  // the most recent occurrence decides (0 => miss)
+            }
+        }
+        if (e == e_min) break;
+    }
+    return 0u;
+}
+
+// Rows still free for a tail extension of an `m`-token draft under the cap `h_cap` (0 => no extension: empty draft, or full).
+inline constexpr uint32_t qwen4_p19_tail_room(uint32_t m, uint32_t h_cap) noexcept {
+    return (m >= 1u && m < h_cap) ? h_cap - m : 0u;
+}
+
+// ============================================================================
+// [P25] Speculative tree (pure host; the CPU / GPU tests pin these functions, the graph and the engine call them).
+// ============================================================================
+static_assert(kQ4TreeMaxNodes == kQ4MaxVerifyRows, "a tree fits one verify window");
+
+// Topological token tree of a single verify window: node 0 = the anchor (parent -1, depth 0, mask 1), 0 <= parent[i] < i,
+// depth[i] = depth[parent[i]] + 1, mask[i] = (1 << i) | mask[parent[i]].
+struct Qwen4TreeSpec {
+    uint32_t                               num_nodes = 0;
+    std::array<int32_t, kQ4TreeMaxNodes>   parent{};
+    std::array<uint32_t, kQ4TreeMaxNodes>  depth{};
+    std::array<uint32_t, kQ4TreeMaxNodes>  mask{};
+};
+
+// Recomputes depth / mask from `parent[0 .. num_nodes)`; false when the parents are not a valid topological tree.
+inline bool qwen4_tree_finalize(Qwen4TreeSpec* t) noexcept {
+    if (t == nullptr || t->num_nodes == 0u || t->num_nodes > kQ4TreeMaxNodes || t->parent[0] != -1) return false;
+    t->depth[0] = 0u;
+    t->mask[0]  = 1u;
+    for (uint32_t i = 1; i < t->num_nodes; ++i) {
+        const int32_t p = t->parent[i];
+        if (p < 0 || uint32_t(p) >= i) return false;
+        t->depth[i] = t->depth[uint32_t(p)] + 1u;
+        t->mask[i]  = (1u << i) | t->mask[uint32_t(p)];
+    }
+    for (uint32_t i = t->num_nodes; i < kQ4TreeMaxNodes; ++i) {
+        t->parent[i] = -1;
+        t->depth[i]  = 0u;
+        t->mask[i]   = 0u;
+    }
+    return true;
+}
+
+// Every invariant of a finalized tree (topological order, depth / mask consistency).
+inline bool qwen4_tree_valid(const Qwen4TreeSpec& t) noexcept {
+    if (t.num_nodes == 0u || t.num_nodes > kQ4TreeMaxNodes || t.parent[0] != -1 || t.depth[0] != 0u || t.mask[0] != 1u) {
+        return false;
+    }
+    for (uint32_t i = 1; i < t.num_nodes; ++i) {
+        const int32_t p = t.parent[i];
+        if (p < 0 || uint32_t(p) >= i) return false;
+        if (t.depth[i] != t.depth[uint32_t(p)] + 1u) return false;
+        if (t.mask[i] != ((1u << i) | t.mask[uint32_t(p)])) return false;
+    }
+    return true;
+}
+
+// parent[i] == i - 1 for every node: the tree is the plain linear chain (verified with the Phase 24 linear path).
+inline bool qwen4_tree_is_chain(const Qwen4TreeSpec& t) noexcept {
+    for (uint32_t i = 1; i < t.num_nodes; ++i) {
+        if (t.parent[i] != int32_t(i) - 1) return false;
+    }
+    return true;
+}
+
+// Root -> node path (node indices, ascending == ascending depth). Returns its length depth[node] + 1 (0 on a bad node).
+inline uint32_t qwen4_tree_path(const Qwen4TreeSpec& t, uint32_t node, uint32_t* out) noexcept {
+    if (out == nullptr || node >= t.num_nodes) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t j = 0; j <= node; ++j) {
+        if (((t.mask[node] >> j) & 1u) != 0u) out[n++] = j;
+    }
+    return n;
+}
+
+// The first `n` nodes of a topological tree are a valid tree (every parent precedes its child).
+inline Qwen4TreeSpec qwen4_tree_truncate(const Qwen4TreeSpec& t, uint32_t n) noexcept {
+    Qwen4TreeSpec r = t;
+    r.num_nodes     = std::min<uint32_t>(n, t.num_nodes);
+    for (uint32_t i = r.num_nodes; i < kQ4TreeMaxNodes; ++i) {
+        r.parent[i] = -1;
+        r.depth[i]  = 0u;
+        r.mask[i]   = 0u;
+    }
+    return r;
+}
+
+// Greedy tree verification. `tok[i]` = token of node i (tok[0] = anchor), `target[i]` = the target's argmax AFTER node i
+// (i.e. the token plain decode emits after node i's root path). Walk from the root: accept the (unique, no duplicate
+// siblings) child whose token equals target[cur]; stop when none matches. `len` = accepted nodes incl. the anchor (>= 1),
+// win[0 .. len) = their node indices (win[0] = 0, strictly increasing, win[j] >= j), bonus = target[win[len - 1]].
+struct Qwen4TreeWalk {
+    uint32_t                               len = 1;
+    std::array<uint32_t, kQ4TreeMaxNodes>  win{};
+    int32_t                                bonus = -1;
+};
+inline Qwen4TreeWalk qwen4_tree_greedy_walk(const Qwen4TreeSpec& t, const int32_t* tok, const int32_t* target) noexcept {
+    Qwen4TreeWalk w;
+    w.win[0] = 0u;
+    if (tok == nullptr || target == nullptr || t.num_nodes == 0u) return w;
+    uint32_t cur = 0u;
+    for (;;) {
+        uint32_t found = 0u;  // 0 = none (node 0 is never a child)
+        for (uint32_t c = cur + 1u; c < t.num_nodes; ++c) {
+            if (t.parent[c] == int32_t(cur) && tok[c] == target[cur]) {
+                found = c;
+                break;
+            }
+        }
+        if (found == 0u) break;
+        w.win[w.len++] = found;
+        cur            = found;
+    }
+    w.bonus = target[cur];
+    return w;
+}
+
+// win[j] == j for every j < len: the accepted path is the linear prefix (no KV / tap compaction needed).
+inline bool qwen4_tree_win_contiguous(const uint32_t* win, uint32_t len) noexcept {
+    for (uint32_t j = 0; j < len; ++j) {
+        if (win[j] != j) return false;
+    }
+    return true;
+}
+
+// ---- TP=2 prefill AllReduce routing (attn reduce, MoE reduce, `run_body`'s defer permit all call THIS) ---------------------
+// A prefill reduce phase may replace the fused AllReduce + hc_write (`launch_p2p_allreduce_hc_write`, vec8 kernel on the
+// legacy path) by a bulk INT8 / WHT6 AllReduce + a deferred write into the next collapse. Every input is rank-symmetric
+// (static knobs, shape, symmetric state), so both ranks decide identically BEFORE anything of the call is enqueued.
+enum class Qwen4P19ReduceRoute : uint8_t { HcWrite = 0, Wht6 = 1, BulkI8 = 2 };
+enum class Qwen4P19RouteWhy : uint8_t {
+    Routed = 0,     // a bulk route was chosen
+    NotTp2,         // single GPU
+    Recurrent,      // decode / verify step (the 1wg / norm paths own it)
+    DenseExact,     // rows_exact dense step
+    TokenRange,     // T <= kQ4HcWriteReadMaxTokens or T > 65535
+    HiddenAlign,    // hidden % 8 != 0
+    NoPermit,       // MoE reduce without run_body's defer permit
+    W14Off,         // q4_hc_write_down_w14_enabled() == false (A/B opt-out)
+    NoClassF,       // hc_class_f_supported false (consumer cannot take the fused Class F write)
+    P2pUnsupported, // neither p2p_wht6_out_supported nor p2p_bulk_i8_out_supported (mode resolves to 0/1/2, no bulk buffers, slot too small)
+};
+inline constexpr uint32_t kQ4P19RouteWhyCount = 10u;
+
+struct Qwen4P19ReduceIn {
+    bool     tp2         = false;
+    bool     recurrent   = false;
+    bool     d_exact     = false;
+    bool     need_permit = false;  // MoE reduce: the consumer is the next layer's collapse, which only run_body's permit guarantees
+    bool     have_permit = false;
+    bool     w14         = false;
+    bool     class_f     = false;
+    bool     wht6        = false;  // p2p_wht6_out_supported(...)
+    bool     bulk_i8     = false;  // p2p_bulk_i8_out_supported(...)
+    uint32_t T           = 0;
+    uint32_t hidden      = 0;
+    uint32_t read_max    = 16u;    // kQ4HcWriteReadMaxTokens
+};
+struct Qwen4P19ReduceDecision {
+    Qwen4P19ReduceRoute route = Qwen4P19ReduceRoute::HcWrite;
+    Qwen4P19RouteWhy    why   = Qwen4P19RouteWhy::NotTp2;
+};
+// The exact legacy predicate of phase_mixer_reduce / phase_moe_reduce, plus the first failing reason (diagnostics / tests).
+inline constexpr Qwen4P19ReduceDecision qwen4_p19_prefill_reduce_route(const Qwen4P19ReduceIn& in) noexcept {
+    using W = Qwen4P19RouteWhy;
+    if (!in.tp2) return {Qwen4P19ReduceRoute::HcWrite, W::NotTp2};
+    if ((in.hidden & 7u) != 0u) return {Qwen4P19ReduceRoute::HcWrite, W::HiddenAlign};
+    if (in.recurrent) return {Qwen4P19ReduceRoute::HcWrite, W::Recurrent};
+    if (in.d_exact) return {Qwen4P19ReduceRoute::HcWrite, W::DenseExact};
+    if (in.T <= in.read_max || in.T > 65535u) return {Qwen4P19ReduceRoute::HcWrite, W::TokenRange};
+    if (in.need_permit && !in.have_permit) return {Qwen4P19ReduceRoute::HcWrite, W::NoPermit};
+    if (!in.w14) return {Qwen4P19ReduceRoute::HcWrite, W::W14Off};
+    if (!in.class_f) return {Qwen4P19ReduceRoute::HcWrite, W::NoClassF};
+    if (in.wht6) return {Qwen4P19ReduceRoute::Wht6, W::Routed};
+    if (in.bulk_i8) return {Qwen4P19ReduceRoute::BulkI8, W::Routed};
+    return {Qwen4P19ReduceRoute::HcWrite, W::P2pUnsupported};
+}
+inline constexpr const char* qwen4_p19_route_why_name(Qwen4P19RouteWhy w) noexcept {
+    switch (w) {
+        case Qwen4P19RouteWhy::Routed: return "routed";
+        case Qwen4P19RouteWhy::NotTp2: return "not_tp2";
+        case Qwen4P19RouteWhy::Recurrent: return "recurrent";
+        case Qwen4P19RouteWhy::DenseExact: return "dense_exact";
+        case Qwen4P19RouteWhy::TokenRange: return "token_range";
+        case Qwen4P19RouteWhy::HiddenAlign: return "hidden_align";
+        case Qwen4P19RouteWhy::NoPermit: return "no_permit";
+        case Qwen4P19RouteWhy::W14Off: return "w14_off";
+        case Qwen4P19RouteWhy::NoClassF: return "no_class_f";
+        case Qwen4P19RouteWhy::P2pUnsupported: return "p2p_unsupported";
+    }
+    return "?";
+}
+
+// ---- MoE routed-output zero-fill elision (exl3_moe_compute) --------------------------------------------------------------
+// The SIMT w13/w2 + combine and the grouped WMMA forward OVERWRITE every [m, c] of `rt` (combine kernels write acc = 0 for rows
+// whose ids are all invalid; the atomic w2 mode zeroes `y_out` inside the launcher), so a caller-side memset is dead work as
+// long as the launchers do not silently no-op. They no-op exactly when a precondition below fails -- the zero-fill is kept then.
+inline constexpr bool qwen4_p19_exl3_moe_fills_output(uint32_t gate_k_bits, uint32_t up_k_bits, uint32_t down_k_bits,
+                                                      uint8_t gate_cb, uint8_t up_cb, uint8_t down_cb, uint32_t K,
+                                                      uint32_t I, uint32_t N, uint32_t T, uint32_t topk) noexcept {
+    const auto kbits_ok = [](uint32_t b) { return b == 4u || b == 5u || b == 6u; };
+    const auto cb_ok    = [](uint8_t c) { return c == 2u || c == 3u; };
+    const bool pair_ok  = (gate_k_bits == up_k_bits && kbits_ok(gate_k_bits)) || (gate_k_bits == 4u && up_k_bits == 5u) ||
+                          (gate_k_bits == 5u && up_k_bits == 4u);
+    return T != 0u && topk != 0u && K != 0u && I != 0u && N != 0u && (K & 127u) == 0u && (I & 127u) == 0u &&
+           (N & 127u) == 0u && pair_ok && kbits_ok(down_k_bits) && cb_ok(gate_cb) && gate_cb == up_cb && cb_ok(down_cb);
+}
 
 // DFlash2 target-tap capture point (`MAGNETO_Q4_DFLASH_TAP_MODE`: attn_next | attn_cur | mean | stream0 | final_hc).
 //   AttnNext  x = attn hc_collapse of layer l + 1 (== the collapsed residual after layer l; after the last layer: final_hc)
@@ -92,6 +388,8 @@ struct Qwen4GraphOptions {
     Qwen4DFlashTapMode dflash_tap_mode = Qwen4DFlashTapMode::AttnNext;
     bool        enable_snapshots      = true;
     bool        use_hip_graphs        = true;
+    bool        kv_fp8                = false;   // opt-in via MAGNETO_Q4_KV_FP8=1 (E4M3 paged KV + F32 scales)
+    bool        kv_q8                 = false;   // opt-in via MAGNETO_Q4_KV_Q8=1 (int8 paged KV; wins over kv_fp8)
     bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
     bool        no_fitq_head_screen   = false;   // false (default): build the exact FITQ Plain8 lm_head HeadScreen
     uint32_t    graph_warmup_steps    = 1;       // eager executions of a graph shape before it is captured
@@ -99,6 +397,9 @@ struct Qwen4GraphOptions {
     uint64_t    p2p_spin_limit        = 0;       // 0 = spin forever (production); tests should bound it
     uint64_t    pinned_cap_bytes      = kDefaultPinnedCapBytes; // TOTAL across ranks (split evenly per device)
     uint64_t    loader_staging_bytes  = 128ULL << 20;          // per rank, released after load
+    // [P25] > 1: the engine verifies DFlash2 trees of up to this many nodes; prewarm_graphs() also captures the tree
+    // verify shape (B = 1, R = tree_prewarm_nodes). 0 = no tree prewarm (tree steps still capture lazily).
+    uint32_t    tree_prewarm_nodes    = 0;
 
     static Qwen4GraphOptions from_engine(const EngineConfig& e);
 };
@@ -143,9 +444,18 @@ struct Qwen4LayerViews {
 
     // FITQ only (`cfg.is_fitq`): quantized-or-exact projections (the BF16 DeviceViews above stay empty for these)
     // and the routed-expert slabs (points into `Qwen4Graph::fitq_[r].moe`; null on FP8 checkpoints).
-    Qwen4FitqLinear f_gdn_qkv, f_gdn_z, f_gdn_a, f_gdn_b, f_gdn_out;
+    Qwen4FitqLinear f_gdn_qkv, f_gdn_z, f_gdn_qkvz, f_gdn_a, f_gdn_b, f_gdn_out;
     Qwen4FitqLinear f_q, f_k, f_v, f_o, f_idx_qk;
+    Qwen4FitqLinear f_shared_gate, f_shared_up, f_shared_down;
     const Qwen4FitqMoeLayer* fitq_moe = nullptr;
+
+    // EXL3 only (`cfg.is_exl3`): trellis-quantized-or-exact projections (the BF16 DeviceViews above stay empty for
+    // these) and the routed-expert groups (points into `Qwen4Graph::exl3_[r].moe`; null otherwise). The router,
+    // `shared.gate_inp`, norms and mHC / PLE tensors stay BF16 views.
+    Qwen4Exl3Linear e_gdn_qkv, e_gdn_z, e_gdn_a, e_gdn_b, e_gdn_out;
+    Qwen4Exl3Linear e_q, e_k, e_v, e_o, e_idx_qk;
+    Qwen4Exl3Linear e_shared_gate, e_shared_up, e_shared_down;
+    const Qwen4Exl3MoeLayer* exl3_moe = nullptr;
 };
 
 struct Qwen4RankViews {
@@ -159,6 +469,10 @@ struct Qwen4RankViews {
     std::vector<Qwen4LayerViews> mtp_layers;
     HcWeights  mtp_final_hc;
     DeviceView mtp_pre_fc_norm_embedding, mtp_fc_embedding, mtp_pre_fc_norm_hidden, mtp_fc_hidden;
+    // EXL3 (`cfg.is_exl3`): `embed_tokens` stays a BF16 view (`embed_fused_` path); `lm_head` is a trellis matrix
+    // [V / tp, H] (`e_lm_head`). `qwen4_mtp` calls `linear_bf16` on `mtp_fc_embedding` / `mtp_fc_hidden`, so for EXL3
+    // those two are dequantized ONCE at init into BF16 (`converted_`); `e_mtp_fc_*` keep the trellis source of truth.
+    Qwen4Exl3Linear e_lm_head, e_mtp_fc_emb, e_mtp_fc_hid;
 };
 
 // One sequence of a forward request. Tokens are consecutive, starting at `pos0`, which MUST equal
@@ -173,6 +487,10 @@ struct Qwen4SeqInput {
     // versioned recurrent record and nothing is committed; call `state_pool().commit_verify(slot, kept)`
     // afterwards (kept = accepted drafts + 1).
     bool                     verify      = false;
+    // [P25] Tree verify (requires `verify`, the ONLY sequence of the request, tree->num_nodes == tokens.size() and
+    // `tree_verify_supported(pos0, num_nodes)`): token i is tree node i. Commit with `commit_tree_verify` (not
+    // `state_pool().commit_verify`). nullptr = the linear chain (Phase 24 path).
+    const Qwen4TreeSpec*     tree        = nullptr;
 };
 
 // Logits row i of a result came from token `token` of request sequence `seq`.
@@ -226,11 +544,20 @@ struct Qwen4GraphMetrics {
     uint64_t embed_row_copies       = 0;  // per-token embedding d2d copies (all ranks)
     uint64_t steps_eager            = 0;  // sub-batches executed eagerly
     uint64_t steps_graph            = 0;  // sub-batches replayed from (paired) HipGraphs
+    // steps_eager == ineligible + warmup + disabled (attribution of every eager sub-batch):
+    uint64_t steps_eager_ineligible = 0;  // not graph-eligible (prefill T > kQ4GraphMaxRows, multi sub-batch, host logits)
+    uint64_t steps_eager_warmup     = 0;  // first-seen graph key (graph_warmup_steps eager runs before capture)
+    uint64_t steps_eager_disabled   = 0;  // key whose capture failed (stays eager)
     uint64_t graph_captures         = 0;
     uint64_t graph_capture_failures = 0;
     uint64_t mtp_steps_graph        = 0;  // batched MTP draft steps replayed from (paired) HipGraphs (served only)
     uint64_t mtp_steps_eager        = 0;  // batched MTP draft steps executed eagerly (served only)
     uint64_t workspace_bytes_per_rank = 0;
+    uint64_t exl3_scratch_bytes_per_rank = 0;  // EXL3 persistent dense scratch + MoE union scratch (0 on other formats)
+    // [P25] tree verify: forwards run in tree mode / commits / commits whose winning path needed a KV + tap compaction.
+    uint64_t tree_steps             = 0;
+    uint64_t tree_commits           = 0;
+    uint64_t tree_compactions       = 0;
     std::array<uint64_t, kQ4MaxTpRanks> weight_bytes{};
     Qwen4StateMetrics state;
 };
@@ -248,6 +575,9 @@ struct Qwen4BatchDesc {
     // true : stage_batch gathers embed_tokens[token_ids] into embed_rows(r) (one kernel per rank; MTP drafter).
     // false: ids ride the descriptor blob only; enter_residual fuses gather + hc_enter into one kernel.
     bool gather_embed = true;
+    // [P25] I32 [kQ4TreeDescInts] tree descriptor (q4_tree_fill_desc) shipped in the SAME H2D; empty => not a tree step
+    // (the descriptor's active word is cleared).
+    std::span<const int32_t> tree_desc;
 };
 
 // Dense-projection dispatch policy (BF16 `linear_bf16` / FITQ `linear_fitq` / lm_head ONLY). `true` keeps the
@@ -271,6 +601,7 @@ struct Qwen4LayerExec {
     uint32_t max_ctx_tokens = 0;      // upper bound on (pos + 1) over the batch (QSA grid sizing)
     bool     dense_attn     = false;  // all contexts <= 2051 (or no indexer): exact dense attention entry point
     uint32_t hook_layer_base = 0;     // unused by kernels; reserved
+    bool     tree           = false;  // [P25] tree verify step (one sequence; the staged blob holds the tree descriptor)
 };
 
 class Qwen4Graph {
@@ -350,6 +681,20 @@ public:
     DeviceView dflash_taps_rank0() const noexcept { return dflash_taps_; }
     // Max concurrently open verify windows (GDN verify-lane pool).
     uint32_t   max_verify_slots() const noexcept { return pool_ ? pool_->max_verify_slots() : 0u; }
+
+    // ---------------- [P25] tree verify ----------------
+    // True when a tree of `num_nodes` (2 .. 16) nodes verified at committed length `pos0` runs on the exact tree kernels:
+    // every GQA layer has the QSA indexer (the per-node attention lists ride its selection buffers), GDN nv / nk <= 2, the
+    // window fits min(16, 1 + spec_rows) rows and the physical slots pos0 .. pos0 + num_nodes - 1 fit max_model_len.
+    bool   tree_verify_supported(uint32_t pos0, uint32_t num_nodes) const noexcept;
+    // Commits an open TREE verify window of `slot` keeping the accepted root path win[0 .. num_kept) (win[0] = 0, strictly
+    // increasing node indices, the greedy walk's output, possibly cut to the deliverable length): adopts node
+    // win[num_kept - 1]'s recurrent record (GDN S + conv + PLE conv, zero copy) and PLE context, sets seq_len = pos0 +
+    // num_kept, then (eager, one launch per rank) moves the winners' K / V rows to pos0 .. pos0 + num_kept - 1 when the path
+    // is not the linear prefix and replays the QSA pending ring / compressed groups of those positions; finally gathers the
+    // rank-0 DFlash2 tap rows win[j] -> j (so `dflash_taps_rank0()` rows 0 .. num_kept - 1 are the committed path).
+    // Async on the rank streams (stream-ordered before the next forward / ingest).
+    Status commit_tree_verify(uint32_t slot, std::span<const uint32_t> win, uint32_t num_kept);
     // out_bf16[0:n] = embed_tokens[token_ids[0:n]] on rank 0 (FITQ `int8row` lookup / BF16 gather). token_ids I32 [n]
     // device view (ids must be < vocab), out BF16 [n, H].
     Status embed_tokens_rank0(const DeviceView& token_ids_i32, const DeviceView& out_bf16, uint32_t n);
@@ -362,11 +707,27 @@ public:
     Status project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
                                std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards, bool exact = true);
     bool fitq_head_screen_top16_ready() const noexcept { return cfg_.is_fitq && fitq_hs_on_; }
+    bool exl3_head_screen_top16_ready() const noexcept { return cfg_.is_exl3 && exl3_hs_on_; }
     // Fast 4-bit WMMA Top-16 + exact Plain8 top-64 rescore directly into per-rank caller buffers (`[k, 16]`).
     // HipGraph-capturable when `tp == 1`; copies `hidden_bf16_rank0` over P2P when `tp == 2`.
     Status project_lm_head_top16_fitq(const DeviceView& hidden_bf16_rank0, uint32_t k,
                                       std::array<DeviceView, kQ4MaxTpRanks> out_ids,
                                       std::array<DeviceView, kQ4MaxTpRanks> out_vals);
+    // Fast 4-bit WMMA Top-16 + exact EXL3 top-64 rescore directly into per-rank caller buffers (`[k, 16]`).
+    Status project_lm_head_top16_exl3(const DeviceView& hidden_bf16_rank0, uint32_t k,
+                                      std::array<DeviceView, kQ4MaxTpRanks> out_ids,
+                                      std::array<DeviceView, kQ4MaxTpRanks> out_vals);
+    // [P14-W3] Rank-local twin of `project_lm_head_top16_exl3`: rank `r`'s vocab shard only, `hidden_bf16_r` ([k, H] BF16)
+    // already resident on rank `r`, rank-local ids + raw logits into `out_ids` / `out_vals` ([k, 16], >= k * 64 B each),
+    // launched on rank r's compute stream only. No host sync, no P2P copy: HipGraph-capturable.
+    Status project_lm_head_top16_exl3_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                           const DeviceView& out_ids, const DeviceView& out_vals);
+
+    // [P17-W1] Rank-local twin of `project_lm_head_top16_fitq`: rank `r`'s vocab shard only, `hidden_bf16_r` ([k, H] BF16)
+    // already resident on rank `r`, rank-local ids + raw logits into `out_ids` / `out_vals` ([k, 16], >= k * 64 B each),
+    // launched on rank r's compute stream only. No host sync, no P2P copy: HipGraph-capturable.
+    Status project_lm_head_top16_fitq_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                           const DeviceView& out_ids, const DeviceView& out_vals);
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
@@ -392,7 +753,7 @@ public:
     bool head_screen_enabled() const noexcept { return runtime_hs_.load(std::memory_order_relaxed); }
     // True when the HeadScreen is built and `n` rows on the exact (SIMT-identical) head path can use it.
     bool greedy_hs_eligible(uint32_t n, bool head_exact) const noexcept {
-        return (hs_on_ || fitq_hs_on_) && head_exact && n >= 1u && n <= 16u;
+        return (hs_on_ || fitq_hs_on_ || exl3_hs_on_) && head_exact && n >= 1u && n <= 16u;
     }
     // y[m, n] = x[m, k] @ w[n, k]^T on rank r's compute stream. `rows_exact` (and k % 8 == 0) dispatches an
     // exact, per-row-independent-of-m kernel (decode / verify / MTP parity): the BF16 WMMA twin when k % 64 == 0
@@ -400,6 +761,20 @@ public:
     // `allow_wmma = false` pins the SIMT reduction order (lm_head: must match the HeadScreen exact rescore).
     Status linear_bf16(uint32_t r, const DeviceView& x, const DeviceView& w, const DeviceView& y, uint32_t m,
                        uint32_t n, uint32_t k, bool f32_out, bool rows_exact, bool allow_wmma = true);
+    // [P13-W3] MoE router logits helper: uses IEEE-strict split-K BF16-WMMA (`launch_q4_router_bf16_wmma`) for
+    // production 35B router geometry (m in [1, 16], k == 2048, n % 16 == 0) when enabled; else [P14-W2] the split-K SIMT
+    // `launch_q4_router_bf16_fast` (`MAGNETO_Q4_ROUTER_FAST`, opt-in "1"; m in [1, 16], n % 4 == 0, k == 2048, 16 B aligned
+    // x / w / y); else [P15-W2] `launch_q4_router_bf16_exact_fast` (`MAGNETO_Q4_ROUTER_EXACT_FAST`, default on; rows_exact
+    // only, <= 16 rows per launch: 0-bit-diff vs the dense-GEMV fallback it replaces); else `linear_bf16`.
+    Status router_bf16(uint32_t r, const DeviceView& x, const DeviceView& w, const DeviceView& y_f32, uint32_t m,
+                       uint32_t n, uint32_t k, bool rows_exact);
+    // [P16-W2] Single-launch exact router + top-k/softmax for E==256, k==2048, topk<=8, rows_exact, m<=16; falls back to
+    // router_bf16 + router_topk_softmax otherwise. When `moe_dedup_tile` is nonzero (P22 W4A8 dedup route) and `out_dedup_done`
+    // is non-null, launches `launch_q4_router_topk_dedup_p22` and reports whether the MoE dedup table was written.
+    Status router_and_topk(uint32_t r, const DeviceView& x, const DeviceView& w, const DeviceView& lg,
+                           const DeviceView& ids, const DeviceView& wt, uint32_t T, uint32_t E, uint32_t K,
+                           bool rows_exact, bool norm_topk_prob, uint32_t moe_dedup_tile = 0u,
+                           bool* out_dedup_done = nullptr);
     // mHC collapse on rank r (`inj != nullptr`: read incl. inj; else the exit mixer) over `ws_[r].hc_ws`. Class X (strict
     // SIMT, per-row independent of T) when `rows_exact`, T < 16 or the geometry is unsupported; else Class F
     // (hipBLASLt hi/lo split GEMMs, prefill only).
@@ -453,13 +828,17 @@ private:
         // descriptor blob + batch views
         DeviceView blob;
         Q4Batch    batch;
+        DeviceView tree_desc;                              // [P25] I32 [kQ4TreeDescInts] view into `blob` (tree descriptor)
+        DeviceView tree_ik;                                // [P25] BF16 [num_kv_layers][16][128] per-node indexer keys (QSA)
         // persistent
-        DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, y_part, y, hc_states, h_gather, x_final, logits;
+        DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, router_w15_ws, y_part, y, hc_states, h_gather, x_final, logits;
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
     // exact FITQ Plain8 lm_head HeadScreen (group-32 4-bit + optional 2-bit screening tables + workspace)
     DeviceView fhs_q4, fhs_gscale, fhs_beta, fhs_q2, fhs_beta2, fhs_ws;
+    // exact EXL3 lm_head HeadScreen (group-32 4-bit + optional 2-bit screening tables + workspace)
+    DeviceView ehs_q4, ehs_gscale, ehs_beta, ehs_srow, ehs_wl2, ehs_q2, ehs_beta2, ehs_ws;
     DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
         // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
         //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
@@ -473,7 +852,27 @@ private:
         DeviceView fitq_moe_a_sorted, fitq_moe_amax_sorted, fitq_moe_suma_sorted, fitq_moe_wts_sorted;
         DeviceView fitq_moe_pair_pos, fitq_moe_src_pair, fitq_moe_exp_cnt, fitq_moe_exp_off;
         DeviceView fitq_moe_ypair, fitq_moe_splitk;
-        DeviceView ple_all;                        // [num_ple_layers] tables packed at q4_align256(T * ple_bpt_) stride
+        // EXL3 dense scratch (carved only when cfg.is_exl3; PERSISTENT, never inside a phase union because
+        // `linear_exl3` runs while the GDN / GQA / MoE union buffers are live):
+        //   exl3_x_f16  F16 [rows, max(max_k, max_n)]  activations (had128 / BF16 -> F16 for the GEMM path, rotated x
+        //                                              for gemv_mr / gemm_bm16; never overlap, so `exl3_x_rot` aliases it)
+        //   exl3_w_f16  F16 [<= 16384 N-slice, K]      reconstructed weights (sized >= gemv_mr split-K F32 scratch,
+        //                                              which aliases it on the SIMT path)
+        //   exl3_c_f16  F16 [rows, max_n]              full-width F16 GEMM output before the F16 -> BF16 epilogue
+        DeviceView exl3_x_f16, exl3_x_rot, exl3_w_f16, exl3_c_f16, exl3_one_f32,
+            exl3_w_scale;  // FP8 prefill: [2 * kExl3MaxChunkN] f32 = per-column w_scale + amax staging
+        // EXL3 routed-MoE scratch: mid_rot F16 [MT * topk, I] and full-MT `exl3_moe_ws` live in the MoE union;
+        // `exl3_w4a8_moe_ws` (sized for M <= 64, ~4 MiB) is PERSISTENT (above the union) so the [P14b] W4A8 MoE
+        // header (`done[256]` | `counts` | `acc_i64[64][H]`) survives PLE / GDN / attention phases cleanly without
+        // stealing union KV VRAM on large MT=2048 checkpoints (1x v3 + DFlash2).
+        DeviceView exl3_moe_mid_rot, exl3_moe_ws, exl3_w4a8_moe_ws;
+        // [P14b] PERSISTENT W4A8 dense workspace (`exl3_w4a8_dense_ws_bytes(64, max K, max N)`; carved only when
+        // cfg.is_exl3 && W4A8 is on): used by every W4A8 dense / multi / shared_gate_up launch with M <= 64 so the
+        // `done[256]` Split-K counters never alias `exl3_w_f16` (which the SIMT / reconstruct paths overwrite).
+        // [P15-W1] Sized max(dense bound, `exl3_w4a8_shared_mlp_ws_bytes(16, H, Is, H)`): also the ONLY workspace the fused
+        // shared-expert MLP (`launch_exl3_w4a8_shared_mlp`, ticket counters in `done[253..255]`) may run on.
+        DeviceView exl3_w4a8_ws;
+        DeviceView ple_all;                       // [num_ple_layers] tables packed at q4_align256(T * ple_bpt_) stride
         // union scratch: PLE
         DeviceView p_e, p_k, p_v, p_gv, p_ws;
         // union scratch: GDN
@@ -486,6 +885,7 @@ private:
         // pinned staging
         PinnedBuffer                pin_blob;
         std::array<PinnedBuffer, 2> pin_ple_all;
+        PinnedBuffer                pin_am;  // [ids | vals] D2H staging of the greedy argmax rows (2 * align256(logits_rows * 4) B)
     };
     struct PairedGraph {
         std::array<std::unique_ptr<HipGraphExec>, kQ4MaxTpRanks> g{};
@@ -496,7 +896,7 @@ private:
         uint32_t count  = 0;
     };
     struct BodyParams {
-        Qwen4LayerExec ex;
+        Qwen4LayerExec ex;               // ex.tree: [P25] tree verify step (graph key flags bit 3)
         bool           want_hc_states = false;
         bool           greedy_hs      = false;  // logits head runs the exact HeadScreen (argmax ids/vals, no logits)
         bool           allow_hook     = false;
@@ -508,7 +908,16 @@ private:
     Status init_devices(std::span<HipDevice* const> devices);
     Status init_weights();
     Status init_weights_fitq();
+    Status init_weights_exl3();
     Status resolve_views(uint32_t r);
+    // BF16 view of an EXL3 `exacts` tensor (always BF16 on device; used in place).
+    Status exl3_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
+    // EXL3 matrix `[rows, cols]` (LOCAL shape): trellis -> quantized view; an unquantized BF16 tensor -> `exact` view.
+    Status exl3_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4Exl3Linear* out);
+    // BF16 dequantization of a trellis matrix into `converted_[r]` (init only; used for MTP fc weights).
+    Status exl3_dequant_bf16(uint32_t r, const Qwen4Exl3Linear& w, DeviceView* out);
+    // Scans every resolved EXL3 matrix: max K, max N (lm_head excluded), largest K * min(N, 16384) slice.
+    void   scan_exl3_dims();
     Status resolve_layer(uint32_t r, const std::string& prefix, uint32_t layer, bool full, bool mtp,
                          Qwen4LayerViews* out);
     Status bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
@@ -518,7 +927,12 @@ private:
     Status init_state_pool();
 
     Status validate_request(const Qwen4ForwardRequest& req);
-    Status stage_sub_batch(const Qwen4ForwardRequest& req, std::span<const Segment> segs, uint32_t T);
+    // `ple_defer_ok` (eager, non-graphed sub-batch): may defer the PLE gather + H2D to ple_pipe_flush() (P16-W11 pipe).
+    Status stage_sub_batch(const Qwen4ForwardRequest& req, std::span<const Segment> segs, uint32_t T,
+                           bool ple_defer_ok = false);
+    // [P16-W11] MAGNETO_Q4_PLE_PIPE: gathers the deferred PLE rows (pool row blocks) and uploads them on each rank's
+    // transfer stream; stream(r) waits on a per-rank event. Called right before the first phase_ple (never captured).
+    Status ple_pipe_flush();
     Status run_body(const BodyParams& bp, std::span<const uint32_t> logit_rows, uint32_t logit_offset);
     Status run_host_logits(const Qwen4ForwardRequest& req, uint32_t T, bool hc_rows_exact, bool dense_exact);
     Status execute_sub_batch(const Qwen4ForwardRequest& req, const BodyParams& bp, bool graph_ok, GraphMode mode,
@@ -538,7 +952,15 @@ private:
     Status fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     // y[m, rows] = x[m, cols] @ w^T for a FITQ plain8 / packed / exact matrix on rank r's stream.
     Status linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
-                       bool out_is_f32, bool rows_exact, bool reuse_quant = false);
+                       bool out_is_f32, bool rows_exact, bool reuse_quant = false,
+                       const DeviceView* y2 = nullptr, uint32_t split_n = 0u);
+    // EXL3 MoE compute phase (hc_collapse -> router -> routed trellis experts + quantized shared expert into `rt`/`y`).
+    Status exl3_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    // y[m, N] = x[m, K] @ w^T for an EXL3 trellis / exact matrix. `rows_exact` (or m < exl3_wmma_min_m()):
+    // per-row-independent SIMT gemv_mr; m <= 64: fused FP16-WMMA gemm_bm16; m > 64: N-chunked (<= 16384)
+    // reconstruct + FP16 hipBLASLt GEMM (RECON_MODE = 1 fast plain decode + act/out H128, or 0 folded reconstruct).
+    Status linear_exl3(uint32_t r, const DeviceView& x, const Qwen4Exl3Linear& w, const DeviceView& y, uint32_t m,
+                       bool out_is_f32, bool rows_exact, bool allow_w4a8 = true);
     const k_p2p::P2PAllReduceState& p2p_state(uint32_t r, uint64_t num_elems) const noexcept;
     // FITQ int8row lookup of `T` staged token ids (ws_[r].tok_ids) into ws_[r].x_embed [T, H] BF16.
     Status fitq_embed_lookup(uint32_t r, uint32_t T);
@@ -548,9 +970,17 @@ private:
                      bool greedy_hs, bool hc_rows_exact);
     Status build_head_screen(uint32_t r);
     Status build_hc_i8(uint32_t r);
+    Status build_fitq_gdn_qkvz(uint32_t r);
     void   start_ple_pool();
     void   stop_ple_pool() noexcept;
-    void   ple_parallel_tables(uint32_t num_tables, const std::function<void(uint32_t)>& fn);
+    // Runs `fn(ctx, i)` for i in [0, num_tasks) across the PLE pool + the calling thread (inline when the pool is
+    // empty or num_tasks <= 1). Raw fn-pointer + context (never std::function): zero heap allocations per dispatch.
+    using PleTaskFn = void (*)(void* ctx, uint32_t task);
+    void   ple_parallel_tasks(uint32_t num_tasks, PleTaskFn fn, void* ctx);
+    template <class F>
+    void   ple_parallel_tasks(uint32_t num_tasks, F& f) {
+        ple_parallel_tasks(num_tasks, [](void* c, uint32_t i) { (*static_cast<F*>(c))(i); }, static_cast<void*>(&f));
+    }
     Status mark_poisoned(Status s);
 
     // ---- members (declaration order == reverse destruction order: devices outlive everything) ----
@@ -560,8 +990,10 @@ private:
     Qwen4Config                             cfg_;
     std::vector<Qwen4DeviceWeights>         weights_;     // safetensors checkpoints
     std::vector<Qwen4FitqDeviceWeights>     fitq_;        // FITQ checkpoints (owns the slabs every FITQ view points into)
-    std::vector<std::vector<DeviceBuffer>>  converted_;   // per rank: F32 -> BF16 converted small tensors
+    std::vector<Qwen4Exl3DeviceWeights>     exl3_;        // EXL3 checkpoints (owns the slabs every EXL3 view points into)
+    std::vector<std::vector<DeviceBuffer>>  converted_;  // per rank: F32 -> BF16 converted small tensors
     std::vector<DeviceBuffer>               hc_i8_slabs_; // per rank: INT8 shadow weights + scales for mHC Class X
+    std::vector<DeviceBuffer>               fitq_fused_slabs_; // per rank: concatenated GDN qkv+z Plain8 weights
     std::vector<Qwen4RankViews>             views_;
     // One per PLE layer; FITQ tables come from the process-wide cache so DP=2 replicas share ONE host allocation.
     std::vector<std::shared_ptr<const PleHostTables>> ple_tables_;
@@ -572,6 +1004,8 @@ private:
     // DFlash2 taps (rank 0): [max_tokens, num_taps * H] BF16 + [max_tokens, H] BF16 scratch (FinalHc / last-layer tail)
     std::unique_ptr<DeviceArena>            dflash_arena_;
     DeviceView                              dflash_taps_, dflash_tmp_;
+    // [P25] per-rank persistent tree scratch (`RankWs::tree_ik`), allocated once at startup when the QSA indexer exists.
+    std::array<std::unique_ptr<DeviceArena>, kQ4MaxTpRanks> tree_arena_{};
     std::unique_ptr<Qwen4StatePool>         pool_;
     std::unordered_map<HipGraphKey, PairedGraph, HipGraphKeyHash> graphs_;
     std::unordered_map<HipGraphKey, uint32_t, HipGraphKeyHash>    graph_seen_;
@@ -587,12 +1021,27 @@ private:
     bool     has_mtp_ = false;
     std::string fitq_file_;                // resolved `.fitq` path (FITQ only)
     uint32_t fitq_max_k_ = 0;              // FITQ: max K (cols) over every quantized matrix (>= H)
+    // EXL3 scratch geometry (filled by scan_exl3_dims() after resolve_views, identical across ranks):
+    uint32_t exl3_max_k_ = 0;              // max K over every EXL3 matrix (incl. lm_head)
+    uint32_t exl3_max_n_ = 0;              // max N over every non-lm_head matrix
+    uint64_t exl3_max_wf16_ = 0;           // max over matrices of K * min(N, 16384) elements
+    uint64_t exl3_scratch_bytes_ = 0;      // persistent dense + MoE-union scratch (reported in metrics)
+    bool     ple_int8_ = false;            // PLE tables ship BF16 rows (host-dequantized int8row) instead of raw FP8
     uint32_t moe_topk_ = 0, moe_inter_local_ = 0, shared_inter_local_ = 0;
     uint32_t blob_cu_ = 0, blob_in_ = 0, blob_out_ = 0, blob_pos_ = 0, blob_slot_ = 0, blob_tok_ = 0, blob_ints_ = 0;
+    uint32_t blob_tree_ = 0;               // [P25] tree descriptor section (between tok_slot and the token ids)
+    bool     all_gqa_qsa_ = false;         // [P25] every main-trunk GQA layer carries the QSA indexer
+    // [P25] the forward in flight is a tree verify (set by forward_tokens, read by stage_sub_batch / the commit loop)
+    bool     tree_active_ = false;
+    Qwen4TreeSpec tree_spec_{};
+    std::array<PleContext, kQ4TreeMaxNodes>     tree_ctx_after_{};   // PLE context AFTER node i (its root path)
+    std::array<int32_t, kQ4TreeDescInts>       tree_desc_h_{};      // host copy of the staged descriptor
     bool     hs_on_        = false;  // per-rank NVFP4 lm_head HeadScreen buffers built (greedy fast path)
     bool     fitq_hs_on_   = false;  // per-rank FITQ Plain8 lm_head HeadScreen buffers built (greedy fast path)
+    bool     exl3_hs_on_   = false;  // per-rank EXL3 lm_head HeadScreen buffers built (greedy fast path)
     std::atomic<bool> runtime_hs_{true};  // runtime A/B switch (magneto-bench --abba): false => no greedy HeadScreen
     bool     last_hs_      = false;  // the last forward wrote am_ids/am_vals (HeadScreen) instead of logits
+    bool     am_staged_    = false;  // the last forward already D2H'd am_ids/am_vals into every rank's pin_am (pre-sync_all)
     bool     embed_fused_  = false;  // last stage_batch shipped ids only: enter_residual gathers + enters
     uint64_t workspace_bytes_ = 0;
     std::array<uint64_t, kQ4MaxTpRanks> weight_bytes_{};
@@ -605,12 +1054,11 @@ private:
     std::vector<uint32_t>      sub_logit_rows_;   // token rows (within the sub-batch) that produce logits
     std::vector<Qwen4LogitRow> result_rows_;
     std::vector<Qwen4LogitRow> sub_row_ids_;
-    struct PleTokCtx {
-        int32_t    tok = 0;
-        PleContext ctx{};
-    };
+    using PleTokCtx = PleRowRef;
     std::vector<PleTokCtx>     ple_tok_ctx_;
     uint32_t                   ple_pin_idx_ = 0u;
+    std::vector<uint32_t>      ple_dup_of_;  // per token row: first earlier row with identical (tok, ctx), else self
+    bool                       staging_inflight_ = true;  // pinned staging H2D possibly pending; cleared by sync_all()
     std::vector<std::thread>   ple_workers_;
     std::mutex                 ple_mu_;
     std::condition_variable    ple_cv_work_;
@@ -620,7 +1068,14 @@ private:
     std::atomic<uint32_t>      ple_next_idx_{0u};
     uint32_t                   ple_total_tasks_ = 0u;
     uint32_t                   ple_active_      = 0u;
-    const std::function<void(uint32_t)>* ple_fn_ = nullptr;
+    // [P16-W11] layer-overlapped PLE H2D (eager prefill only; never inside a HipGraph)
+    std::array<HipStream*, kQ4MaxTpRanks>                ple_streams_{};  // == devices_[r]->transfer_stream()
+    std::array<std::unique_ptr<HipEvent>, kQ4MaxTpRanks> ple_events_{};
+    bool                       ple_pipe_pending_  = false;  // stage_sub_batch deferred the PLE gather + H2D
+    bool                       ple_pipe_inflight_ = false;  // a pipe H2D may still read pin_ple_all (until sync_all)
+    uint32_t                   ple_pipe_T_        = 0u;
+    PleTaskFn                  ple_fn_          = nullptr;
+    void*                      ple_fn_ctx_      = nullptr;
     std::vector<PleContext>    seq_ctx_;
     std::vector<std::array<int32_t, kQ4MaxVerifyRows>> seq_vrec_;
     std::vector<int32_t>       embed_ids_;

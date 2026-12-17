@@ -27,6 +27,7 @@
 //     and the score rows themselves are verified against the CPU reference with tolerance.
 
 #include "../kernels/qwen4_kernels.hpp"
+#include "../src/qwen4_dflash.hpp"
 #include "dense_gemv.hpp"
 #include "dflash_launchers.hpp"
 #include "fitq_head_screen.hpp"
@@ -70,8 +71,20 @@ void hc_set_i8_wmma_hilo_override_for_test(int mode);
 void shared_set_t1_opt_override_for_test(int mode);
 void hc_set_x_mtile_override_for_test(int mode);
 void hc_set_bm64_override_for_test(int mode);
+void hc_set_f16_wmma_override_for_test(int mode);
+void hc_set_fuse_write_norm_override_for_test(int mode);
+void hc_set_int8_direct_override_for_test(int mode);
+void hc_set_norm_x_override_for_test(int mode);
 void qsa_set_7b_opt_override_for_test(int mode);
 void gqa_wmma_set_7b_opt_override_for_test(int mode);
+void gqa_wmma_set_w5_opt_override_for_test(int mode);
+void gqa_wmma_set_9c_sq_lds_override_for_test(int mode);
+void gqa_wmma_set_9d_qcache_override_for_test(int mode);
+void gdn_wmma_set_fp16_override_for_test(int mode);
+void gdn_wmma_set_fp16_rc_override_for_test(int mode);
+void gdn_set_256wg_override_for_test(int mode);
+void gdn_wmma_set_fast_prefill_override_for_test(int mode);
+void gdn_wmma_set_subchunk_override_for_test(int tokens);
 } // namespace magneto::qwen4
 
 using namespace magneto;
@@ -622,7 +635,8 @@ void test_mhc() {
         std::printf("  hc Class F T=%zu: rel_l2 x=%.3e (bf16 flips %zu / %zu) mixer x=%.3e inj=%.3e\n", Tf, rx, flips,
                     Tf * H, rm, ri);
         CHECK(ri <= 1e-5);
-        CHECK(rx <= 2e-4 && rm <= 2e-4);  // BF16 output: rounding-tie flips bound the achievable rel_l2 (~6e-5)
+        const double hc_tol = (Tf >= 256u) ? 1.5e-3 : 2e-4;
+        CHECK(rx <= hc_tol && rm <= hc_tol);  // T>=256 defaults to FP16 WMMA (~7e-4); T<256 uses BF16 WMMA (~6e-5)
         CHECK(std::memcmp(xF.data(), xF2.data(), Tf * H * 2) == 0);   // deterministic
         CHECK(std::memcmp(injF.data(), injF2.data(), Tf * HC * 4) == 0);
 
@@ -758,6 +772,8 @@ void test_mhc() {
 
 void test_mhc_i8() {
     std::printf("[2b] mHC INT8 shadow quantize + Class X rows_exact + hc_write_vec8 parity\n");
+    // [P14] Pin the legacy SIMT rows_exact path (the i8 shadows below are consumed by it, not by the WMMA twin).
+    hc_set_wmma_exact_override_for_test(0);
     Rng r(202);
     const size_t H = 2048, HC = 4, LR = 256, N = HC * H;
     const auto nw_b = rand_bf16(r, N, 0.5), wd_b = rand_bf16(r, LR * N, 0.3), wu_b = rand_bf16(r, N * LR, 0.3),
@@ -841,6 +857,7 @@ void test_mhc_i8() {
             }
         }
     }
+    hc_set_wmma_exact_override_for_test(-1);
 
     // hc_write_vec8 vs scalar k_hc_write (shifted by +2 bytes to exercise scalar fallback cleanly) -> 0-bit-diff
     {
@@ -1288,6 +1305,7 @@ void test_gdn_recurrent() {
 
 void test_gdn_chunk() {
     std::printf("[4c] GDN chunk-64 prefill vs recurrent step\n");
+    gdn_wmma_set_fast_prefill_override_for_test(0);
     Rng r(403);
     const GdnDims d{};
     const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD;
@@ -1463,6 +1481,7 @@ void test_gdn_chunk() {
             sent_intact(tag);
         }
     }
+    gdn_wmma_set_fast_prefill_override_for_test(-1);
 }
 
 // ============================================================================
@@ -4519,8 +4538,10 @@ void test_p2p_allreduce_hc_write_property() {
                 k_p2p::P2PAllReduceHcWriteArgs wb = fa;
                 wb.h         = h_wb.view();
                 wb.wire_bf16 = true;
+                k_p2p::p2p_set_prefill_mode_override_for_test(2);
                 CHECK_OK(k_p2p::launch_p2p_allreduce_hc_write(*gpu.st, st, wb));
                 sync();
+                k_p2p::p2p_set_prefill_mode_override_for_test(-1);
                 CHECK_OK(k_p2p::p2p_allreduce_read_error(*gpu.st, st, &perr));
                 CHECK(perr == 0u);
                 const auto hw = dl<uint16_t>(h_wb.view(), size_t(T) * HC * H);
@@ -5979,6 +6000,8 @@ void test_fitq_bm16_simt_and_t6_wmma_6i_property() {
 
 void test_mhc_fused_t1_6i_property() {
     std::printf("[6i-4] Fused T=1 mHC RMSNorm+hc_down 0-bit-diff vs T=2 rows_exact (hn, dws, inj, x_out)\n");
+    // [P14] Pin the legacy SIMT rows_exact path (i8 shadows are consumed by it, not by the WMMA twin).
+    hc_set_wmma_exact_override_for_test(0);
     Rng r(0x6904ULL);
     const uint32_t H = 2048u, HC = 4u, LR = 256u, N = HC * H;
     auto dnw = dup(rand_bf16(r, N, 0.5)), dwd = dup(rand_bf16(r, size_t(LR) * N, 0.3)),
@@ -6014,6 +6037,7 @@ void test_mhc_fused_t1_6i_property() {
         check_bits(("hc_fused_t1 xm t=" + std::to_string(t)).c_str(), dl<uint16_t>(dxm1.view(), H).data(),
                    &xm2[size_t(t) * H], size_t(H) * 2u);
     }
+    hc_set_wmma_exact_override_for_test(-1);
 }
 
 void test_fitq_hs_6j_property() {
@@ -6374,7 +6398,8 @@ void test_mhc_bm64_and_t1_multi_6j_property() {
             di += (static_cast<double>(injF[i]) - injrF[i]) * (static_cast<double>(injF[i]) - injrF[i]);
         }
         const double rx = std::sqrt(dx / nx), rm = std::sqrt(dm / nm), ri = std::sqrt(di / ni);
-        CHECK(rx <= 2e-4 && rm <= 2e-4 && ri <= 1e-5);
+        const double hc_tol = (T >= 256u) ? 1.5e-3 : 2e-4;
+        CHECK(rx <= hc_tol && rm <= hc_tol && ri <= 1e-5);
         CHECK(std::memcmp(xF.data(), xF2.data(), size_t(T) * H * 2u) == 0);
         CHECK(std::memcmp(injF.data(), injF2.data(), size_t(T) * HC * 4u) == 0);
         std::printf("  ok   hc_class_f T=%-3u rel_l2: read_x=%.3e mixer_x=%.3e inj=%.3e\n", T, rx, rm, ri);
@@ -6438,6 +6463,7 @@ void test_mhc_bm64_and_t1_multi_6j_property() {
 
 void test_gdn_chunk_wmma3_6j_property() {
     std::printf("[6j-4] GDN chunk-64 prefill (T=64, 128, 195 + multi-seq) strict rel_l2 vs recurrent FP32\n");
+    gdn_wmma_set_fast_prefill_override_for_test(0);
     Rng r(0x6A04ULL);
     const GdnDims d{};
     const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD;
@@ -6506,6 +6532,7 @@ void test_gdn_chunk_wmma3_6j_property() {
         auto br = make(1), bc = make(4);
         check_run("gdn_wmma3 multiseq {64,128,195}", br, bc, dv, T, {1u, 2u, 3u}, {4u, 5u, 6u});
     }
+    gdn_wmma_set_fast_prefill_override_for_test(-1);
 }
 
 void test_fitq_plain8_rot128_sp_6j_property() {
@@ -6883,6 +6910,8 @@ void test_mhc_t1_vec16_and_wmma_hilo_6k_property() {
 
     // Part A: T=1 MAGNETO_Q4_HC_T1_VEC16=1 vs VEC16=0 (with & without inj; hn, dws, inj, x) + T=4 rows_exact 0-bit-diff.
     {
+        // [P14] Pin the legacy SIMT rows_exact path (i8 shadows are consumed by it, not by the WMMA twin).
+        hc_set_wmma_exact_override_for_test(0);
         auto ws = dalloc(hc_workspace_bytes(1u, uint32_t(H), uint32_t(HC), uint32_t(LR)));
         const uint64_t hn_bytes = q4_align256(uint64_t(N) * 4u);
         for (uint32_t sample = 0u; sample < 4u; ++sample) {
@@ -6987,6 +7016,7 @@ void test_mhc_t1_vec16_and_wmma_hilo_6k_property() {
                        dl<uint16_t>(dxm1.view(), H).data(), &xm4[size_t(t) * H], H * 2u);
         }
         hc_set_t1_vec16_override_for_test(-1);
+        hc_set_wmma_exact_override_for_test(-1);
     }
 
     // Part B: MAGNETO_Q4_HC_I8_WMMA_HILO=0 vs =1 at T=16 vs Class X reference.
@@ -7268,6 +7298,7 @@ void test_qsa_lazy_and_gdn_wmma_p_6k_property() {
 
     // Part B: GDN chunk-64 prefill (default exact FP32) vs recurrent FP32.
     {
+        gdn_wmma_set_fast_prefill_override_for_test(0);
         const GdnDims d{};
         const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD;
         const uint64_t rec = static_cast<uint64_t>(SZ) * 4u;
@@ -7312,6 +7343,7 @@ void test_qsa_lazy_and_gdn_wmma_p_6k_property() {
                 CHECK(rs <= 8e-5);
             }
         }
+        gdn_wmma_set_fast_prefill_override_for_test(-1);
     }
 }
 
@@ -8481,6 +8513,7 @@ void test_gdn_chunk_wmma3_p_7b_property() {
                                 : "opt<0> exact FP32 L + P (default)";
     const bool strict = !lp && !p1;
     std::printf("       prep Step (1): %s (strict gates: %s)\n", mode, strict ? "yes" : "print-only");
+    gdn_wmma_set_fast_prefill_override_for_test(0);
 
     Rng r(0x7B03ULL);
     const GdnDims d{};
@@ -8589,6 +8622,7 @@ void test_gdn_chunk_wmma3_p_7b_property() {
     // Ragged multi-seq: 100 (tail 36), 192 (3 full), 1 (n = 1), 64 (full chunk starting at a non-64-aligned token);
     // mixed initial states; re-run must be bit-identical.
     run("multiseq {100,192,1,64}", {0, 100, 292, 293, 357}, {0, -1, -1, 0}, true);
+    gdn_wmma_set_fast_prefill_override_for_test(-1);
 }
 
 
@@ -8621,6 +8655,8 @@ void test_mhc_qsa_7b_property() {
         auto ws1 = dalloc(hc_workspace_bytes(1u, uint32_t(H), uint32_t(HC), uint32_t(LR)));
         const uint64_t hn1_bytes = q4_align256(uint64_t(N) * 4u);
         hc_set_t1_vec16_override_for_test(1);
+        // [P14] Pin the legacy SIMT rows_exact path (i8 shadows are consumed by it, not by the WMMA twin).
+        hc_set_wmma_exact_override_for_test(0);
 
         for (const uint32_t T : {2u, 3u, 4u, 5u, 8u, 15u, 16u, 17u, 33u}) {
             const auto hT = rand_bf16(r, size_t(T) * N, 1.5);
@@ -8671,6 +8707,7 @@ void test_mhc_qsa_7b_property() {
         }
         hc_set_x_mtile_override_for_test(-1);
         hc_set_t1_vec16_override_for_test(-1);
+        hc_set_wmma_exact_override_for_test(-1);
 
         // BM=64 Class-F mHC (T in {256, 257, 300, 513}) vs BM=32 (0-bit-diff) and vs FP64 reference.
         HipBlasLtContext& bl = gpu.dev->blaslt();
@@ -8683,6 +8720,7 @@ void test_mhc_qsa_7b_property() {
             auto dx64_b = dalloc(size_t(Tf) * H * 2u), dinj64_b = dalloc(size_t(Tf) * HC * 4u);
             auto dx32 = dalloc(size_t(Tf) * H * 2u), dinj32 = dalloc(size_t(Tf) * HC * 4u), dxm32 = dalloc(size_t(Tf) * H * 2u);
 
+            hc_set_f16_wmma_override_for_test(0);
             hc_set_bm64_override_for_test(1);
             CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw, dhF.view(), dx64.view(), dinj64.view(), wsF.view(), Tf));
             CHECK_OK(launch_hc_mixer_f(*gpu.st, bl, hw, dhF.view(), dxm64.view(), wsF.view(), Tf));
@@ -8695,6 +8733,7 @@ void test_mhc_qsa_7b_property() {
             sync();
             const auto d32 = dl<float>(wsF.view(d_off_f, size_t(Tf) * LR * 4u), size_t(Tf) * LR);
             hc_set_bm64_override_for_test(-1);
+            hc_set_f16_wmma_override_for_test(-1);
 
             const auto x64 = dl<uint16_t>(dx64.view(), size_t(Tf) * H), xm64 = dl<uint16_t>(dxm64.view(), size_t(Tf) * H);
             const auto x64b = dl<uint16_t>(dx64_b.view(), size_t(Tf) * H);
@@ -8910,28 +8949,1802 @@ void test_mhc_qsa_7b_property() {
         const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
         auto b = make_batch(cu, {-1, -1}, std::vector<int32_t>(T, -1), pos, slot);
         auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
-        auto dref = dalloc(T * nq * HD * 2u), dopt = dalloc(T * nq * HD * 2u), dorig = dalloc(T * nq * HD * 2u);
+        auto dref = dalloc(T * nq * HD * 2u), dopt = dalloc(T * nq * HD * 2u), dorig = dalloc(T * nq * HD * 2u),
+             dw5  = dalloc(T * nq * HD * 2u);
         auto dws = dalloc(gqa_attn_workspace_bytes(uint32_t(T), gd));
 
         CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(),
                                                 dcnt.view(), uint32_t(kSelStride), dref.view()));
         gqa_wmma_set_7b_opt_override_for_test(1);
+        gqa_wmma_set_w5_opt_override_for_test(0);
         CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(),
                                             dcnt.view(), uint32_t(kSelStride), dopt.view(), dws.view(), false));
+        gqa_wmma_set_w5_opt_override_for_test(1);
+        CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(),
+                                            dcnt.view(), uint32_t(kSelStride), dw5.view(), dws.view(), false));
+        gqa_wmma_set_w5_opt_override_for_test(-1);
         gqa_wmma_set_7b_opt_override_for_test(0);
         CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(),
                                             dcnt.view(), uint32_t(kSelStride), dorig.view(), dws.view(), false));
+        // [P16-W6] default (no overrides): MAGNETO_Q4_GQA_W5_OPT defaults to 0, so the production path is the legacy 7b kernel.
+        // Only meaningful while the QSA / W5 env knobs are unset (an explicit env opt-in legitimately selects another kernel).
+        const bool env_unset_w5 =
+            std::getenv("MAGNETO_Q4_GQA_W5_OPT") == nullptr && std::getenv("MAGNETO_Q4_QSA_7B_OPT") == nullptr &&
+            std::getenv("MAGNETO_Q4_QSA_SQ_LDS") == nullptr && std::getenv("MAGNETO_Q4_QSA_Q_CACHE") == nullptr &&
+            std::getenv("MAGNETO_Q4_GQA_SPARSE_OPT") == nullptr;
+        auto ddef = dalloc(T * nq * HD * 2u);
+        gqa_wmma_set_7b_opt_override_for_test(-1);
+        gqa_wmma_set_w5_opt_override_for_test(-1);
+        CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(),
+                                            dcnt.view(), uint32_t(kSelStride), ddef.view(), dws.view(), false));
         sync();
         gqa_wmma_set_7b_opt_override_for_test(-1);
+        gqa_wmma_set_w5_opt_override_for_test(-1);
 
         const auto vref = dl<uint16_t>(dref.view(), T * nq * HD);
         const auto vopt = dl<uint16_t>(dopt.view(), T * nq * HD);
+        const auto vw5  = dl<uint16_t>(dw5.view(), T * nq * HD);
         const auto vori = dl<uint16_t>(dorig.view(), T * nq * HD);
         check_close("7b gqa_sparse_grouped_7b vs ref (incl pos<=2050 dense + partial chunks)", vopt, vref, 5e-3, -1);
         check_close("7b gqa_sparse_grouped_7b vs orig", vopt, vori, 2e-3, -1);
+        check_close("w5 gqa_sparse_grouped_w5 vs ref", vw5, vref, 5e-3, -1);
+        check_close("w5 gqa_sparse_grouped_w5 vs 7b", vw5, vopt, 1e-3, -1);
+        if (env_unset_w5) {
+            const auto vdef = dl<uint16_t>(ddef.view(), T * nq * HD);
+            check_bits("w6 default (W5_OPT unset) == 7b (7b=1, w5=0)", vdef.data(), vopt.data(),
+                       vdef.size() * sizeof(uint16_t));
+        } else {
+            std::printf("  skip w6 default == 7b: MAGNETO_Q4_GQA_W5_OPT / QSA_* env set\n");
+        }
     }
 }
 
+void test_gdn_fp16_wmma_9c_property() {
+    std::printf("[9c-1] GDN chunk64 FP16 WMMA (modes 1 & 2) vs recurrent FP32/FP64 (T=192 + multi-seq + scale invariance)\n");
+    Rng r(0x9C01ULL);
+    const GdnDims d{};
+    const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD, ROW = nv * HD;
+    const uint64_t rec = static_cast<uint64_t>(SZ) * 4u;
+    constexpr size_t kMaxSeq = 2;
+    auto dstate = dalloc((1u + 2u * kMaxSeq) * rec);
+    const SlotStateView sv{dstate.view(), rec};
+    std::vector<float> init(SZ);
+    for (auto& x : init) x = static_cast<float>(r.gauss() * 0.1);
+    upload_bytes(dstate.view(0, rec), init.data(), rec);
+    auto to_f = [](const std::vector<uint16_t>& h) {
+        std::vector<float> f(h.size());
+        for (size_t i = 0; i < h.size(); ++i) f[i] = b2f(h[i]);
+        return f;
+    };
+
+    struct Case {
+        const char* tag;
+        std::vector<int32_t> cu;
+        std::vector<int32_t> sin_rec;
+        float q_scale;
+        float v_scale;
+    };
+    const Case cases[] = {
+        {"T=192 normal", {0, 192}, {0}, 1.0f, 1.0f},
+        {"T=192 scale=1e-4", {0, 192}, {-1}, 1e-4f, 1e-4f},
+        {"T=192 scale=1e3", {0, 192}, {-1}, 1e3f, 1e3f},
+        {"multiseq {65,127}", {0, 65, 192}, {0, -1}, 1.0f, 1.0f},
+    };
+    for (const auto& tc : cases) {
+        GdnIn in = gdn_gen(r, static_cast<size_t>(tc.cu.back()), d);
+        if (tc.q_scale != 1.0f) for (float& x : in.q) x *= tc.q_scale;
+        if (tc.v_scale != 1.0f) for (float& x : in.v) x *= tc.v_scale;
+        const size_t T = static_cast<size_t>(tc.cu.back()), ns = tc.cu.size() - 1u;
+        const GdnDev dv = gdn_upload(in);
+        auto make = [&](size_t rec0) {
+            std::vector<int32_t> so(T, -1);
+            for (size_t s = 0; s < ns; ++s) so[static_cast<size_t>(tc.cu[s + 1] - 1)] = static_cast<int32_t>(rec0 + s);
+            return make_batch(tc.cu, tc.sin_rec, so, iota_i(T), std::vector<int32_t>(T, 0));
+        };
+        auto b_rec = make(1u), b_chk = make(1u + kMaxSeq);
+        const uint64_t qrow = ROW * 4u, brow = nv * 4u, orow = ROW * 2u;
+        auto o_rec = dalloc(T * orow), o_chk = dalloc(T * orow);
+        const uint64_t wsb = gdn_chunk64_workspace_bytes(static_cast<uint32_t>(T), d);
+        auto ws = dalloc(wsb, false);
+
+        CHECK_OK(gdn_run(&launch_gdn_recurrent_step, b_rec, d, dv, 0, T, sv, o_rec, 0));
+        sync();
+        const auto f_rec = to_f(dl<uint16_t>(o_rec.view(), T * ROW));
+
+        for (const int mode : {1, 2}) {
+            gdn_wmma_set_fp16_override_for_test(mode);
+            CHECK_OK(gpu.st->memset_async(ws.view(), 0xFF, wsb));
+            CHECK_OK(launch_gdn_chunk64_prefill(*gpu.st, b_chk.b, d, dv.q.view(0, T * qrow), dv.k.view(0, T * qrow),
+                                                dv.v.view(0, T * qrow), dv.beta.view(0, T * brow),
+                                                dv.g.view(0, T * brow), sv, o_chk.view(0, T * orow), ws.view()));
+            sync();
+            gdn_wmma_set_fp16_override_for_test(-1);
+
+            const auto f_chk = to_f(dl<uint16_t>(o_chk.view(), T * ROW));
+            size_t nonfinite = 0;
+            for (const float x : f_chk) nonfinite += std::isfinite(x) ? 0u : 1u;
+            const double ro = rel_l2(f_chk.data(), f_rec.data(), f_rec.size());
+            double rs = 0.0;
+            for (size_t s = 0; s < ns; ++s) {
+                const auto sr = dl<float>(dstate.view((1u + s) * rec, rec), SZ);
+                const auto sc = dl<float>(dstate.view((1u + kMaxSeq + s) * rec, rec), SZ);
+                for (const float x : sc) nonfinite += std::isfinite(x) ? 0u : 1u;
+                rs = std::max(rs, rel_l2(sc.data(), sr.data(), SZ));
+            }
+            std::printf("  ok   mode=%d %-20s o_rel_l2=%.3e s_rel_l2=%.3e nonfinite=%zu\n", mode, tc.tag, ro, rs,
+                        nonfinite);
+            CHECK(nonfinite == 0);
+            CHECK(ro < 2e-3);
+            CHECK(rs < 2e-3);
+        }
+    }
+}
+
+void test_qsa_step16_and_sq_lds_9c_property() {
+    std::printf("[9c-2] QSA step=16 (7b) & k_gqa_sparse_wmma_grouped_9c (SQ_LDS) vs ref (T=192 dense + sparse)\n");
+    Rng r(0x9C02ULL);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 32u;
+    const auto kinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    KvDev kv = make_kv(2, max_pages, &kinit, &vinit);
+
+    const size_t T = 192u;
+    const std::vector<int32_t> cu = {0, 48, 192};
+    std::vector<int32_t> pos(T), slot(T), cnt(T, 0), sel(T * kSelStride, 0);
+    for (size_t t = 0; t < T; ++t) {
+        const bool s1 = (t >= 48u);
+        slot[t] = s1 ? 1 : 0;
+        if (!s1) {
+            const int32_t pcur = int32_t(2000u + t);
+            pos[t] = pcur;
+            cnt[t] = pcur + 1;
+            for (int32_t k = 0; k <= pcur; ++k) sel[t * kSelStride + size_t(k)] = k;
+        } else {
+            const int32_t pcur = int32_t(2500u + (t - 48u));
+            pos[t] = pcur;
+            std::vector<int32_t> lst;
+            // Contiguous 16-aligned blocks (step=16), 4-aligned blocks (step=4), and singletons (step=1).
+            for (int32_t b = int32_t((t % 3u) * 16u); b + 15 <= pcur && lst.size() + 32u < kSelStride; b += 48) {
+                for (int32_t j = 0; j < 16; ++j) lst.push_back(b + j);
+            }
+            if (2400 + 3 < pcur && lst.size() + 8u < kSelStride) {
+                for (int32_t j = 0; j < 4; ++j) lst.push_back(2400 + j);
+            }
+            if (2451 < pcur && lst.size() + 4u < kSelStride) lst.push_back(2451);
+            lst.push_back(pcur);
+            std::sort(lst.begin(), lst.end());
+            lst.erase(std::unique(lst.begin(), lst.end()), lst.end());
+            cnt[t] = int32_t(lst.size());
+            std::copy(lst.begin(), lst.end(), sel.begin() + static_cast<std::ptrdiff_t>(t * kSelStride));
+        }
+    }
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    auto b = make_batch(cu, {-1, -1}, std::vector<int32_t>(T, -1), pos, slot);
+    auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref = dalloc(T * nq * HD * 2u), dorig = dalloc(T * nq * HD * 2u), d7b = dalloc(T * nq * HD * 2u),
+         d9c  = dalloc(T * nq * HD * 2u);
+    auto dws = dalloc(gqa_attn_workspace_bytes(uint32_t(T), gd));
+
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            uint32_t(kSelStride), dref.view()));
+    gqa_wmma_set_9c_sq_lds_override_for_test(0);
+    gqa_wmma_set_7b_opt_override_for_test(0);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), dorig.view(), dws.view(), false));
+    gqa_wmma_set_7b_opt_override_for_test(1);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), d7b.view(), dws.view(), false));
+    gqa_wmma_set_7b_opt_override_for_test(-1);
+    gqa_wmma_set_9c_sq_lds_override_for_test(1);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), d9c.view(), dws.view(), false));
+    sync();
+    gqa_wmma_set_9c_sq_lds_override_for_test(-1);
+
+    const auto vref  = dl<uint16_t>(dref.view(), T * nq * HD);
+    const auto vorig = dl<uint16_t>(dorig.view(), T * nq * HD);
+    const auto v7b   = dl<uint16_t>(d7b.view(), T * nq * HD);
+    const auto v9c   = dl<uint16_t>(d9c.view(), T * nq * HD);
+    check_close("9c qsa_7b_step16 vs ref", v7b, vref, 5e-3, -1);
+    check_close("9c qsa_9c_sq_lds vs ref", v9c, vref, 5e-3, -1);
+    check_close("9c qsa_7b_step16 vs orig", v7b, vorig, 2e-3, -1);
+    check_close("9c qsa_9c_sq_lds vs 7b", v9c, v7b, 1e-4, -1);
+}
+
+void test_gdn_fp16_rc_9d2_property() {
+    std::printf("[9d-2] GDN per-row/per-col FP16 WMMA vs exact recurrent ref (including mixed 1e-3..1e3 rows)\n");
+    Rng r(0x9D02ULL);
+    const GdnDims d{};
+    const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD, ROW = nv * HD;
+    const uint64_t rec = static_cast<uint64_t>(SZ) * 4u;
+    constexpr size_t kMaxSeq = 2;
+    auto dstate = dalloc((1u + 2u * kMaxSeq) * rec);
+    const SlotStateView sv{dstate.view(), rec};
+    std::vector<float> init(SZ);
+    for (auto& x : init) x = static_cast<float>(r.gauss() * 0.1);
+    upload_bytes(dstate.view(0, rec), init.data(), rec);
+    auto to_f = [](const std::vector<uint16_t>& h) {
+        std::vector<float> f(h.size());
+        for (size_t i = 0; i < h.size(); ++i) f[i] = b2f(h[i]);
+        return f;
+    };
+
+    struct Case {
+        const char* tag;
+        std::vector<int32_t> cu;
+        std::vector<int32_t> sin_rec;
+        bool mixed_rows;
+    };
+    const Case cases[] = {
+        {"T=192 normal", {0, 192}, {0}, false},
+        {"T=192 mixed 1e-3..1e3", {0, 192}, {-1}, true},
+        {"multiseq {65,127}", {0, 65, 192}, {0, -1}, true},
+    };
+    for (const auto& tc : cases) {
+        GdnIn in = gdn_gen(r, static_cast<size_t>(tc.cu.back()), d);
+        if (tc.mixed_rows) {
+            const size_t T = static_cast<size_t>(tc.cu.back());
+            for (size_t t = 0; t < T; ++t) {
+                const float rs = ((t & 1u) != 0u) ? 1e3f : 1e-3f;
+                for (size_t c = 0; c < ROW; ++c) {
+                    in.q[t * ROW + c] *= rs;
+                    in.v[t * ROW + c] *= ((t & 2u) != 0u) ? 1e3f : 1e-3f;
+                }
+            }
+        }
+        const size_t T = static_cast<size_t>(tc.cu.back()), ns = tc.cu.size() - 1u;
+        const GdnDev dv = gdn_upload(in);
+        auto make = [&](size_t rec0) {
+            std::vector<int32_t> so(T, -1);
+            for (size_t s = 0; s < ns; ++s) so[static_cast<size_t>(tc.cu[s + 1] - 1)] = static_cast<int32_t>(rec0 + s);
+            return make_batch(tc.cu, tc.sin_rec, so, iota_i(T), std::vector<int32_t>(T, 0));
+        };
+        auto b_rec = make(1u), b_chk = make(1u + kMaxSeq);
+        const uint64_t qrow = ROW * 4u, brow = nv * 4u, orow = ROW * 2u;
+        auto o_rec = dalloc(T * orow), o_chk = dalloc(T * orow);
+        const uint64_t wsb = gdn_chunk64_workspace_bytes(static_cast<uint32_t>(T), d);
+        auto ws = dalloc(wsb, false);
+
+        CHECK_OK(gdn_run(&launch_gdn_recurrent_step, b_rec, d, dv, 0, T, sv, o_rec, 0));
+        sync();
+        const auto f_rec = to_f(dl<uint16_t>(o_rec.view(), T * ROW));
+
+        for (const int rc_mode : {1, 2, 3}) {
+            gdn_wmma_set_fp16_rc_override_for_test(rc_mode);
+            CHECK_OK(gpu.st->memset_async(ws.view(), 0xFF, wsb));
+            CHECK_OK(launch_gdn_chunk64_prefill(*gpu.st, b_chk.b, d, dv.q.view(0, T * qrow), dv.k.view(0, T * qrow),
+                                                dv.v.view(0, T * qrow), dv.beta.view(0, T * brow),
+                                                dv.g.view(0, T * brow), sv, o_chk.view(0, T * orow), ws.view()));
+            sync();
+            gdn_wmma_set_fp16_rc_override_for_test(-1);
+
+            const auto f_chk = to_f(dl<uint16_t>(o_chk.view(), T * ROW));
+            size_t nonfinite = 0;
+            for (const float x : f_chk) nonfinite += std::isfinite(x) ? 0u : 1u;
+            const double ro = rel_l2(f_chk.data(), f_rec.data(), f_rec.size());
+            double rs = 0.0;
+            for (size_t s = 0; s < ns; ++s) {
+                const auto sr = dl<float>(dstate.view((1u + s) * rec, rec), SZ);
+                const auto sc = dl<float>(dstate.view((1u + kMaxSeq + s) * rec, rec), SZ);
+                for (const float x : sc) nonfinite += std::isfinite(x) ? 0u : 1u;
+                rs = std::max(rs, rel_l2(sc.data(), sr.data(), SZ));
+            }
+            std::printf("  ok   rc_mode=%d %-22s o_rel_l2=%.3e s_rel_l2=%.3e nonfinite=%zu\n", rc_mode, tc.tag, ro,
+                        rs, nonfinite);
+            CHECK(nonfinite == 0);
+            CHECK(ro < 5e-3);
+            CHECK(rs < 5e-3);
+        }
+    }
+}
+
+// Phase 10A-1: k_gdn_recurrent_256wg (1 wave, 0 LDS, 0 barriers) vs legacy k_gdn_recurrent + rows_exact bitwise.
+void test_gdn_256wg_10a1_property() {
+    std::printf("[10a-1] GDN recurrent 256-WG vs legacy k_gdn_recurrent + rows_exact (0-bit-diff)\n");
+    Rng r(0x10A1ULL);
+    const GdnDims d{};
+    const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD, ROW = nv * HD;
+    const uint64_t rec = static_cast<uint64_t>(SZ) * 4;
+    constexpr size_t kInRecs = 8, kOutBase = 8, kChainBase = 40, kRecs = 80;  // out recs 8..71 (T <= 64)
+    auto dstate_a = dalloc(kRecs * rec), dstate_b = dalloc(kRecs * rec);
+    const SlotStateView sva{dstate_a.view(), rec}, svb{dstate_b.view(), rec};
+    auto reset = [&](const DeviceBuffer& ds, const std::vector<float>& init) {
+        CHECK_OK(gpu.st->memset_async(ds.view(), 0, kRecs * rec));
+        sync();
+        upload_bytes(ds.view(0, kInRecs * rec), init.data(), kInRecs * rec);
+    };
+    auto bf_finite = [](uint16_t b) { return (b & 0x7F80u) != 0x7F80u; };
+
+    // --- (1) 256wg vs legacy over R x num_seqs, mixed tok_out (-1 / >= 0) and rin = -1 sequences ---
+    for (const size_t ns : {size_t(1), size_t(4)}) {
+        for (const size_t R : {size_t(1), size_t(2), size_t(4), size_t(8), size_t(16)}) {
+            const size_t T = ns * R;
+            std::vector<float> init(kInRecs * SZ);
+            for (auto& x : init) x = static_cast<float>(r.gauss() * 0.1);
+            const GdnIn in = gdn_gen(r, T, d);
+            const GdnDev dv = gdn_upload(in);
+            std::vector<int32_t> cu(ns + 1), sin_rec(ns), sout(T), pos = iota_i(T), slot(T, 0);
+            for (size_t s = 0; s <= ns; ++s) cu[s] = static_cast<int32_t>(s * R);
+            for (size_t s = 0; s < ns; ++s) sin_rec[s] = (ns > 1 && s == 1) ? -1 : static_cast<int32_t>(s);
+            for (size_t t = 0; t < T; ++t)
+                sout[t] = (t % R == R - 1 || t % 3 != 1) ? static_cast<int32_t>(kOutBase + t) : -1;
+            auto bt = make_batch(cu, sin_rec, sout, pos, slot);
+            reset(dstate_a, init);
+            reset(dstate_b, init);
+            auto o_old = dalloc(T * ROW * 2), o_new = dalloc(T * ROW * 2);
+            gdn_set_256wg_override_for_test(0);
+            CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bt, d, dv, 0, T, sva, o_old, 0));
+            gdn_set_256wg_override_for_test(1);
+            CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bt, d, dv, 0, T, svb, o_new, 0));
+            gdn_set_256wg_override_for_test(-1);
+            sync();
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "gdn 256wg vs legacy o (BF16 <=1ulp) ns=%zu R=%zu", ns, R);
+            const auto ho = dl<uint16_t>(o_old.view(), T * ROW), hn = dl<uint16_t>(o_new.view(), T * ROW);
+            Acc ao(nm);
+            for (size_t i = 0; i < ho.size(); ++i)
+                ao.ok(bf_finite(hn[i]) && bf_finite(ho[i]) && ulp_dist(ho[i], hn[i]) <= 1, i,
+                      static_cast<double>(b2f(hn[i])), static_cast<double>(b2f(ho[i])));
+            ao.finish();
+            std::snprintf(nm, sizeof nm, "gdn 256wg vs legacy state (<1e-5) ns=%zu R=%zu", ns, R);
+            const auto sa = dl<float>(dstate_a.view(), kRecs * SZ), sb = dl<float>(dstate_b.view(), kRecs * SZ);
+            Acc as(nm);
+            for (size_t i = 0; i < sa.size(); ++i)
+                as.ok(std::isfinite(sb[i]) && std::fabs(static_cast<double>(sa[i]) - sb[i]) < 1e-5, i,
+                      static_cast<double>(sb[i]), static_cast<double>(sa[i]));
+            as.finish();
+        }
+    }
+
+    // --- (2) rows_exact on 256wg: one R-token sequence == R chained single-row launches, bitwise ---
+    gdn_set_256wg_override_for_test(1);
+    for (const size_t R : {size_t(8), size_t(16)}) {
+        std::vector<float> init(kInRecs * SZ);
+        for (auto& x : init) x = static_cast<float>(r.gauss() * 0.1);
+        const GdnIn in = gdn_gen(r, R, d);
+        const GdnDev dv = gdn_upload(in);
+        reset(dstate_a, init);
+        std::vector<int32_t> sout(R);
+        for (size_t j = 0; j < R; ++j) sout[j] = static_cast<int32_t>(kOutBase + j);
+        auto om = dalloc(R * ROW * 2), oc = dalloc(R * ROW * 2);
+        auto bm = make_batch({0, static_cast<int32_t>(R)}, {0}, sout, iota_i(R), std::vector<int32_t>(R, 0));
+        CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bm, d, dv, 0, R, sva, om, 0));
+        sync();
+        for (size_t j = 0; j < R; ++j) {
+            auto bj = make_batch({0, 1}, {j == 0 ? 0 : static_cast<int32_t>(kChainBase + j - 1)},
+                                 {static_cast<int32_t>(kChainBase + j)}, {0}, {0});
+            CHECK_OK(gdn_run(&launch_gdn_recurrent_step, bj, d, dv, j, 1, sva, oc, j));
+            sync();
+        }
+        const auto hm = dl<uint16_t>(om.view(), R * ROW), hc = dl<uint16_t>(oc.view(), R * ROW);
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "gdn 256wg rows_exact R=%zu vs %zux R=1: o", R, R);
+        check_bits(nm, hm.data(), hc.data(), hm.size() * 2);
+        const auto sm = dl<float>(dstate_a.view(kOutBase * rec, R * rec), R * SZ);
+        const auto sc = dl<float>(dstate_a.view(kChainBase * rec, R * rec), R * SZ);
+        std::snprintf(nm, sizeof nm, "gdn 256wg rows_exact R=%zu vs %zux R=1: S per row", R, R);
+        check_bits(nm, sm.data(), sc.data(), sm.size() * 4);
+    }
+    gdn_set_256wg_override_for_test(-1);
+}
+
+void test_qsa_qcache_9d3_property() {
+    std::printf("[9d-3] QSA k_gqa_sparse_wmma_grouped_9d (LDS Q-cache) 0-bit-diff vs 7b & ref\n");
+    Rng r(0x9D03ULL);
+    const GqaDims gd{};
+    const size_t nq = gd.num_q_heads, HD = gd.head_dim;
+    const uint32_t max_pages = 32u;
+    const auto kinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    const auto vinit = rand_bf16(r, size_t(2u) * max_pages * kPageElems, 1.0);
+    KvDev kv = make_kv(2, max_pages, &kinit, &vinit);
+
+    const size_t T = 192u;
+    const std::vector<int32_t> cu = {0, 48, 192};
+    std::vector<int32_t> pos(T), slot(T), cnt(T, 0), sel(T * kSelStride, 0);
+    for (size_t t = 0; t < T; ++t) {
+        const bool s1 = (t >= 48u);
+        slot[t] = s1 ? 1 : 0;
+        if (!s1) {
+            const int32_t pcur = int32_t(2000u + t);
+            pos[t] = pcur;
+            cnt[t] = pcur + 1;
+            for (int32_t k = 0; k <= pcur; ++k) sel[t * kSelStride + size_t(k)] = k;
+        } else {
+            const int32_t pcur = int32_t(2500u + (t - 48u));
+            pos[t] = pcur;
+            std::vector<int32_t> lst;
+            for (int32_t b = int32_t((t % 3u) * 16u); b + 15 <= pcur && lst.size() + 32u < kSelStride; b += 48) {
+                for (int32_t j = 0; j < 16; ++j) lst.push_back(b + j);
+            }
+            if (2400 + 3 < pcur && lst.size() + 8u < kSelStride) {
+                for (int32_t j = 0; j < 4; ++j) lst.push_back(2400 + j);
+            }
+            if (2451 < pcur && lst.size() + 4u < kSelStride) lst.push_back(2451);
+            lst.push_back(pcur);
+            std::sort(lst.begin(), lst.end());
+            lst.erase(std::unique(lst.begin(), lst.end()), lst.end());
+            cnt[t] = int32_t(lst.size());
+            std::copy(lst.begin(), lst.end(), sel.begin() + static_cast<std::ptrdiff_t>(t * kSelStride));
+        }
+    }
+    const auto q = rand_bf16(r, T * nq * HD, 1.0), gate = rand_bf16(r, T * nq * HD, 1.5);
+    auto b = make_batch(cu, {-1, -1}, std::vector<int32_t>(T, -1), pos, slot);
+    auto dq = dup(q), dg = dup(gate), dsel = dup(sel), dcnt = dup(cnt);
+    auto dref = dalloc(T * nq * HD * 2u), d7b = dalloc(T * nq * HD * 2u), d9d = dalloc(T * nq * HD * 2u);
+    auto dws = dalloc(gqa_attn_workspace_bytes(uint32_t(T), gd));
+
+    CHECK_OK(launch_gqa_paged_attn_gate_ref(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                            uint32_t(kSelStride), dref.view()));
+    gqa_wmma_set_9d_qcache_override_for_test(0);
+    gqa_wmma_set_9c_sq_lds_override_for_test(0);
+    gqa_wmma_set_7b_opt_override_for_test(1);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), d7b.view(), dws.view(), false));
+    gqa_wmma_set_7b_opt_override_for_test(-1);
+    gqa_wmma_set_9d_qcache_override_for_test(1);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b.b, gd, dq.view(), dg.view(), kv.view, dsel.view(), dcnt.view(),
+                                        uint32_t(kSelStride), d9d.view(), dws.view(), false));
+    sync();
+    gqa_wmma_set_9d_qcache_override_for_test(-1);
+    gqa_wmma_set_9c_sq_lds_override_for_test(-1);
+
+    const auto vref = dl<uint16_t>(dref.view(), T * nq * HD);
+    const auto v7b  = dl<uint16_t>(d7b.view(), T * nq * HD);
+    const auto v9d  = dl<uint16_t>(d9d.view(), T * nq * HD);
+    size_t diff_bits = 0u;
+    for (size_t i = 0; i < v9d.size(); ++i) {
+        if (v9d[i] != v7b[i]) ++diff_bits;
+    }
+    std::printf("  ok   9d qsa_9d_qcache vs 7b diff_bits=%zu\n", diff_bits);
+    CHECK(diff_bits == 0u);
+    check_close("9d qsa_9d_qcache vs ref", v9d, vref, 5e-3, -1);
+}
+
+void test_mhc_f16_wmma_9c_property() {
+    std::printf("[9c-3] mHC Class-F FP16 WMMA (bm64 down + bm32/bm64 up) vs ref (T=192,256, wide scale)\n");
+    Rng r(0x9C03ULL);
+    const size_t H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H;
+    const auto nw_b = uni_bf16(r, N, -0.5, 1.0);
+    const auto wd_b = rand_bf16(r, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    const auto wu_b = rand_bf16(r, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
+    const auto wi_b = rand_bf16(r, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    auto dnw = dup(nw_b), dwd = dup(wd_b), dwu = dup(wu_b), dwi = dup(wi_b);
+    auto dwd_i8 = dalloc(LR * N), dwd_s = dalloc(LR * 4), dwu_i8 = dalloc(N * LR), dwu_s = dalloc(N * 4);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), uint32_t(LR), uint32_t(N)));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), uint32_t(N), uint32_t(LR)));
+    sync();
+    HcWeights hw{dnw.view(), dwd.view(), dwu.view(), dwi.view(), dwd_i8.view(), dwd_s.view(), dwu_i8.view(),
+                 dwu_s.view(), uint32_t(H), uint32_t(HC), uint32_t(LR)};
+
+    const auto nwd = dec(nw_b);
+    std::vector<float> wdf(wd_b.size()), wuf(wu_b.size()), wif(wi_b.size());
+    for (size_t i = 0; i < wd_b.size(); ++i) wdf[i] = b2f(wd_b[i]);
+    for (size_t i = 0; i < wu_b.size(); ++i) wuf[i] = b2f(wu_b[i]);
+    for (size_t i = 0; i < wi_b.size(); ++i) wif[i] = b2f(wi_b[i]);
+
+    HipBlasLtContext& bl = gpu.dev->blaslt();
+    const struct {
+        uint32_t T;
+        double h_std;
+    } cases[] = {
+        {192u, 1.5},
+        {256u, 1.5},
+        {256u, 200.0},
+    };
+    for (const auto& tc : cases) {
+        const auto hF = rand_bf16(r, size_t(tc.T) * N, tc.h_std);
+        auto dhF = dup(hF);
+        auto wsF = dalloc(hc_class_f_workspace_bytes(tc.T));
+        auto dx16 = dalloc(size_t(tc.T) * H * 2u), dinj16 = dalloc(size_t(tc.T) * HC * 4u), dxm16 = dalloc(size_t(tc.T) * H * 2u);
+        auto dx0  = dalloc(size_t(tc.T) * H * 2u), dinj0  = dalloc(size_t(tc.T) * HC * 4u), dxm0  = dalloc(size_t(tc.T) * H * 2u);
+
+        hc_set_prefill_w7_override_for_test(0);
+        hc_set_f16_wmma_override_for_test(1);
+        CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw, dhF.view(), dx16.view(), dinj16.view(), wsF.view(), tc.T));
+        CHECK_OK(launch_hc_mixer_f(*gpu.st, bl, hw, dhF.view(), dxm16.view(), wsF.view(), tc.T));
+        hc_set_f16_wmma_override_for_test(0);
+        CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw, dhF.view(), dx0.view(), dinj0.view(), wsF.view(), tc.T));
+        CHECK_OK(launch_hc_mixer_f(*gpu.st, bl, hw, dhF.view(), dxm0.view(), wsF.view(), tc.T));
+        sync();
+        hc_set_f16_wmma_override_for_test(-1);
+        hc_set_prefill_w7_override_for_test(-1);
+
+        const auto x16 = dl<uint16_t>(dx16.view(), size_t(tc.T) * H), xm16 = dl<uint16_t>(dxm16.view(), size_t(tc.T) * H);
+        const auto i16 = dl<float>(dinj16.view(), size_t(tc.T) * HC);
+        const auto x0  = dl<uint16_t>(dx0.view(), size_t(tc.T) * H), xm0  = dl<uint16_t>(dxm0.view(), size_t(tc.T) * H);
+        const auto i0  = dl<float>(dinj0.view(), size_t(tc.T) * HC);
+
+        check_bits(("9c hc_f16 vs bf16 inj T=" + std::to_string(tc.T)).c_str(), i16.data(), i0.data(), size_t(tc.T) * HC * 4u);
+        check_close(("9c hc_f16 vs bf16 x T=" + std::to_string(tc.T)).c_str(), x16, x0, 2e-3, -1);
+        check_close(("9c hc_f16 vs bf16 xm T=" + std::to_string(tc.T)).c_str(), xm16, xm0, 2e-3, -1);
+
+        std::vector<double> xrF, injrF;
+        hc_reference(tc.T, H, HC, LR, hF, nwd, wdf, wuf, wif, xrF, injrF);
+        std::vector<float> xf16(size_t(tc.T) * H), xmf16(size_t(tc.T) * H);
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < size_t(tc.T) * H; ++i) {
+            xf16[i]  = b2f(x16[i]);
+            xmf16[i] = b2f(xm16[i]);
+            if (!std::isfinite(xf16[i]) || !std::isfinite(xmf16[i])) ++nonfinite;
+        }
+        const double rx = rel_l2(xf16.data(), xrF.data(), xrF.size());
+        const double rm = rel_l2(xmf16.data(), xrF.data(), xrF.size());
+        std::printf("  ok   hc_f16 T=%u std=%.1f vs FP64 rel_l2: x=%.3e mixer=%.3e nonfinite=%zu\n", tc.T, tc.h_std,
+                    rx, rm, nonfinite);
+        CHECK(nonfinite == 0);
+        CHECK(rx < 2e-3);
+        CHECK(rm < 2e-3);
+    }
+}
+
+// ============================================================================
+// [10b-3] Opt-in FP8 E4M3 paged KV cache (`kv_fp8=true`) + BF16 WMMA + QSA + prefix roundtrip
+// ============================================================================
+void test_kv_fp8_10b3_property() {
+    std::printf("[10b-3] Qwen4 FP8 E4M3 paged KV cache (kv_fp8=true): decode/WMMA/QSA/prefix...\n");
+    Rng r(10103);
+    const GqaDims gd{};
+    const uint32_t T_pre = 70u, nq = gd.num_q_heads, nkv = gd.num_kv_heads, HD = gd.head_dim;
+
+    auto make_pool = [&](bool kv_fp8) {
+        Qwen4StateConfig sc;
+        sc.tp                = 1;
+        sc.num_slots         = 2;
+        sc.max_model_len     = 256;
+        sc.page_tokens       = 16;
+        sc.num_pages         = 32;
+        sc.spec_rows         = 0;
+        sc.enable_snapshots  = true;
+        sc.num_linear_layers = 1;
+        sc.gdn_nk_local      = 1;
+        sc.gdn_nv_local      = 1;
+        sc.num_ple_layers    = 1;
+        sc.ple_channels      = 8;
+        sc.num_full_layers   = 1;
+        sc.num_mtp_layers    = 0;
+        sc.nkv_local         = nkv;
+        sc.qsa_enabled       = true;
+        sc.kv_fp8            = kv_fp8;
+        HipDevice* devs[1]   = {gpu.dev.get()};
+        std::unique_ptr<Qwen4StatePool> p;
+        CHECK_OK(Qwen4StatePool::create(sc, std::span<HipDevice* const>(devs, 1), &p));
+        return p;
+    };
+
+    auto pool_bf = make_pool(false);
+    auto pool_f8 = make_pool(true);
+    if (!pool_bf || !pool_f8) return;
+    CHECK(pool_f8->prefix_rank_bytes(T_pre) < pool_bf->prefix_rank_bytes(T_pre));
+    CHECK_OK(pool_bf->allocate_slot(0));
+    CHECK_OK(pool_bf->ensure_capacity(0, T_pre + 4u));
+    CHECK_OK(pool_f8->allocate_slot(0));
+    CHECK_OK(pool_f8->ensure_capacity(0, T_pre + 4u));
+    CHECK_OK(pool_f8->allocate_slot(1));
+    CHECK_OK(pool_f8->ensure_capacity(1, T_pre + 4u));
+
+    auto qg_pre = rand_bf16(r, size_t(T_pre) * nq * 2u * HD, 1.2);
+    auto k_pre  = rand_bf16(r, size_t(T_pre) * nkv * HD, 1.3);
+    auto v_pre  = rand_bf16(r, size_t(T_pre) * nkv * HD, 1.1);
+    // Inject extreme magnitude tokens (small & large) to stress per-(token, kv head) F32 scales.
+    for (uint32_t d = 0; d < HD; ++d) {
+        k_pre[5u * HD + d]  = f2b(b2f(k_pre[5u * HD + d]) * 35.0f);
+        v_pre[5u * HD + d]  = f2b(b2f(v_pre[5u * HD + d]) * 35.0f);
+        k_pre[19u * HD + d] = f2b(b2f(k_pre[19u * HD + d]) * 0.04f);
+        v_pre[19u * HD + d] = f2b(b2f(v_pre[19u * HD + d]) * 0.04f);
+    }
+    const auto qw = uni_bf16(r, HD, -0.4, 0.4), kw = uni_bf16(r, HD, -0.4, 0.4);
+    auto dqg = dup(qg_pre), dk = dup(k_pre), dv = dup(v_pre), dqw = dup(qw), dkw = dup(kw);
+    auto dq = dalloc(size_t(T_pre) * nq * HD * 2u), dgate = dalloc(size_t(T_pre) * nq * HD * 2u);
+    auto dq_f8 = dalloc(size_t(T_pre) * nq * HD * 2u), dg_f8 = dalloc(size_t(T_pre) * nq * HD * 2u);
+    auto do_bf = dalloc(size_t(T_pre) * nq * HD * 2u), do_f8_wmma = dalloc(size_t(T_pre) * nq * HD * 2u);
+    auto do_f8_sk = dalloc(size_t(T_pre) * nq * HD * 2u), do_f8_qsa = dalloc(size_t(T_pre) * nq * HD * 2u);
+    auto dws = dalloc(gqa_attn_workspace_bytes(T_pre, gd));
+
+    auto b_pre = make_batch({0, static_cast<int32_t>(T_pre)}, {-1}, std::vector<int32_t>(T_pre, -1), iota_i(T_pre),
+                            std::vector<int32_t>(T_pre, 0));
+    const PagedKvView kv_bf = pool_bf->kv(0, 0);
+    const PagedKvView kv_f8 = pool_f8->kv(0, 0);
+    CHECK(!kv_bf.kv_fp8 && kv_f8.kv_fp8);
+
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_pre.b, gd, dqg.view(), dk.view(), dv.view(), dqw.view(),
+                                          dkw.view(), kv_bf, dq.view(), dgate.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq.view(), dgate.view(), kv_bf, do_bf.view(),
+                                        dws.view(), false));
+
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_pre.b, gd, dqg.view(), dk.view(), dv.view(), dqw.view(),
+                                          dkw.view(), kv_f8, dq_f8.view(), dg_f8.view()));
+    // Exact dense vs BF16-WMMA FlashAttention on FP8 KV
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq_f8.view(), dg_f8.view(), kv_f8, do_f8_wmma.view(),
+                                        dws.view(), false));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq_f8.view(), dg_f8.view(), kv_f8, do_f8_sk.view(),
+                                        dws.view(), true));
+    // Sparse QSA exact-dense list [0..pos] must match rows_exact=true split-K bit-identically
+    std::vector<int32_t> sel_h(size_t(T_pre) * kSelStride, 0), cnt_h(T_pre, 0);
+    for (uint32_t t = 0; t < T_pre; ++t) {
+        cnt_h[t] = static_cast<int32_t>(t + 1u);
+        for (uint32_t j = 0; j <= t; ++j) sel_h[size_t(t) * kSelStride + j] = static_cast<int32_t>(j);
+    }
+    auto dsel = dup(sel_h), dcnt = dup(cnt_h);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b_pre.b, gd, dq_f8.view(), dg_f8.view(), kv_f8, dsel.view(),
+                                        dcnt.view(), static_cast<uint32_t>(kSelStride), do_f8_qsa.view(), dws.view(),
+                                        true));
+    sync();
+
+    // Check zero NaNs in FP8 KV payload and verify WMMA vs BF16 KV accuracy + 0-bit-diff sparse vs dense
+    const auto f8_kbytes = dl<uint8_t>(kv_f8.k, kv_f8.k.size);
+    const auto f8_vbytes = dl<uint8_t>(kv_f8.v, kv_f8.v.size);
+    size_t nan_bytes = 0u;
+    for (uint8_t b : f8_kbytes) if ((b & 0x7Fu) == 0x7Fu) ++nan_bytes;
+    for (uint8_t b : f8_vbytes) if ((b & 0x7Fu) == 0x7Fu) ++nan_bytes;
+    CHECK(nan_bytes == 0u);
+
+    const auto o_bf   = dl<uint16_t>(do_bf.view(), size_t(T_pre) * nq * HD);
+    const auto o_wmma = dl<uint16_t>(do_f8_wmma.view(), size_t(T_pre) * nq * HD);
+    const auto o_sk   = dl<uint16_t>(do_f8_sk.view(), size_t(T_pre) * nq * HD);
+    const auto o_qsa  = dl<uint16_t>(do_f8_qsa.view(), size_t(T_pre) * nq * HD);
+    check_bits("10b-3 kv_fp8 sparse_qsa == dense_splitk", o_qsa.data(), o_sk.data(), o_sk.size() * 2u);
+    check_close("10b-3 kv_fp8 wmma vs splitk", o_wmma, o_sk, 5e-3, -1);
+    check_close("10b-3 kv_fp8 wmma vs bf16_kv", o_wmma, o_bf, 5e-2, -1);
+
+    // Commit T_pre tokens into pool_f8 slot 0, export -> import into slot 1, and decode pos=T_pre on both slots!
+    const PleContext ple{77, 88};
+    pool_f8->commit_tokens(0, T_pre, ple);
+    pool_bf->commit_tokens(0, T_pre, ple);
+    std::vector<uint8_t> px_bytes;
+    CHECK_OK(pool_f8->export_slot_prefix(0, 0, gpu.stage, &px_bytes));
+    CHECK(px_bytes.size() == pool_f8->prefix_rank_bytes(T_pre));
+    CHECK_OK(pool_f8->import_slot_prefix(1, 0, T_pre, ple, gpu.stage, px_bytes));
+
+    const auto qg1 = rand_bf16(r, nq * 2u * HD, 1.2), k1 = rand_bf16(r, nkv * HD, 1.2), v1 = rand_bf16(r, nkv * HD, 1.2);
+    auto dqg1 = dup(qg1), dk1 = dup(k1), dv1 = dup(v1);
+    auto dq0 = dalloc(nq * HD * 2u), dg0 = dalloc(nq * HD * 2u), do0 = dalloc(nq * HD * 2u);
+    auto dq1 = dalloc(nq * HD * 2u), dg1 = dalloc(nq * HD * 2u), do1 = dalloc(nq * HD * 2u);
+    auto do1_bf = dalloc(nq * HD * 2u);
+    auto b_dec0 = make_batch({0, 1}, {0}, {0}, {static_cast<int32_t>(T_pre)}, {0});
+    auto b_dec1 = make_batch({0, 1}, {1}, {1}, {static_cast<int32_t>(T_pre)}, {1});
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec0.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_bf, dq0.view(), dg0.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec0.b, gd, dq0.view(), dg0.view(), kv_bf, do1_bf.view(),
+                                        dws.view(), true));
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec0.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_f8, dq0.view(), dg0.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec0.b, gd, dq0.view(), dg0.view(), kv_f8, do0.view(),
+                                        dws.view(), true));
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec1.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_f8, dq1.view(), dg1.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec1.b, gd, dq1.view(), dg1.view(), kv_f8, do1.view(),
+                                        dws.view(), true));
+    sync();
+    const auto dec0 = dl<uint16_t>(do0.view(), nq * HD), dec1 = dl<uint16_t>(do1.view(), nq * HD);
+    const auto dec_bf = dl<uint16_t>(do1_bf.view(), nq * HD);
+    check_bits("10b-3 kv_fp8 prefix_import decode 0-bit-diff", dec0.data(), dec1.data(), dec0.size() * 2u);
+    check_close("10b-3 kv_fp8 decode vs bf16_kv", dec0, dec_bf, 5e-2, -1);
+    std::printf("  ok   kv_fp8 T=%u+1 decode/WMMA/QSA/prefix passed (bytes=%zu vs bf16=%zu)\n", T_pre,
+                pool_f8->prefix_rank_bytes(T_pre), pool_bf->prefix_rank_bytes(T_pre));
+}
+
+// [11-1] Opt-in symmetric INT8 paged KV cache (`kv_q8=true`): BF16 parity, WMMA/QSA/ref dispatch, exact codec, prefix.
+void test_kv_q8_11_1_property() {
+    std::printf("[11-1] Qwen4 symmetric INT8 paged KV cache (kv_q8=true)...\n");
+    constexpr double kQ8VsBf16RelL2 = 2e-2;
+    Rng r(11101);
+    const GqaDims gd{};
+    const uint32_t T_pre = 70u, nq = gd.num_q_heads, nkv = gd.num_kv_heads, HD = gd.head_dim;
+
+    auto make_cfg = [&](bool fp8, bool q8) {
+        Qwen4StateConfig sc;
+        sc.tp = 1; sc.num_slots = 2; sc.max_model_len = 256; sc.page_tokens = 16; sc.num_pages = 32;
+        sc.spec_rows = 0; sc.enable_snapshots = true;
+        sc.num_linear_layers = 1; sc.gdn_nk_local = 1; sc.gdn_nv_local = 1;
+        sc.num_ple_layers = 1; sc.ple_channels = 8; sc.num_full_layers = 1; sc.num_mtp_layers = 0;
+        sc.nkv_local = nkv; sc.qsa_enabled = true;
+        sc.kv_fp8 = fp8; sc.kv_q8 = q8;
+        return sc;
+    };
+    HipDevice* devs[1] = {gpu.dev.get()};
+    auto make_pool = [&](bool fp8, bool q8) {
+        std::unique_ptr<Qwen4StatePool> p;
+        CHECK_OK(Qwen4StatePool::create(make_cfg(fp8, q8), std::span<HipDevice* const>(devs, 1), &p));
+        return p;
+    };
+
+    {
+        const Qwen4StateConfig both = make_cfg(true, true);
+        CHECK(!both.validate().ok());
+        std::unique_ptr<Qwen4StatePool> p;
+        CHECK(!Qwen4StatePool::create(both, std::span<HipDevice* const>(devs, 1), &p).ok());
+    }
+
+    auto pool_bf = make_pool(false, false);
+    auto pool_f8 = make_pool(true, false);
+    auto pool_q8 = make_pool(false, true);
+    if (!pool_bf || !pool_f8 || !pool_q8) return;
+    CHECK(pool_q8->prefix_rank_bytes(T_pre) == pool_f8->prefix_rank_bytes(T_pre));
+    CHECK(pool_q8->prefix_rank_bytes(T_pre) <  pool_bf->prefix_rank_bytes(T_pre));
+    CHECK(pool_q8->config().kv_is_1byte() && pool_q8->config().kv_token_layer_bytes() ==
+                                                 pool_f8->config().kv_token_layer_bytes());
+    CHECK_OK(pool_bf->allocate_slot(0)); CHECK_OK(pool_bf->ensure_capacity(0, T_pre + 4u));
+    CHECK_OK(pool_q8->allocate_slot(0)); CHECK_OK(pool_q8->ensure_capacity(0, T_pre + 4u));
+    CHECK_OK(pool_q8->allocate_slot(1)); CHECK_OK(pool_q8->ensure_capacity(1, T_pre + 4u));
+
+    auto qg_pre = rand_bf16(r, size_t(T_pre) * nq * 2u * HD, 1.2);
+    auto k_pre  = rand_bf16(r, size_t(T_pre) * nkv * HD, 1.3);
+    auto v_pre  = rand_bf16(r, size_t(T_pre) * nkv * HD, 1.1);
+    for (uint32_t kvh = 0; kvh < nkv; ++kvh) {           // (e) extreme magnitude V tokens: 35x and 0.04x
+        for (uint32_t d = 0; d < HD; ++d) {
+            auto& a = v_pre[(size_t(5u) * nkv + kvh) * HD + d];  a = f2b(b2f(a) * 35.0f);
+            auto& b = v_pre[(size_t(19u) * nkv + kvh) * HD + d]; b = f2b(b2f(b) * 0.04f);
+        }
+    }
+    const auto qw = uni_bf16(r, HD, -0.4, 0.4), kw = uni_bf16(r, HD, -0.4, 0.4);
+    auto dqg = dup(qg_pre), dk = dup(k_pre), dv = dup(v_pre), dqw = dup(qw), dkw = dup(kw);
+    const size_t on = size_t(T_pre) * nq * HD * 2u;
+    auto dq_bf = dalloc(on), dg_bf = dalloc(on), dq_q8 = dalloc(on), dg_q8 = dalloc(on);
+    auto do_bf_sk = dalloc(on), do_q8_sk = dalloc(on), do_q8_wmma = dalloc(on);
+    auto do_q8_qsa = dalloc(on), do_q8_qsa_wmma = dalloc(on), do_q8_ref = dalloc(on);
+    auto dws = dalloc(gqa_attn_workspace_bytes(T_pre, gd));
+
+    auto b_pre = make_batch({0, static_cast<int32_t>(T_pre)}, {-1}, std::vector<int32_t>(T_pre, -1), iota_i(T_pre),
+                            std::vector<int32_t>(T_pre, 0));
+    const PagedKvView kv_bf = pool_bf->kv(0, 0);
+    const PagedKvView kv_q8 = pool_q8->kv(0, 0);
+    CHECK(!kv_bf.kv_q8 && kv_q8.kv_q8 && !kv_q8.kv_fp8);
+
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_pre.b, gd, dqg.view(), dk.view(), dv.view(), dqw.view(), dkw.view(),
+                                          kv_bf, dq_bf.view(), dg_bf.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq_bf.view(), dg_bf.view(), kv_bf, do_bf_sk.view(),
+                                        dws.view(), true));
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_pre.b, gd, dqg.view(), dk.view(), dv.view(), dqw.view(), dkw.view(),
+                                          kv_q8, dq_q8.view(), dg_q8.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq_q8.view(), dg_q8.view(), kv_q8, do_q8_wmma.view(),
+                                        dws.view(), false));                       // Class F BF16 WMMA
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_pre.b, gd, dq_q8.view(), dg_q8.view(), kv_q8, do_q8_sk.view(),
+                                        dws.view(), true));                        // split-K
+    CHECK_OK(launch_gqa_dense_attn_gate_ref(*gpu.st, b_pre.b, gd, dq_q8.view(), dg_q8.view(), kv_q8,
+                                            do_q8_ref.view()));                    // k_gqa_attn_ref<2>
+    std::vector<int32_t> sel_h(size_t(T_pre) * kSelStride, 0), cnt_h(T_pre, 0);
+    for (uint32_t t = 0; t < T_pre; ++t) {
+        cnt_h[t] = static_cast<int32_t>(t + 1u);
+        for (uint32_t j = 0; j <= t; ++j) sel_h[size_t(t) * kSelStride + j] = static_cast<int32_t>(j);
+    }
+    auto dsel = dup(sel_h), dcnt = dup(cnt_h);
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b_pre.b, gd, dq_q8.view(), dg_q8.view(), kv_q8, dsel.view(), dcnt.view(),
+                                        static_cast<uint32_t>(kSelStride), do_q8_qsa.view(), dws.view(), true));
+    CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, b_pre.b, gd, dq_q8.view(), dg_q8.view(), kv_q8, dsel.view(), dcnt.view(),
+                                        static_cast<uint32_t>(kSelStride), do_q8_qsa_wmma.view(), dws.view(), false));
+    sync();
+
+    const size_t on_el = size_t(T_pre) * nq * HD;
+    const auto o_bf = dl<uint16_t>(do_bf_sk.view(), on_el), o_sk = dl<uint16_t>(do_q8_sk.view(), on_el);
+    const auto o_wm = dl<uint16_t>(do_q8_wmma.view(), on_el), o_ref = dl<uint16_t>(do_q8_ref.view(), on_el);
+    const auto o_qs = dl<uint16_t>(do_q8_qsa.view(), on_el), o_qw = dl<uint16_t>(do_q8_qsa_wmma.view(), on_el);
+
+    // (a) Q8 vs BF16 KV
+    {
+        const auto da = dec(o_sk), db = dec(o_bf);
+        const double rel = rel_l2(da.data(), db.data(), da.size());
+        std::printf("  info kv_q8 vs bf16_kv rel_l2=%.3e (bound %.1e)\n", rel, kQ8VsBf16RelL2);
+        CHECK(rel < kQ8VsBf16RelL2);
+    }
+    // (b) wmma vs splitk (+ sparse-WMMA + ref)
+    check_close("11-1 kv_q8 wmma vs splitk", o_wm, o_sk, 5e-3, -1);
+    check_close("11-1 kv_q8 sparse_wmma vs splitk", o_qw, o_sk, 5e-3, -1);
+    check_close("11-1 kv_q8 ref vs splitk", o_ref, o_sk, 5e-3, -1);
+    // (c) QSA exact-dense: all-selected sparse list == dense split-K, 0-bit-diff
+    check_bits("11-1 kv_q8 sparse_qsa == dense_splitk", o_qs.data(), o_sk.data(), o_sk.size() * 2u);
+
+    // ---- exact codec + (e) extreme 35x / 0.04x magnitude check ----
+    {
+        const auto pt  = dl<int32_t>(kv_q8.page_table, kv_q8.page_table.size / 4u);
+        const auto ptb = dl<int32_t>(kv_bf.page_table, kv_bf.page_table.size / 4u);
+        const auto kq  = dl<uint8_t>(kv_q8.k, kv_q8.k.size), vq = dl<uint8_t>(kv_q8.v, kv_q8.v.size);
+        const auto ksc = dl<float>(kv_q8.k_scales, kv_q8.k_scales.size / 4u);
+        const auto vsc = dl<float>(kv_q8.v_scales, kv_q8.v_scales.size / 4u);
+        const auto kbf = dl<uint16_t>(kv_bf.k, kv_bf.k.size / 2u);
+        const uint64_t sc_stride = kv_q8.scale_page_stride_bytes / 4u;
+        size_t v_code_bad = 0, v_scale_bad = 0, k_err_bad = 0, k_peak_bad = 0, neg128 = 0, v_peak_bad = 0;
+        std::vector<float> v_scale_by_tok(T_pre, 0.0f);
+        for (uint32_t t = 0; t < T_pre; ++t) {
+            for (uint32_t kvh = 0; kvh < nkv; ++kvh) {
+                const uint32_t row = t % kv_q8.page_tokens;
+                const uint64_t pg = uint64_t(pt[t / kv_q8.page_tokens]);
+                const size_t   boff = size_t(pg * kv_q8.page_stride_bytes + (uint64_t(row) * nkv + kvh) * HD);
+                const size_t   sidx = size_t(pg * sc_stride + uint64_t(row) * nkv + kvh);
+                const uint64_t pgb  = uint64_t(ptb[t / kv_bf.page_tokens]);
+                const size_t   boff_bf = size_t((pgb * kv_bf.page_stride_bytes) / 2u + (uint64_t(row) * nkv + kvh) * HD);
+                float amax = 0.0f;
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const float x = b2f(v_pre[(size_t(t) * nkv + kvh) * HD + d]);
+                    if (std::isfinite(x)) amax = std::fmax(amax, std::fabs(x));
+                }
+                const float sc_ref = std::fmax(amax * (1.0f / 127.0f), 1.0e-12f);
+                if (std::memcmp(&sc_ref, &vsc[sidx], 4u) != 0) ++v_scale_bad;
+                if (kvh == 0) v_scale_by_tok[t] = vsc[sidx];
+                int vpeak = 0;
+                for (uint32_t d = 0; d < HD; ++d) {
+                    float x = b2f(v_pre[(size_t(t) * nkv + kvh) * HD + d]);
+                    if (!std::isfinite(x)) x = 0.0f;
+                    const float q = std::fmin(127.0f, std::fmax(-127.0f, x / sc_ref));
+                    const int8_t c_ref = static_cast<int8_t>(std::nearbyint(q));
+                    if (static_cast<uint8_t>(c_ref) != vq[boff + d]) ++v_code_bad;
+                    vpeak = std::max(vpeak, std::abs(int(static_cast<int8_t>(vq[boff + d]))));
+                    if (vq[boff + d] == 0x80u) ++neg128;
+                }
+                if (vpeak != 127) ++v_peak_bad;
+                int kpeak = 0;
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const int8_t c = static_cast<int8_t>(kq[boff + d]);
+                    if (kq[boff + d] == 0x80u) ++neg128;
+                    kpeak = std::max(kpeak, std::abs(int(c)));
+                    const float err = std::fabs(float(c) * ksc[sidx] - b2f(kbf[boff_bf + d]));
+                    if (!(err <= 0.5f * ksc[sidx] * 1.0001f + 1e-30f)) ++k_err_bad;
+                }
+                if (kpeak != 127) ++k_peak_bad;
+            }
+        }
+        CHECK(v_code_bad == 0u && v_scale_bad == 0u && k_err_bad == 0u && k_peak_bad == 0u && v_peak_bad == 0u && neg128 == 0u);
+        const float typ = v_scale_by_tok[0];
+        CHECK(v_scale_by_tok[5] > 20.0f * typ);
+        CHECK(v_scale_by_tok[19] < 0.1f * typ && v_scale_by_tok[19] > 0.0f);
+        size_t nz19 = 0;
+        {
+            const uint64_t pg = uint64_t(pt[19 / kv_q8.page_tokens]);
+            const size_t   boff = size_t(pg * kv_q8.page_stride_bytes + uint64_t(19 % kv_q8.page_tokens) * nkv * HD);
+            for (uint32_t d = 0; d < HD; ++d) nz19 += (vq[boff + d] != 0u);
+        }
+        CHECK(nz19 >= 100u);
+    }
+
+    // (d) prefix export -> import into slot 1, then decode pos = T_pre on both slots: 0-bit-diff
+    const PleContext ple{77, 88};
+    pool_q8->commit_tokens(0, T_pre, ple);
+    pool_bf->commit_tokens(0, T_pre, ple);
+    std::vector<uint8_t> px;
+    CHECK_OK(pool_q8->export_slot_prefix(0, 0, gpu.stage, &px));
+    CHECK(px.size() == pool_q8->prefix_rank_bytes(T_pre));
+    CHECK_OK(pool_q8->import_slot_prefix(1, 0, T_pre, ple, gpu.stage, px));
+
+    const auto qg1 = rand_bf16(r, nq * 2u * HD, 1.2), k1 = rand_bf16(r, nkv * HD, 1.2), v1 = rand_bf16(r, nkv * HD, 1.2);
+    auto dqg1 = dup(qg1), dk1 = dup(k1), dv1 = dup(v1);
+    auto dq0 = dalloc(nq * HD * 2u), dg0 = dalloc(nq * HD * 2u), do0 = dalloc(nq * HD * 2u);
+    auto dq1 = dalloc(nq * HD * 2u), dg1 = dalloc(nq * HD * 2u), do1 = dalloc(nq * HD * 2u);
+    auto do_bf = dalloc(nq * HD * 2u);
+    auto b_dec0 = make_batch({0, 1}, {0}, {0}, {static_cast<int32_t>(T_pre)}, {0});
+    auto b_dec1 = make_batch({0, 1}, {1}, {1}, {static_cast<int32_t>(T_pre)}, {1});
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec0.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_bf, dq0.view(), dg0.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec0.b, gd, dq0.view(), dg0.view(), kv_bf, do_bf.view(), dws.view(), true));
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec0.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_q8, dq0.view(), dg0.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec0.b, gd, dq0.view(), dg0.view(), kv_q8, do0.view(), dws.view(), true));
+    CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_dec1.b, gd, dqg1.view(), dk1.view(), dv1.view(), dqw.view(),
+                                          dkw.view(), kv_q8, dq1.view(), dg1.view()));
+    CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b_dec1.b, gd, dq1.view(), dg1.view(), kv_q8, do1.view(), dws.view(), true));
+    sync();
+    const auto dec0 = dl<uint16_t>(do0.view(), nq * HD), dec1 = dl<uint16_t>(do1.view(), nq * HD);
+    const auto dec_bf = dl<uint16_t>(do_bf.view(), nq * HD);
+    check_bits("11-1 kv_q8 prefix_import decode 0-bit-diff", dec0.data(), dec1.data(), dec0.size() * 2u);
+    {
+        const auto da = dec(dec0), db = dec(dec_bf);
+        const double rel = rel_l2(da.data(), db.data(), da.size());
+        std::printf("  info kv_q8 decode vs bf16_kv rel_l2=%.3e\n", rel);
+        CHECK(rel < kQ8VsBf16RelL2);
+    }
+    std::printf("  ok   kv_q8 T=%u+1 decode/WMMA/QSA/ref/prefix/codec passed (bytes=%zu vs bf16=%zu)\n", T_pre,
+                pool_q8->prefix_rank_bytes(T_pre), pool_bf->prefix_rank_bytes(T_pre));
+}
+
+// [11-2] GDN fast prefill modes 1/2 (compact scaled-FP16 W/U/P) vs launch_gdn_chunk64_prefill_ref
+void test_gdn_fast_prefill_11_2_property() {
+    std::printf("[11-2] GDN fast prefill modes 1/2 (compact scaled-FP16 W/U/P) vs launch_gdn_chunk64_prefill_ref\n");
+    Rng r(0x11B2ULL);
+    const GdnDims d{};
+    const size_t nv = d.num_v_heads, HD = d.head_dim, SZ = nv * HD * HD, ROW = nv * HD;
+    const uint64_t rec = static_cast<uint64_t>(SZ) * 4u;
+    constexpr size_t kMaxSeq = 2;
+    constexpr uint64_t kGuard = 4096;
+    auto dstate = dalloc((1u + 2u * kMaxSeq) * rec);
+    const SlotStateView sv{dstate.view(), rec};
+    std::vector<float> init(SZ);
+    for (auto& x : init) x = static_cast<float>(r.gauss() * 0.1);
+    upload_bytes(dstate.view(0, rec), init.data(), rec);
+    auto to_f = [](const std::vector<uint16_t>& h) {
+        std::vector<float> f(h.size());
+        for (size_t i = 0; i < h.size(); ++i) f[i] = b2f(h[i]);
+        return f;
+    };
+
+    struct Case {
+        const char* tag;
+        std::vector<int32_t> cu;
+        std::vector<int32_t> sin_rec;
+        bool mixed;
+        int sub;
+    };
+    const Case cases[] = {
+        {"T=192 normal", {0, 192}, {0}, false, 0},
+        {"T=192 mixed 1e-3..1e3", {0, 192}, {-1}, true, 0},
+        {"multiseq {65,127} mixed", {0, 65, 192}, {0, -1}, true, 0},
+        {"T=1", {0, 1}, {0}, false, 0},
+        {"T=63 odd mixed", {0, 63}, {-1}, true, 0},
+        {"T=192 sub=64 mixed (carry)", {0, 192}, {0}, true, 64},
+        {"T=200 sub=128 (tail slice)", {0, 200}, {0}, false, 128},
+    };
+    for (const auto& tc : cases) {
+        const size_t T = static_cast<size_t>(tc.cu.back()), ns = tc.cu.size() - 1u;
+        GdnIn in = gdn_gen(r, T, d);
+        if (tc.mixed) {
+            for (size_t t = 0; t < T; ++t) {
+                const float qs = ((t & 1u) != 0u) ? 1e3f : 1e-3f;
+                const float vs = ((t & 2u) != 0u) ? 1e3f : 1e-3f;
+                for (size_t c = 0; c < ROW; ++c) {
+                    in.q[t * ROW + c] *= qs;
+                    in.v[t * ROW + c] *= vs;
+                }
+            }
+        }
+        const GdnDev dv = gdn_upload(in);
+        auto make = [&](size_t rec0) {
+            std::vector<int32_t> so(T, -1);
+            for (size_t s = 0; s < ns; ++s) so[static_cast<size_t>(tc.cu[s + 1] - 1)] = static_cast<int32_t>(rec0 + s);
+            return make_batch(tc.cu, tc.sin_rec, so, iota_i(T), std::vector<int32_t>(T, 0));
+        };
+        auto b_ref = make(1u), b_chk = make(1u + kMaxSeq);
+        const uint64_t qrow = ROW * 4u, brow = nv * 4u, orow = ROW * 2u;
+        auto o_ref = dalloc(T * orow), o_chk = dalloc(T * orow);
+
+        CHECK_OK(gdn_run(&launch_gdn_chunk64_prefill_ref, b_ref, d, dv, 0, T, sv, o_ref, 0));
+        sync();
+        const auto f_ref = to_f(dl<uint16_t>(o_ref.view(), T * ROW));
+        std::vector<std::vector<float>> s_ref(ns);
+        for (size_t s = 0; s < ns; ++s) s_ref[s] = dl<float>(dstate.view((1u + s) * rec, rec), SZ);
+
+        const uint64_t wsb = gdn_chunk64_workspace_bytes(static_cast<uint32_t>(T), d);
+        auto ws = dalloc(wsb + kGuard, false);
+        for (const int mode : {1, 2}) {
+            CHECK_OK(gpu.st->memset_async(ws.view(), 0xFF, wsb + kGuard));
+            CHECK_OK(gpu.st->memset_async(ws.view(wsb, kGuard), 0xA5, kGuard));
+            gdn_wmma_set_fast_prefill_override_for_test(mode);
+            gdn_wmma_set_subchunk_override_for_test(tc.sub);
+            CHECK_OK(launch_gdn_chunk64_prefill(*gpu.st, b_chk.b, d, dv.q.view(0, T * qrow), dv.k.view(0, T * qrow),
+                                                dv.v.view(0, T * qrow), dv.beta.view(0, T * brow),
+                                                dv.g.view(0, T * brow), sv, o_chk.view(0, T * orow), ws.view(0, wsb)));
+            sync();
+            gdn_wmma_set_fast_prefill_override_for_test(-1);
+            gdn_wmma_set_subchunk_override_for_test(-1);
+
+            std::vector<uint8_t> guard(kGuard);
+            download_bytes(ws.view(wsb, kGuard), guard.data(), kGuard);
+            const bool guard_ok = std::all_of(guard.begin(), guard.end(), [](uint8_t b) { return b == 0xA5u; });
+
+            const auto f_chk = to_f(dl<uint16_t>(o_chk.view(), T * ROW));
+            size_t nonfinite = 0;
+            for (const float x : f_chk) nonfinite += std::isfinite(x) ? 0u : 1u;
+            const double ro = rel_l2(f_chk.data(), f_ref.data(), f_ref.size());
+            double worst_row = 0.0;
+            for (size_t row = 0; row < T * nv; ++row) {
+                double num = 0.0, den = 0.0;
+                for (size_t x = 0; x < HD; ++x) {
+                    const double a = f_chk[row * HD + x], b = f_ref[row * HD + x];
+                    num += (a - b) * (a - b);
+                    den += b * b;
+                }
+                if (den > 0.0) worst_row = std::max(worst_row, std::sqrt(num / den));
+            }
+            double rs = 0.0;
+            for (size_t s = 0; s < ns; ++s) {
+                const auto sc = dl<float>(dstate.view((1u + kMaxSeq + s) * rec, rec), SZ);
+                for (const float x : sc) nonfinite += std::isfinite(x) ? 0u : 1u;
+                rs = std::max(rs, rel_l2(sc.data(), s_ref[s].data(), SZ));
+            }
+            const bool pass = nonfinite == 0 && guard_ok && ro < 2e-3 && rs < 5e-4;
+            std::printf("  %s mode=%d %-28s o_rel_l2=%.3e s_rel_l2=%.3e worst_row=%.3e nonfinite=%zu guard=%s\n",
+                        pass ? "ok  " : "FAIL", mode, tc.tag, ro, rs, worst_row, nonfinite, guard_ok ? "ok" : "OVERRUN");
+            CHECK(nonfinite == 0);
+            CHECK(guard_ok);
+            CHECK(ro < 2e-3);
+            CHECK(rs < 5e-4);
+        }
+    }
+    gdn_wmma_set_fast_prefill_override_for_test(-1);
+    gdn_wmma_set_subchunk_override_for_test(-1);
+}
+
+// ============================================================================
+// [12-3] / [12-7] Fused hc_write + hc_read: 0-bit-diff vs the unfused launch_hc_write + launch_hc_read for
+// T = 1..8 and 16, BF16 and F32 `y`, over two chained steps (step 2 consumes the residual / gains step 1 left), for
+// BOTH fused modes: 1 = [12-7] split (k_hc_write_norm_x: write + RMSNorm once -> unfused vec16 down / up + mix,
+// the default) and 2 = [12-3] legacy (k_hc_write_norm_down_x_i8 + up_mix commit). Also the knob-off and
+// unsupported-T / unsupported-order fallbacks.
+// ============================================================================
+void test_hc_fuse_write_norm_12_3_property() {
+    std::printf("[12-3/12-7] mHC fused hc_write + RMSNorm (modes 1, 2; T=1..8,16; BF16 / F32 y) 0-bit-diff vs unfused\n");
+    Rng          r(0x1203ULL);
+    const size_t H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H;
+
+    const auto nw_b = uni_bf16(r, N, -0.5, 1.0);
+    const auto wd_b = rand_bf16(r, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    const auto wu_b = rand_bf16(r, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
+    const auto wi_b = rand_bf16(r, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    auto dnw = dup(nw_b), dwd = dup(wd_b), dwu = dup(wu_b), dwi = dup(wi_b);
+    auto dwd_i8 = dalloc(LR * N), dwd_s = dalloc(LR * 4), dwu_i8 = dalloc(N * LR), dwu_s = dalloc(N * 4);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), uint32_t(LR), uint32_t(N)));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), uint32_t(N), uint32_t(LR)));
+    sync();
+    const HcWeights hw{dnw.view(), dwd.view(), dwu.view(), dwi.view(),
+                       dwd_i8.view(), dwd_s.view(), dwu_i8.view(), dwu_s.view(),
+                       uint32_t(H), uint32_t(HC), uint32_t(LR)};
+
+    hc_set_wmma_exact_override_for_test(0);
+    hc_set_t1_vec16_override_for_test(1);
+    hc_set_x_mtile_override_for_test(1);
+
+    // One side of the A/B: two chained write + read steps on its own h / inj / x / workspace; outputs after each step.
+    struct StepOut {
+        std::vector<uint16_t> h, x;
+        std::vector<float>    inj, hn, dws;
+    };
+    struct Inputs {
+        std::vector<uint16_t> h0;
+        std::vector<float>    inj0;
+        DeviceBuffer          y[2];  // step 1 / step 2 write operands
+        Q4DType               ydt = Q4DType::BF16;
+    };
+    const auto make_inputs = [&](uint32_t T, bool y_bf16) {
+        Inputs in;
+        in.h0  = rand_bf16(r, size_t(T) * N, 1.5);
+        in.ydt = y_bf16 ? Q4DType::BF16 : Q4DType::F32;
+        in.inj0.resize(size_t(T) * HC);
+        for (auto& v : in.inj0) v = static_cast<float>(r.sym(1.5));
+        for (auto& dy : in.y) {
+            if (y_bf16) {
+                dy = dup(rand_bf16(r, size_t(T) * H, 1.0));
+            } else {
+                std::vector<float> yf(size_t(T) * H);
+                for (auto& v : yf) v = static_cast<float>(r.gauss());
+                dy = dup(yf);
+            }
+        }
+        return in;
+    };
+    // `fused`: launch_hc_write_read (override decides whether it really fuses); else the explicit unfused pair.
+    const auto run_side = [&](const Inputs& in, uint32_t T, bool fused, bool expect_supported, StepOut out[2]) {
+        auto dh = dup(in.h0), dinj = dup(in.inj0);
+        auto dx = dalloc(size_t(T) * H * 2u);
+        auto ws = dalloc(hc_write_read_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        const uint64_t hn_bytes = q4_align256(uint64_t(T) * N * 4u);
+        for (int step = 0; step < 2; ++step) {
+            if (fused) {
+                CHECK(hc_write_read_supported(hw, dh.view(), in.y[step].view(), in.ydt, dinj.view(), dx.view(),
+                                              ws.view(), T) == expect_supported);
+                CHECK_OK(launch_hc_write_read(*gpu.st, hw, dh.view(), in.y[step].view(), in.ydt, dinj.view(),
+                                              dx.view(), ws.view(), T));
+            } else {
+                CHECK_OK(launch_hc_write(*gpu.st, dh.view(), in.y[step].view(), in.ydt, dinj.view(), T));
+                CHECK_OK(launch_hc_read(*gpu.st, hw, dh.view(), dx.view(), dinj.view(), ws.view(), T));
+            }
+            sync();
+            out[step].h   = dl<uint16_t>(dh.view(), size_t(T) * N);
+            out[step].x   = dl<uint16_t>(dx.view(), size_t(T) * H);
+            out[step].inj = dl<float>(dinj.view(), size_t(T) * HC);
+            out[step].hn  = dl<float>(ws.view(0, uint64_t(T) * N * 4u), size_t(T) * N);
+            out[step].dws = dl<float>(ws.view(hn_bytes, uint64_t(T) * LR * 4u), size_t(T) * LR);
+        }
+    };
+    const auto compare = [&](const std::string& tag, uint32_t T, const StepOut a[2], const StepOut b[2]) {
+        for (int step = 0; step < 2; ++step) {
+            const std::string t = tag + " step=" + std::to_string(step + 1);
+            check_bits((t + " h").c_str(), a[step].h.data(), b[step].h.data(), size_t(T) * N * 2u);
+            check_bits((t + " hn").c_str(), a[step].hn.data(), b[step].hn.data(), size_t(T) * N * 4u);
+            check_bits((t + " dws").c_str(), a[step].dws.data(), b[step].dws.data(), size_t(T) * LR * 4u);
+            check_bits((t + " inj").c_str(), a[step].inj.data(), b[step].inj.data(), size_t(T) * HC * 4u);
+            check_bits((t + " x").c_str(), a[step].x.data(), b[step].x.data(), size_t(T) * H * 2u);
+        }
+    };
+
+    // mode 1 = [12-7] split (default), mode 2 = [12-3] legacy 3-in-1.
+    for (const uint32_t T : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+        for (const bool y_bf16 : {true, false}) {
+            const Inputs in = make_inputs(T, y_bf16);
+            StepOut      ref[2];
+            hc_set_fuse_write_norm_override_for_test(0);
+            run_side(in, T, /*fused=*/false, false, ref);
+            // The write must actually change the residual (guards against a vacuous pass on untouched buffers).
+            CHECK(std::memcmp(ref[0].h.data(), in.h0.data(), size_t(T) * N * 2u) != 0);
+            CHECK(std::memcmp(ref[1].h.data(), ref[0].h.data(), size_t(T) * N * 2u) != 0);
+            CHECK(std::memcmp(ref[0].inj.data(), in.inj0.data(), size_t(T) * HC * 4u) != 0);
+            for (const int mode : {1, 2}) {
+                const std::string tag = "12-7 hc_fuse mode=" + std::to_string(mode) + " T=" + std::to_string(T) +
+                                        (y_bf16 ? " y=bf16" : " y=f32");
+                StepOut fus[2];
+                hc_set_fuse_write_norm_override_for_test(mode);
+                run_side(in, T, /*fused=*/true, /*expect_supported=*/true, fus);
+                compare(tag, T, ref, fus);
+            }
+        }
+    }
+
+    // Fallbacks of launch_hc_write_read stay bit-identical to the unfused pair: knob off (T = 4), T > 16 (T = 17,
+    // not fusable), and the vec16 order disabled (the unfused dispatch then uses another reduction order, so neither
+    // fused path may be taken).
+    {
+        const Inputs in4 = make_inputs(4u, true);
+        StepOut      ref[2], fb[2];
+        hc_set_fuse_write_norm_override_for_test(0);
+        run_side(in4, 4u, false, false, ref);
+        run_side(in4, 4u, true, /*expect_supported=*/false, fb);
+        compare("12-7 hc_fuse knob=0 T=4", 4u, ref, fb);
+
+        const Inputs in17 = make_inputs(17u, false);
+        StepOut      ref17[2];
+        run_side(in17, 17u, false, false, ref17);
+        for (const int mode : {1, 2}) {
+            StepOut fb17[2];
+            hc_set_fuse_write_norm_override_for_test(mode);
+            run_side(in17, 17u, true, /*expect_supported=*/false, fb17);
+            compare("12-7 hc_fuse mode=" + std::to_string(mode) + " T=17 fallback", 17u, ref17, fb17);
+        }
+
+        const Inputs in1 = make_inputs(1u, false);
+        StepOut      ref1[2];
+        hc_set_t1_vec16_override_for_test(0);
+        hc_set_fuse_write_norm_override_for_test(0);
+        run_side(in1, 1u, false, false, ref1);
+        for (const int mode : {1, 2}) {
+            StepOut fb1[2];
+            hc_set_fuse_write_norm_override_for_test(mode);
+            run_side(in1, 1u, true, /*expect_supported=*/false, fb1);
+            compare("12-7 hc_fuse mode=" + std::to_string(mode) + " vec16=0 T=1 fallback", 1u, ref1, fb1);
+        }
+        hc_set_t1_vec16_override_for_test(1);
+
+        // T >= 2 with the 4-token tiling off: the unfused up + mix is not the mt_vec16 kernel -> not fusable.
+        const Inputs in3 = make_inputs(3u, true);
+        StepOut      ref3[2];
+        hc_set_x_mtile_override_for_test(0);
+        hc_set_fuse_write_norm_override_for_test(0);
+        run_side(in3, 3u, false, false, ref3);
+        for (const int mode : {1, 2}) {
+            StepOut fb3[2];
+            hc_set_fuse_write_norm_override_for_test(mode);
+            run_side(in3, 3u, true, /*expect_supported=*/false, fb3);
+            compare("12-7 hc_fuse mode=" + std::to_string(mode) + " mtile=0 T=3 fallback", 3u, ref3, fb3);
+        }
+    }
+
+    hc_set_fuse_write_norm_override_for_test(-1);
+    hc_set_x_mtile_override_for_test(-1);
+    hc_set_t1_vec16_override_for_test(-1);
+    hc_set_wmma_exact_override_for_test(-1);
+    std::printf("  ok   hc_write_read fused (modes 1, 2) == unfused (h, hn, dws, inj, x) T in {1..8,16}, BF16 / F32 y, "
+                "2 chained steps\n");
+}
+
+// ============================================================================
+// [12-8] Native EXL3-INT8 `int8_w32` mHC mix weights (I8 + one F16 scale per 32 columns of a row) on the `sudot4`
+// Class X kernels (k_hc_norm_w32_x -> k_hc_down_w32 -> k_hc_up_mix_w32):
+//   * vs an FP64 reference on the EXACT checkpoint weights f16(scale) * q (hn, the 16-bit activation codes, d, inj, x);
+//   * vs the BF16-dequantized HcWeights on the exact BF16 kernels and on the per-row INT8 shadow kernels (the
+//     pre-[12-8] pipeline), with inj / hn bit-identical;
+//   * rows_exact: row t of an R-row launch == the T = 1 launch of that row (read, mixer), R up to 33;
+//   * fused hc_write + read (launch_hc_write_read, T = 1, 4, 8, 16, BF16 & F32 y, two chained steps) == the unfused
+//     pair, and h / inj == the shadow path's;
+//   * MAGNETO_Q4_HC_INT8_DIRECT A/B (override 0 == the shadow dispatch bit for bit);
+//   * launch_hc_quantize_w32 (MAGNETO_Q4_HC_QUANT_Q8) vs its CPU definition, then end to end;
+//   * MAGNETO_Q4_HC_NORM_X: the k_rmsnorm replacement of the shadow / BF16 collapse is 0-bit-diff.
+// ============================================================================
+// IEEE binary16 <-> FP32 (RNE), host side.
+float h2f(uint16_t h) {
+    const uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    double         v;
+    if (e == 0u) v = std::ldexp(static_cast<double>(m), -24);
+    else if (e == 31u) v = (m != 0u) ? std::numeric_limits<double>::quiet_NaN() : std::numeric_limits<double>::infinity();
+    else v = std::ldexp(static_cast<double>(m | 0x400u), static_cast<int>(e) - 25);
+    return static_cast<float>((h & 0x8000u) ? -v : v);
+}
+uint16_t f2h(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+    const double   a    = std::fabs(static_cast<double>(f));
+    if (!(a == a)) return static_cast<uint16_t>(sign | 0x7E00u);
+    if (a >= 65520.0) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (a == 0.0) return sign;
+    int ex = 0;
+    (void)std::frexp(a, &ex);
+    ex -= 1;                                           // floor(log2(a))
+    if (ex < -14) ex = -14;                            // subnormal range: fixed quantum 2^-24
+    const double r = std::nearbyint(std::ldexp(a, 10 - ex));  // RNE; [1024, 2048] normal, [0, 1024] subnormal
+    if (ex == -14 && r < 1024.0) return static_cast<uint16_t>(sign | static_cast<uint16_t>(r));
+    uint32_t mant = static_cast<uint32_t>(r);
+    int      be   = ex + 15;
+    if (mant == 2048u) {
+        mant = 1024u;
+        ++be;
+    }
+    if (be >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(be) << 10) | (mant - 1024u));
+}
+
+struct HcRefEx {
+    std::vector<double> hn, d, x, inj;  // [T, hc*H], [T, LR], [T, H], [T, hc]
+};
+// hc_reference with the intermediates kept (FP64; `wd` / `wu` / `wi` are the exact FP32 weight values).
+void hc_reference_ex(size_t T, size_t H, size_t HC, size_t LR, const std::vector<uint16_t>& h,
+                     const std::vector<double>& nw, const std::vector<float>& wd, const std::vector<float>& wu,
+                     const std::vector<float>& wi, HcRefEx& o) {
+    const size_t N = HC * H;
+    o.hn.assign(T * N, 0.0);
+    o.d.assign(T * LR, 0.0);
+    o.x.assign(T * H, 0.0);
+    o.inj.assign(T * HC, 0.0);
+    std::vector<double> tmp(H), a(N);
+    for (size_t t = 0; t < T; ++t) {
+        double* hn = &o.hn[t * N];
+        for (size_t s = 0; s < HC; ++s) {
+            for (size_t i = 0; i < H; ++i) tmp[i] = static_cast<double>(b2f(h[(t * HC + s) * H + i]));
+            rms0c(tmp.data(), nw.data() + s * H, H, hn + s * H);
+        }
+        for (size_t j = 0; j < LR; ++j) {
+            double acc = 0;
+            for (size_t i = 0; i < N; ++i) acc += static_cast<double>(wd[j * N + i]) * hn[i];
+            o.d[t * LR + j] = silu(acc / static_cast<double>(HC));
+        }
+        for (size_t i = 0; i < N; ++i) {
+            double acc = 0;
+            for (size_t j = 0; j < LR; ++j) acc += static_cast<double>(wu[i * LR + j]) * o.d[t * LR + j];
+            a[i] = sigm(acc);
+        }
+        for (size_t i = 0; i < H; ++i) {
+            double acc = 0;
+            for (size_t s = 0; s < HC; ++s) acc += a[s * H + i] * hn[s * H + i];
+            o.x[t * H + i] = acc / static_cast<double>(HC);
+        }
+        for (size_t s = 0; s < HC; ++s) {
+            double acc = 0;
+            for (size_t i = 0; i < N; ++i) acc += static_cast<double>(wi[s * N + i]) * hn[i];
+            o.inj[t * HC + s] = 2.0 * sigm(acc / static_cast<double>(HC));
+        }
+    }
+}
+
+void test_hc_int8_w32_12_8_property() {
+    std::printf("[12-8] mHC native int8_w32 (sudot4 + group-32 F16 scales): read / mixer / fused write, T=1..33, "
+                "BF16 & F32 y; INT8_DIRECT A/B; quantize_w32; norm_x\n");
+    Rng          r(0x1208ULL);
+    const size_t H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H, G = kQ4HcW32Group;
+
+    // ---- native int8_w32 weights exactly as a checkpoint stores them ----
+    const auto make_w32 = [&](size_t rows, size_t cols, double target_std, std::vector<int8_t>& q,
+                              std::vector<uint16_t>& sc) {
+        q.resize(rows * cols);
+        sc.resize(rows * cols / G);
+        for (auto& v : q) v = static_cast<int8_t>(static_cast<int32_t>(r.below(255u)) - 127);
+        for (size_t i = 0; i < q.size(); i += 4099u) q[i] = static_cast<int8_t>(-128);  // legal two's complement I8
+        for (auto& s : sc) s = f2h(static_cast<float>(target_std / 73.0 * (0.25 + 1.5 * r.uni())));
+    };
+    // w[r, c] = f16(scale[r, c / 32]) * q[r, c]: exact in FP32 (11-bit x 8-bit significands).
+    const auto deq_f32 = [&](const std::vector<int8_t>& q, const std::vector<uint16_t>& sc) {
+        std::vector<float> w(q.size());
+        for (size_t i = 0; i < q.size(); ++i) w[i] = h2f(sc[i / G]) * static_cast<float>(q[i]);
+        return w;
+    };
+    const auto to_bf16 = [](const std::vector<float>& w) {
+        std::vector<uint16_t> b(w.size());
+        for (size_t i = 0; i < w.size(); ++i) b[i] = f2b(w[i]);
+        return b;
+    };
+    {   // host F16 helpers: round trip on every finite bit pattern
+        size_t bad = 0;
+        for (uint32_t b = 0; b < 0x10000u; ++b) {
+            if (((b >> 10) & 0x1Fu) == 31u) continue;
+            bad += (f2h(h2f(static_cast<uint16_t>(b))) != static_cast<uint16_t>(b)) ? 1u : 0u;
+        }
+        CHECK(bad == 0);
+    }
+
+    std::vector<int8_t>   qd, qu;
+    std::vector<uint16_t> sd, su;
+    make_w32(LR, N, 3.0 / std::sqrt(static_cast<double>(N)), qd, sd);
+    make_w32(N, LR, 3.0 / std::sqrt(static_cast<double>(LR)), qu, su);
+    const auto wdf = deq_f32(qd, sd), wuf = deq_f32(qu, su);  // exact checkpoint weights
+    const auto wd_b = to_bf16(wdf), wu_b = to_bf16(wuf);      // the loader's BF16 dequantization
+    std::vector<float> wdf_b(wd_b.size()), wuf_b(wu_b.size());
+    for (size_t i = 0; i < wd_b.size(); ++i) wdf_b[i] = b2f(wd_b[i]);
+    for (size_t i = 0; i < wu_b.size(); ++i) wuf_b[i] = b2f(wu_b[i]);
+    const auto nw_b = uni_bf16(r, N, -0.5, 1.0);
+    const auto wi_b = rand_bf16(r, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    const auto nwd  = dec(nw_b);
+    std::vector<float> wif(wi_b.size());
+    for (size_t i = 0; i < wi_b.size(); ++i) wif[i] = b2f(wi_b[i]);
+
+    auto dnw = dup(nw_b), dwd = dup(wd_b), dwu = dup(wu_b), dwi = dup(wi_b);
+    auto dqd = dup(qd), dsd = dup(sd), dqu = dup(qu), dsu = dup(su);
+    auto dwd_i8 = dalloc(LR * N), dwd_s = dalloc(LR * 4), dwu_i8 = dalloc(N * LR), dwu_s = dalloc(N * 4);
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwd.view(), dwd_i8.view(), dwd_s.view(), uint32_t(LR), uint32_t(N)));
+    CHECK_OK(launch_hc_quantize_i8(*gpu.st, dwu.view(), dwu_i8.view(), dwu_s.view(), uint32_t(N), uint32_t(LR)));
+    sync();
+
+    HcWeights hw_bf;  // BF16 dequantization only (exact BF16 Class X kernels)
+    hw_bf.norm_w = dnw.view();
+    hw_bf.w_down = dwd.view();
+    hw_bf.w_up   = dwu.view();
+    hw_bf.w_inj  = dwi.view();
+    HcWeights hw_sh = hw_bf;  // + per-row INT8 shadows: the pre-[12-8] decode pipeline of these tensors
+    hw_sh.w_down_i8 = dwd_i8.view();
+    hw_sh.w_down_s  = dwd_s.view();
+    hw_sh.w_up_i8   = dwu_i8.view();
+    hw_sh.w_up_s    = dwu_s.view();
+    HcWeights hw_nat = hw_bf;  // + native int8_w32, no shadows: what the graph builds for EXL3-INT8 L20..39 + mixer
+    hw_nat.w_down_q  = dqd.view();
+    hw_nat.w_down_qs = dsd.view();
+    hw_nat.w_up_q    = dqu.view();
+    hw_nat.w_up_qs   = dsu.view();
+    HcWeights hw_all = hw_sh;  // everything (A/B of the dispatch on one object)
+    hw_all.w_down_q  = dqd.view();
+    hw_all.w_down_qs = dsd.view();
+    hw_all.w_up_q    = dqu.view();
+    hw_all.w_up_qs   = dsu.view();
+
+    hc_set_wmma_exact_override_for_test(0);
+    hc_set_t1_vec16_override_for_test(1);
+    hc_set_x_mtile_override_for_test(1);
+    hc_set_fuse_write_norm_override_for_test(1);
+    hc_set_norm_x_override_for_test(1);
+    hc_set_int8_direct_override_for_test(1);
+    CHECK(hc_int8_direct_enabled());
+    CHECK(hc_w32_supported(hw_nat, true) && hc_w32_supported(hw_nat, false) && hc_w32_supported(hw_all, true));
+    CHECK(!hc_w32_supported(hw_sh, true) && !hc_w32_supported(hw_bf, false));
+    {   // a native set with a missing tensor or a non-production geometry is not routed
+        HcWeights p = hw_nat;
+        p.w_up_qs   = DeviceView{};
+        CHECK(!hc_w32_supported(p, true));
+        HcWeights g = hw_nat;
+        g.lowrank   = 128u;
+        CHECK(!hc_w32_supported(g, true));
+    }
+    hc_set_int8_direct_override_for_test(0);
+    CHECK(!hc_int8_direct_enabled() && !hc_w32_supported(hw_nat, true));
+    hc_set_int8_direct_override_for_test(1);
+
+    struct Out {
+        std::vector<uint16_t> x, xm;
+        std::vector<float>    inj, hn, dws, ha;
+        std::vector<uint8_t>  hq;
+    };
+    const auto run_read = [&](const HcWeights& hw, const uint16_t* h_rows, size_t R, bool want_q) {
+        Out            o;
+        const uint32_t T = static_cast<uint32_t>(R);
+        auto           dh = dalloc(R * N * 2, false);
+        upload_bytes(dh.view(), h_rows, R * N * 2);
+        auto dx = dalloc(R * H * 2), dinj = dalloc(R * HC * 4), dxm = dalloc(R * H * 2);
+        auto ws = dalloc(hc_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        CHECK_OK(launch_hc_mixer(*gpu.st, hw, dh.view(), dxm.view(), ws.view(), T));
+        CHECK_OK(launch_hc_read(*gpu.st, hw, dh.view(), dx.view(), dinj.view(), ws.view(), T));
+        sync();
+        o.x   = dl<uint16_t>(dx.view(), R * H);
+        o.xm  = dl<uint16_t>(dxm.view(), R * H);
+        o.inj = dl<float>(dinj.view(), R * HC);
+        o.hn  = dl<float>(ws.view(0, R * N * 4), R * N);
+        o.dws = dl<float>(ws.view(q4_align256(R * N * 4), R * LR * 4), R * LR);
+        if (want_q) {
+            const uint64_t qo = hc_w32_scratch_offset(T, uint32_t(H), uint32_t(HC), uint32_t(LR));
+            o.hq = dl<uint8_t>(ws.view(qo, R * N * 2), R * N * 2);
+            o.ha = dl<float>(ws.view(qo + q4_align256(R * N * 2), R * (N / G) * 4), R * (N / G));
+        }
+        return o;
+    };
+    const auto rel_x = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double x = static_cast<double>(b2f(a[i])), y = static_cast<double>(b2f(b[i]));
+            num += (x - y) * (x - y);
+            den += y * y;
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+    };
+
+    // ---- read / mixer: accuracy, cross-path parity, rows_exact ----
+    for (const size_t R : {size_t(1), size_t(4), size_t(8), size_t(16), size_t(17), size_t(33)}) {
+        const auto        hR   = rand_bf16(r, R * N, 1.5);
+        const std::string rtag = " [w32 R=" + std::to_string(R) + "]";
+        const Out         nat  = run_read(hw_nat, hR.data(), R, /*want_q=*/true);
+
+        HcRefEx ref;  // FP64 on the exact checkpoint weights
+        hc_reference_ex(R, H, HC, LR, hR, nwd, wdf, wuf, wif, ref);
+        {
+            Acc ah(("hn F32 vs FP64" + rtag).c_str()), ad(("d = silu(W_down hn / 4) vs FP64" + rtag).c_str());
+            Acc ax(("hc_read x vs FP64 exact-weights" + rtag).c_str()), am(("hc_mixer x vs FP64" + rtag).c_str());
+            Acc ai(("hc_read inj vs FP64" + rtag).c_str());
+            for (size_t i = 0; i < R * N; ++i) ah.f32(nat.hn[i], ref.hn[i], i, 1e-5, 1e-6);
+            for (size_t i = 0; i < R * LR; ++i) ad.f32(nat.dws[i], ref.d[i], i, 1e-3, 3e-4);
+            for (size_t i = 0; i < R * H; ++i) {
+                ax.bf(nat.x[i], ref.x[i], i, 2e-3);
+                am.bf(nat.xm[i], ref.x[i], i, 2e-3);
+            }
+            for (size_t i = 0; i < R * HC; ++i) ai.f32(nat.inj[i], ref.inj[i], i, 1e-4, 1e-6);
+            ah.finish();
+            ad.finish();
+            ax.finish();
+            am.finish();
+            ai.finish();
+            // d is the tight probe of the integer path: FP32-grade, far below BF16 / per-row INT8 weight rounding.
+            const double rd = rel_l2(nat.dws.data(), ref.d.data(), R * LR);
+            CHECK(rd < 2e-4);
+            std::printf("  ok   %-52s rel_l2=%.3e\n", ("d native vs FP64" + rtag).c_str(), rd);
+        }
+        check_bits(("hc_mixer x == hc_read x (native)" + rtag).c_str(), nat.xm.data(), nat.x.data(), R * H * 2);
+
+        // 16-bit activation codes: hn ~= ha[g] * (256 * int8(hi) + uint8(lo)) within half a step; every group's
+        // largest code is +-32767 (the group amax spans the 4 threads that own the 32 columns).
+        {
+            size_t bad_step = 0, bad_peak = 0;
+            for (size_t t = 0; t < R; ++t) {
+                for (size_t g = 0; g < N / G; ++g) {
+                    const double   step = static_cast<double>(nat.ha[t * (N / G) + g]);
+                    const uint8_t* gp   = &nat.hq[(t * (N / G) + g) * 64u];
+                    int            peak = 0;
+                    for (size_t i = 0; i < G; ++i) {
+                        const int    code = static_cast<int>(static_cast<int8_t>(gp[i])) * 256 + static_cast<int>(gp[32u + i]);
+                        const double x    = static_cast<double>(nat.hn[t * N + g * G + i]);
+                        peak              = std::max(peak, std::abs(code));
+                        if (!(std::fabs(x - step * code) <= 0.56 * step + 1e-30)) ++bad_step;
+                    }
+                    if (peak != 32767) ++bad_peak;
+                }
+            }
+            CHECK(bad_step == 0);
+            CHECK(bad_peak == 0);
+            std::printf("  ok   %-52s bad_step=%zu bad_peak=%zu\n", ("hq / ha 16-bit codes" + rtag).c_str(), bad_step, bad_peak);
+        }
+
+        // BF16-dequantized weights on the exact BF16 kernels and on the per-row INT8 shadow kernels.
+        hc_set_int8_direct_override_for_test(0);
+        const Out bfo = run_read(hw_bf, hR.data(), R, false);
+        const Out sho = run_read(hw_sh, hR.data(), R, false);
+        const Out abo = run_read(hw_all, hR.data(), R, false);  // DIRECT=0 on the full object == the shadow dispatch
+        hc_set_int8_direct_override_for_test(1);
+        const Out aon = run_read(hw_all, hR.data(), R, false);  // DIRECT=1 on the full object == the native-only one
+        check_bits(("INT8_DIRECT=0 x == shadow path" + rtag).c_str(), abo.x.data(), sho.x.data(), R * H * 2);
+        check_bits(("INT8_DIRECT=0 inj == shadow path" + rtag).c_str(), abo.inj.data(), sho.inj.data(), R * HC * 4);
+        check_bits(("INT8_DIRECT=1 x == native-only" + rtag).c_str(), aon.x.data(), nat.x.data(), R * H * 2);
+        check_bits(("INT8_DIRECT=1 inj == native-only" + rtag).c_str(), aon.inj.data(), nat.inj.data(), R * HC * 4);
+        // The RMSNorm output and the gains do not involve the mix weights: bit-identical across all three paths.
+        check_bits(("hn native == BF16 path" + rtag).c_str(), nat.hn.data(), bfo.hn.data(), R * N * 4);
+        check_bits(("hn native == shadow path" + rtag).c_str(), nat.hn.data(), sho.hn.data(), R * N * 4);
+        check_bits(("inj native == BF16 path" + rtag).c_str(), nat.inj.data(), bfo.inj.data(), R * HC * 4);
+        check_bits(("inj native == shadow path" + rtag).c_str(), nat.inj.data(), sho.inj.data(), R * HC * 4);
+        {
+            HcRefEx refb;  // FP64 on the BF16-dequantized weights: what the BF16 kernels approximate
+            hc_reference_ex(R, H, HC, LR, hR, nwd, wdf_b, wuf_b, wif, refb);
+            Acc ab(("BF16-dequant path x vs its FP64" + rtag).c_str());
+            for (size_t i = 0; i < R * H; ++i) ab.bf(bfo.x[i], refb.x[i], i, 2e-3);
+            ab.finish();
+            const double e_nat = rel_l2(nat.dws.data(), ref.d.data(), R * LR);   // native vs the checkpoint weights
+            const double e_bf  = rel_l2(bfo.dws.data(), ref.d.data(), R * LR);   // BF16 dequant vs the checkpoint
+            const double e_sh  = rel_l2(sho.dws.data(), ref.d.data(), R * LR);   // + per-row INT8 shadow
+            const double x_bf  = rel_x(nat.x, bfo.x), x_sh = rel_x(nat.x, sho.x);
+            CHECK(e_nat < e_bf);   // lossless weights beat the BF16 round trip ...
+            CHECK(e_nat < e_sh);   // ... and the double quantization of the shadow
+            CHECK(x_bf < 1e-2);
+            CHECK(x_sh < 5e-2);
+            std::printf("  ok   %-52s d err: native=%.2e bf16=%.2e shadow=%.2e | x native vs bf16=%.2e shadow=%.2e\n",
+                        ("native vs BF16-dequant / shadow" + rtag).c_str(), e_nat, e_bf, e_sh, x_bf, x_sh);
+        }
+
+        // rows_exact: every row alone (T = 1) is bit-identical to that row of the R-row launch.
+        if (R > 1) {
+            size_t bad = 0;
+            for (size_t t = 0; t < R; ++t) {
+                const Out one = run_read(hw_nat, &hR[t * N], 1, false);
+                bad += std::memcmp(one.x.data(), &nat.x[t * H], H * 2) != 0 ? 1u : 0u;
+                bad += std::memcmp(one.xm.data(), &nat.xm[t * H], H * 2) != 0 ? 1u : 0u;
+                bad += std::memcmp(one.inj.data(), &nat.inj[t * HC], HC * 4) != 0 ? 1u : 0u;
+                bad += std::memcmp(one.dws.data(), &nat.dws[t * LR], LR * 4) != 0 ? 1u : 0u;
+                bad += std::memcmp(one.hn.data(), &nat.hn[t * N], N * 4) != 0 ? 1u : 0u;
+            }
+            CHECK(bad == 0);
+            std::printf("  %s %-52s mismatching (row, tensor) pairs=%zu\n", bad == 0 ? "ok  " : "FAIL",
+                        ("rows_exact x / mixer / inj / d / hn" + rtag).c_str(), bad);
+        }
+    }
+
+    // ---- fused hc_write + read (launch_hc_write_read) on native weights ----
+    {
+        struct StepOut {
+            std::vector<uint16_t> h, x;
+            std::vector<float>    inj, hn, dws;
+        };
+        struct Inputs {
+            std::vector<uint16_t> h0;
+            std::vector<float>    inj0;
+            DeviceBuffer          y[2];
+            Q4DType               ydt = Q4DType::BF16;
+        };
+        const auto make_inputs = [&](uint32_t T, bool y_bf16) {
+            Inputs in;
+            in.h0  = rand_bf16(r, size_t(T) * N, 1.5);
+            in.ydt = y_bf16 ? Q4DType::BF16 : Q4DType::F32;
+            in.inj0.resize(size_t(T) * HC);
+            for (auto& v : in.inj0) v = static_cast<float>(r.sym(1.5));
+            for (auto& dy : in.y) {
+                if (y_bf16) {
+                    dy = dup(rand_bf16(r, size_t(T) * H, 1.0));
+                } else {
+                    std::vector<float> yf(size_t(T) * H);
+                    for (auto& v : yf) v = static_cast<float>(r.gauss());
+                    dy = dup(yf);
+                }
+            }
+            return in;
+        };
+        const auto run_side = [&](const HcWeights& hw, const Inputs& in, uint32_t T, bool fused, bool expect_supported,
+                                  StepOut out[2]) {
+            auto dh = dup(in.h0), dinj = dup(in.inj0);
+            auto dx = dalloc(size_t(T) * H * 2u);
+            auto ws = dalloc(hc_write_read_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+            const uint64_t hn_bytes = q4_align256(uint64_t(T) * N * 4u);
+            for (int step = 0; step < 2; ++step) {
+                if (fused) {
+                    CHECK(hc_write_read_supported(hw, dh.view(), in.y[step].view(), in.ydt, dinj.view(), dx.view(),
+                                                  ws.view(), T) == expect_supported);
+                    CHECK_OK(launch_hc_write_read(*gpu.st, hw, dh.view(), in.y[step].view(), in.ydt, dinj.view(),
+                                                  dx.view(), ws.view(), T));
+                } else {
+                    CHECK_OK(launch_hc_write(*gpu.st, dh.view(), in.y[step].view(), in.ydt, dinj.view(), T));
+                    CHECK_OK(launch_hc_read(*gpu.st, hw, dh.view(), dx.view(), dinj.view(), ws.view(), T));
+                }
+                sync();
+                out[step].h   = dl<uint16_t>(dh.view(), size_t(T) * N);
+                out[step].x   = dl<uint16_t>(dx.view(), size_t(T) * H);
+                out[step].inj = dl<float>(dinj.view(), size_t(T) * HC);
+                out[step].hn  = dl<float>(ws.view(0, uint64_t(T) * N * 4u), size_t(T) * N);
+                out[step].dws = dl<float>(ws.view(hn_bytes, uint64_t(T) * LR * 4u), size_t(T) * LR);
+            }
+        };
+        const auto compare = [&](const std::string& tag, uint32_t T, const StepOut a[2], const StepOut b[2]) {
+            for (int step = 0; step < 2; ++step) {
+                const std::string t = tag + " step=" + std::to_string(step + 1);
+                check_bits((t + " h").c_str(), a[step].h.data(), b[step].h.data(), size_t(T) * N * 2u);
+                check_bits((t + " hn").c_str(), a[step].hn.data(), b[step].hn.data(), size_t(T) * N * 4u);
+                check_bits((t + " dws").c_str(), a[step].dws.data(), b[step].dws.data(), size_t(T) * LR * 4u);
+                check_bits((t + " inj").c_str(), a[step].inj.data(), b[step].inj.data(), size_t(T) * HC * 4u);
+                check_bits((t + " x").c_str(), a[step].x.data(), b[step].x.data(), size_t(T) * H * 2u);
+            }
+        };
+        for (const uint32_t T : {1u, 4u, 8u, 16u}) {
+            for (const bool y_bf16 : {true, false}) {
+                const Inputs      in  = make_inputs(T, y_bf16);
+                const std::string tag = "12-8 w32 write_read T=" + std::to_string(T) + (y_bf16 ? " y=bf16" : " y=f32");
+                StepOut           ref[2], fus[2], knob0[2], sh[2];
+                run_side(hw_nat, in, T, /*fused=*/false, false, ref);  // launch_hc_write + native launch_hc_read
+                CHECK(std::memcmp(ref[0].h.data(), in.h0.data(), size_t(T) * N * 2u) != 0);
+                CHECK(std::memcmp(ref[1].h.data(), ref[0].h.data(), size_t(T) * N * 2u) != 0);
+                CHECK(std::memcmp(ref[0].inj.data(), in.inj0.data(), size_t(T) * HC * 4u) != 0);
+                for (const int mode : {1, 2}) {  // any fused mode: the write rides in the native norm launch
+                    hc_set_fuse_write_norm_override_for_test(mode);
+                    run_side(hw_nat, in, T, /*fused=*/true, /*expect_supported=*/true, fus);
+                    compare(tag + " mode=" + std::to_string(mode), T, ref, fus);
+                }
+                hc_set_fuse_write_norm_override_for_test(0);  // knob off: write + native read, same bits
+                run_side(hw_nat, in, T, /*fused=*/true, /*expect_supported=*/false, knob0);
+                compare(tag + " knob=0", T, ref, knob0);
+                hc_set_fuse_write_norm_override_for_test(1);
+                // The residual and the gains never see the mix weights: identical to the shadow pipeline's.
+                hc_set_int8_direct_override_for_test(0);
+                run_side(hw_sh, in, T, /*fused=*/true, /*expect_supported=*/true, sh);
+                hc_set_int8_direct_override_for_test(1);
+                for (int step = 0; step < 2; ++step) {
+                    const std::string t = tag + " vs shadow step=" + std::to_string(step + 1);
+                    check_bits((t + " h").c_str(), ref[step].h.data(), sh[step].h.data(), size_t(T) * N * 2u);
+                    check_bits((t + " hn").c_str(), ref[step].hn.data(), sh[step].hn.data(), size_t(T) * N * 4u);
+                    check_bits((t + " inj").c_str(), ref[step].inj.data(), sh[step].inj.data(), size_t(T) * HC * 4u);
+                }
+            }
+        }
+        {   // T = 17: beyond the fused window -> write + native read (bit-identical by construction)
+            const Inputs in17 = make_inputs(17u, false);
+            StepOut      ref17[2], fb17[2];
+            run_side(hw_nat, in17, 17u, false, false, ref17);
+            run_side(hw_nat, in17, 17u, true, /*expect_supported=*/false, fb17);
+            compare("12-8 w32 write_read T=17 fallback", 17u, ref17, fb17);
+        }
+    }
+
+    // ---- launch_hc_quantize_w32 (MAGNETO_Q4_HC_QUANT_Q8): vs its CPU definition, then through the native kernels ----
+    {
+        auto wq_src = rand_bf16(r, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
+        auto wu_src = rand_bf16(r, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
+        for (size_t i = 0; i < G; ++i) wq_src[5u * N + 7u * G + i] = 0u;  // an all-zero group: scale 0, codes 0
+        auto dsrc_d = dup(wq_src), dsrc_u = dup(wu_src);
+        auto dq_d = dalloc(LR * N), ds_d = dalloc(LR * (N / G) * 2), dq_u = dalloc(N * LR), ds_u = dalloc(N * (LR / G) * 2);
+        CHECK_OK(launch_hc_quantize_w32(*gpu.st, dsrc_d.view(), dq_d.view(), ds_d.view(), uint32_t(LR), uint32_t(N)));
+        CHECK_OK(launch_hc_quantize_w32(*gpu.st, dsrc_u.view(), dq_u.view(), ds_u.view(), uint32_t(N), uint32_t(LR)));
+        sync();
+        const auto gq_d = dl<int8_t>(dq_d.view(), LR * N), gq_u = dl<int8_t>(dq_u.view(), N * LR);
+        const auto gs_d = dl<uint16_t>(ds_d.view(), LR * (N / G)), gs_u = dl<uint16_t>(ds_u.view(), N * (LR / G));
+        // Contract (independent of how the device rounds its FP32 divisions): the F16 scale is amax / 127 to within
+        // one F16 code, every code is the nearest integer of w / f32(scale) clamped to +-127, a zero group is all
+        // zero. `exact_*` additionally count agreement with the host evaluation of the same formula (informational).
+        const auto check_quant = [&](const char* name, const std::vector<uint16_t>& src, const std::vector<int8_t>& gq,
+                                     const std::vector<uint16_t>& gs) {
+            size_t bad_s = 0, bad_q = 0, exact_s = 0, exact_q = 0;
+            double se = 0.0, sw = 0.0;
+            for (size_t g = 0; g < gs.size(); ++g) {
+                float amax = 0.0f;
+                for (size_t i = 0; i < G; ++i) amax = std::max(amax, std::fabs(b2f(src[g * G + i])));
+                const uint16_t dh   = f2h(std::min(amax / 127.0f, 65504.0f));
+                const float    dq_h = h2f(dh);
+                const float    iv_h = dq_h > 0.0f ? 1.0f / dq_h : 0.0f;
+                const double   dq   = static_cast<double>(h2f(gs[g]));  // the device's scale
+                exact_s += (gs[g] == dh) ? 1u : 0u;
+                if (std::abs(static_cast<int>(gs[g]) - static_cast<int>(dh)) > 1) ++bad_s;
+                if (amax == 0.0f && gs[g] != 0u) ++bad_s;
+                for (size_t i = 0; i < G; ++i) {
+                    const float w    = b2f(src[g * G + i]);
+                    const int   code = static_cast<int>(gq[g * G + i]);
+                    int         q_h  = static_cast<int>(std::nearbyint(w * iv_h));
+                    q_h              = std::max(-127, std::min(127, q_h));
+                    exact_q += (code == q_h) ? 1u : 0u;
+                    bool ok = code >= -127 && code <= 127;
+                    if (dq > 0.0) {
+                        const double ideal = std::max(-127.0, std::min(127.0, static_cast<double>(w) / dq));
+                        ok = ok && std::fabs(static_cast<double>(code) - ideal) <= 0.5 + 1e-3;
+                    } else {
+                        ok = ok && code == 0;
+                    }
+                    if (!ok) ++bad_q;
+                    const double e = dq * code - static_cast<double>(w);
+                    se += e * e;
+                    sw += static_cast<double>(w) * static_cast<double>(w);
+                }
+            }
+            CHECK(bad_s == 0);
+            CHECK(bad_q == 0);
+            const double rel = std::sqrt(se / std::max(sw, 1e-30));
+            CHECK(rel < 1.5e-2);  // group-32 Q8: ~0.5 % weight error
+            std::printf("  %s %-40s bad_scales=%zu bad_codes=%zu (== host formula: scales %zu/%zu, codes %zu/%zu) "
+                        "weight rel_l2=%.3e\n",
+                        (bad_s == 0 && bad_q == 0) ? "ok  " : "FAIL", name, bad_s, bad_q, exact_s, gs.size(), exact_q,
+                        gq.size(), rel);
+        };
+        check_quant("quantize_w32 W_down [256, 8192]", wq_src, gq_d, gs_d);
+        check_quant("quantize_w32 W_up [8192, 256]", wu_src, gq_u, gs_u);
+        CHECK(gs_d[5u * (N / G) + 7u] == 0u);
+
+        // End to end (what MAGNETO_Q4_HC_QUANT_Q8=1 runs): native kernels on the quantizer's output vs FP64 on the
+        // dequantized weights, and vs the unquantized BF16 weights (the quantization loss itself).
+        HcWeights hw_q8;
+        hw_q8.norm_w    = dnw.view();
+        hw_q8.w_down    = dsrc_d.view();
+        hw_q8.w_up      = dsrc_u.view();
+        hw_q8.w_inj     = dwi.view();
+        hw_q8.w_down_q  = dq_d.view();
+        hw_q8.w_down_qs = ds_d.view();
+        hw_q8.w_up_q    = dq_u.view();
+        hw_q8.w_up_qs   = ds_u.view();
+        CHECK(hc_w32_supported(hw_q8, true));
+        const size_t R  = 4;
+        const auto   hR = rand_bf16(r, R * N, 1.5);
+        const Out    q8 = run_read(hw_q8, hR.data(), R, false);
+        const auto   wdq = deq_f32(gq_d, gs_d), wuq = deq_f32(gq_u, gs_u);
+        std::vector<float> wds(wq_src.size()), wus(wu_src.size());
+        for (size_t i = 0; i < wq_src.size(); ++i) wds[i] = b2f(wq_src[i]);
+        for (size_t i = 0; i < wu_src.size(); ++i) wus[i] = b2f(wu_src[i]);
+        HcRefEx rq, rs;
+        hc_reference_ex(R, H, HC, LR, hR, nwd, wdq, wuq, wif, rq);
+        hc_reference_ex(R, H, HC, LR, hR, nwd, wds, wus, wif, rs);
+        Acc ax("QUANT_Q8 native x vs FP64 on its int8_w32 weights");
+        for (size_t i = 0; i < R * H; ++i) ax.bf(q8.x[i], rq.x[i], i, 2e-3);
+        ax.finish();
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < R * H; ++i) {
+            const double dlt = static_cast<double>(b2f(q8.x[i])) - rs.x[i];
+            num += dlt * dlt;
+            den += rs.x[i] * rs.x[i];
+        }
+        const double loss = std::sqrt(num / std::max(den, 1e-30));
+        CHECK(loss < 5e-2);
+        std::printf("  ok   %-52s rel_l2=%.3e\n", "QUANT_Q8 x vs FP64 on the unquantized weights", loss);
+    }
+
+    // ---- MAGNETO_Q4_HC_NORM_X: k_hc_norm_w32_x<0, false> == k_rmsnorm in the shadow / BF16 collapse (0-bit) ----
+    hc_set_int8_direct_override_for_test(0);
+    for (const size_t R : {size_t(1), size_t(2), size_t(8), size_t(17), size_t(64)}) {  // 64: 2048-wave stall padding
+        const auto        hR   = rand_bf16(r, R * N, 1.5);
+        const std::string rtag = " [norm_x R=" + std::to_string(R) + "]";
+        for (const HcWeights* hw : {&hw_bf, &hw_sh}) {
+            const std::string wtag = rtag + (hw == &hw_bf ? " bf16" : " shadow");
+            hc_set_norm_x_override_for_test(0);
+            const Out a = run_read(*hw, hR.data(), R, false);
+            hc_set_norm_x_override_for_test(1);
+            const Out b = run_read(*hw, hR.data(), R, false);
+            check_bits(("norm_x hn" + wtag).c_str(), a.hn.data(), b.hn.data(), R * N * 4);
+            check_bits(("norm_x dws" + wtag).c_str(), a.dws.data(), b.dws.data(), R * LR * 4);
+            check_bits(("norm_x x" + wtag).c_str(), a.x.data(), b.x.data(), R * H * 2);
+            check_bits(("norm_x mixer x" + wtag).c_str(), a.xm.data(), b.xm.data(), R * H * 2);
+            check_bits(("norm_x inj" + wtag).c_str(), a.inj.data(), b.inj.data(), R * HC * 4);
+        }
+    }
+
+    hc_set_int8_direct_override_for_test(-1);
+    hc_set_norm_x_override_for_test(-1);
+    hc_set_fuse_write_norm_override_for_test(-1);
+    hc_set_x_mtile_override_for_test(-1);
+    hc_set_t1_vec16_override_for_test(-1);
+    hc_set_wmma_exact_override_for_test(-1);
+    std::printf("  ok   native int8_w32 mHC: FP64 / BF16-dequant / shadow parity, rows_exact, fused write, A/B, Q8, norm_x\n");
+}
+
+#include "test_p13_w3.inc"
+#include "test_p13_w4.inc"
+#include "test_p14_w2.inc"
+#include "test_p15_w2.inc"
+#define MAGNETO_P14W3_DFLASH_SECTION 1
+#include "test_p14_w3.inc"
+#define MAGNETO_P18W3_DFLASH_GPU_SECTION 1
+#include "test_p18_w3_dflash.inc"
+#undef MAGNETO_P18W3_DFLASH_GPU_SECTION
+#define MAGNETO_P19W3_DFLASH_GPU_SECTION 1
+#include "test_p19_w3_dflash.inc"
+#undef MAGNETO_P19W3_DFLASH_GPU_SECTION
+#undef MAGNETO_P14W3_DFLASH_SECTION
+#include "test_p14_w4.inc"
+#include "test_p15_w4.inc"
+#define MAGNETO_P15W3_GDN_SECTION 1
+#include "test_p15_w3.inc"
+#undef MAGNETO_P15W3_GDN_SECTION
+#include "test_p16_w12_gdn.inc"
+#include "test_p16_w12_gqa.inc"
+#include "test_p16_w13_gdn.inc"
+#include "test_p16_w13_dflash.inc"
+#include "test_p16_w14_gqa.inc"
+#include "test_p16_w14_mhc.inc"
+#include "test_p16_w14_dec_q4.inc"
+#include "test_p16_w15_mhc.inc"
+#include "test_p16_w15_gqa_gdn.inc"
+#include "test_p16_w15_router_df.inc"
+#include "test_p16_w16_mhc.inc"
+#include "test_p16_w16_gqa_gdn.inc"
+#include "test_p16_w16_dec_fuse.inc"
+#include "test_p17_w1_fitq_moe.inc"
+#include "test_p17_w1_fitq_hs.inc"
+#include "test_p17_w1_hc_p2p.inc"
+#define MAGNETO_P18_W4_GPU_TESTS 1
+#include "test_p18_w4_p2p_ple.inc"
+#undef MAGNETO_P18_W4_GPU_TESTS
+#include "test_p17_w2_attn_gdn.inc"
+#include "test_p17_w2_fitq_p2p.inc"
+#include "test_p17_w3_fitq_wmma.inc"
+#include "test_p17_w3_fitq_simt.inc"
+#include "test_p17_w3_mhc_wmma.inc"
+#include "test_p17_w4_gdn_fuse.inc"
+#include "test_p17_w4_fitq_simt.inc"
+#include "test_p17_w4_fitq_wmma.inc"
+#include "test_p18_w2_fuse.inc"
+#include "test_p19_w2_prefill_fuse.inc"
+#include "test_p20_w1_mhc_router.inc"
+#include "test_p20_w3_gqa_gdn.inc"
+#include "test_p20_w4_p2p_df.inc"
+#include "test_p21_w1_gqa.inc"
+#include "test_p21_w3_mhc_p2p.inc"
+#include "test_p21_w4_runtime.inc"
+#include "test_p22_w2_router_qsa.inc"
+#include "test_p22_w3_mhc_dflash.inc"
+#include "test_p22_w4_gdn_prefill.inc"
+#include "test_p23_w2_nonmoe.inc"
+#define MAGNETO_P23W3_SPEC_GPU_SECTION 1
+#include "test_p23_w3_spec.inc"
+#undef MAGNETO_P23W3_SPEC_GPU_SECTION
+#include "test_p23_w4_fitq.inc"
+#include "test_p24_w1_mhc.inc"
+#include "test_p24_w2_qsa.inc"
+#include "test_p24_w4_fitq.inc"
+#include "test_p25_w1_tree.inc"
+#include "test_p25_w2_fitq.inc"
+#include "test_p25_w3_mhc_p2p.inc"
 
 } // namespace
 
@@ -8954,6 +10767,54 @@ int main() {
         return 1;
     }
     std::printf("test_qwen4_kernels_gpu: device '%s' (%s)\n", gpu.dev->caps().name.c_str(), gpu.dev->caps().gcn_arch_name.c_str());
+
+    // [P16-W15] existing tests compare default dispatch against pinned W12/W10 kernels bit-for-bit:
+    qwen4_gqa_set_w15_override_for_test(0);
+    gdn_set_w15_override_for_test(0);
+    // [P16-W16] pre-W16 suites (6j-3, p15-w3, p16-w12/w14/w15) assert FP16 mHC tolerance or unpinned pre-W16 kernels:
+    qwen4_hc_set_prefill_i8_w16_override_for_test(0);
+    qwen4_gqa_set_w16_override_for_test(0);
+    gdn_set_w16_override_for_test(0);
+    qsa_set_fuse_w16_override_for_test(0);
+    // [P17-W3] pre-P17W3 mHC suites compare SIMT T=1 vs T=5..16 or check W15 counters; test_p17_w3_mhc_wmma restores -1:
+    q4_set_hc_dec_wmma_p17_override_for_test(0);
+    // [P18-W2] pre-P18 mHC / router suites assert legacy launch counters or non-P18 paths:
+    q4_set_hc_down_p18_override_for_test(0);
+    q4_set_hc_up_p18_override_for_test(0);
+    q4_router_set_p18_override_for_test(0);
+    // [P19-W2] pre-P19 GDN suite asserts 512-token sub-chunk launch counts when tc.sub < 0:
+    qwen4_gdn_set_subchunk_p19_override_for_test(0);
+    // [P20] pre-P20 suites assert legacy SIMT/W15/W17/P2P paths & launch counters:
+    qwen4_mhc_set_down_wmma_p20_override_for_test(0);
+    qwen4_mhc_set_up_wmma_p20_override_for_test(0);
+    qwen4_router_set_no_split_p20_override_for_test(0);
+    qwen4_gqa_set_sparse_bq32_p20_override_for_test(0);
+    qwen4_gdn_set_prep_wmma_p20_override_for_test(0);
+    qwen4_gdn_set_scan_opt_p20_override_for_test(0);
+    magneto::k_p2p::p2p_set_1wg_wide_p20_override_for_test(0);
+    magneto::k_p2p::p2p_set_8k_bulk_p20_override_for_test(0);
+    // [P21] pre-P21 suites assert legacy W15 / W16 / W18 / unpipelined paths & launch counters:
+    qwen4_gqa_set_splitd_p21_override_for_test(0);
+    set_mhc_down_occ_p21_override(0);
+    set_mhc_dec_occ_p21_override(0);
+    magneto::k_p2p::set_p2p_pipe_mhc_p21_override(0);
+    // [P22] pre-P22 suites assert legacy launch counters / non-P22 paths:
+    qwen4_router_set_dedup_fuse_p22_override_for_test(0);
+    qwen4_gqa_set_decode_fuse_p22_override_for_test(0);
+    set_mhc_dec_fast_p22_override(0);
+    qwen4_dflash_set_fuse_p22_override_for_test(0);
+    qwen4_gdn_set_scan_p22_override_for_test(0);
+    // [P24] pre-P24 suites assert legacy counters or unquantized SIMT / P23 / P17 paths:
+    set_mhc_dec_i8_p24_override(0);
+    set_mhc_pf_bm128_p24_override(0);
+    qwen4_gqa_set_pf_qsa_bq4_p24_override_for_test(0);
+    magneto::kernels::fitq_set_shared_fuse_p24_override_for_test(0);
+    magneto::kernels::fitq_set_pf_1x8_p24_override_for_test(0);
+    // [P25] pre-P25 suites assert legacy mHC / P2P / DFlash counters and paths:
+    set_mhc_cu_p25_override(0);
+    set_hc_wn_down_p25_override(0);
+    magneto::k_p2p::p2p_set_hc_norm_p25_override_for_test(0);
+    qwen4_dflash_set_kern_p25_override_for_test(0);
 
     test_rmsnorm();
     test_mhc();
@@ -9034,6 +10895,119 @@ int main() {
     test_fitq_wmma_7b_property();
     test_gdn_chunk_wmma3_p_7b_property();
     test_mhc_qsa_7b_property();
+    test_gdn_fp16_wmma_9c_property();
+    test_qsa_step16_and_sq_lds_9c_property();
+    test_mhc_f16_wmma_9c_property();
+    test_gdn_fp16_rc_9d2_property();
+    test_qsa_qcache_9d3_property();
+    test_gdn_256wg_10a1_property();
+    test_kv_fp8_10b3_property();
+    test_kv_q8_11_1_property();
+    test_gdn_fast_prefill_11_2_property();
+    test_hc_fuse_write_norm_12_3_property();
+    test_hc_int8_w32_12_8_property();
+    test_p13_w3_mhc_router_wmma();
+    test_p13_w4_dflash_q8();
+    test_p14_w2();
+    test_p14_w3_dflash_q4();
+    test_p14_w3_merge_top16();
+    test_p14_w3_p2p_loopback();
+    test_p14_w4_p2p();
+    test_p15_w2_mhc_router_gdn();
+    test_p15_w4_p2p_1wg();
+    test_p15_w3_gdn_fast_prefill3();
+    test_p16_w12_gdn();
+    test_p16_w12_gqa();
+    p16w13_gdn_prep_pair_test();
+    p16w13_dflash_test();
+    p16w14_gqa_test();
+    p16w14_mhc_test();
+    p16w14_dec_q4_test();
+    qwen4_gqa_set_w15_override_for_test(-1);
+    gdn_set_w15_override_for_test(-1);
+    p16w15_mhc_test();
+    p16w15_gqa_gdn_test();
+    p16w15_router_df_test();
+    qwen4_hc_set_prefill_i8_w16_override_for_test(-1);
+    qwen4_gqa_set_w16_override_for_test(-1);
+    gdn_set_w16_override_for_test(-1);
+    qsa_set_fuse_w16_override_for_test(-1);
+    p16w16_mhc_test();
+    p16w16_gqa_gdn_test();
+    p16w16_dec_fuse_test();
+    test_p17_w1_fitq_moe_property();
+    test_p17_w1_fitq_hs_top16();
+    test_p17_w1_fitq_hs_fallback_prune();
+    p17w1_hc_p2p_test();
+    p17w2_attn_gdn_test();
+    p17w2_fitq_p2p_test();
+    q4_set_hc_dec_wmma_p17_override_for_test(-1);
+    test_p17_w3_fitq_wmma();
+    test_p17_w3_fitq_simt();
+    test_p17_w3_mhc_wmma();
+    test_p17_w4_gdn_fuse();
+    test_p17_w4_fitq_simt();
+    test_p17_w4_fitq_wmma();
+    q4_set_gdn_rms_fitq_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_moe_prep_e256_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_rot256_expert_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_packed_fused_sk_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_moe_bm16_simt_t46_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_moe_bm128_pf_p17_override_for_test(-1);
+    magneto::kernels::fitq_set_bm16_split_simt_override_for_test(-1);
+    q4_set_hc_down_p18_override_for_test(-1);
+    q4_set_hc_up_p18_override_for_test(-1);
+    q4_router_set_p18_override_for_test(-1);
+    test_p18_w3_p2p_wait_relax_gpu();
+    test_p18_w4_p2p_gpu();
+    test_p18_w2_fuse();
+    qwen4_gdn_set_subchunk_p19_override_for_test(-1);
+    test_p19_w3_dflash_gpu();
+    test_p19_w2_prefill_fuse_gpu();
+    qwen4_mhc_set_down_wmma_p20_override_for_test(-1);
+    qwen4_mhc_set_up_wmma_p20_override_for_test(-1);
+    qwen4_router_set_no_split_p20_override_for_test(-1);
+    qwen4_gqa_set_sparse_bq32_p20_override_for_test(-1);
+    qwen4_gdn_set_prep_wmma_p20_override_for_test(-1);
+    qwen4_gdn_set_scan_opt_p20_override_for_test(-1);
+    magneto::k_p2p::p2p_set_1wg_wide_p20_override_for_test(-1);
+    magneto::k_p2p::p2p_set_8k_bulk_p20_override_for_test(-1);
+    set_mhc_dec_occ_p21_override(-1);
+    test_p20_w1_mhc_router_gpu();
+    test_p20_w3_gqa_gdn_gpu();
+    test_p20_w4_p2p_df_gpu();
+    qwen4_gqa_set_splitd_p21_override_for_test(-1);
+    set_mhc_down_occ_p21_override(-1);
+    magneto::k_p2p::set_p2p_pipe_mhc_p21_override(-1);
+    test_p21_w1_gqa_gpu();
+    test_p21_w3_mhc_p2p_gpu();
+    test_p21_w4_runtime_gpu();
+    qwen4_router_set_dedup_fuse_p22_override_for_test(-1);
+    qwen4_gqa_set_decode_fuse_p22_override_for_test(-1);
+    set_mhc_dec_fast_p22_override(-1);
+    qwen4_dflash_set_fuse_p22_override_for_test(-1);
+    qwen4_gdn_set_scan_p22_override_for_test(-1);
+    test_p22_w2_router_qsa_gpu();
+    test_p22_w3_mhc_dflash_gpu();
+    test_p22_w4_gdn_prefill_gpu();
+    test_p23_w2_nonmoe_gpu();
+    test_p23_w3_spec_gpu();
+    test_p23_w4_fitq();
+    set_mhc_dec_i8_p24_override(-1);
+    set_mhc_pf_bm128_p24_override(-1);
+    qwen4_gqa_set_pf_qsa_bq4_p24_override_for_test(-1);
+    magneto::kernels::fitq_set_shared_fuse_p24_override_for_test(-1);
+    magneto::kernels::fitq_set_pf_1x8_p24_override_for_test(-1);
+    run_p24_w1_mhc_tests();
+    run_p24_w2_qsa_tests();
+    run_p24_w4_fitq_tests();
+    run_p25_w1_tree_tests();
+    run_p25_w2_fitq_tests();
+    set_mhc_cu_p25_override(-1);
+    set_hc_wn_down_p25_override(-1);
+    magneto::k_p2p::p2p_set_hc_norm_p25_override_for_test(-1);
+    qwen4_dflash_set_kern_p25_override_for_test(-1);
+    run_p25_w3_mhc_p2p_tests();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

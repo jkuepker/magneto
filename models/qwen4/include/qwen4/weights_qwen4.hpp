@@ -91,6 +91,13 @@ struct Qwen4DeviceWeights {
     static std::string layer_key(uint32_t layer, const std::string& suffix) {
         return "model.language_model.layers." + std::to_string(layer) + "." + suffix;
     }
+    // MTP head (`mtp.layers.{j}.*`, shared by the safetensors / FITQ / EXL3 loaders):
+    // `mtp_layer_key(0, "self_attn.q_proj.weight")` -> "mtp.layers.0.self_attn.q_proj.weight"
+    static std::string mtp_layer_key(uint32_t layer, const std::string& suffix) {
+        return "mtp.layers." + std::to_string(layer) + "." + suffix;
+    }
+    // True when the MTP head was loaded (absent in MTP-less checkpoints / `mtp_num_hidden_layers == 0`).
+    bool has_mtp() const { return find("mtp.pre_fc_norm_embedding.weight") != nullptr; }
 };
 
 struct Qwen4RankTarget {
@@ -105,6 +112,13 @@ struct Qwen4LoadStats {
     uint64_t host_ple_tensors   = 0;
     std::vector<uint64_t> rank_tensors_loaded; // per rank: entries streamed
     std::vector<uint64_t> rank_vram_bytes;     // per rank: bytes allocated on device
+    // EXL3 loader only (left at their defaults by the safetensors / FITQ loaders):
+    uint64_t int8_w32_tensors = 0;             // `*.int8_w32` group-32 int8 tensors dequantized to BF16 while streaming
+    uint64_t mul24_linears    = 0;             // trellis linears decoded with the EXL3-INT8 `mul24` codebook
+    bool     has_mtp          = false;         // the checkpoint carried the `mtp.*` head and it was loaded
+    // [12-8] `*.int8_w32` mHC mix weights whose native I8 + F16 group-32 scales were ALSO kept on device per rank
+    // (`Qwen4Exl3LoadPlan::keep_hc_int8`; 82 for the real EXL3-INT8 checkpoint, 0 when the switch is off).
+    uint64_t hc_int8_w32_native = 0;
 };
 
 // Streams all ranks in parallel (one thread each). `ranks.size()` must equal `plan.tp`; the summed staging

@@ -172,8 +172,16 @@ inline uint32_t qwen4_gate_choose(Qwen4GateBucket& g, uint32_t m_max) noexcept {
 // DFlash2 adaptive cumulative-probability cutoff for draft depth `k` from the EMA of its per-proposal acceptance rate
 // (accepted / proposed, in [0, 1]). Shallow drafts (k <= 3) never cut; deep drafts cut harder as acceptance drops.
 inline float qwen4_dflash_adaptive_cut(uint32_t k, double ema_acc_rate) noexcept {
-    if (k <= 3u) return 0.0f;
-    return ema_acc_rate >= 0.70 ? 0.0f : (ema_acc_rate >= 0.45 ? 0.25f : 0.50f);
+    const double exp_acc = ema_acc_rate * static_cast<double>(k);
+    if (k <= 3u || exp_acc >= 2.0) return 0.0f;
+    return (exp_acc >= 1.2) ? 0.15f : 0.30f;
+}
+
+// [P15-W3] `MAGNETO_Q4_DFLASH_ADAPTIVE_CUT=2` A/B variant: no cut for k <= 3 or expected accepts >= 3.5, else 0.25 / 0.40.
+inline float qwen4_dflash_adaptive_cut_v2(uint32_t k, double ema_acc_rate) noexcept {
+    const double exp_acc = ema_acc_rate * static_cast<double>(k);
+    if (k <= 3u || exp_acc >= 3.5) return 0.0f;
+    return (exp_acc >= 2.2) ? 0.25f : 0.40f;
 }
 
 struct Qwen4MtpOptions {

@@ -31,6 +31,7 @@ struct FitqDenseParams {
     uint32_t out_stride = 0u;    // row stride in elements for y_out (0 => N)
     void*    y_out2     = nullptr; // optional second BF16 output buffer for exact BN=128 split (e.g. gate_r -> gate + r)
     uint32_t split_n    = 0u;      // column boundary (multiple of 128) where output switches from y_out to y_out2
+    bool     splitk_has_counters = false; // true iff caller zero-initialized `kFitqSplitkCounterOffset` counter tail in `splitk_ws`
 };
 
 // Per-expert descriptor for heterogeneous-code-type FITQ MoE slabs (16 B aligned).
@@ -61,7 +62,95 @@ struct FitqMoeParams {
     FitqStorageKind kind = FitqStorageKind::Packed;
     FitqCodeType    code = FitqCodeType::T3;
     FitqMoeActivation activation = FitqMoeActivation::SituCapped;
+    // P17 W2: bit `ct` (FitqCodeType value 0..6) set iff some expert of THIS projection (set per `w13` / `w2` params)
+    // has code type `ct` — identical to `FitqMoeGroup::code_mask`. Used by the BM = 64 tiled prefill t46 split to skip
+    // passes that own no tile. Default `0x7F` (= every code type; also what `0` is treated as) keeps old behaviour.
+    // MUST be a superset of the real code types, otherwise unlisted experts' tiles are never computed.
+    uint32_t code_mask = 0x7Fu;
+    // P17 W3: skip rebuilding expert tile descriptors when `w2` shares identical tile geometry with the preceding `w13` launch.
+    bool     reuse_tiles = false;
 };
+
+// P17 test-only A/B toggles (`-1` = cached env default, `0` = force OFF, `1` = force ON). Each selects between the
+// P17 kernel and the pre-P17 reference path so a single process can compare them bit-for-bit:
+//   dec_nt   : `MAGNETO_FITQ_DEC_NT_P17`       non-temporal decode (`M <= 16`) het MoE split-K weight loads (moe_fitq.hip).
+//   p8_r128  : `MAGNETO_FITQ_P8_R128_P17`      dense `rot_in == 128` wave-register rotate+quant, `K % 128 == 0, K <= 4096`.
+//   t46_pf   : `MAGNETO_FITQ_MOE_T46_PF_P17`   BM = 64 tiled prefill MoE `w13` / `w2` split into
+//                                              {all-except-t4/t6, t4, t6} compile-time-specialized launches (fitq_wmma.hip).
+void fitq_set_dec_nt_p17_override_for_test(int mode);
+void fitq_set_p8_r128_p17_override_for_test(int mode);
+void fitq_set_t46_pf_p17_override_for_test(int mode);
+//   t46_mask : `MAGNETO_FITQ_MOE_T46_MASK_P17` (W2, default ON) honour `FitqMoeParams::code_mask` to skip empty t46 passes.
+void fitq_set_t46_mask_p17_override_for_test(int mode);
+//   P17 W3 test overrides (fitq_wmma.hip / moe_fitq.hip):
+void fitq_set_t46_dec_p17_override_for_test(int mode);
+void fitq_set_dense_bm16_fused_sk_p17_override_for_test(int mode);
+void fitq_set_t46_simt_p17_override_for_test(int mode);
+void fitq_set_p8_fused_sk_p17_override_for_test(int mode);
+//   P17 W4 test overrides (moe_fitq.hip / fitq_wmma.hip):
+void fitq_set_moe_prep_e256_p17_override_for_test(int mode);
+void fitq_set_rot256_expert_p17_override_for_test(int mode);
+void fitq_set_packed_fused_sk_p17_override_for_test(int mode);
+void fitq_set_moe_bm16_simt_t46_p17_override_for_test(int mode);
+void fitq_set_moe_bm128_pf_p17_override_for_test(int mode);
+void fitq_set_bm16_split_simt_override_for_test(int mode);
+
+// P23 gates (each default ON; env `0` restores the exact pre-P23 dispatch; read ONCE on the host => HipGraph-capture safe).
+// `*_enabled()` reports the effective gate (test override if >= 0, else the cached env value); the `*_override_for_test`
+// setters take -1 = cached env, 0 = force OFF, 1 = force ON (tests MUST restore -1).
+//   dec    : `MAGNETO_FITQ_DEC_P23`    `BM = 16` tiled decode / verify het MoE `w13` / `w2` (+ inline SIMT tiles): ONE launch with
+//                                      a compile-time `kCT` from `FitqMoeParams::code_mask` (0x10 -> t4, 0x40 -> t6, 0x50 ->
+//                                      t4/t6-only switch, else all 7). 0-bit-diff, zero extra launches (fitq_wmma.hip).
+//   hs_opt : `MAGNETO_FITQ_HS_OPT_P23` non-temporal 4-bit table streaming in `k_fitq_plain8_hs_screen_wmma` and
+//                                      `k_fitq_plain8_hs_top16_wmma` (cache-policy only => 0-bit-diff; fitq_head_screen.hip).
+//   pf     : `MAGNETO_FITQ_PF_P23`     gather-fused BM = 64 `w13` (`launch_fitq_moe_w13_het_a8_wmma_tiled_gather`, fitq_wmma.hip)
+//                                      + `topk == 8` 8-loads-in-flight `launch_fitq_moe_scatter_combine_bf16` (moe_fitq.hip).
+bool fitq_dec_p23_enabled() noexcept;
+bool fitq_hs_opt_p23_enabled() noexcept;
+bool fitq_pf_p23_enabled() noexcept;
+void fitq_set_dec_p23_override_for_test(int mode);
+void fitq_set_hs_opt_p23_override_for_test(int mode);
+void fitq_set_pf_p23_override_for_test(int mode);
+
+// P24 Lever 4A (`MAGNETO_FITQ_SHARED_FUSE_P24`): BF16 shared-expert co-dispatch (`w13`) & fused combine (`w2`/`scatter`).
+// Pure C++20 POD (zero HIP types). When `fitq_bf16_shared_fuse_eligible(shared, T, H)` is true:
+//   - `w13` co-dispatches BF16 `shared_gate_up` (`mid_bf16`, `sg_f32`) on extra blocks of the same fixed grid.
+//   - `w2_het_a8_simt_combine` / `scatter_combine_bf16` fuses `sh_out = rt + sg_f32 * (mid_bf16 @ down_w^T)` directly
+//     into `sh_out` (format `sh_out_is_f32`), skipping writes to `out_ptr` (eliminates 80 launches/step + 1 `rt` HBM
+//     roundtrip). 0-bit-diff vs separate BF16 `launch_moe_shared_combine(..., rows_exact=true)` and `T=1 == T=2..16`.
+struct FitqBf16SharedArgs {
+    const void* x_bf16        = nullptr; // [T, H] BF16 input
+    const void* gate_w        = nullptr; // [Is, H] BF16 shared gate weights
+    const void* up_w          = nullptr; // [Is, H] BF16 shared up weights
+    const void* down_w        = nullptr; // [H, Is] BF16 shared down weights
+    const void* gate_inp      = nullptr; // [H] BF16 shared expert gate vector
+    void*       mid_bf16      = nullptr; // [T, Is] BF16 intermediate scratch
+    void*       sg_f32        = nullptr; // [T] FP32 sigmoid gate scratch
+    void*       sh_out        = nullptr; // [T, H] final output (F32 if sh_out_is_f32 else BF16)
+    uint32_t    Is            = 0u;      // shared intermediate dim (<= 512, multiple of 8)
+    bool        sh_out_is_f32 = false;   // true -> F32 (TP=2), false -> BF16 (1x)
+    bool        enable        = false;   // caller eligibility flag
+};
+
+// P24 gates (each default ON; env `"0"` restores exact P23 dispatch; read ONCE on host => HipGraph-capture safe).
+//   shared_fuse : `MAGNETO_FITQ_SHARED_FUSE_P24` co-dispatches BF16 `shared_gate_up` on `w13` (`T <= 16`)
+//                 and fuses BF16 `shared_down_combine` into `w2_het_a8_simt_combine` / `scatter_combine_bf16`.
+//   pf_1x8      : `MAGNETO_FITQ_PF_1X8_P24`      L2 tile-swizzled + 2-chunk-deep A/W pipelined `1x8` dense WMMA
+//                 with `avoid_2048_wave_stall` (`k_fitq_dense_a8_wmma_1x8_p24`).
+bool fitq_shared_fuse_p24_enabled() noexcept;
+bool fitq_pf_1x8_p24_enabled() noexcept;
+void fitq_set_shared_fuse_p24_override_for_test(int mode);
+void fitq_set_pf_1x8_p24_override_for_test(int mode);
+bool fitq_bf16_shared_fuse_eligible(const FitqBf16SharedArgs* shared, uint32_t T, uint32_t H) noexcept;
+uint64_t fitq_shared_fuse_p24_w13_launches() noexcept;
+uint64_t fitq_shared_fuse_p24_down_launches() noexcept;
+uint64_t fitq_pf_1x8_p24_launches() noexcept;
+void fitq_reset_p24_counters_for_test() noexcept;
+
+namespace detail {
+void fitq_record_shared_fuse_p24_w13_launch() noexcept;
+void fitq_reset_shared_fuse_p24_counters() noexcept;
+} // namespace detail
 
 // 1. G0 GPU Conformance: decode `num_rings` rings of `nvals = 32*m` values on GPU (all 7 code types).
 void launch_fitq_decode_rings(void* stream,
@@ -94,6 +183,7 @@ void launch_fitq_rotate_quant_a8(void* stream,
 //        or 4 for N <= 8192 & M <= 8 else 2; <= 1.0 MiB <= `kFitqDenseSplitkScratchBytes`).
 //    `kFitqDenseSplitkScratchBytes` (>= every Split-K requirement) is the recommended scratch size.
 inline constexpr uint64_t kFitqDenseSplitkScratchBytes = 2ULL << 20;
+inline constexpr uint64_t kFitqSplitkCounterOffset    = 1536ULL << 10; // >= max partials (1024 KiB) within 2 MiB scratch
 void launch_fitq_dense_a8_simt(void* stream,
                                const void* a_i8,
                                const void* amax_f32,
@@ -241,7 +331,8 @@ void launch_fitq_moe_w13_het_a8_simt(void* stream,
                                      void* mid_amax_out,
                                      void* mid_suma_out,
                                      const FitqMoeParams& p,
-                                     void* splitk_ws = nullptr);
+                                     void* splitk_ws = nullptr,
+                                     const FitqBf16SharedArgs* shared = nullptr);
 
 void launch_fitq_moe_w2_het_a8_simt(void* stream,
                                     const void* mid_a8,
@@ -257,6 +348,8 @@ void launch_fitq_moe_w2_het_a8_simt(void* stream,
                                     const FitqMoeParams& p);
 
 // Fused Split-K `w2` + expert combine directly to `out_ptr [R, H]` (BF16 or FP32 partial for EP=2; `R <= 5`).
+// When `fitq_bf16_shared_fuse_eligible(shared, p.num_rows, p.hidden_size)` is true, fuses BF16 `shared_down_combine`
+// and writes directly to `shared->sh_out` (`shared->sh_out_is_f32`) instead of `out_ptr`.
 void launch_fitq_moe_w2_het_a8_simt_combine(void* stream,
                                             const void* mid_a8,
                                             const void* mid_amax,
@@ -270,7 +363,8 @@ void launch_fitq_moe_w2_het_a8_simt_combine(void* stream,
                                             void* splitk_ws,
                                             void* out_ptr,
                                             const FitqMoeParams& p,
-                                            bool out_is_f32 = false);
+                                            bool out_is_f32 = false,
+                                            const FitqBf16SharedArgs* shared = nullptr);
 
 // Exact FP32-accumulated combine of `y_pair_bf16 [R*topk, H]` -> `out_bf16 [R, H]` (`rows_exact`).
 void launch_fitq_moe_combine_bf16(void* stream,
@@ -293,6 +387,17 @@ void launch_fitq_moe_group_prep(void* stream,
                                 uint32_t topk,
                                 uint32_t ep_lo = 0u,
                                 uint32_t ep_hi = 0u);
+
+bool launch_fitq_moe_group_prep_and_tiles_e256(void* stream,
+                                               const void* expert_ids_i32,
+                                               void* off_i32,
+                                               void* tok_pair_pos_i32,
+                                               void* sorted_src_pair_i32,
+                                               void* tile_ws,
+                                               uint32_t num_rows,
+                                               uint32_t num_experts,
+                                               uint32_t topk,
+                                               uint32_t tile_bm);
 
 void launch_fitq_moe_gather_a8(void* stream,
                                const void* a_i8,               // [T, H]
@@ -353,7 +458,66 @@ void launch_fitq_moe_scatter_combine_bf16(void* stream,
                                           uint32_t num_rows,
                                           uint32_t topk,
                                           uint32_t hidden_size,
-                                          bool out_is_f32 = false);
+                                          bool out_is_f32 = false,
+                                          const FitqBf16SharedArgs* shared = nullptr);
+
+// P23 (`MAGNETO_FITQ_PF_P23`): drop-in replacement for `launch_fitq_moe_gather_a8` immediately followed by
+// `launch_fitq_moe_w13_het_a8_wmma_tiled` (`fitq_wmma_tiles.hpp`) with the SAME arguments (`topk` / `hidden_size` from `p`,
+// `tile_ws` / `total_pairs` / `max_rows_per_expert` as for the tiled launcher). On the BM = 64 prefill branch the gather is
+// fused into the `w13` A-tile loads (one launch + the gather's `a_sorted` write / re-read saved); every other branch (and the
+// gate OFF) runs the exact pre-P23 gather + tiled sequence. Outputs are bit-identical either way. On the fused path the
+// `*_sorted` scratch is NOT written: callers must not read it after this call (the tiled `w2` / scatter-combine do not).
+// P24 (`MAGNETO_FITQ_SHARED_FUSE_P24`): optional `shared` co-dispatches BF16 `shared_gate_up` on the BM = 16 branch (`T <= 16`).
+void launch_fitq_moe_w13_het_a8_wmma_tiled_gather(void* stream,
+                                                  const void* a_i8,                // [T, H] int8 (unsorted)
+                                                  const void* amax_f32,            // [T]
+                                                  const void* suma_i32,            // [T]
+                                                  const void* expert_wts_f32,      // [T * topk]
+                                                  const void* sorted_src_pair_i32, // [total_pairs] sorted slot -> pair
+                                                  void* a_sorted_i8,               // fallback scratch [total_pairs, H]
+                                                  void* amax_sorted_f32,           // fallback scratch [total_pairs]
+                                                  void* suma_sorted_i32,           // fallback scratch [total_pairs]
+                                                  void* wts_sorted_f32,            // fallback scratch [total_pairs]
+                                                  const void* off_i32,
+                                                  const void* w13_slab_u32,
+                                                  const FitqExpertDesc* w13_descs_dev,
+                                                  const void* w13_srow_f16,
+                                                  const void* w13_osigns_u32,
+                                                  const void* w2_sign_in_u32,
+                                                  uint32_t w2_rot_in,
+                                                  void* tile_ws,
+                                                  void* mid_bf16_tmp,
+                                                  void* mid_a8_out,
+                                                  void* mid_amax_out,
+                                                  void* mid_suma_out,
+                                                  uint32_t total_pairs,
+                                                  uint32_t max_rows_per_expert,
+                                                  const FitqMoeParams& p,
+                                                  const void* active_pairs_i32 = nullptr,
+                                                  const FitqBf16SharedArgs* shared = nullptr);
+
+// P24 direct tiled `w13` launcher with optional BF16 shared-expert co-dispatch (`max_rows_per_expert <= 16`).
+void launch_fitq_moe_w13_het_a8_wmma_tiled_shared(void* stream,
+                                                  const void* a_sorted_i8,
+                                                  const void* amax_sorted_f32,
+                                                  const void* suma_sorted_i32,
+                                                  const void* wts_sorted_f32,
+                                                  const void* off_i32,
+                                                  const void* w13_slab_u32,
+                                                  const FitqExpertDesc* w13_descs_dev,
+                                                  const void* w13_srow_f16,
+                                                  const void* w13_osigns_u32,
+                                                  const void* w2_sign_in_u32,
+                                                  uint32_t w2_rot_in,
+                                                  void* tile_ws,
+                                                  void* mid_bf16_tmp,
+                                                  void* mid_a8_out,
+                                                  void* mid_amax_out,
+                                                  void* mid_suma_out,
+                                                  uint32_t total_pairs,
+                                                  uint32_t max_rows_per_expert,
+                                                  const FitqMoeParams& p,
+                                                  const FitqBf16SharedArgs* shared);
 
 // 11. End-to-End Serving Helpers (Stacked InProj Split, Exact Small BF16 Sink/KVTaps, DFlash2 FP8 Head Bridge).
 struct FitqInProj4Params {
@@ -500,6 +664,18 @@ void launch_fitq_swiglu_bf16_inplace(void* stream,
                                      void* gate_inout_bf16,
                                      const void* up_bf16,
                                      uint64_t num_elems);
+
+// [P17-W3] Fused BF16 SwiGLU + R_in + A8 quantize (0-bit-diff vs launch_fitq_swiglu_bf16_inplace -> launch_fitq_rotate_quant_a8).
+void launch_fitq_swiglu_rot_quant_a8(void* stream,
+                                     const void* gate_bf16,
+                                     const void* up_bf16,
+                                     const void* sign_in_u32,
+                                     void* a8_out,
+                                     void* amax_f32_out,
+                                     void* suma_i32_out,
+                                     uint32_t M,
+                                     uint32_t K,
+                                     uint32_t rot_in);
 
 // EP=2 Direct PCIe Gen5 P2P Reduction Kernels (`dst += peer` BF16 for prefill; `bf16(src0 + src1)` FP32 for decode).
 void launch_fitq_p2p_add_bf16_inplace(void* stream,

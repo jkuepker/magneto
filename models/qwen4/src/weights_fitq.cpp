@@ -233,7 +233,10 @@ struct Builder {
     }
 
     // Generic tensor: `exact` -> Role::Exact, `plain8`/`packed` -> Role::Linear. `dt` (Unknown = any) is only
-    // enforced for exact records.
+    // enforced for exact records. This is what lets the shared-expert projections and the hyper-connection mixers
+    // be exact BF16 (5.00bpw) OR plain8/packed (Launch80 v1.0.3): the slicing of every rank is dry-run here, so a
+    // plain8 rot_in/rot_out alignment violation surfaces at plan time (rot_out == 1 trunk/shared tensors pass for
+    // any Rows window; rot_in must divide the per-rank K of Cols-split tensors).
     const FitqTensorRecord* want(const std::string& name, FitqSplit split, FitqExactDType dt, const Shape& shape,
                                  std::vector<FitqRowWindow> windows = {}) {
         const FitqTensorRecord* r = file.find_tensor(name);

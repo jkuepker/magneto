@@ -385,7 +385,8 @@ public:
                                     const DeviceView& c_out,
                                     uint32_t m, uint32_t n, uint32_t k,
                                     bool trans_a, bool trans_b,
-                                    float alpha = 1.0f, float beta = 0.0f) = 0;
+                                    float alpha = 1.0f, float beta = 0.0f,
+                                    uint32_t ldc_elems = 0) = 0;
 
     virtual Status gemm_fp8_to_f32(HipStream& stream,
                                    const DeviceView& a,
@@ -395,7 +396,8 @@ public:
                                    const DeviceView& c_out,
                                    uint32_t m, uint32_t n, uint32_t k,
                                    bool trans_a, bool trans_b,
-                                   float alpha = 1.0f, float beta = 0.0f) = 0;
+                                   float alpha = 1.0f, float beta = 0.0f,
+                                   uint32_t ldc_elems = 0) = 0;
 
     // Strided-batched BF16 GEMM (useful for grouped MoE prefill tiles).
     virtual Status gemm_bf16_to_bf16_strided_batched(HipStream& stream,
@@ -406,6 +408,27 @@ public:
                                                      uint32_t batch_count,
                                                      bool trans_a, bool trans_b,
                                                      float alpha = 1.0f, float beta = 0.0f) = 0;
+
+    // FP16 x FP16 -> FP16 / F32 (EXL3 prefill: reconstructed FP16 weights x FP16 activations).
+    // `ldc_elems` = row stride of C in elements (0 => n, contiguous); lets a caller write an N-slice of a wider
+    // row-major [M, N_total] output (e.g. lm_head N-chunks) without a 2D copy.
+    virtual Status gemm_f16_to_f16(HipStream& stream,
+                                   const DeviceView& a,
+                                   const DeviceView& b,
+                                   const DeviceView& c_out,
+                                   uint32_t m, uint32_t n, uint32_t k,
+                                   bool trans_a, bool trans_b,
+                                   float alpha = 1.0f, float beta = 0.0f,
+                                   uint32_t ldc_elems = 0) = 0;
+
+    virtual Status gemm_f16_to_f32(HipStream& stream,
+                                   const DeviceView& a,
+                                   const DeviceView& b,
+                                   const DeviceView& c_out,
+                                   uint32_t m, uint32_t n, uint32_t k,
+                                   bool trans_a, bool trans_b,
+                                   float alpha = 1.0f, float beta = 0.0f,
+                                   uint32_t ldc_elems = 0) = 0;
 
     virtual size_t cached_algo_count() const noexcept = 0;
 };

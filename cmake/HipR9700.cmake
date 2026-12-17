@@ -156,7 +156,7 @@ function(magneto_configure_hip_sources)
         # `fitq_wmma.hip` has an exact integer `v_wmma_i32_16x16x16_iu8` mainloop so keeping it
         # IEEE-strict gives 0-bit-diff prefill==decode parity with zero WMMA throughput penalty!
         # ALL decode/verify/MoE/router/loop/kv/dflash/sampler TUs stay strictly IEEE with contraction off.
-        if(_fname MATCHES "(attn_prefill|_wmma|wmma_)" AND NOT _fname STREQUAL "fitq_wmma.hip")
+        if(_fname MATCHES "(attn_prefill|_wmma|wmma_)" AND NOT _fname STREQUAL "fitq_wmma.hip" AND NOT _fname STREQUAL "exl3_mul1_wmma.hip" AND NOT _fname STREQUAL "exl3_w4a8_wmma.hip")
             set_source_files_properties("${_src}" PROPERTIES
                 COMPILE_OPTIONS "-O3;-ffast-math;-ffp-contract=fast;${MAGNETO_HIP_WARNING_FLAGS}"
                 COMPILE_DEFINITIONS "MAGNETO_HIP_FAST_MATH=1;HIP_ENABLE_WARP_SYNC_BUILTINS=1"

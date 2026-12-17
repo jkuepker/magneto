@@ -65,6 +65,7 @@ Status Qwen4StateConfig::validate() const {
     if (max_model_len == 0u) return bad("max_model_len must be > 0");
     if (page_tokens == 0u) return bad("page_tokens must be > 0");
     if (spec_rows > kQ4MaxSpecRows) return bad("spec_rows must be <= 15 (verify window <= 16 rows / QSA pending ring)");
+    if (kv_fp8 && kv_q8) return bad("kv_fp8 and kv_q8 are mutually exclusive");
     if (num_linear_layers > 0u) {
         if (gdn_head_dim != kQ4GdnHeadDim) return bad("GDN head_dim must be 128");
         if (gdn_nk_local == 0u || gdn_nv_local == 0u || gdn_nv_local % gdn_nk_local != 0u) {
@@ -141,6 +142,11 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
         return Status::Err(ErrorCode::OutOfMemory, "qwen4_state: no VRAM left for a single KV page");
     }
     if (num_pages > uint64_t(INT32_MAX)) return bad("num_pages too large");
+    // 1 B KV (FP8 / INT8): the attention kernels address one scale slab (per layer, K or V) with a 32-bit float index.
+    if (cfg.kv_is_1byte() && num_pages * (cfg.kv_scale_page_layer_bytes() / 4u) > 0xFFFFFFFFull) {
+        return bad(cfg.kv_q8 ? "kv_q8: scale slab exceeds 2^32 floats per layer"
+                             : "kv_fp8: scale slab exceeds 2^32 floats per layer");
+    }
     p->cfg_.num_pages = uint32_t(num_pages);
 
     const uint64_t kv_bytes = num_pages * page_all;
@@ -537,6 +543,18 @@ PagedKvView Qwen4StatePool::kv(uint32_t rank, uint32_t kv_layer) const noexcept 
     v.page_tokens       = cfg_.page_tokens;
     v.page_table        = ranks_[rank].page_table.view();
     v.max_pages         = cfg_.max_pages_per_slot();
+    if (cfg_.kv_is_1byte()) {
+        // Scale slabs follow ALL data slabs inside the same per-rank buffer (see the layout in qwen4_state.hpp).
+        // kv_fp8 and kv_q8 share this layout exactly (validate() rejects both being set).
+        const uint64_t L      = cfg_.num_kv_layers();
+        const uint64_t sslab  = uint64_t(cfg_.num_pages) * cfg_.kv_scale_page_layer_bytes();
+        const uint64_t sbase  = 2u * L * slab;
+        v.kv_fp8                 = cfg_.kv_fp8;
+        v.kv_q8                  = cfg_.kv_q8;
+        v.k_scales               = ranks_[rank].kv.view(sbase + 2u * kv_layer * sslab, sslab);
+        v.v_scales               = ranks_[rank].kv.view(sbase + (2u * kv_layer + 1u) * sslab, sslab);
+        v.scale_page_stride_bytes = cfg_.kv_scale_page_layer_bytes();
+    }
     return v;
 }
 
@@ -775,6 +793,10 @@ Status Qwen4StatePool::export_slot_prefix_append(uint32_t slot, uint32_t rank, c
             const PagedKvView view = kv(rank, uint32_t(l));
             if (Status e = batch.enqueue(view.k.slice(pid * plb, plb), plb); !e.ok()) return fail_restore(e);
             if (Status e = batch.enqueue(view.v.slice(pid * plb, plb), plb); !e.ok()) return fail_restore(e);
+            if (const uint64_t sb = cfg_.kv_scale_page_layer_bytes(); sb > 0u) {  // kv_fp8 / kv_q8: K / V scale pages
+                if (Status e = batch.enqueue(view.k_scales.slice(pid * sb, sb), sb); !e.ok()) return fail_restore(e);
+                if (Status e = batch.enqueue(view.v_scales.slice(pid * sb, sb), sb); !e.ok()) return fail_restore(e);
+            }
         }
     }
 
@@ -840,6 +862,10 @@ Status Qwen4StatePool::import_slot_prefix(uint32_t slot, uint32_t rank, uint32_t
             const PagedKvView view = kv(rank, uint32_t(l));
             if (Status e = batch.enqueue(view.k.slice(pid * plb, plb), plb); !e.ok()) return e;
             if (Status e = batch.enqueue(view.v.slice(pid * plb, plb), plb); !e.ok()) return e;
+            if (const uint64_t sb = cfg_.kv_scale_page_layer_bytes(); sb > 0u) {  // kv_fp8 / kv_q8: K / V scale pages
+                if (Status e = batch.enqueue(view.k_scales.slice(pid * sb, sb), sb); !e.ok()) return e;
+                if (Status e = batch.enqueue(view.v_scales.slice(pid * sb, sb), sb); !e.ok()) return e;
+            }
         }
     }
 

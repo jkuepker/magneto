@@ -57,4 +57,61 @@ inline Status check_state(const SlotStateView& sv, uint64_t rec_bytes) {
     return Status::Ok();
 }
 
+// ---- MAGNETO_Q4_GDN_FAST_PREFILL >= 1: compact per-row-scaled FP16 W / U / P chunk-64 workspace ----
+//
+// A "head-row" is one (token, v-head) pair; a launch covering `tokens` tokens has rows = tokens * num_v_heads.
+// Each head-row stores its W row (128), U row (128) and P row (64) as _Float16 times ONE F32 power-of-two scale per
+// row and array (x = half * scale exactly; the row max lands in [2^14, 2^15), so no element overflows and nothing
+// above 2^-28 of the row max is subnormal):
+//
+//   w_h : rows * 128 * 2 B   at 0
+//   u_h : rows * 128 * 2 B   at rows * 256
+//   p_h : rows *  64 * 2 B   at rows * 512
+//   w_s : rows * 4 B (F32)   at rows * 640                       (16 B aligned: 640 = 40 * 16)
+//   u_s : rows * 4 B (F32)   at w_s + align16(rows * 4)
+//   p_s : rows * 4 B (F32)   at u_s + align16(rows * 4)
+//   bytes = rows * 640 + 3 * align16(rows * 4) <= rows * 652 + 45
+//
+// versus the F32 layout gdn_chunk64_workspace_bytes = align256(rows * 1280): bytes <= rows * 1280 for every rows >= 1
+// (628 * rows >= 45), so the compact layout never overruns a workspace sized for the F32 path (rows = 1: 688 <= 1280).
+// Per token at nv = 32: 20,864 B (+ <= 45 B) versus 40,960 B. Every sub-array offset is a multiple of 16 B, so 16 B
+// vector loads of W / P fragments (8 halves at d = 16 kk + 8 hh) stay aligned when the base is 16 B aligned.
+struct GdnCompactLayout {
+    uint64_t w_h = 0, u_h = 0, p_h = 0, w_s = 0, u_s = 0, p_s = 0, bytes = 0;
+};
+
+inline constexpr uint64_t gdn_align16(uint64_t x) noexcept { return (x + 15u) & ~uint64_t(15u); }
+
+inline constexpr GdnCompactLayout gdn_compact_layout(uint64_t rows) noexcept {
+    GdnCompactLayout l;
+    l.w_h   = 0u;
+    l.u_h   = rows * kHeadDim * 2u;
+    l.p_h   = l.u_h + rows * kHeadDim * 2u;
+    l.w_s   = l.p_h + rows * kChunk * 2u;
+    l.u_s   = l.w_s + gdn_align16(rows * 4u);
+    l.p_s   = l.u_s + gdn_align16(rows * 4u);
+    l.bytes = l.p_s + gdn_align16(rows * 4u);
+    return l;
+}
+
+static_assert(gdn_compact_layout(1u).bytes == 688u, "compact GDN layout: rows = 1");
+static_assert(gdn_compact_layout(1u).bytes <= 1280u, "compact GDN layout must fit the F32 layout (rows = 1)");
+static_assert(gdn_compact_layout(32u * 192u).bytes <= 32u * 192u * 1280u, "compact GDN layout (T = 192, nv = 32)");
+static_assert((gdn_compact_layout(7u).w_s % 16u) == 0u && (gdn_compact_layout(7u).u_s % 16u) == 0u &&
+                  (gdn_compact_layout(7u).p_s % 16u) == 0u && (gdn_compact_layout(7u).p_h % 16u) == 0u,
+              "compact GDN layout sub-arrays must be 16 B aligned");
+
 } // namespace magneto::qwen4::detail::gdn
+
+namespace magneto::qwen4 {
+
+// Test hooks (defined in qwen4_gdn_wmma.hip; NOT HipGraph-safe to flip while a graph that contains a prefill is
+// being captured -- tests only):
+//   gdn_wmma_set_fast_prefill_override_for_test(mode): -1 = MAGNETO_Q4_GDN_FAST_PREFILL env / default (0),
+//     0 = exact legacy path, 1 = compact scaled-FP16 W/U/P + FP16 prep, 2 = mode 1 + FP16 scan matmuls.
+//   gdn_wmma_set_subchunk_override_for_test(tokens): -1 = MAGNETO_Q4_GDN_PREFILL_SUBCHUNK env / default (512),
+//     0 = no sub-chunking, otherwise clamped to [64, 4096] and rounded down to a multiple of 64.
+void gdn_wmma_set_fast_prefill_override_for_test(int mode);
+void gdn_wmma_set_subchunk_override_for_test(int tokens);
+
+} // namespace magneto::qwen4

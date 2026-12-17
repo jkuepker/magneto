@@ -74,6 +74,7 @@ struct AlgoCacheKey {
     uint8_t  scale_mode_a   = 0; // 0=none, 1=scalar_32f, 2=outer_vec_32f (row-major A -> hipBLASLt B)
     uint8_t  scale_mode_b   = 0; // 0=none, 1=scalar_32f, 2=outer_vec_32f (row-major B -> hipBLASLt A)
     uint8_t  beta_nonzero   = 0;
+    uint32_t ldc            = 0; // C row stride (elements); == n for contiguous output
 
     bool operator==(const AlgoCacheKey&) const noexcept = default;
 };
@@ -98,6 +99,7 @@ struct AlgoCacheKeyHash {
                         (static_cast<uint64_t>(k.scale_mode_b) << 6) |
                         static_cast<uint64_t>(k.beta_nonzero);
         h = mix(h, meta);
+        h = mix(h, k.ldc);
         return static_cast<size_t>(h);
     }
 };
@@ -240,7 +242,7 @@ public:
                             const DeviceView& c_out,
                             uint32_t m, uint32_t n, uint32_t k,
                             bool trans_a, bool trans_b,
-                            float alpha, float beta) override {
+                            float alpha, float beta, uint32_t ldc_elems) override {
         return run_gemm(stream,
                         a, /*stride_a=*/0,
                         b, /*stride_b=*/0,
@@ -248,7 +250,7 @@ public:
                         c_out, /*stride_c=*/0,
                         m, n, k, /*batch_count=*/1,
                         HIP_R_8F_E4M3, HIP_R_8F_E4M3, HIP_R_16BF,
-                        trans_a, trans_b, alpha, beta);
+                        trans_a, trans_b, alpha, beta, ldc_elems);
     }
 
     Status gemm_fp8_to_f32(HipStream& stream,
@@ -259,7 +261,7 @@ public:
                            const DeviceView& c_out,
                            uint32_t m, uint32_t n, uint32_t k,
                            bool trans_a, bool trans_b,
-                           float alpha, float beta) override {
+                           float alpha, float beta, uint32_t ldc_elems) override {
         return run_gemm(stream,
                         a, /*stride_a=*/0,
                         b, /*stride_b=*/0,
@@ -267,7 +269,7 @@ public:
                         c_out, /*stride_c=*/0,
                         m, n, k, /*batch_count=*/1,
                         HIP_R_8F_E4M3, HIP_R_8F_E4M3, HIP_R_32F,
-                        trans_a, trans_b, alpha, beta);
+                        trans_a, trans_b, alpha, beta, ldc_elems);
     }
 
     Status gemm_bf16_to_bf16_strided_batched(HipStream& stream,
@@ -286,6 +288,40 @@ public:
                         m, n, k, batch_count,
                         HIP_R_16BF, HIP_R_16BF, HIP_R_16BF,
                         trans_a, trans_b, alpha, beta);
+    }
+
+    Status gemm_f16_to_f16(HipStream& stream,
+                           const DeviceView& a,
+                           const DeviceView& b,
+                           const DeviceView& c_out,
+                           uint32_t m, uint32_t n, uint32_t k,
+                           bool trans_a, bool trans_b,
+                           float alpha, float beta, uint32_t ldc_elems) override {
+        return run_gemm(stream,
+                        a, /*stride_a=*/0,
+                        b, /*stride_b=*/0,
+                        DeviceView{}, DeviceView{},
+                        c_out, /*stride_c=*/0,
+                        m, n, k, /*batch_count=*/1,
+                        HIP_R_16F, HIP_R_16F, HIP_R_16F,
+                        trans_a, trans_b, alpha, beta, ldc_elems);
+    }
+
+    Status gemm_f16_to_f32(HipStream& stream,
+                           const DeviceView& a,
+                           const DeviceView& b,
+                           const DeviceView& c_out,
+                           uint32_t m, uint32_t n, uint32_t k,
+                           bool trans_a, bool trans_b,
+                           float alpha, float beta, uint32_t ldc_elems) override {
+        return run_gemm(stream,
+                        a, /*stride_a=*/0,
+                        b, /*stride_b=*/0,
+                        DeviceView{}, DeviceView{},
+                        c_out, /*stride_c=*/0,
+                        m, n, k, /*batch_count=*/1,
+                        HIP_R_16F, HIP_R_16F, HIP_R_32F,
+                        trans_a, trans_b, alpha, beta, ldc_elems);
     }
 
     size_t cached_algo_count() const noexcept override {
@@ -308,7 +344,8 @@ private:
                     bool trans_a,
                     bool trans_b,
                     float alpha,
-                    float beta) {
+                    float beta,
+                    uint32_t ldc_elems = 0) {
         if (m == 0 || n == 0 || k == 0 || batch_count == 0) {
             return Status::Err(ErrorCode::InvalidArgument,
                                "HipBlasLtContext: m, n, k, and batch_count must all be > 0");
@@ -332,7 +369,12 @@ private:
         st = check_matrix_bounds(b, static_cast<uint64_t>(k) * n,
                                  stride_b_elems, batch_count, b_elem_bytes, "B");
         if (!st.ok()) return st;
-        st = check_matrix_bounds(c_out, static_cast<uint64_t>(m) * n,
+        const uint32_t ldc = (ldc_elems == 0) ? n : ldc_elems;
+        if (ldc < n) {
+            return Status::Err(ErrorCode::InvalidArgument, "HipBlasLtContext: ldc_elems must be >= n");
+        }
+        // Row-major C [m, n] with row stride `ldc`: last element at (m - 1) * ldc + n.
+        st = check_matrix_bounds(c_out, static_cast<uint64_t>(m - 1) * ldc + n,
                                  stride_c_elems, batch_count, c_elem_bytes, "C");
         if (!st.ok()) return st;
 
@@ -416,7 +458,7 @@ private:
 
         const uint64_t bl_c_rows = n;
         const uint64_t bl_c_cols = m;
-        const int64_t  bl_c_ld   = static_cast<int64_t>(n);
+        const int64_t  bl_c_ld   = static_cast<int64_t>(ldc);
 
         MatrixLayoutGuard layout_bl_a;
         MatrixLayoutGuard layout_bl_b;
@@ -478,6 +520,7 @@ private:
         key.scale_mode_a = static_cast<uint8_t>(scale_a_kind);
         key.scale_mode_b = static_cast<uint8_t>(scale_b_kind);
         key.beta_nonzero = (beta != 0.0f) ? 1u : 0u;
+        key.ldc = ldc;
 
         CachedAlgo selected{};
         bool found = false;

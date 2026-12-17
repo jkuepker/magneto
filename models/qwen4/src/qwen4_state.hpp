@@ -22,6 +22,16 @@
 //   Paged BF16 KV for the `num_full_layers` GQA layers + `num_mtp_layers` MTP layers ("kv layers"):
 //     k, v      : [kv_layer][num_pages][page_tokens][nkv_local][head_dim] BF16 (10 KiB/token/card + 1 KiB MTP)
 //     page_table: I32 [num_slots][max_pages] (replicated, identical physical page ids on every rank)
+//   Opt-in FP8 KV (`kv_fp8`, default off => the BF16 layout above, bit-identical): k, v become OCP E4M3 bytes
+//     [kv_layer][num_pages][page_tokens][nkv_local][head_dim] U8 and each (page, token row, kv head) gets ONE F32
+//     scale (K and V separately). Everything lives in the same per-rank `kv` buffer, data slabs first, then the scale
+//     slabs (all 256 B aligned):
+//       data   : K(l) at 2l * num_pages * kv_page_layer_bytes, V(l) at (2l + 1) * ...        (1 B / element)
+//       scales : K(l) at 2L * data_slab + 2l * num_pages * kv_scale_page_layer_bytes, V(l) at ... + (2l + 1) * ...
+//                F32 [num_pages][align256(page_tokens * nkv_local * 4) / 4]; entry (row * nkv_local + kvh) of page p
+//     => ~1.97x the physical pages for the same VRAM budget (nkv_local = 1: 66,560 B vs 131,072 B per page / layer / K|V).
+//   Opt-in symmetric INT8 KV (`kv_q8`, mutually exclusive with `kv_fp8`): byte-for-byte the SAME layout / sizes / prefix
+//     export format as `kv_fp8` (1 B codes in [-127, 127] + F32 per-(page, row, kvh) scales); only the codec differs.
 //   QSA (replicated, per kv layer, per slot; record index = slot):
 //     ik_groups : [slot][kv_layer][max_groups][128] BF16  (max_groups = max_model_len / 4)
 //     ik_pending: [slot][kv_layer][16][128] BF16          (ring indexed pos & 15)
@@ -94,6 +104,13 @@ struct Qwen4StateConfig {
     uint32_t qsa_compress       = kQ4QsaCompress;
     int32_t  ple_eos            = kPadTokenId;    // PleContext pad / segment-reset token (248044)
 
+    // ---- KV storage format (appended last: existing positional initializers stay valid) ----
+    bool     kv_fp8             = false;          // OCP E4M3 K / V (1 B) + per-(page, row, kvh) F32 scales; false => BF16
+    bool     kv_q8              = false;          // symmetric INT8 K / V (1 B, same layout + F32 scales as kv_fp8); excl. kv_fp8
+
+    // True for both 1 B / element KV formats (kv_fp8 / kv_q8): they share the data + F32 scale slab layout.
+    bool kv_is_1byte() const noexcept { return kv_fp8 || kv_q8; }
+
     // Fills the geometry from the HF config for `tp` (capacity fields are left untouched).
     static Status from_model(const Qwen4Config& cfg, uint32_t tp, Qwen4StateConfig* inout);
     Status validate() const;
@@ -140,10 +157,23 @@ struct Qwen4StateConfig {
     uint64_t gdn_conv_record_bytes() const noexcept { return gdn_conv_layer_bytes() * num_linear_layers; }
     uint64_t ple_conv_record_bytes() const noexcept { return ple_conv_layer_bytes() * num_ple_layers; }
 
-    // KV bytes for one token row in one kv layer (K + V), one physical page across ALL kv layers.
-    uint64_t kv_token_layer_bytes() const noexcept { return 2ull * nkv_local * head_dim * 2u; }
-    uint64_t kv_page_layer_bytes() const noexcept { return uint64_t(page_tokens) * nkv_local * head_dim * 2u; }
-    uint64_t kv_page_bytes_all_layers() const noexcept { return 2ull * kv_page_layer_bytes() * num_kv_layers(); }
+    // KV bytes for one token row in one kv layer (K + V [+ their F32 scales when kv_is_1byte()]), one physical page
+    // across ALL kv layers. `kv_page_layer_bytes` is the K (or V) DATA page stride; `kv_scale_page_layer_bytes` the
+    // K (or V) scale page stride (0 unless kv_fp8 / kv_q8). `kv_page_bytes_all_layers` is the single source of truth for the page
+    // budget, `bytes_per_rank_`, metrics and prefix export.
+    uint32_t kv_elem_bytes() const noexcept { return kv_is_1byte() ? 1u : 2u; }
+    uint64_t kv_token_layer_bytes() const noexcept {
+        return 2ull * nkv_local * head_dim * kv_elem_bytes() + (kv_is_1byte() ? 2ull * nkv_local * 4u : 0ull);
+    }
+    uint64_t kv_page_layer_bytes() const noexcept {
+        return uint64_t(page_tokens) * nkv_local * head_dim * kv_elem_bytes();
+    }
+    uint64_t kv_scale_page_layer_bytes() const noexcept {
+        return kv_is_1byte() ? q4_align256(uint64_t(page_tokens) * nkv_local * 4u) : 0ull;
+    }
+    uint64_t kv_page_bytes_all_layers() const noexcept {
+        return 2ull * (kv_page_layer_bytes() + kv_scale_page_layer_bytes()) * num_kv_layers();
+    }
 
     uint64_t qsa_groups_layer_bytes() const noexcept { return uint64_t(qsa_max_groups()) * qsa_head_dim * 2u; }
     uint64_t qsa_pending_layer_bytes() const noexcept { return uint64_t(kQ4QsaPendingSlots) * qsa_head_dim * 2u; }

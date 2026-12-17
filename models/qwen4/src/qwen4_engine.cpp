@@ -25,6 +25,47 @@
 //
 // Order of operations per step (the MTP head reuses `Qwen4Graph::logits_shard`): forward -> host-sample ALL rows ->
 // commit_verify -> ingest_rows -> (next step) propose -> forward.
+//
+// DFlash2 prompt-lookup bypass (Phase 12 [12-4]; [P15-W3] `MAGNETO_Q4_DFLASH_PL_BYPASS`, default 0 = off; 2 = adaptive): before
+// a GPU DFlash2 block proposal the slot's accepted history [prompt, generated] is scanned backwards for an earlier
+// occurrence of its exact suffix (mode 1: 4 tokens, `qwen4_pl4_lookup`; mode 2: >= 6 tokens, `qwen4_pl6_lookup`, draft
+// capped at min(spec_k_, match_len), per-slot cooldown after a bypass that accepted < 2 tokens); on a hit the tokens
+// that followed it become the draft and the GPU proposal of that step is skipped (zero GPU draft cost). Verify /
+// commit / ingest are unchanged, so T=0 parity and the draft KV are unaffected (audit in `draft()` and at
+// `Qwen4DFlashDrafter::note_propose_bypassed`).
+//
+// [P15-W3] Host <-> device sync audit of the DFlash2 verify -> commit -> ingest -> draft cycle (per decode step, B = 1):
+//   * verify forward + greedy sampling (`Qwen4Graph::forward_tokens` / `greedy`): synchronous by contract (outside this
+//     file); the host needs the target argmax to accept / emit -> KEPT.
+//   * post-verify ingest (`Qwen4DFlashDrafter::ingest_rows`, graphed): ONE pinned H2D + one graph launch, no sync. It
+//     now also stages the NEXT proposal's step block (anchor = bonus token, anchor_pos = new seq_len) in the SAME H2D,
+//     so `run_block` skips its own step H2D on an exact match (2 H2D per step -> 1).
+//   * proposal (`propose_tokens`): ONE `download_sync` of the packed draft ids (the host must know the drafts to build
+//     the verify forward) -> KEPT. TP = 2 host-merge path: per-rank cand downloads are now async into per-rank pinned
+//     staging with ONE synchronize per rank (4 syncs -> 2, the two ranks overlap).
+//   * prompt-lookup bypassed steps: no proposal, no H2D, no sync at all.
+//   * host allocations: the per-step decode-candidate vector is a reused member (`dec_`).
+//
+// [P18-W3] Inter-step gap audit (verify -> sample -> commit -> deliver -> ingest -> draft -> verify):
+//   * `MAGNETO_Q4_DF_EARLY_ING_P18`: the DFlash2 ingest (one pinned H2D + one graph launch) used to be queued AFTER `deliver()`
+//     (user callback, suffix ingest, token bookkeeping) while the GPU sat idle behind the verify's sampling sync. It is now
+//     queued right after `commit_verify` for every step that keeps going, so that host work overlaps the ingest (and the staged
+//     next-proposal step block). `will_finish` shares `finish_reason_of` with `deliver`: a finishing request is untouched.
+//   * `MAGNETO_Q4_DF_TRIM_P18` (B == 1 only): acceptance-aware verify depth (`qwen4_dflash_trim_depth`): low-acceptance slots
+//     verify {2, 3, 5} drafts instead of the full block, dropping the dead tail rows' MoE expert traffic. T = 0 parity is
+//     structural (only target argmax tokens are emitted), the drafter graphs / keys are untouched (the trim is applied after
+//     the proposal). Side effect: spec_proposed / note_verify / the acceptance EMA now count the VERIFIED (trimmed) depth.
+//     Gate interaction (review #684): the trim is skipped while the (B = 1) gate is calibrating (`qwen4_dflash_gate_exploring`,
+//     evaluated before `gate_choose`) and never runs under the legacy gate; a trimmed step does not feed the step-time cells
+//     (`raw` / `ms`) and its observations are censoring-aware (`Qwen4DFlashGateObs::trimmed`).
+//   * `MAGNETO_Q4_DF_B1_DEFER_P18` / `MAGNETO_Q4_DF_TP2_DEFER_P18`: the two-phase proposal (enqueue ... collect) also serves a
+//     single-sequence group and TP = 2 (paired P2P graphs). Between the enqueue and the ONE collect the host does the work that
+//     does not depend on the draft (`effective_params`, `ensure_capacity(L + 1)`), overlapping the GPU drafter.
+//   * `MAGNETO_Q4_DF_P2P_RELAX_P18`: `k_dflash_p2p_wait_flag` polls relaxed + one system acquire after the loop (kernel argument).
+//   * SUSPECTED, NOT MEASURED, and outside this file (not chased; confirm with a per-rank rocprofv3 trace and by reading
+//     `Qwen4Graph::forward_tokens`): the host PLE n-gram gather + StepParams H2D + per-rank graph launches between the
+//     proposal's D2H sync and the verify graph; and, for the TP = 2 `k_dflash_p2p_wait_flag` average, rank 1's wait-hidden
+//     spin, which by design covers rank 0's whole 5-layer drafter body (idle time on rank 1, not a critical-path stall).
 
 #include "qwen4/config.hpp"
 #include "qwen4/constants.hpp"
@@ -55,6 +96,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -86,6 +128,48 @@ double ms_since(Clock::time_point t0) {
 Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "qwen4_engine: " + m); }
 Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsupported, "qwen4_engine: " + m); }
 
+int dflash_adaptive_cut_mode() noexcept {  // 0 = fixed cut, 1 = adaptive v1, 2 = adaptive v2 (A/B)
+    static const int mode = []() {
+        const char* e = std::getenv("MAGNETO_Q4_DFLASH_ADAPTIVE_CUT");
+        if (e == nullptr) return 0;
+        const std::string_view v(e);
+        return v == "1" ? 1 : (v == "2" ? 2 : 0);
+    }();
+    return mode;
+}
+bool dflash_adaptive_cut_enabled() noexcept { return dflash_adaptive_cut_mode() != 0; }
+
+// MAGNETO_Q4_DFLASH_CONF_CUT in [0, 1): Paiton-style confidence cutoff for the DFlash2 selector (default 0.30 when
+// adaptive_cut is active). Quantized to 0.05 steps (bounded graph keys); returns < 0 when unset/invalid.
+float dflash_conf_cut_env() noexcept {
+    static const float v = []() {
+        const char* e = std::getenv("MAGNETO_Q4_DFLASH_CONF_CUT");
+        if (e == nullptr || e[0] == '\0') return -1.0f;
+        char*       end = nullptr;
+        const float f   = std::strtof(e, &end);
+        if (end == e || !(f >= 0.0f) || !(f < 1.0f)) return -1.0f;
+        return float(std::lround(f * 20.0f)) * 0.05f;
+    }();
+    return v;
+}
+
+// [P18-W3] Read ONCE (HipGraph invariance). Pruned to default 0 after P18 A/B ("1" opts in):
+//   MAGNETO_Q4_DF_TRIM_P18 (default 0, "1" on): per-slot acceptance-aware verify-depth trim (`qwen4_dflash_trim_depth`).
+//   MAGNETO_Q4_DF_TRIM_HEADROOM_P18 (default 1): rows kept above the expected acceptance, [0, 4].
+//   MAGNETO_Q4_DF_EARLY_ING_P18 (default 0, "1" on): launch the post-verify DFlash2 ingest BEFORE `deliver()`.
+bool df_trim_enabled_p18() noexcept {
+    static const bool v = qwen4_env_flag_default_off(std::getenv("MAGNETO_Q4_DF_TRIM_P18"));
+    return v;
+}
+uint32_t df_trim_headroom_p18() noexcept {
+    static const uint32_t v = qwen4_dflash_trim_parse_headroom(std::getenv("MAGNETO_Q4_DF_TRIM_HEADROOM_P18"));
+    return v;
+}
+bool df_early_ingest_p18() noexcept {
+    static const bool v = qwen4_env_flag_default_off(std::getenv("MAGNETO_Q4_DF_EARLY_ING_P18"));
+    return v;
+}
+
 #define Q4E_TRY(expr)                           \
     do {                                        \
         ::magneto::Status q4e_s_ = (expr);      \
@@ -96,25 +180,42 @@ Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsuppo
 constexpr uint32_t kMtpMaxBatch            = 4;    // max batch fitting one 16-row verify HipGraph at k=3
 constexpr uint32_t kDFlashMaxBatch         = 2;    // serial DFlash2 wins at c=1..2; c>=3 uses unsplit plain decode
 constexpr uint32_t kMinPrefixCaptureTokens = 256;  // skip capture overhead on tiny short prompts
-// MTP / cascade chain depth (verify window <= 4 rows). DFlash2 may go up to kQ4MaxSpecRows (block_size - 1).
-constexpr uint32_t kQ4MtpMaxK = 3;
+// MTP / cascade chain depth (max verify window <= 8 rows @ B=1; capped at 3 @ B=4 so total <= 16 rows).
+// Default when `--spec-k` is omitted stays 3u. DFlash2 may go up to kQ4MaxSpecRows (block_size - 1).
+constexpr uint32_t kQ4MtpMaxK     = 7;
+constexpr uint32_t kQ4MtpDefaultK = 3;
 // DFlash2 verifies at most this many sequences per forward (B * (1 + m) <= kQ4GraphMaxRows still leaves m >= 3).
 constexpr uint32_t kDFlashGroupMax = 4;
+static_assert(kQ4MaxSpecRows <= kQ4DfGateMaxM, "the DFlash2 depth gate has a cell for every verify depth");
 
-// Size of the drafter `.fitq` (file, or the largest `*.fitq` of a directory): VRAM reserve estimate only.
-uint64_t fitq_path_bytes(const std::string& path) noexcept {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (fs::is_regular_file(path, ec)) return uint64_t(fs::file_size(path, ec));
-    uint64_t best = 0;
-    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() == ".fitq") {
-            std::error_code e2;
-            best = std::max<uint64_t>(best, uint64_t(fs::file_size(it->path(), e2)));
-        }
-    }
-    return best;
+// MAGNETO_Q4_DFLASH_GATE = deep (default, Slot A-3 proved +15% on code / +3.5% on edit) | v2 | legacy | always (never
+// gated off: every group step drafts at m_max):
+// DFlash2 (B, m) draft-depth gate policy. MAGNETO_Q4_SPEC_GATE=0 still disables gating altogether.
+Qwen4DFlashGateMode dflash_gate_mode_env() noexcept {
+    const char* e = std::getenv("MAGNETO_Q4_DFLASH_GATE");
+    if (e == nullptr || e[0] == '\0') return Qwen4DFlashGateMode::Deep;
+    return qwen4_dflash_parse_gate_mode(std::string_view(e));
 }
+
+// MAGNETO_Q4_DFLASH_PL_BYPASS ([P15-W3], default 0 = off): prompt-lookup bypass in front of the GPU DFlash2 proposal.
+// 0 = off, 1 = legacy strict 4-gram (`qwen4_pl4_lookup`), 2 = adaptive 6-gram + match-length draft cap + per-slot
+// cooldown (`qwen4_pl6_lookup` / `Qwen4PlHyst`). See `Qwen4Engine::draft` and `qwen4_pl_bypass_parse_mode`.
+Qwen4PlBypassMode dflash_pl_bypass_env() noexcept {
+    return qwen4_pl_bypass_env_mode(std::getenv("MAGNETO_Q4_DFLASH_PL_BYPASS"));  // unset -> Off
+}
+
+// MAGNETO_Q4_DFLASH_PL_WINDOW (default 4096): bound the PL backwards scan to the last N tokens; 0 = unlimited.
+size_t dflash_pl_window_env() noexcept {
+    static const size_t w = [] {
+        const char* e = std::getenv("MAGNETO_Q4_DFLASH_PL_WINDOW");
+        if (e == nullptr || *e == '\0') return size_t{4096};
+        char*                    end = nullptr;
+        const unsigned long long v   = std::strtoull(e, &end, 10);
+        return (end == e) ? size_t{4096} : size_t(v);
+    }();
+    return w;
+}
+
 constexpr float    kMaskBias     = -1.0e30f;
 
 const char* spec_mode_str(SpecMode m) noexcept {
@@ -211,7 +312,15 @@ struct Seq {
     bool              use_dflash  = false;   // DFlash2 draft KV is complete (every processed row ingested)
     bool              use_suffix  = false;
     bool              first_done  = false;
+    bool              pl_on       = false;   // prompt-lookup bypass history is being maintained for this request
     std::vector<int32_t> gen_tokens;
+    // Prompt-lookup bypass only (`pl_on`): the slot's accepted token history [prompt .., generated ..] as ONE
+    // contiguous array (index == position; back() == anchor), reserved once at admission.
+    std::vector<int32_t> pl_hist;
+    Qwen4PlHyst       pl_hyst{};         // [P15-W3] adaptive-bypass cooldown (mode 2 only; reset with the request)
+    Qwen4DfTrim       df_trim{};         // [P18-W3] per-slot acceptance EMA for the verify-depth trim (reset with the request)
+    Qwen4P23SlotConf  p23_conf{};        // [P23-W3] per-slot "Round 1 accepted in full" EMA (gated Round 2 / tail extension)
+    Qwen4P23Hyst      p23_hyst{};        // [P23-W3] high-precision bypass cooldown
     RequestMetrics    m;
     Clock::time_point t_admit;
     Clock::time_point t_first;
@@ -247,11 +356,12 @@ public:
         if (mode == SpecMode::DSpark) {
             return unsupported("spec mode 'dspark' is an inkling2 drafter; use off|suffix|mtp|cascade|dflash");
         }
-        if (mode == SpecMode::DFlash2Tree) {
-            return unsupported("spec mode 'dflash2_tree' (tree verification) is not implemented for qwen4; use --spec dflash (chain)");
-        }
         bool       want_mtp    = mode == SpecMode::Mtp || mode == SpecMode::Cascade;
-        const bool want_dflash = mode == SpecMode::DFlash2;
+        // [P25] `--spec dflash-tree` is DFlash2 with the tree verify forced on; plain `--spec dflash` uses it too unless
+        // MAGNETO_Q4_DF_TREE_P25=0 (read once).
+        const bool want_dflash = mode == SpecMode::DFlash2 || mode == SpecMode::DFlash2Tree;
+        tree_on_               = want_dflash && (mode == SpecMode::DFlash2Tree || qwen4_df_tree_p25());
+        tree_nodes_            = qwen4_df_tree_nodes_p25();
         if (const char* sg = std::getenv("MAGNETO_Q4_SPEC_GATE"); sg != nullptr && sg[0] == '0' && sg[1] == '\0') {
             spec_gate_enabled_ = false;
         }
@@ -260,8 +370,13 @@ public:
         }
 
         // DFlash2: the drafter `.fitq` header is parsed BEFORE the graph exists (tap layers / count). Works for FITQ
-        // targets (no MTP head) and BF16 / FP8 targets alike.
+        // targets (no MTP head), EXL3 targets (the drafter is FITQ 6.00bpw / BF16 DFlash2; it only consumes the rank-0
+        // BF16 taps + `embed_tokens_rank0` + `project_lm_head_f32`, all format-agnostic) and BF16 / FP8 targets alike.
+        // `--spec mtp` on EXL3 uses the checkpoint's built-in `mtp.*` head (graph_->has_mtp()).
+        // The drafter source is auto-detected (Phase 12 [12-4]): a `.fitq`, or -- when the draft directory has
+        // `*.safetensors` and no `.fitq` -- the BF16 HF checkpoint (`model.safetensors` + `config.json`).
         Qwen4DFlashConfig df_cfg{};
+        Qwen4DFlashSource df_src{};
         std::string       df_path;
         if (want_dflash) {
             df_path = cfg_.dflash_model_dir;
@@ -269,21 +384,38 @@ public:
                 if (const char* env = std::getenv("MAGNETO_DFLASH_DIR"); env != nullptr && env[0] != '\0') df_path = env;
             }
             if (df_path.empty()) {
-                return bad("spec mode 'dflash' needs --dflash-model <file.fitq | dir with one *.fitq> (or MAGNETO_DFLASH_DIR)");
+                return bad("spec mode 'dflash' needs --dflash-model <file.fitq | dir with one *.fitq | dir with "
+                           "model.safetensors + config.json> (or MAGNETO_DFLASH_DIR)");
             }
-            Q4E_TRY(parse_fitq_dflash_config(df_path, &df_cfg));
+            Q4E_TRY(parse_qwen4_dflash_config(df_path, &df_cfg, &df_src));
             if (df_cfg.num_taps == 0u || df_cfg.block_size < 2u) return bad("dflash drafter has no taps / block_size < 2");
+            pl_mode_           = dflash_pl_bypass_env();
+            pl_bypass_enabled_ = pl_mode_ != Qwen4PlBypassMode::Off;
+            df_gate_mode_      = dflash_gate_mode_env();
+            // [P17-W2] batched DFlash2 cap (c = 2..8) + verify -> ingest -> draft host-trim knob (both A/B opt-outs).
+            df_spec_max_batch_ = qwen4_dflash_resolve_spec_max_batch(std::getenv("MAGNETO_Q4_BATCH_DFLASH_P17"),
+                                                                     std::getenv("MAGNETO_BATCH_DFLASH_MAX_B"));
+            df_w2_opt_         = qwen4_env_flag_default_on(std::getenv("MAGNETO_Q4_DFLASH_W2_OPT"));
+            std::fprintf(stderr, "[qwen4_engine] dflash2 spec_max_batch=%u (MAGNETO_Q4_BATCH_DFLASH_P17=0 -> %u) w2_opt=%d\n",
+                         df_spec_max_batch_, kDFlashMaxBatch, df_w2_opt_ ? 1 : 0);
         }
         const bool want_suffix = mode == SpecMode::SuffixOnly || mode == SpecMode::Cascade ||
                                  (hybrid_suffix_enabled_ && (want_mtp || want_dflash));
         if (mode == SpecMode::Off) {
             spec_k_ = 0u;
         } else if (want_dflash) {
-            const uint32_t cap = std::min<uint32_t>(kQ4MaxSpecRows, df_cfg.block_size - 1u);
-            const uint32_t req = cfg_.spec.max_draft_k == 0u ? 7u : cfg_.spec.max_draft_k;
-            spec_k_            = std::clamp<uint32_t>(std::min(req, cap), 1u, cap);
+            // [P19-W4] `qwen4_p19_dflash_spec_k` == the legacy `clamp(min(req, min(15, block_size - 1)), 1, cap)` while chain2 is off
+            // (pinned by test_p19_w4_engine.inc). [P19-WIRE] Coordinator: once `p19-dflash-r16` lands the R=16 `chain2` drafter,
+            // build with -DMAGNETO_P19_HAVE_CHAIN2 (and -DMAGNETO_P19_CHAIN2_CAP=<its max chained draft depth>, default 15): the
+            // verify window then grows past one drafter block (`block_size - 1`) up to min(cap, 15) drafts, behind
+            // MAGNETO_Q4_DF_CHAIN2_P19 (default 1, "0" = single block). `qopts.spec_rows` below is already kQ4MaxSpecRows when hybrid.
+            const bool     chain2_on  = (Qwen4GraphOptions::from_engine(cfg_).tp == 1u) &&
+                                         Qwen4DFlashDrafter::chain2_enabled_p19();
+            const uint32_t chain2_cap = chain2_on ? Qwen4DFlashDrafter::effective_max_k(df_cfg.block_size) : 0u;
+            spec_k_ = qwen4_p19_dflash_spec_k(cfg_.spec.max_draft_k, df_cfg.block_size, chain2_on, chain2_cap);
         } else if (want_mtp) {
-            spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MtpMaxK);  // mtp / cascade: neural window <= 4 rows
+            const uint32_t req = cfg_.spec.max_draft_k == 0u ? kQ4MtpDefaultK : cfg_.spec.max_draft_k;
+            spec_k_            = std::clamp<uint32_t>(req, 1u, kQ4MtpMaxK);
         } else {
             spec_k_ = std::clamp<uint32_t>(cfg_.spec.max_draft_k, 1u, kQ4MaxSpecRows);
         }
@@ -293,6 +425,15 @@ public:
         Qwen4GraphOptions qopts      = Qwen4GraphOptions::from_engine(cfg_);
         qopts.model_dir              = probe.root;
         qopts.spec_rows              = use_hybrid ? kQ4MaxSpecRows : spec_k_;
+        // [P23-W3] The gated chain keeps spec_k_ (the gate's depth range) at one block and only WIDENS a synchronous proposal past
+        // it; its verify window (1 + up to 2 (B - 1) drafts, <= 16 rows) must still fit the graph's spec rows.
+        const uint32_t    p23_cap    = want_dflash ? Qwen4DFlashDrafter::p23_chained_cap(df_cfg.block_size) : 0u;
+        qopts.spec_rows              = std::max<uint32_t>(qopts.spec_rows, std::min<uint32_t>(p23_cap, kQ4MaxSpecRows));
+        // [P25] a tree verify window holds up to tree_nodes_ rows (<= 16): size the verify records / logits rows for it.
+        if (tree_on_) {
+            qopts.spec_rows          = std::max<uint32_t>(qopts.spec_rows, std::min<uint32_t>(tree_nodes_ - 1u, kQ4MaxSpecRows));
+            qopts.tree_prewarm_nodes = cfg_.use_hip_graphs ? std::min<uint32_t>(tree_nodes_, kQ4GraphMaxRows) : 0u;
+        }
         qopts.logits_rows            = std::max<uint32_t>(64u, std::max<uint32_t>(qopts.max_seqs_per_step, 1u + qopts.spec_rows));
         if (want_mtp) {
             // Single-pass 2048-row MTP ingest allocates ~32 MiB of hbuf/ebuf scratch after graph creation:
@@ -303,8 +444,8 @@ public:
             qopts.dflash_num_taps   = df_cfg.num_taps;
             qopts.dflash_tap_layers = df_cfg.target_layer_ids;
             // The drafter (weights, codebooks, KV rings, scratch) loads onto rank 0 AFTER the graph sized the KV pool
-            // from free VRAM: leave room for it.
-            qopts.vram_reserve_bytes += fitq_path_bytes(df_path) + (768ULL << 20);
+            // from free VRAM: leave room for it (on-disk weight size ~= VRAM size for both FITQ and BF16 safetensors).
+            qopts.vram_reserve_bytes += df_src.weights_bytes + (768ULL << 20);
         }
 
         // ---- devices (rank 0 = device_id, rank 1 = tp peer); the graph enables P2P itself ----
@@ -341,9 +482,25 @@ public:
             Qwen4DFlashOptions dopt;
             dopt.fitq_path = df_path;
             dopt.num_slots = num_slots;
-            dopt.max_k     = spec_k_;
+            dopt.max_k     = std::max<uint32_t>(spec_k_, p23_cap);  // [P23-W3] the drafter must accept widened proposals
             Q4E_TRY(Qwen4DFlashDrafter::create(*graph_, dopt, &dflash_));
             df_path_ = df_path;
+            dflash_->set_tree_table_p25(tree_on_);  // [P25] top-16 table rides the proposal's single synchronize
+            std::fprintf(stderr, "[qwen4_engine] p25 dflash-tree=%d nodes=%u (MAGNETO_Q4_DF_TREE_P25 / _NODES_P25)\n",
+                         tree_on_ ? 1 : 0, tree_nodes_);
+            // [P23-W3] resolved once (the drafter decided TP / output_multiplier eligibility at create).
+            p23_r2_       = dflash_->chain2_p23_active();
+            p23_k1_       = dflash_->single_round_depth();
+            p23_r2_cap_   = dflash_->chained_max_k();
+            p23_min_full_ = qwen4_spec_chain2_minfull_p23();
+            p23_bypass_   = qwen4_spec_hyb_p23() && !pl_bypass_enabled_;
+            p23_tail_     = qwen4_spec_hyb_p23();
+            std::fprintf(stderr,
+                         "[qwen4_engine] p23 spec boost=%d chain2_conf=%d (k1=%u cap=%u tau=%.2f min_full=%.2f) hyb=%d "
+                         "(bypass=%d tail=%d min_match=%u)\n",
+                         qwen4_spec_boost_p23() ? 1 : 0, p23_r2_ ? 1 : 0, p23_k1_, p23_r2_cap_,
+                         static_cast<double>(qwen4_spec_chain2_tau_p23()), static_cast<double>(p23_min_full_),
+                         qwen4_spec_hyb_p23() ? 1 : 0, p23_bypass_ ? 1 : 0, p23_tail_ ? 1 : 0, kQ4P23MinMatch);
         }
         if (want_suffix) {
             const uint32_t suf_k = use_hybrid ? kQ4MaxSpecRows : std::min<uint32_t>(cfg_.spec.suffix_max_k, spec_k_);
@@ -375,6 +532,14 @@ public:
         ing_failed_.reserve(num_slots);
 
         seqs_.resize(num_slots);
+        // [P19-W4] Tail suffix extension of a neural draft (DFlash2 / MTP). Pruned opt-in (0 default, "1" enables).
+        hybrid_ext_p19_ = (mtp_ != nullptr || dflash_ != nullptr) && qwen4_env_flag_default_off(std::getenv("MAGNETO_Q4_HYBRID_EXT_P19"));
+        // [P23-W3] the explicit P19 opt-in keeps its ungated behaviour; the P23 gate only applies when it is off.
+        p23_tail_ = p23_tail_ && dflash_ != nullptr && !hybrid_ext_p19_;
+        if (hybrid_ext_p19_ || p23_bypass_ || p23_tail_) {
+            // Per-slot history reserved ONCE here (prompt + generation <= max_model_len + the anchor), so admission never allocates.
+            for (Seq& sq : seqs_) sq.pl_hist.reserve(size_t(cfg_.max_model_len) + 1u);
+        }
         items_.reserve(num_slots);
         inputs_.reserve(num_slots);
         prefill_cands_.reserve(num_slots);
@@ -399,10 +564,15 @@ public:
         server_info_.system_fingerprint = "magneto-dev-qwen4-" + graph_->config().model_type + "-tp" + std::to_string(tp);
         server_info_.device_name        = caps.name;
         server_info_.gcn_arch           = caps.gcn_arch_name;
-        server_info_.weight_tier        = graph_->config().is_fitq ? "fitq" : (graph_->config().fp8_block != 0u ? "fp8" : "bf16");
-        server_info_.draft_tier         = mtp_ ? "bf16" : (dflash_ ? "fitq" : "");
+        server_info_.weight_tier        = graph_->config().is_exl3   ? "exl3"
+                                          : graph_->config().is_fitq ? "fitq"
+                                                                     : (graph_->config().fp8_block != 0u ? "fp8" : "bf16");
+        server_info_.draft_tier         = mtp_ ? (graph_->config().is_exl3 ? "exl3" : "bf16")
+                                               : (dflash_ ? dflash_->weights_tier() : "");  // "fitq" | "bf16" (safetensors)
         server_info_.dflash_model       = df_path_;
-        server_info_.kv_dtype           = "bf16";
+        server_info_.kv_dtype           = graph_->state_pool().config().kv_q8    ? "q8"
+                                          : graph_->state_pool().config().kv_fp8 ? "fp8_e4m3"
+                                                                                 : "bf16";
         server_info_.spec_mode          = spec_mode_str(mode);
         server_info_.max_model_len      = cfg_.max_model_len;
         server_info_.max_num_seqs       = cfg_.max_num_seqs;
@@ -430,10 +600,31 @@ public:
             bh.update_u32(graph_->config().num_hidden_layers);
             bh.update_u32(graph_->state_pool().config().num_kv_layers());
             bh.update_u32(graph_->state_pool().config().qsa_enabled ? 1u : 0u);
+            bh.update(server_info_.kv_dtype.data(), server_info_.kv_dtype.size());
             bh.update_u32(graph_->state_pool().config().page_tokens);
             bh.update_u32(mtp_ != nullptr ? 1u : 0u);
             bh.update_u32(dflash_ != nullptr ? 1u : 0u);
             bh.update(df_path_.data(), df_path_.size());
+            // A BF16 safetensors drafter produces a different draft KV than a FITQ one at the same path (a directory
+            // whose `.fitq` was removed). FITQ fingerprints stay byte-identical to before (nothing extra is hashed).
+            if (dflash_ && dflash_->weights_bf16()) {
+                static constexpr char kDfBf16[] = "DF_BF16_ST";
+                bh.update(kDfBf16, sizeof(kDfBf16) - 1u);
+                // Load-time Q8_0 g32 quantization changes the draft KV again (MAGNETO_Q4_DFLASH_Q8=0 keeps BF16).
+                if (dflash_->weights_q8()) {
+                    static constexpr char kDfQ8[] = "DF_Q8_0G32";
+                    bh.update(kDfQ8, sizeof(kDfQ8) - 1u);
+                }
+            } else if (dflash_ && dflash_->weights_q8()) {
+                // Requantized `.fitq` drafter (MAGNETO_Q4_DFLASH_FITQ_Q4=1/2); mode=0 stays byte-identical.
+                if (dflash_->weights_q4()) {
+                    static constexpr char kDfFitqQ4[] = "DF_FITQ_Q4_0G32";
+                    bh.update(kDfFitqQ4, sizeof(kDfFitqQ4) - 1u);
+                } else {
+                    static constexpr char kDfFitqQ8[] = "DF_FITQ_Q8_0G32";
+                    bh.update(kDfFitqQ8, sizeof(kDfFitqQ8) - 1u);
+                }
+            }
             bh.update_u32(static_cast<uint32_t>(graph_->config().ple_eos()));
 
             Q4PrefixCacheConfig pcfg;
@@ -477,6 +668,55 @@ public:
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+
+        // Opt-in diagnostics (`MAGNETO_Q4_GRAPH_STATS=1`): why were sub-batches eager, and how the DFlash2 drafter ran.
+        if (const char* gs = std::getenv("MAGNETO_Q4_GRAPH_STATS"); gs != nullptr && gs[0] == '1' && graph_) {
+            const Qwen4GraphMetrics gm = graph_->metrics();
+            std::fprintf(stderr,
+                         "[qwen4_graph_stats] target: graph=%llu eager=%llu (ineligible=%llu warmup=%llu disabled=%llu) "
+                         "captures=%llu capture_failures=%llu\n",
+                         (unsigned long long)gm.steps_graph, (unsigned long long)gm.steps_eager,
+                         (unsigned long long)gm.steps_eager_ineligible, (unsigned long long)gm.steps_eager_warmup,
+                         (unsigned long long)gm.steps_eager_disabled, (unsigned long long)gm.graph_captures,
+                         (unsigned long long)gm.graph_capture_failures);
+            if (dflash_) {
+                const Qwen4DFlashStats& ds = dflash_->stats();
+                std::fprintf(stderr,
+                             "[qwen4_graph_stats] dflash: proposals=%llu block_graph=%llu block_eager=%llu captures=%llu "
+                             "capture_failures=%llu ingests=%llu ingest_graph=%llu ingest_eager=%llu ingest_captures=%llu\n",
+                             (unsigned long long)ds.proposals, (unsigned long long)ds.block_graph_launches,
+                             (unsigned long long)ds.block_eager_runs, (unsigned long long)ds.block_graph_captures,
+                             (unsigned long long)ds.block_graph_capture_failures, (unsigned long long)ds.ingests,
+                             (unsigned long long)ds.ingest_graph_launches, (unsigned long long)ds.ingest_eager_runs,
+                             (unsigned long long)ds.ingest_graph_captures);
+                std::fprintf(stderr,
+                             "[qwen4_graph_stats] dflash: weights=%s pl_bypass=%s pl_skipped_proposals=%llu pl_tokens=%llu "
+                             "pl_accepted=%llu pl_cooldowns=%llu step_h2d_folded=%llu\n",
+                             dflash_->weights_tier(), qwen4_pl_bypass_mode_name(pl_mode_),
+                             (unsigned long long)ds.pl_bypass_proposals, (unsigned long long)ds.pl_bypass_tokens,
+                             (unsigned long long)ds.pl_bypass_accepted, (unsigned long long)pl_cooldowns_,
+                             (unsigned long long)ds.step_uploads_folded);
+                std::fprintf(stderr,
+                             "[qwen4_graph_stats] dflash p23: chain2_conf=%d widened=%llu r2_attempts=%llu r2_runs=%llu "
+                             "r2_tokens=%llu skip_short=%llu skip_lowconf=%llu skip_prep=%llu r2_drafts=%llu r2_proposed=%llu "
+                             "r2_accepted=%llu | bypass=%d hits=%llu cooldowns=%llu | tail=%d\n",
+                             p23_r2_ ? 1 : 0, (unsigned long long)p23_widened_, (unsigned long long)ds.p23_r2_attempts,
+                             (unsigned long long)ds.p23_r2_runs, (unsigned long long)ds.p23_r2_tokens,
+                             (unsigned long long)ds.p23_r2_skip_short, (unsigned long long)ds.p23_r2_skip_lowconf,
+                             (unsigned long long)ds.p23_r2_skip_prep, (unsigned long long)p23_r2_drafts_,
+                             (unsigned long long)p23_r2_proposed_, (unsigned long long)p23_r2_accepted_, p23_bypass_ ? 1 : 0,
+                             (unsigned long long)p23_bypass_hits_, (unsigned long long)p23_cooldowns_, p23_tail_ ? 1 : 0);
+                const Qwen4GraphMetrics gm = graph_->metrics();
+                std::fprintf(stderr,
+                             "[qwen4_graph_stats] dflash p25: tree=%d nodes=%u steps=%llu accepted=%llu branch_wins=%llu "
+                             "graph_tree_steps=%llu commits=%llu compactions=%llu\n",
+                             tree_on_ ? 1 : 0, tree_nodes_, (unsigned long long)tree_steps_,
+                             (unsigned long long)tree_accepted_, (unsigned long long)tree_branch_wins_,
+                             (unsigned long long)gm.tree_steps, (unsigned long long)gm.tree_commits,
+                             (unsigned long long)gm.tree_compactions);
+                print_dflash_gate_stats();
+            }
+        }
 
         // The worker exited: cancel everything still in flight (no engine lock held while callbacks run).
         std::deque<PendingRequest>        queued;
@@ -615,6 +855,23 @@ private:
         bool                                       from_suffix = false;
         uint32_t                                   dflash_m = 0;   // drafts DFlash2 itself proposed (<= m)
         uint32_t                                   dflash_ok = 0;  // leading drafts identical to DFlash2's own draft
+        bool                                       pl_bypass = false;  // GPU proposal skipped: strict 4-gram lookup hit
+        uint32_t                                   pl_ok = 0;      // leading drafts identical to the lookup's own draft
+        uint32_t                                   pl_n = 0;       // [P15-W3] tokens the lookup itself proposed
+        bool                                       tail_ext = false;  // [P19-W4] draft = neural prefix + tail prompt-lookup extension
+        uint32_t                                   tail_from = 0;  // [P19-W4] draft tokens [0, tail_from) are neural; the rest is extension
+        // Extension tokens that survive any later truncation of `m` (verify budget / KV capacity cut the END of the draft).
+        uint32_t tail_tokens() const noexcept { return tail_ext && m > tail_from ? m - tail_from : 0u; }
+        bool                                       trimmed = false;  // [P18-W3] verify depth trimmed below the proposed depth
+        bool                                       r2_ext = false;   // [P23-W3] DFlash2 draft deeper than the gate depth (Round 2 ran)
+        bool                                       p23_bypass = false;  // [P23-W3] the pl_bypass came from the P23 high-precision gate
+        bool                                       df_full = false;  // [P23-W3] the drafter returned every requested token (n == k)
+        bool                                       eff_ready = false;  // [P18-W3] `eff` already computed (deferred-proposal overlap)
+        // [P25] tree verify: tok[0 .. 1 + m) are the tree nodes (anchor, chain d_0 .. d_{chain_m - 1}, alternatives); m = nodes - 1.
+        bool                                       tree = false;
+        uint32_t                                   chain_m = 0;    // chain drafts inside the tree (the DFlash2 proposal depth)
+        Qwen4TreeSpec                              tree_spec{};
+        uint32_t                                   acc = 0;        // drafts accepted by the verify of this step (<= m)
         uint32_t                                   L = 0;  // anchor position (== seq_len before the step)
         uint32_t                                   tok_off = 0;  // first token row inside the forward
         uint32_t                                   row0 = std::numeric_limits<uint32_t>::max();
@@ -632,6 +889,15 @@ private:
 
     static bool is_eos(int32_t t) noexcept { return t == kTokImEnd || t == kTokEndOfText; }
 
+    // `s = Seq{}` that keeps the slot's `pl_hist` allocation ([P19-W4]: reserved once in init(), so admission / the tail extension
+    // never allocate while serving). The history is emptied; every other field is value-initialized as before.
+    static void reset_seq_keep_hist(Seq& s) {
+        std::vector<int32_t> hist = std::move(s.pl_hist);
+        s                         = Seq{};
+        hist.clear();
+        s.pl_hist = std::move(hist);
+    }
+
     // ---------------------------------------------------------------- callbacks / finishing
     static void fire_terminal(const TokenCallback& cb, FinishReason r, const GenerationRequest& req,
                               const std::string& err) {
@@ -643,8 +909,11 @@ private:
         cb(ev);
     }
 
+        // [P17-W2] DFlash2 speculates up to `df_spec_max_batch_` concurrent requests (default 8; MAGNETO_Q4_BATCH_DFLASH_P17=0
+        // restores the pre-P17 cap kDFlashMaxBatch). Verify groups stay <= kDFlashGroupMax (4) sequences, so every verify
+        // forward keeps `qwen4_dense_rows_exact` (num_seqs <= 4) == the plain decode numerics: T = 0 parity at c = 1..8.
         uint32_t spec_max_batch() const noexcept {
-            return (dflash_ != nullptr && mtp_ == nullptr) ? kDFlashMaxBatch : kMtpMaxBatch;
+            return (dflash_ != nullptr && mtp_ == nullptr) ? df_spec_max_batch_ : kMtpMaxBatch;
         }
 
         bool low_load_for_capture() const noexcept {
@@ -678,7 +947,7 @@ private:
             full.insert(full.end(), s.req.prompt_tokens.begin(), s.req.prompt_tokens.end());
             full.insert(full.end(), s.gen_tokens.begin(), s.gen_tokens.end());
         }
-        s = Seq{};
+        reset_seq_keep_hist(s);
         active_.fetch_sub(1u, std::memory_order_relaxed);
         // Deliver terminal SSE / [DONE] BEFORE prefix capture so client sees 0.0 ms capture tail latency;
         // worker still holds gpu_mu_, so any immediate Turn-2 request will see the captured prefix on admit().
@@ -708,11 +977,31 @@ private:
 
     void fail_seq(Seq& s, const Status& st) { finish_seq(s, FinishReason::Error, nullptr, 0u, st.message); }
 
+    // Stop / length rule for the `gen`-th generated token `t` (1-based). The ONE definition shared by `deliver` and the
+    // [P18-W3] early-ingest prediction `will_finish`, so the two can never disagree.
+    FinishReason finish_reason_of(const Seq& s, int32_t t, uint32_t gen) const {
+        const SamplingParams& sp   = s.req.sampling;
+        bool                  stop = false;
+        if (!sp.ignore_eos && gen >= sp.min_tokens) {
+            stop = is_eos(t) || std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), t) != sp.stop_token_ids.end();
+        }
+        if (stop) return FinishReason::Stop;
+        if (gen >= sp.max_tokens || s.m.prompt_tokens + gen >= cfg_.max_model_len) return FinishReason::Length;
+        return FinishReason::None;
+    }
+
+    // True iff `deliver(s, toks, n)` would finish the request (pure: no state touched).
+    bool will_finish(const Seq& s, const int32_t* toks, uint32_t n) const {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (finish_reason_of(s, toks[i], s.completion + 1u + i) != FinishReason::None) return true;
+        }
+        return false;
+    }
+
     // Applies stop / length rules to freshly sampled tokens, streams them, and ingests them into the suffix
     // automaton. Returns true when the request finished (slot released, terminal event delivered).
     bool deliver(Seq& s, const int32_t* toks, uint32_t n) {
-        const SamplingParams& sp = s.req.sampling;
-        std::vector<int32_t>  used;
+        std::vector<int32_t> used;
         used.reserve(n);
         FinishReason fin = FinishReason::None;
         for (uint32_t i = 0; i < n && fin == FinishReason::None; ++i) {
@@ -720,16 +1009,9 @@ private:
             const uint32_t gen = ++s.completion;
             used.push_back(t);
             s.gen_tokens.push_back(t);
+            if (s.pl_on) s.pl_hist.push_back(t);  // capacity reserved at admission (no reallocation while serving)
             s.anchor = t;
-            bool stop = false;
-            if (!sp.ignore_eos && gen >= sp.min_tokens) {
-                stop = is_eos(t) || std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), t) != sp.stop_token_ids.end();
-            }
-            if (stop) {
-                fin = FinishReason::Stop;
-            } else if (gen >= sp.max_tokens || s.m.prompt_tokens + gen >= cfg_.max_model_len) {
-                fin = FinishReason::Length;
-            }
+            fin = finish_reason_of(s, t, gen);
         }
         generation_tokens_total_.fetch_add(used.size(), std::memory_order_relaxed);
         if (!s.first_done) {
@@ -903,7 +1185,7 @@ private:
             return;
         }
         Seq& s = seqs_[slot];
-        s      = Seq{};
+        reset_seq_keep_hist(s);
         s.active          = true;
         s.slot            = slot;
         s.order           = next_order_++;
@@ -947,6 +1229,19 @@ private:
         if (s.use_suffix) {
             suffix_[slot]->reset();
             suffix_[slot]->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+        }
+        // [P19-W4] the same accepted-token history also feeds the tail extension of a neural draft (DFlash2 or MTP); the strict-4-gram /
+        // adaptive bypass lookups themselves stay gated on `pl_bypass_enabled_` (draft()).
+        // [P23-W3] ... and the high-precision bypass / gated tail extension of DFlash2 requests.
+        if (((pl_bypass_enabled_ && s.use_dflash) || (hybrid_ext_p19_ && (s.use_dflash || s.use_mtp)) ||
+             ((p23_bypass_ || p23_tail_) && s.use_dflash)) &&
+            P > 0u) {
+            // History of the strict 4-gram prompt-lookup bypass: the prompt now, every delivered token in deliver().
+            // deliver() never emits more than min(max_tokens, max_model_len - P) tokens, so this reserve is final.
+            const uint64_t room = cfg_.max_model_len > P ? uint64_t(cfg_.max_model_len) - P : 0u;
+            s.pl_hist.reserve(size_t(P) + size_t(std::min<uint64_t>(s.req.sampling.max_tokens, room)) + 1u);
+            s.pl_hist.assign(s.req.prompt_tokens.begin(), s.req.prompt_tokens.end());
+            s.pl_on = true;
         }
         active_.fetch_add(1u, std::memory_order_relaxed);
         prompt_tokens_total_.fetch_add(P, std::memory_order_relaxed);
@@ -1144,48 +1439,128 @@ private:
         it.hybrid_cap = h_cap;
 
         std::array<int32_t, kMaxDraftTokens> buf{};
-        std::array<int32_t, kMaxDraftTokens> sbuf{};
         uint32_t                             n = 0;
         bool                                 suffix = false;
         if (s.use_dflash) {
             // Synchronous per-slot block proposal (greedy; requests with T > 0 never get use_dflash). Needs every
             // position < L ingested (no hole), which dflash_failed() guarantees by dropping the request otherwise.
-            const uint32_t k = std::min(m_cap, mtp_m_sel_);
+            const uint32_t k      = std::min(m_cap, mtp_m_sel_);
+            uint32_t       df_cap = k;  // draft cap of the non-hybrid path (a mode-2 lookup may exceed the gate's k)
+            df_tab_valid_         = false;  // [P25] only THIS item's synchronous proposal may hand a top-16 table to the tail
             if (dflash_->kv_len(s.slot) < it.L) {
                 dflash_failed(s);
                 return;
             }
-            if (k > 0u) {
-                float cut = cfg_.spec.fixed_cut;
-                if (cfg_.spec.adaptive_cut) {
-                    // 0.05-step rounding keeps the DFlash2 full-proposal graph keys bounded ({0.00, 0.25, 0.50}).
-                    cut = qwen4_dflash_adaptive_cut(k, dflash_acc_ema_);
-                    cut = float(std::lround(std::clamp(cut, 0.0f, 1.0f) * 20.0f)) * 0.05f;
+            if (k > 0u && pl_bypass_enabled_ && s.pl_on) {
+                // Strict 4-gram prompt-lookup bypass (MAGNETO_Q4_DFLASH_PL_BYPASS=1): when the last 4 accepted tokens
+                // occurred earlier in this slot's history, draft the tokens that followed them and SKIP the GPU block
+                // proposal of this step. It only ever replaces a proposal that was about to run (same k <= spec_k_,
+                // after the kv_len hole check above), so gating, budgets and the verify shapes are unchanged.
+                //
+                // Why skipping is safe (drafter-side audit at `Qwen4DFlashDrafter::note_propose_bypassed`):
+                //  * Parity: the draft is verified exactly like a DFlash2 draft (accept while target argmax == draft,
+                //    emit target tokens only), so T=0 output is independent of where the draft came from.
+                //  * Draft KV / anchor positions: the drafter's only per-slot state is kv_len, which a proposal leaves
+                //    at anchor_pos == L and so does the bypass. The post-verify `ingest_rows(L, a + 1)` below is driven
+                //    by the TARGET taps of the verify forward and runs for bypassed steps too, so the draft KV stays
+                //    hole-free and the next GPU proposal (anchor at L + a + 1) sees exactly the context it would have.
+                //  * Engine state: the request RNG is untouched (as before), the DFlash2 acceptance EMA / adaptive cut
+                //    only see GPU-drafted steps (dflash_m stays 0), and the (B, m) gate times the step it actually ran.
+                //  * No new state transition: a step without a GPU proposal on a slot that keeps ingesting already
+                //    happens whenever the gate picks k == 0 (gated off / t_dec refresh) and drafting resumes later.
+                //
+                // [P15-W3] Mode 2 (adaptive, default): only a >= 6-token suffix match triggers, the draft may run up to
+                // min(m_cap, match_len) (m_cap = min(spec_k_, remaining budget)) -- the lookup costs no GPU draft time,
+                // so it is not limited to the gate's k -- and a bypass that accepted < 2 lookup tokens cools the lookup
+                // down for kQ4PlCooldownSteps draft opportunities (`qwen4_pl_hyst_try` ticks exactly once per
+                // opportunity, here). The gate still owns k == 0 steps (plain t_dec refresh / gated off): no lookup then.
+                if (pl_mode_ == Qwen4PlBypassMode::Legacy4) {
+                    n = pl_bypass_lookup(s, it.L, k, buf.data());
+                } else if (qwen4_pl_hyst_try(s.pl_hyst)) {
+                    n = pl_bypass_lookup6(s, it.L, m_cap, buf.data());
                 }
+                if (n > 0u && !dflash_->note_propose_bypassed(s.slot, it.L, n)) n = 0u;  // KV hole: propose (and fail) below
+                it.pl_bypass = n > 0u;
+                it.pl_n      = n;
+                if (it.pl_bypass) df_cap = std::max(k, n);  // n <= m_cap (mode 2) / <= k (mode 1)
+            } else if (k > 0u && p23_bypass_ && s.pl_on && qwen4_p23_hyst_try(s.p23_hyst)) {
+                // [P23-W3] High-precision bypass (MAGNETO_Q4_SPEC_HYB_P23 with MAGNETO_Q4_DFLASH_PL_BYPASS unset / 0): the adaptive
+                // 6-gram lookup only replaces the GPU proposal when its longest match is >= kQ4P23MinMatch (8) tokens AND it drafts at
+                // least as deep as the proposal would (n >= k); a bypass verifying < kQ4P23MinAccept lookup tokens cools the lookup
+                // down for kQ4P23CooldownSteps opportunities (`qwen4_p23_hyst_try` ticks once per opportunity, here). Same drafter-side
+                // audit / parity argument as the P15 bypass above (note_propose_bypassed). A miss leaves `buf` unused (n stays 0).
+                if (s.pl_hist.size() == size_t(it.L) + 1u && s.pl_hist.back() == s.anchor) {
+                    const Qwen4PlMatch pm = qwen4_pl6_lookup(std::span<const int32_t>(s.pl_hist.data(), s.pl_hist.size()), m_cap,
+                                                             std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()),
+                                                             buf.data(), dflash_pl_window_env());
+                    if (qwen4_p23_bypass_ok(pm.match_len, pm.n, k, kQ4P23MinMatch)) n = pm.n;
+                }
+                if (n > 0u && !dflash_->note_propose_bypassed(s.slot, it.L, n)) n = 0u;  // KV hole: propose (and fail) below
+                it.pl_bypass  = n > 0u;
+                it.p23_bypass = it.pl_bypass;
+                it.pl_n       = n;
+                if (it.pl_bypass) {
+                    df_cap = std::max(k, n);  // k <= n <= m_cap
+                    ++p23_bypass_hits_;
+                }
+            }
+            if (k > 0u && !it.pl_bypass) {
+                float cut = cfg_.spec.fixed_cut;
+                if (cfg_.spec.adaptive_cut && dflash_adaptive_cut_enabled()) {
+                    // 0.05-step rounding keeps the DFlash2 full-proposal graph keys bounded ({0.00, 0.15, 0.30}).
+                    cut = dflash_adaptive_cut_mode() == 2 ? qwen4_dflash_adaptive_cut_v2(k, dflash_acc_ema_)
+                                                          : qwen4_dflash_adaptive_cut(k, dflash_acc_ema_);
+                    cut = float(std::lround(std::clamp(cut, 0.0f, 1.0f) * 20.0f)) * 0.05f;
+                } else if (cfg_.spec.adaptive_cut) {
+                    cut = 0.30f;
+                }
+                if (const float c = dflash_conf_cut_env(); c >= 0.0f) cut = c;
                 if (const float o = cut_override_.load(std::memory_order_relaxed); o >= 0.0f) cut = o;
+                // [P17-W2] Group step (B >= 2, `df_defer_`): only ENQUEUE the proposal here; `finish_dflash_drafts` collects
+                // all of the group's proposals behind ONE host synchronize and runs the tail below per item. Everything the
+                // tail reads (`buf`, `n`, `k`, `df_cap`, `h_cap`) is either computed from the drafter's output or fixed now.
+                if (df_defer_ && df_pend_n_ < Qwen4DFlashDrafter::kMaxPendingProposals && dflash_->propose_deferrable_k(k)) {
+                    Qwen4DFlashDrafter::ProposeTicket tk;
+                    if (Status ps = dflash_->propose_enqueue(s.slot, s.anchor, it.L, k, cut, sp.ignore_eos, &tk); !ps.ok()) {
+                        dflash_failed(s);
+                        return;
+                    }
+                    df_pend_[df_pend_n_++] = DfPending{uint32_t(&it - items_.data()), tk, k, df_cap, h_cap};
+                    return;
+                }
+                // [P23-W3] Confidence-gated Round 2: a SYNCHRONOUS proposal whose gate already drafts the full block (k >= k1) in a
+                // slot that is in an easy span asks for up to 2 k1 drafts; the drafter runs Round 2 only when Round 1 is confident
+                // (else it returns the plain k1 draft at the cost of one tiny selector launch). The gate's own depth range and its
+                // timing cells stay single-block: a deeper draft is flagged `r2_ext` and excluded from the gate's timing like a
+                // tail extension. The verify window <= 1 + 15 rows (graph spec_rows sized in init()). Single-sequence groups only
+                // (`df_trim_b1_`): ONE verify forward holds sum(1 + m) <= 16 rows, so a widened item in a B >= 2 group would starve
+                // the others through the verify budget below.
+                const uint32_t kq = qwen4_p23_widen_k(k, p23_k1_, p23_r2_cap_, max_rem,
+                                                      p23_r2_ && df_trim_b1_ && qwen4_p23_easy_span(s.p23_conf, p23_min_full_));
+                if (kq > k) ++p23_widened_;
                 Qwen4DFlashDraft d;
                 uint64_t         rng = s.rng;  // unused at T == 0; a copy so the request's sampling stream is never touched
-                if (Status ps = dflash_->propose_tokens(s.slot, s.anchor, it.L, k, 0.0f, &rng, cut, &d, sp.ignore_eos);
+                if (Status ps = dflash_->propose_tokens(s.slot, s.anchor, it.L, kq, 0.0f, &rng, cut, &d, sp.ignore_eos);
                     !ps.ok()) {
                     dflash_failed(s);
                     return;
                 }
-                n = std::min<uint32_t>(d.num_draft, k);
+                n = std::min<uint32_t>(d.num_draft, kq);
                 for (uint32_t i = 0; i < n; ++i) buf[i] = d.ids[i];
+                if (tree_on_ && d.cand_rows > 0u) {  // [P25] consumed by maybe_build_tree_p25 in the tail below
+                    df_tab_       = d;
+                    df_tab_valid_ = true;
+                }
+                // The drafter returned at least the gate's depth (a widened proposal whose Round 2 was skipped returns the plain k1
+                // draft: still "full"); Round-2 drafts are excluded from the tail extension by `r2_ext` instead.
+                it.df_full = n >= k;
+                if (n > k) {
+                    it.r2_ext = true;
+                    df_cap    = n;  // k < n <= kq <= max_rem
+                    ++p23_r2_drafts_;
+                }
             }
-            if (hybrid_suffix_enabled_ && s.use_suffix) {
-                const uint32_t ns = suffix_[s.slot]->propose(sbuf.data(), h_cap);
-                const auto     mr = qwen4_hybrid_merge_drafts(buf.data(), n, sbuf.data(), ns, h_cap);
-                set_draft(it, mr.ids.data(), mr.count, h_cap, mr.from_suffix);
-            } else if (k > 0u) {
-                set_draft(it, buf.data(), n, k, false);
-            }
-            // Attribute the verify outcome to DFlash2 exactly even when a hybrid suffix draft replaced / extended it:
-            // `dflash_m` = tokens DFlash2 proposed (kept in the item), `dflash_ok` = length of the prefix of the final
-            // draft that equals DFlash2's own draft (the suffix may diverge from it after token 0).
-            it.dflash_m  = std::min<uint32_t>(n, it.m);
-            it.dflash_ok = 0u;
-            while (it.dflash_ok < it.dflash_m && buf[it.dflash_ok] == it.tok[1u + it.dflash_ok]) ++it.dflash_ok;
+            dflash_draft_tail(it, buf.data(), n, k, df_cap, h_cap);
             return;
         }
         if (s.use_mtp && it.L >= 1u && mtp_m_sel_ > 0u && mtp_->has_pending(s.slot)) {
@@ -1225,6 +1600,145 @@ private:
         set_draft(it, buf.data(), n, m_cap, suffix);
     }
 
+    // Post-verify DFlash2 ingest of one item: rows [anchor, d_0 .. d_{a-1}] at positions L .. (target taps at rows tok_off ..
+    // of THIS forward's single sub-batch; must run before the next forward overwrites the tap buffer). The bonus token is the
+    // next anchor (not processed yet).
+    // [P15-W3] The ingest's H2D also stages the NEXT proposal's step block (anchor = the bonus token `next_anchor`, anchor_pos =
+    // the committed seq_len); `run_block` reuses it only on an exact match.
+    // [P17-W2] A hint rewrites the device step block d_step_[0, 128), which the NEXT proposal only folds when it is the very last
+    // one staged. The next step drafts this group's items in order, so only the FIRST ingesting item's hint can ever match; later
+    // items' hints would just overwrite it (and cost a larger copy). With W2_OPT only that first ingest stages a hint (B = 1 is
+    // unchanged); later ingests take the 64 B path that leaves d_step_[0, 128) and the staged mirror untouched. Either way
+    // run_block re-uploads on a mismatch.
+    void df_ingest_step(Seq& s, const Item& it, uint32_t a, int32_t next_anchor, bool& hint_staged) {
+        const Qwen4DFlashStepHint next{next_anchor, graph_->state_pool().seq_len(s.slot)};
+        const bool                give_hint = !df_w2_opt_ || !hint_staged;
+        hint_staged                         = true;
+        const Qwen4DFlashSlotAdvance adv = qwen4_dflash_slot_advance(it.L, it.m, a);  // a <= m: (L, a + 1)
+        if (!dflash_->ingest_rows(s.slot, adv.ingest_pos0, adv.ingest_rows, it.tok_off, give_hint ? &next : nullptr).ok()) {
+            dflash_failed(s);
+        }
+    }
+
+    // Tail of the DFlash2 draft of one item (hybrid suffix merge / set_draft / verify-outcome attribution). Shared by the
+    // synchronous path and the deferred group path so both run the very same code on the same inputs.
+    // `buf[0..n)` = the DFlash2 ids (n == 0 for a bypassed / k == 0 step).
+    void dflash_draft_tail(Item& it, const int32_t* buf, uint32_t n, uint32_t k, uint32_t df_cap, uint32_t h_cap) {
+        Seq&                                 s = *it.s;
+        std::array<int32_t, kMaxDraftTokens> sbuf{};
+        if (hybrid_suffix_enabled_ && s.use_suffix) {
+            const uint32_t ns = suffix_[s.slot]->propose(sbuf.data(), h_cap);
+            const auto     mr = qwen4_hybrid_merge_drafts(buf, n, sbuf.data(), ns, h_cap);
+            set_draft(it, mr.ids.data(), mr.count, h_cap, mr.from_suffix);
+        } else if (k > 0u) {
+            set_draft(it, buf, n, df_cap, false);
+        }
+        // Attribute the verify outcome to DFlash2 exactly even when a hybrid suffix draft replaced / extended it:
+        // `dflash_m` = tokens DFlash2 proposed (kept in the item), `dflash_ok` = length of the prefix of the final
+        // draft that equals DFlash2's own draft (the suffix may diverge from it after token 0).
+        // A bypassed step attributes the same way to the lookup instead (`pl_ok`), leaving dflash_m / dflash_ok at 0.
+        const uint32_t own_m  = std::min<uint32_t>(n, it.m);
+        uint32_t       own_ok = 0u;
+        while (own_ok < own_m && buf[own_ok] == it.tok[1u + own_ok]) ++own_ok;
+        if (it.pl_bypass) {
+            it.pl_ok = own_ok;
+        } else {
+            it.dflash_m  = own_m;
+            it.dflash_ok = own_ok;
+            // [P18-W3] Verify only the prefix the slot's recent acceptance can use (see `qwen4_dflash_trim_depth`). Pure DFlash2
+            // drafts only: a suffix-extended / hybrid / lookup draft keeps its own policy. `it.tok` past `it.m` is never read
+            // (inputs_ spans 1 + it.m), and the drafter's own state (kv_len, graph keys, pack_k_) does not depend on it.m.
+            // B == 1 only (c = 1): the verify HipGraph key holds the token count, the sequence count AND the per-row logits mask, so
+            // per-slot depths in a B >= 2 group would multiply the key space; B = 1 adds at most the T in {3, 4, 6} keys.
+            // [P23-W3] never on a Round-2 draft: the drafter only ran Round 2 because Round 1 was confident.
+            if (df_trim_enabled_p18() && df_trim_b1_ && df_trim_gate_ok_ && own_m > 1u && it.m == own_m && !it.from_suffix &&
+                !it.r2_ext) {
+                const uint32_t depth = qwen4_dflash_trim_depth(s.df_trim, it.m, df_trim_headroom_p18());
+                if (depth < it.m) {
+                    df_trim_rows_saved_ += it.m - depth;
+                    it.m       = depth;
+                    it.trimmed = true;
+                }
+            }
+            extend_tail_p19(it, h_cap);  // [P19-W4] after the trim decision (a trimmed step is not extended)
+            maybe_build_tree_p25(it);    // [P25] last: only an untouched pure DFlash2 chain becomes a tree
+        }
+        df_tab_valid_ = false;
+    }
+
+    // [P25] Turns the item's verify window into a token tree (`qwen4_dflash_build_tree_p25`): the DFlash2 greedy chain
+    // it.tok[1 .. 1 + m) (kept as nodes 1 .. m, so the linear chain is a strict subset) plus the best alternative children of
+    // the chain nodes from the proposal's top-16 table. Only a c = 1 (single-sequence group), greedy, untrimmed, un-extended,
+    // non-lookup, non-suffix step whose verified draft is EXACTLY the drafter's own chain qualifies, and only when the graph
+    // runs the tree kernels at this length. Anything else keeps the Phase 24 linear verify (it.tree stays false).
+    void maybe_build_tree_p25(Item& it) {
+        it.tree = false;
+        if (!tree_on_ || !df_tab_valid_ || !df_trim_b1_ || items_.size() != 1u) return;
+        if (it.pl_bypass || it.from_suffix || it.tail_tokens() > 0u || it.trimmed || it.m == 0u) return;
+        // MTP ingests it.tok[0 .. a] with UNcompacted hidden-state taps: never combine it with a tree window.
+        if (it.s == nullptr || it.s->use_mtp) return;
+        if (it.dflash_m != it.m || it.dflash_ok != it.m) return;
+        const float      sc = dflash_->config().softcap > 0.0f ? dflash_->config().softcap : 0.0f;
+        Qwen4DfTreeBuild tb;
+        if (!qwen4_dflash_build_tree_p25(it.tok[0], it.tok.data() + 1u, it.m, df_tab_.cand_ids.data(),
+                                         df_tab_.cand_logits.data(), df_tab_.cand_rows, tree_nodes_, sc,
+                                         graph_->config().vocab_size, &tb)) {
+            return;
+        }
+        if (tb.alts == 0u || tb.chain_len != it.m || !graph_->tree_verify_supported(it.L, tb.spec.num_nodes)) return;
+        for (uint32_t i = 0; i < tb.spec.num_nodes; ++i) it.tok[i] = tb.tok[i];
+        it.tree_spec = tb.spec;
+        it.chain_m   = it.m;
+        it.m         = tb.spec.num_nodes - 1u;
+        it.tree      = true;
+    }
+
+    // [P17-W2] Collects every proposal `draft()` enqueued for this group: ONE synchronize instead of one per slot, then the
+    // per-item tail in item order (same order as the synchronous path). A failed collect drops DFlash2 for every pending
+    // request (like a failed propose_tokens does for its own).
+    void finish_dflash_drafts() {
+        const uint32_t cnt = df_pend_n_;
+        if (cnt == 0u) return;
+        df_pend_n_ = 0u;
+        std::array<Qwen4DFlashDrafter::ProposeTicket, Qwen4DFlashDrafter::kMaxPendingProposals> tks{};
+        std::array<Qwen4DFlashDraft, Qwen4DFlashDrafter::kMaxPendingProposals>                  outs{};
+        for (uint32_t i = 0; i < cnt; ++i) tks[i] = df_pend_[i].tk;
+        const Status st = dflash_->propose_collect(std::span<const Qwen4DFlashDrafter::ProposeTicket>(tks.data(), cnt),
+                                                   std::span<Qwen4DFlashDraft>(outs.data(), cnt));
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const DfPending& p  = df_pend_[i];
+            Item&            it = items_[p.item];
+            if (!st.ok()) {
+                dflash_failed(*it.s);
+                continue;
+            }
+            std::array<int32_t, kMaxDraftTokens> buf{};
+            const uint32_t                       n = std::min<uint32_t>(outs[i].num_draft, p.k);
+            for (uint32_t j = 0; j < n; ++j) buf[j] = outs[i].ids[j];
+            it.df_full = p.k > 0u && n >= p.k;  // [P23-W3] (deferred proposals are never widened)
+            dflash_draft_tail(it, buf.data(), n, p.k, p.df_cap, p.h_cap);
+        }
+    }
+
+    // Strict 4-gram prompt lookup over the slot's accepted history (`qwen4_pl4_lookup`; never drafts an EOS token and
+    // never matches across one). Writes <= k (<= kMaxDraftTokens) drafts to `out` and returns their count; 0 on a miss
+    // or when the history is not exactly positions [0, L] ending in the anchor (then the GPU drafter runs as usual).
+    uint32_t pl_bypass_lookup(const Seq& s, uint32_t L, uint32_t k, int32_t* out) const noexcept {
+        if (s.pl_hist.size() != size_t(L) + 1u || s.pl_hist.back() != s.anchor) return 0u;
+        return qwen4_pl4_lookup(std::span<const int32_t>(s.pl_hist.data(), s.pl_hist.size()), k,
+                                std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()), out, nullptr,
+                                dflash_pl_window_env());
+    }
+
+    // [P15-W3] Adaptive 6-gram lookup (`qwen4_pl6_lookup`, same history precondition): <= min(cap, match_len) drafts.
+    uint32_t pl_bypass_lookup6(const Seq& s, uint32_t L, uint32_t cap, int32_t* out) const noexcept {
+        if (s.pl_hist.size() != size_t(L) + 1u || s.pl_hist.back() != s.anchor) return 0u;
+        return qwen4_pl6_lookup(std::span<const int32_t>(s.pl_hist.data(), s.pl_hist.size()), cap,
+                                std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()), out,
+                                dflash_pl_window_env())
+            .n;
+    }
+
     // Stores `n` (<= m_cap) draft ids into the item (never feeds an out-of-range id to the embedding gather).
     void set_draft(Item& it, const int32_t* buf, uint32_t n, uint32_t m_cap, bool suffix) {
         const uint32_t vocab = graph_->config().vocab_size;
@@ -1238,6 +1752,46 @@ private:
         it.m           = n;
         it.from_suffix = suffix && n > 0u;
         for (uint32_t i = 0; i < n; ++i) it.tok[1u + i] = buf[i];
+    }
+
+    // [P19-W4] Tail suffix extension (MAGNETO_Q4_HYBRID_EXT_P19): appends to a non-empty NEURAL draft `it.tok[1 .. 1 + m)` the tokens
+    // that followed the most recent earlier occurrence of the tail [.., anchor, d_0 .. d_{m-1}] in the slot's accepted history
+    // (`qwen4_p19_tail_ext`, stack buffer only, window = MAGNETO_Q4_DFLASH_PL_WINDOW). The extension only matters when the target accepts
+    // the whole neural prefix; every token is verified like any draft (accept while target argmax == draft, emit target tokens only), so
+    // the T = 0 output is independent of it. Skipped for lookup / suffix-automaton drafts and trimmed (low-acceptance) steps. The history
+    // must be exactly positions [0, L] ending in the anchor (same precondition as the bypass lookups); a miss leaves the draft untouched.
+    // [P23-W3] With MAGNETO_Q4_HYBRID_EXT_P19 unset and MAGNETO_Q4_SPEC_HYB_P23 on (`p23_tail_`), the same extension runs GATED
+    // (`qwen4_p23_tail_ok`): only a FULL neural DFlash2 draft (never a Round-2 one) of a slot in an easy span, and only when the tail
+    // match is >= kQ4P23MinMatch tokens long.
+    void extend_tail_p19(Item& it, uint32_t h_cap) {
+        const bool p23 = !hybrid_ext_p19_ && p23_tail_;
+        if (!(hybrid_ext_p19_ || p23) || it.pl_bypass || it.from_suffix || it.trimmed) return;
+        const Seq& s    = *it.s;
+        const bool easy = qwen4_p23_easy_span(s.p23_conf, p23_min_full_);
+        if (p23 && !qwen4_p23_tail_ok(kQ4P23MinMatch, it.df_full, it.r2_ext, easy, kQ4P23MinMatch)) return;  // cheap pre-check
+        const uint32_t room = qwen4_p19_tail_room(it.m, std::min<uint32_t>(h_cap, kQ4MaxSpecRows));
+        if (room == 0u) return;
+        if (!s.pl_on || s.pl_hist.size() != size_t(it.L) + 1u || s.pl_hist.back() != s.anchor) return;
+        std::array<int32_t, kQ4P19TailMaxOut> ext{};
+        uint32_t       match_len = 0u;
+        const uint32_t n = qwen4_p19_tail_ext(std::span<const int32_t>(s.pl_hist.data(), s.pl_hist.size()),
+                                              std::span<const int32_t>(it.tok.data() + 1u, it.m), room,
+                                              std::span<const int32_t>(kEosTokenIds.data(), kEosTokenIds.size()), ext.data(),
+                                              dflash_pl_window_env(), &match_len);
+        if (n == 0u) return;
+        if (p23 && !qwen4_p23_tail_ok(match_len, it.df_full, it.r2_ext, easy, kQ4P23MinMatch)) return;
+        const uint32_t vocab = graph_->config().vocab_size;
+        const uint32_t m0    = it.m;
+        uint32_t       k     = 0;
+        for (; k < n; ++k) {
+            if (ext[k] < 0 || uint32_t(ext[k]) >= vocab) break;  // never feed an out-of-range id to the embedding gather
+            it.tok[1u + m0 + k] = ext[k];
+        }
+        if (k == 0u) return;
+        it.tail_ext  = true;
+        it.tail_from = m0;
+        it.m         = m0 + k;
+        tail_ext_proposed_ += k;
     }
 
     // Runs the deferred greedy MTP proposals of the group as ONE batched draft (<= 8 rows per lockstep step),
@@ -1264,6 +1818,7 @@ private:
             } else {
                 set_draft(it, buf.data(), n, mtp_req_[i].k, false);
             }
+            extend_tail_p19(it, it.hybrid_cap);  // [P19-W4]
         }
         mtp_req_.clear();
         mtp_req_item_.clear();
@@ -1325,10 +1880,14 @@ private:
     }
 
     uint32_t gate_choose(uint32_t B) {
-        GateBucket&    g     = gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)];
+        const uint32_t bi    = std::min<uint32_t>(B, kQ4GraphMaxRows);
+        GateBucket&    g     = gate_[bi];
         const uint32_t m_max = gate_m_max(B);
         if (m_max == 0u) return 0u;
         if (dflash_ == nullptr) return qwen4_gate_choose(g, m_max);  // MTP policy (unit-tested helper)
+        // DFlash2 v2 / deep gate ([12-6], unit-tested helper): no shallow-depth lock-in, cold samples discarded.
+        if (df_gate_mode_ != Qwen4DFlashGateMode::Legacy) return qwen4_dflash_gate_choose(df_gate_[bi], m_max, df_gate_mode_);
+        // ---- legacy EMA gate (MAGNETO_Q4_DFLASH_GATE=legacy, A/B only) ----
         if (g.refresh_left > 0u) {
             --g.refresh_left;
             return 0u;
@@ -1372,8 +1931,8 @@ private:
     }
 
     void run_decode_step() {
-        std::vector<Seq*> dec;
-        dec.reserve(seqs_.size());
+        std::vector<Seq*>& dec = dec_;  // [P15-W3] reused member (no per-step host allocation)
+        dec.clear();
         for (Seq& s : seqs_) {
             if (s.active && s.phase == Seq::Phase::Decode) dec.push_back(&s);
         }
@@ -1391,6 +1950,8 @@ private:
             }
         } else if (dflash_ != nullptr) {
             per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kDFlashGroupMax}));
+        } else if (mtp_ != nullptr) {
+            per_group = std::max<uint32_t>(1u, std::min<uint32_t>({graph_->options().max_seqs_per_step, cap_rows, kMtpMaxBatch}));
         }
         if (spec_batch && graph_->state_pool().max_verify_slots() > 0u) {
             per_group = std::max<uint32_t>(1u, std::min<uint32_t>(per_group, graph_->state_pool().max_verify_slots()));
@@ -1406,6 +1967,7 @@ private:
     void run_decode_group(std::span<Seq* const> grp, bool spec_batch) {
         if (gate_reset_pending_.exchange(false, std::memory_order_acquire)) {
             for (GateBucket& gb : gate_) gb = GateBucket{};
+            for (Qwen4DFlashGate& dg : df_gate_) dg = Qwen4DFlashGate{};
             dflash_acc_ema_ = 0.50;
         }
         bool any_spec = false;
@@ -1418,22 +1980,106 @@ private:
         const bool     spec_on = runtime_spec_.load(std::memory_order_relaxed) && any_spec && spec_batch && spec_k_ > 0u;
         const bool     gated   = spec_gate_enabled_ && (mtp_ != nullptr || dflash_ != nullptr) && spec_on;
         const uint32_t B       = uint32_t(grp.size());
-        mtp_m_sel_             = gated ? gate_choose(B) : (dflash_ != nullptr ? gate_m_max(B) : spec_k_);
+        // [P18-W3] The verify-depth trim must not touch a step the gate is still calibrating with (evaluated BEFORE `gate_choose`,
+        // which consumes probe / exploration state): a trimmed step is cheaper than its depth's cell, so its timing would corrupt
+        // t_ver. The legacy EMA gate has no such notion and times every step, so it never trims.
+        df_trim_gate_ok_ = !gated || (dflash_ != nullptr && df_gate_mode_ != Qwen4DFlashGateMode::Legacy &&
+                                      !qwen4_dflash_gate_exploring(df_gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)],
+                                                                   gate_m_max(B), df_gate_mode_));
+        mtp_m_sel_             = gated ? gate_choose(B) : gate_m_max(B);
         const uint32_t m_sel   = mtp_m_sel_;
         const auto     t0      = Clock::now();
         GroupOutcome   oc;
         run_decode_group_impl(grp, spec_batch, &oc);
         bool hybrid_ext = false;
-        for (const Item& it : items_) hybrid_ext = hybrid_ext || (it.from_suffix && it.m > m_sel);
-        if (gated && !hybrid_ext && oc.valid && oc.seqs == B && B > 0u) {
-            gate_record(B, m_sel, ms_since(t0), double(oc.commits) / double(B));
+        // [P15-W3] a prompt-lookup draft deeper than m_sel (adaptive mode) would mis-time the (B, m_sel) cell as well.
+        // [P19-W4] a tail-extended draft (m > m_sel by construction) is excluded for the same reason.
+        // [P23-W3] a step whose DFlash2 draft ran the gated Round 2 is not a sample of the single-block (B, m_sel) cell either.
+        for (const Item& it : items_) {
+            hybrid_ext = hybrid_ext || it.r2_ext || ((it.from_suffix || it.pl_bypass || it.tail_tokens() > 0u) && it.m > m_sel);
         }
+        if (dflash_ != nullptr && spec_on) ++df_depth_steps_[std::min<uint32_t>(m_sel, kQ4MaxSpecRows)];
+        if (gated && !hybrid_ext && oc.valid && oc.seqs == B && B > 0u) {
+            const double ms = ms_since(t0);
+            if (dflash_ != nullptr && df_gate_mode_ != Qwen4DFlashGateMode::Legacy) {
+                // Per-sequence outcome (drafts verified / accepted): the v2 gate derives the exact acceptance of every
+                // depth <= m_sel from it and detects fully accepted (censored) steps.
+                std::array<Qwen4DFlashGateObs, kQ4GraphMaxRows> obs{};
+                uint32_t                                        n = 0;
+                bool                                            any_trimmed = false;  // [P18-W3] cheaper step: no timing sample
+                for (const Item& it : items_) {
+                    // [P25] a tree step is a sample of its chain depth (accepted clamped to it: censored when the tree went deeper).
+                    if (n < obs.size()) {
+                        obs[n++] = it.tree ? Qwen4DFlashGateObs{it.chain_m, std::min(it.acc, it.chain_m), it.trimmed}
+                                           : Qwen4DFlashGateObs{it.m, it.acc, it.trimmed};
+                    }
+                    any_trimmed = any_trimmed || it.trimmed;
+                }
+                qwen4_dflash_gate_record(df_gate_[std::min<uint32_t>(B, kQ4GraphMaxRows)], m_sel, gate_m_max(B),
+                                         df_gate_mode_, ms, std::span<const Qwen4DFlashGateObs>(obs.data(), n), any_trimmed);
+            } else {
+                gate_record(B, m_sel, ms, double(oc.commits) / double(B));
+            }
+        }
+    }
+
+    // MAGNETO_Q4_GRAPH_STATS=1: which depths the DFlash2 gate actually ran, and what it believes about each of them
+    // (B = 1 bucket). `m3` dominating a run whose accept_len sits just below 4.0 is the shallow lock-in signature.
+    void print_dflash_gate_stats() const {
+        const char* mode = df_gate_mode_ == Qwen4DFlashGateMode::Legacy ? "legacy"
+                           : df_gate_mode_ == Qwen4DFlashGateMode::Deep ? "deep"
+                           : df_gate_mode_ == Qwen4DFlashGateMode::Always ? "always"
+                                                                        : "v2";
+        std::string line = std::string("[qwen4_graph_stats] dflash gate: mode=") + mode +
+                           (spec_gate_enabled_ ? "" : " (MAGNETO_Q4_SPEC_GATE=0: fixed depth)") + " steps_by_depth";
+        for (uint32_t m = 0; m <= kQ4MaxSpecRows; ++m) {
+            if (df_depth_steps_[m] != 0u) line += " m" + std::to_string(m) + "=" + std::to_string(df_depth_steps_[m]);
+        }
+        line += " | B=1 cells";
+        char buf[200];
+        if (df_gate_mode_ == Qwen4DFlashGateMode::Legacy) {
+            for (uint32_t m = 0; m <= kQ4MaxSpecRows; ++m) {
+                const GateCell& c = gate_[1].cell[m];
+                if (c.n == 0u) continue;
+                std::snprintf(buf, sizeof(buf), " m%u{tok=%.2f ms=%.2f n=%u}", m, c.acc, c.ms, c.n);
+                line += buf;
+            }
+        } else {
+            const Qwen4DFlashGate&  g = df_gate_[1];
+            std::array<uint32_t, 3> cand{};
+            const uint32_t          nc = qwen4_dflash_gate_cands(gate_m_max(1u), df_gate_mode_, &cand);
+            std::snprintf(buf, sizeof(buf), " m0{ms=%.2f run=%u}", g.cell[0].ms, g.cell[0].raw);
+            line += buf;
+            for (uint32_t ci = 0; ci < nc; ++ci) {
+                const Qwen4DFlashGateCell& c = g.cell[cand[ci]];
+                std::snprintf(buf, sizeof(buf), " m%u{tok=%.2f ms=%.2f run=%u p_sat=%.2f gain=%.2f n_gain=%u}", cand[ci],
+                              qwen4_dflash_gate_tok(g, cand, ci), c.ms, c.raw, c.p_sat, c.gain, c.n_gain);
+                line += buf;
+            }
+            std::snprintf(buf, sizeof(buf), " | up_probes=%llu stale_probes=%llu", (unsigned long long)g.up_probes,
+                          (unsigned long long)g.stale_probes);
+            line += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " | trim_p18=%s headroom=%u rows_saved=%llu", df_trim_enabled_p18() ? "on" : "off",
+                      df_trim_headroom_p18(), (unsigned long long)df_trim_rows_saved_);
+        line += buf;
+        std::snprintf(buf, sizeof(buf), " | tail_ext_p19=%s proposed=%llu accepted=%llu", hybrid_ext_p19_ ? "on" : "off",
+                      (unsigned long long)tail_ext_proposed_, (unsigned long long)tail_ext_accepted_);
+        line += buf;
+        std::fprintf(stderr, "%s\n", line.c_str());
     }
 
     void run_decode_group_impl(std::span<Seq* const> grp, bool spec_batch, GroupOutcome* oc) {
         items_.clear();
         mtp_req_.clear();
         mtp_req_item_.clear();
+        // [P17-W2] B >= 2 DFlash2 group: enqueue every slot's proposal back-to-back and collect them behind ONE synchronize.
+        df_pend_n_ = 0u;
+        df_trim_b1_ = grp.size() == 1u;  // [P18-W3] the verify-depth trim only runs for single-sequence steps (bounded graph keys)
+        // [P18-W3] A single-sequence group defers too (MAGNETO_Q4_DF_B1_DEFER_P18): enqueue, run the host prep that does not depend
+        // on the draft while the GPU drafts, then ONE collect. TP = 2 groups defer when the drafter's P2P head allows it.
+        const bool defer_group = grp.size() >= 2u || (grp.size() == 1u && qwen4_df_b1_defer_p18());
+        df_defer_  = df_w2_opt_ && spec_batch && dflash_ != nullptr && defer_group && dflash_->propose_deferrable();
         for (Seq* sp : grp) {
             items_.emplace_back();
             Item& it  = items_.back();
@@ -1442,16 +2088,32 @@ private:
             it.tok[0] = sp->anchor;
             if (spec_batch) draft(it);
         }
+        if (df_defer_) {
+            if (df_pend_n_ > 0u) {
+                // Draft-independent host work, overlapped with the GPU drafter: the min_tokens stop-mask params (a function of the
+                // request only) and the page for the anchor row. The draft-dependent `ensure_capacity(L + 1 + m)` below is a
+                // superset, so this is a best-effort warm-up (its status is deliberately ignored: the real call decides).
+                for (Item& it : items_) {
+                    effective_params(*it.s, &it.eff);
+                    it.eff_ready = true;
+                    (void)graph_->state_pool().ensure_capacity(it.s->slot, it.L + 1u);
+                }
+            }
+            finish_dflash_drafts();
+            df_defer_ = false;
+        }
         finish_mtp_drafts();  // one batched greedy MTP draft for every deferred slot
         for (size_t i = 0; i < items_.size();) {
             Item& it = items_[i];
             Seq*  sp = it.s;
             // Reserve KV pages per slot so one slot running out of pages cannot fail the whole group.
             auto& pool = graph_->state_pool();
+            // [P25] a tree's m covers every node: its physical KV slots L .. L + m are exactly the linear window's.
             Status cap = pool.ensure_capacity(sp->slot, it.L + 1u + it.m);
             if (!cap.ok() && it.m > 0u) {
                 it.m = 0u;
                 it.from_suffix = false;
+                it.tree        = false;
                 cap = pool.ensure_capacity(sp->slot, it.L + 1u);
             }
             if (!cap.ok()) {
@@ -1472,6 +2134,15 @@ private:
             for (Item& it : items_) {
                 if (it.m == 0u) continue;
                 it.m = std::min({it.m, budget, scratch_left});
+                if (it.tree) {
+                    // [P25] a node prefix of a topological tree is a tree; alternatives (after the chain) go first. With no
+                    // alternative left the window is a chain prefix: back to the linear verify.
+                    if (it.m <= it.chain_m) {
+                        it.tree = false;
+                    } else {
+                        it.tree_spec = qwen4_tree_truncate(it.tree_spec, 1u + it.m);
+                    }
+                }
                 if (it.m == 0u) {
                     it.from_suffix = false;
                     continue;
@@ -1492,11 +2163,13 @@ private:
             si.want_logits = true;
             si.all_logits  = it.m > 0u;
             si.verify      = it.m > 0u;
+            si.tree        = (it.tree && it.m > 0u && items_.size() == 1u) ? &it.tree_spec : nullptr;  // [P25]
+            if (si.tree == nullptr) it.tree = false;
             inputs_.push_back(si);
             it.tok_off = row_off;
             row_off += 1u + it.m;
             want_hc = want_hc || it.s->use_mtp;
-            effective_params(*it.s, &it.eff);
+            if (!it.eff_ready) effective_params(*it.s, &it.eff);
         }
         Qwen4ForwardRequest fr;
         fr.seqs           = std::span<const Qwen4SeqInput>(inputs_.data(), inputs_.size());
@@ -1545,6 +2218,7 @@ private:
         // ---- accept / commit / emit / ingest ----
         const auto taps = hc_taps();
         uint32_t   commits = 0;
+        bool       hint_staged = false;  // [P17-W2] the first DFlash2 ingest of this group already staged the next step block
         ing_items_.clear();
         ing_seq_.clear();
         for (Item& it : items_) {
@@ -1553,20 +2227,41 @@ private:
             std::array<int32_t, kQ4MaxVerifyRows> out{};
             uint32_t       n_out = 0;
             if (it.m > 0u) {
-                while (a < it.m && sampled_[it.row0 + a] == it.tok[1u + a]) ++a;
-                for (uint32_t i = 0; i < a; ++i) out[n_out++] = it.tok[1u + i];
-                out[n_out++] = sampled_[it.row0 + a];
+                Qwen4TreeWalk tw{};
+                if (it.tree) {
+                    // [P25] greedy tree walk: accept the child matching the target's argmax after the current node, emit the
+                    // target's own tokens only (accepted path tokens == target argmaxes, then the bonus) => T = 0 parity.
+                    tw = qwen4_tree_greedy_walk(it.tree_spec, it.tok.data(), sampled_.data() + it.row0);
+                    a  = tw.len - 1u;
+                    for (uint32_t j = 1; j < tw.len; ++j) out[n_out++] = it.tok[tw.win[j]];
+                    out[n_out++] = tw.bonus;
+                    ++tree_steps_;
+                    if (!qwen4_tree_win_contiguous(tw.win.data(), tw.len)) ++tree_branch_wins_;
+                    tree_accepted_ += a;
+                } else {
+                    while (a < it.m && sampled_[it.row0 + a] == it.tok[1u + a]) ++a;
+                    for (uint32_t i = 0; i < a; ++i) out[n_out++] = it.tok[1u + i];
+                    out[n_out++] = sampled_[it.row0 + a];
+                }
+                it.acc = a;
+                if (it.tail_tokens() > 0u && a > it.tail_from) tail_ext_accepted_ += a - it.tail_from;  // [P19-W4] diagnostics
                 const uint32_t n_emit = count_deliverable_tokens(
                     out.data(), n_out, s.completion, s.m.prompt_tokens, cfg_.max_model_len, s.req.sampling);
                 const uint32_t rows_kept = verify_commit_rows(a, n_emit);
-                if (Status cs = graph_->state_pool().commit_verify(s.slot, rows_kept); !cs.ok()) {
+                // [P25] a tree commits node win[rows_kept - 1]'s record + compacts the winners' KV / QSA / taps rows.
+                const Status cs = it.tree ? graph_->commit_tree_verify(s.slot, std::span<const uint32_t>(tw.win.data(), tw.len),
+                                                                       rows_kept)
+                                          : graph_->state_pool().commit_verify(s.slot, rows_kept);
+                if (!cs.ok()) {
                     fail_seq(s, cs);
                     continue;
                 }
-                s.m.spec_proposed += it.m;
+                // [P25] the drafter's proposal depth of a tree step is its chain (the alternatives are verify-side only).
+                const uint32_t prop_m = it.tree ? it.chain_m : it.m;
+                s.m.spec_proposed += prop_m;
                 s.m.spec_accepted += a;
                 s.m.spec_steps += 1u;
-                spec_proposed_total_.fetch_add(it.m, std::memory_order_relaxed);
+                spec_proposed_total_.fetch_add(prop_m, std::memory_order_relaxed);
                 spec_accepted_total_.fetch_add(a, std::memory_order_relaxed);
                 spec_steps_total_.fetch_add(1u, std::memory_order_relaxed);
                 if (it.from_suffix) {
@@ -1574,11 +2269,51 @@ private:
                     suffix_accepted_total_.fetch_add(a, std::memory_order_relaxed);
                     suffix_[s.slot]->record_outcome(it.m, a);
                 }
-                if (mtp_ && s.use_mtp) mtp_->note_verify(s.slot, it.m, a);
-                if (dflash_ && s.use_dflash) {
-                    dflash_->note_verify(s.slot, it.m, a);
+                // [P19-W4] drafter statistics see the NEURAL prefix only (a tail extension is not the drafter's proposal).
+                const uint32_t nm = it.tree ? it.chain_m : it.m - it.tail_tokens();  // [P25] tree: the drafter's chain
+                const uint32_t na = std::min(a, nm);
+                if (mtp_ && s.use_mtp) mtp_->note_verify(s.slot, nm, na);
+                if (dflash_ && s.use_dflash && it.pl_bypass) {
+                    // Prompt-lookup step: its own counters only (GPU-drafter stats and the acceptance EMA untouched).
+                    const uint32_t pl_acc = std::min(a, it.pl_ok);
+                    dflash_->note_bypass_verify(pl_acc);
+                    uint32_t known_acc = 0u;
+                    if (pl_mode_ == Qwen4PlBypassMode::Adaptive6 &&
+                        qwen4_pl_lookup_outcome(it.pl_n, it.pl_ok, a, &known_acc)) {
+                        // [P15-W3] hysteresis: < kQ4PlMinAccept lookup tokens accepted => cool down the lookup. Only a
+                        // KNOWN outcome counts (a hybrid-merged / truncated draft may leave the lookup's next token
+                        // unverified).
+                        if (known_acc < kQ4PlMinAccept) ++pl_cooldowns_;
+                        qwen4_pl_hyst_record(s.pl_hyst, known_acc);
+                    }
+                    // [P23-W3] high-precision bypass cooldown, from a KNOWN outcome only (same rule as above).
+                    if (it.p23_bypass && qwen4_pl_lookup_outcome(it.pl_n, it.pl_ok, a, &known_acc)) {
+                        if (known_acc < kQ4P23MinAccept) ++p23_cooldowns_;
+                        qwen4_p23_hyst_record(s.p23_hyst, known_acc);
+                    }
+                } else if (dflash_ && s.use_dflash) {
+                    dflash_->note_verify(s.slot, nm, na);
+                    // [P23-W3] a Round-2 draft feeds the single-block policies (trim EMA, adaptive cut) with its Round-1 part only, so
+                    // their semantics stay "one block"; the Round-2 part is counted separately (diagnostics).
+                    const uint32_t r1_cap = it.r2_ext && !it.from_suffix ? p23_k1_ : kQ4MaxVerifyRows;
+                    // [P25] a tree step feeds the single-block policies with its chain (the drafter's proposal), accepted
+                    // clamped to it (censored when the accepted path went through an alternative deeper than the chain).
+                    const uint32_t vm     = it.tree ? it.chain_m : it.m;
+                    const uint32_t m1     = std::min(vm, r1_cap);
+                    const uint32_t a1     = std::min(std::min(a, vm), r1_cap);
+                    if (it.r2_ext && !it.from_suffix) {
+                        const uint32_t df_m = std::min(it.dflash_m, it.m), df_a = std::min({a, it.dflash_ok, df_m});
+                        p23_r2_proposed_ += df_m > p23_k1_ ? df_m - p23_k1_ : 0u;
+                        p23_r2_accepted_ += df_a > p23_k1_ ? df_a - p23_k1_ : 0u;
+                    }
+                    // [P23-W3] per-slot easy-span EMA (gated Round 2 / tail extension): pure, untrimmed DFlash2 steps only.
+                    if ((p23_r2_ || p23_tail_) && !it.from_suffix && !it.trimmed) {
+                        qwen4_p23_full_record(s.p23_conf, std::min(it.dflash_m, it.m), std::min(a, it.dflash_ok), p23_k1_);
+                    }
+                    // [P18-W3] feed the trim EMA with pure DFlash2 steps (it.m is the VERIFIED depth; a == it.m is censored).
+                    if (!it.from_suffix && it.dflash_m >= vm) qwen4_dflash_trim_record(s.df_trim, m1, a1);
                     // Adaptive-cut EMA: acceptance rate of the DFlash2-proposed portion only (suffix tokens excluded).
-                    const uint32_t df_prop = std::min(it.dflash_m, it.m);
+                    const uint32_t df_prop = std::min({it.dflash_m, it.m, r1_cap});
                     if (df_prop > 0u) {
                         const uint32_t df_acc = std::min({a, it.dflash_ok, df_prop});
                         const double   rate   = double(df_acc) / double(df_prop);
@@ -1591,13 +2326,17 @@ private:
             commits += n_out;
             const bool use_mtp = s.use_mtp;
             const bool use_df  = s.use_dflash;
-            if (deliver(s, out.data(), n_out)) continue;  // finished: slot released (finish_seq reset the draft KV)
-            if (use_df && s.use_dflash) {
-                // Processed rows [anchor, d_0 .. d_{a-1}] at positions L ..; their target taps sit at rows tok_off ..
-                // of THIS forward's (single) sub-batch. The bonus token is the next anchor (not processed yet).
-                // Must run before the next forward overwrites the tap buffer.
-                if (!dflash_->ingest_rows(s.slot, it.L, a + 1u, it.tok_off).ok()) dflash_failed(s);
+            // [P18-W3] Early DFlash2 ingest: the GPU ingest (and the proposal queued behind it) does not depend on `deliver()`, so it is
+            // launched BEFORE the user callback / suffix ingest / bookkeeping run and overlaps them instead of waiting for them. Only for a
+            // step that keeps going (`will_finish` is the very predicate `deliver` applies, so a finishing request still skips the
+            // ingest exactly like before). The hint anchor is the last token `deliver` is about to set as `s.anchor`.
+            bool df_ingested = false;
+            if (use_df && s.use_dflash && df_early_ingest_p18() && n_out > 0u && !will_finish(s, out.data(), n_out)) {
+                df_ingested = true;
+                df_ingest_step(s, it, a, out[n_out - 1u], hint_staged);
             }
+            if (deliver(s, out.data(), n_out)) continue;  // finished: slot released (finish_seq reset the draft KV)
+            if (use_df && s.use_dflash && !df_ingested) df_ingest_step(s, it, a, s.anchor, hint_staged);
             if (use_mtp && s.use_mtp) {
                 // processed rows: [anchor, d_0 .. d_{a-1}] at positions L ..; hidden states at tap rows tok_off..
                 Qwen4MtpIngestItem ii;
@@ -1696,10 +2435,40 @@ private:
     bool     spec_possible_        = false;
     bool     spec_gate_enabled_    = true;
     bool     hybrid_suffix_enabled_ = true;
+    bool     pl_bypass_enabled_     = false;  // MAGNETO_Q4_DFLASH_PL_BYPASS != 0 and spec mode dflash
+    // [P19-W4] MAGNETO_Q4_HYBRID_EXT_P19 (default 1, "0" off): tail prompt-lookup extension of a neural (DFlash2 / MTP) draft. Needs
+    // the per-slot accepted history (`Seq::pl_hist`), maintained whenever this is on (bypass or not).
+    bool     hybrid_ext_p19_        = false;
+    uint64_t tail_ext_proposed_     = 0;      // [P19-W4] extension tokens proposed (diagnostics, worker-owned)
+    uint64_t tail_ext_accepted_     = 0;      // [P19-W4] ... of which the target accepted
+    Qwen4PlBypassMode pl_mode_      = Qwen4PlBypassMode::Off;  // [P15-W3] resolved bypass mode (Off unless dflash)
+    uint64_t pl_cooldowns_          = 0;      // [P15-W3] adaptive-bypass cooldowns armed (diagnostics, worker-owned)
+    // [P23-W3] MAGNETO_Q4_SPEC_BOOST_P23 engine half (resolved once in init(); see qwen4_verify_util.hpp (A) / (B) / (C)).
+    bool     p23_r2_          = false;  // the drafter runs the confidence-gated chain (MAGNETO_Q4_SPEC_CHAIN2_CONF_P23)
+    bool     p23_bypass_      = false;  // high-precision prompt-lookup bypass (MAGNETO_Q4_SPEC_HYB_P23, PL_BYPASS unset / 0)
+    bool     p23_tail_        = false;  // gated tail extension (MAGNETO_Q4_SPEC_HYB_P23, MAGNETO_Q4_HYBRID_EXT_P19 unset)
+    uint32_t p23_k1_          = 0;      // drafter single-block depth (block_size - 1)
+    uint32_t p23_r2_cap_      = 0;      // deepest gated proposal (drafter chained_max_k)
+    float    p23_min_full_    = kQ4P23DefMinFull;
+    uint64_t p23_widened_     = 0;      // proposals asked for k > k1 (diagnostics, worker-owned)
+    uint64_t p23_r2_drafts_   = 0;      // ... that came back deeper than the gate depth (Round 2 ran)
+    uint64_t p23_r2_proposed_ = 0;      // Round-2 draft tokens verified
+    uint64_t p23_r2_accepted_ = 0;      // ... of which the target accepted
+    // [P25] dflash-tree (resolved once in init(); see qwen4_dflash.hpp [P25]).
+    bool             tree_on_          = false;
+    uint32_t         tree_nodes_       = kQ4DfTreeDefNodesP25;
+    Qwen4DFlashDraft df_tab_{};                 // the current item's synchronous proposal (its top-16 table)
+    bool             df_tab_valid_     = false;
+    uint64_t         tree_steps_       = 0;     // verify steps run as a tree
+    uint64_t         tree_accepted_    = 0;     // drafts accepted on tree steps
+    uint64_t         tree_branch_wins_ = 0;     // tree steps whose accepted path left the linear chain
+    uint64_t p23_bypass_hits_ = 0;      // P23 lookup bypasses taken
+    uint64_t p23_cooldowns_   = 0;      // P23 bypass cooldowns armed
     ServerInfo server_info_;
 
     // worker-owned state
     std::vector<Seq>                    seqs_;
+    std::vector<Seq*>                   dec_;   // decode candidates of the current step (capacity grows once)
     std::vector<Item>                   items_;
     std::vector<Qwen4SeqInput>          inputs_;
     std::vector<Qwen4PackedPrefillCand> prefill_cands_;
@@ -1721,6 +2490,24 @@ private:
 
     // (B, m) profit gate state (types declared above gate_best_m).
     GateBucket gate_[kQ4GraphMaxRows + 1];
+    // DFlash2 v2 depth gate ([12-6]; one bucket per group size B) + how many group steps ran at each depth (diagnostics).
+    Qwen4DFlashGate     df_gate_[kQ4GraphMaxRows + 1];
+    Qwen4DFlashGateMode df_gate_mode_ = Qwen4DFlashGateMode::V2;
+    uint64_t            df_depth_steps_[kQ4MaxSpecRows + 1] = {};
+    uint64_t            df_trim_rows_saved_ = 0;  // [P18-W3] verify rows skipped by the acceptance-aware trim (diagnostics)
+    uint32_t   df_spec_max_batch_ = kDFlashMaxBatch;  // [P17-W2] max concurrent DFlash2-speculating requests
+    bool       df_w2_opt_         = true;             // [P17-W2] MAGNETO_Q4_DFLASH_W2_OPT (host trims; false = pre-W2 path)
+    // [P17-W2] deferred (enqueue / collect) DFlash2 proposals of the current group step
+    struct DfPending {
+        uint32_t                          item = 0;  // index into items_
+        Qwen4DFlashDrafter::ProposeTicket tk{};
+        uint32_t                          k = 0, df_cap = 0, h_cap = 0;
+    };
+    std::array<DfPending, Qwen4DFlashDrafter::kMaxPendingProposals> df_pend_{};
+    uint32_t                                                        df_pend_n_ = 0;
+    bool                                                            df_defer_  = false;
+    bool                                                            df_trim_b1_ = false;  // [P18-W3] current group has exactly 1 sequence
+    bool                                                            df_trim_gate_ok_ = true;  // [P18-W3] gate is not calibrating this step
     uint32_t   mtp_m_sel_ = 0;  // draft cap chosen for the current group (0 = MTP / DFlash2 drafting gated off)
     double     dflash_acc_ema_ = 0.50;  // EMA of DFlash2 accepted / proposed (worker-owned; drives the adaptive cut)
     uint32_t   admit_demand_ = 0;  // active + queued requests seen by the current admit() round

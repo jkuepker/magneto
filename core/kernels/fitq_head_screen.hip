@@ -35,6 +35,7 @@
 
 #include "fitq_device.cuh"
 #include "fitq_head_screen.hpp"
+#include <atomic>
 #include <cstdlib>
 
 namespace magneto::kernels {
@@ -260,6 +261,64 @@ __device__ __forceinline__ void hs_exact_block_argmax(const int8_t* __restrict__
     for (uint32_t base = blockIdx.x * 8u; base < V; base += nblk * 8u) {
         const uint32_t r = base + wave;
         if (r < V) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
+            const int32_t tot = hs_p8_dot_wave(w_row, a_row, k16, lane);
+            const float sr = __half2float(__ushort_as_half(s_row_f16[r]));
+            hs_argmax_merge(bb, bi, __float_as_uint(hs_exact_logit(tot, suma_m, tok_s, sr)), r);
+        }
+    }
+    if (lane == 0u) {
+        s_b[wave] = bb;
+        s_i[wave] = bi;
+    }
+    lds_barrier();
+    best_bits = s_b[0];
+    best_uid  = s_i[0];
+    #pragma unroll
+    for (uint32_t w = 1u; w < 8u; ++w) hs_argmax_merge(best_bits, best_uid, s_b[w], s_i[w]);
+    lds_barrier();
+}
+
+// [P17-W1] Pruned twin of `hs_exact_block_argmax` for the device-side fallback of the screen pipeline. `u_row` is the
+// row's per-vocab upper-bound buffer `u_r >= exact_logit_r` written by the screen, `seed_val` the EXACT logit of a real
+// vocabulary row (the merged seed). A row with `u_r < seed_val` has `logit_r <= u_r < seed_val <= max`, so it can neither
+// win nor tie: it is skipped without reading its Plain8 row (the very predicate of `k_fitq_plain8_hs_filter`, so the
+// proof in the file header carries over). `seed_val == NaN` (invalid amax / invalid seed / no screen) makes
+// `!(u < seed_val)` true for EVERY row => identical to the unpruned full-vocabulary scan. The result is bit-identical to
+// `hs_exact_block_argmax` (same exact formula, lowest-id tie-break, NaN never wins).
+// Row mapping: wave `w = blockIdx.x * 8 + wave` owns 32-row chunks `base = (w + k * nblk * 8) * 32`; lane `l` tests row
+// `base + l` (one coalesced 128 B `u` load per chunk), the survivors are then dotted one wave-uniform row at a time.
+// Result is valid in every thread.
+__device__ __forceinline__ void hs_pruned_block_argmax(const int8_t* __restrict__ a_row_i8,
+                                                       float amax_m,
+                                                       int32_t suma_m,
+                                                       const uint8_t* __restrict__ p8_u8,
+                                                       const uint16_t* __restrict__ s_row_f16,
+                                                       const float* __restrict__ u_row,
+                                                       float seed_val,
+                                                       uint32_t V,
+                                                       uint32_t K,
+                                                       uint32_t nblk,
+                                                       uint32_t& best_bits,
+                                                       uint32_t& best_uid) {
+    __shared__ uint32_t s_b[8];
+    __shared__ uint32_t s_i[8];
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k16  = K >> 4;
+    const uint4* a_row  = reinterpret_cast<const uint4*>(a_row_i8);
+    const float tok_s   = hs_exact_tok_s(amax_m);
+
+    uint32_t bb = kHsNanBits;
+    uint32_t bi = kHsNoId;
+    const uint32_t chunk_stride = nblk * 8u * 32u;
+    for (uint32_t base = (blockIdx.x * 8u + wave) * 32u; base < V; base += chunk_stride) { // wave-uniform
+        const uint32_t r0   = base + lane;
+        const bool     keep = (r0 < V) && !(u_row[r0] < seed_val);
+        uint32_t       mask = static_cast<uint32_t>(__ballot(keep ? 1 : 0));
+        while (mask != 0u) { // wave-uniform
+            const uint32_t r = base + static_cast<uint32_t>(__builtin_ctz(mask));
+            mask &= mask - 1u;
             const uint4* w_row = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
             const int32_t tot = hs_p8_dot_wave(w_row, a_row, k16, lane);
             const float sr = __half2float(__ushort_as_half(s_row_f16[r]));
@@ -687,6 +746,32 @@ struct HsWmmaPrefetch {
     uint4    a[4];  // activation bytes [16 k_half, 16 k_half + 16) of groups 4c .. 4c+3 of token row l_idx
 };
 
+// P23 `MAGNETO_FITQ_HS_OPT_P23` (`kNT`): the 4-bit table (`q4`, `gs16`, `beta16`) is streamed ONCE per screen pass and is
+// far larger than L2 / MALL (V x K / 2 B), so it is loaded non-temporally (`global_load ... nt`) to stop it evicting the
+// small working sets that ARE re-read (activations, `a_gsum`, `u_buf`, the pick / rescore candidate rows, next layer's
+// weights). Pure cache-policy change: identical bytes in identical registers => 0-bit-diff (`kNT == false` = pre-P23).
+typedef uint32_t hs_v4u32 __attribute__((ext_vector_type(4)));
+
+template <bool kNT>
+__device__ __forceinline__ uint4 hs_ld_u4(const uint4* p) {
+    if constexpr (kNT) {
+        const hs_v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const hs_v4u32*>(p));
+        return make_uint4(v.x, v.y, v.z, v.w);
+    } else {
+        return *p;
+    }
+}
+
+template <bool kNT>
+__device__ __forceinline__ uint32_t hs_ld_u16(const uint16_t* p) {
+    if constexpr (kNT) {
+        return static_cast<uint32_t>(__builtin_nontemporal_load(p));
+    } else {
+        return static_cast<uint32_t>(*p);
+    }
+}
+
+template <bool kNT = false>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
     __shared__ uint4    s_q[8][16][4];
@@ -749,8 +834,8 @@ void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
             const uint32_t rr  = rt + it * 8u + ld_r;
             const bool     ok  = rr < V;
             const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
-            p.q[it]  = ok ? qv[idx] : make_uint4(0u, 0u, 0u, 0u);
-            p.gs[it] = ok ? static_cast<uint32_t>(g16[idx]) : 0u;
+            p.q[it]  = ok ? hs_ld_u4<kNT>(qv + idx) : make_uint4(0u, 0u, 0u, 0u);
+            p.gs[it] = ok ? hs_ld_u16<kNT>(g16 + idx) : 0u;
         }
         #pragma unroll
         for (uint32_t gq = 0u; gq < 4u; ++gq) {
@@ -768,7 +853,8 @@ void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
         const bool     r_ok  = r < V;
         const uint64_t rr    = r_ok ? static_cast<uint64_t>(r) : 0ULL;
         // beta16 rows are 16-B aligned (256-B aligned table slice, 8 x FP16 per row).
-        const uint4    b4    = r_ok ? *reinterpret_cast<const uint4*>(args.beta16 + rr * 8u) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4    b4    = r_ok ? hs_ld_u4<kNT>(reinterpret_cast<const uint4*>(args.beta16 + rr * 8u))
+                                    : make_uint4(0u, 0u, 0u, 0u);
         const float    sr    = r_ok ? __half2float(__ushort_as_half(args.s_row[r])) : 0.0f;
 
         float acc[8];
@@ -866,6 +952,231 @@ void k_fitq_plain8_hs_screen_wmma(const HsScreenArgs args) {
     }
 
     // Per-wave reduction across the 16 vocabulary lanes of each half-wave (token halves stay disjoint).
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        uint32_t bits = __float_as_uint(bv[j]);
+        uint32_t uid  = bi[j];
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            const uint32_t ob = __shfl_xor(bits, off);
+            const uint32_t ou = __shfl_xor(uid, off);
+            hs_argmax_merge(bits, uid, ob, ou);
+        }
+        if (l_idx == 0u) {
+            s_bb[wave][k_half * 8u + j] = bits;
+            s_bi[wave][k_half * 8u + j] = uid;
+        }
+    }
+    lds_barrier();
+    if (tid < 16u && tid < Mact) {
+        uint32_t best_bits = s_bb[0][tid];
+        uint32_t best_id   = s_bi[0][tid];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) hs_argmax_merge(best_bits, best_id, s_bb[w][tid], s_bi[w][tid]);
+        args.seed_ids[tid * kHsSeedCap + blockIdx.x] = best_id;
+    }
+}
+
+// P25 (`MAGNETO_FITQ_HS_DEDUP_P25`): Optimized WMMA screen (`__launch_bounds__(256, 3)`, drops `s_gs` LDS & `pf.a[4]`,
+// hoists `beta16`/`s_row` loads after K-loop, 2-group `sd0`/`sd1` WMMA ILP). Exact 0-bit-diff vs pre-P25 WMMA screen.
+template <bool kNT = false>
+__global__ __launch_bounds__(256, 3)
+void k_fitq_plain8_hs_screen_wmma_p25(const HsScreenArgs args) {
+    __shared__ uint4 s_q[8][16][4];
+    __shared__ __attribute__((aligned(16))) float s_gsumT[kHsGMax / 4u][16]; // [group][token] (G <= 64)
+    __shared__ __attribute__((aligned(16))) float s_segT[8][16];             // [segment][token]
+    __shared__ __attribute__((aligned(16))) float s_scal[3][16];             // scale_a, suma, slop
+    __shared__ uint32_t s_bb[8][16];
+    __shared__ uint32_t s_bi[8][16];
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t V      = args.V;
+    const uint32_t G      = args.G;
+    const uint32_t K      = args.K;
+    const uint32_t Mact   = args.Mact;
+
+    for (uint32_t i = tid; i < (kHsGMax / 4u) * 16u; i += 256u) {
+        const uint32_t g = i >> 4;
+        const uint32_t m = i & 15u;
+        s_gsumT[g][m] = (m < Mact && g < G) ? args.a_gsum[m * kHsGMax + g] : 0.0f;
+    }
+    if (tid < 128u) {
+        const uint32_t s = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_segT[s][m] = (m < Mact) ? args.a_seg[m * 8u + s] : 0.0f;
+    }
+    if (tid < 48u) {
+        const uint32_t f = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_scal[f][m] = (m < Mact) ? args.m_scal[f * 16u + m] : 0.0f;
+    }
+    lds_barrier();
+
+    float    bv[8];
+    uint32_t bi[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        bv[j] = __uint_as_float(kHsNanBits);
+        bi[j] = kHsNoId;
+    }
+
+    const uint4*    qv    = reinterpret_cast<const uint4*>(args.q4);
+    const uint16_t* g16   = args.gs16;
+    const bool      gs_a8 = ((reinterpret_cast<uintptr_t>(g16) & 7u) == 0u);
+    const bool      a_ok  = l_idx < Mact;
+    const uint4*    a_row = reinterpret_cast<const uint4*>(args.a_i8 + static_cast<uint64_t>(a_ok ? l_idx : 0u) * K);
+    const uint32_t  nch   = G >> 2;
+    const uint32_t  tstr  = gridDim.x * 128u;
+    const uint32_t  ld_r  = lane >> 2;
+    const uint32_t  ld_g  = lane & 3u;
+    const uint32_t  qsw   = (l_idx >> 1) & 3u;
+
+    auto load_q_chunk = [&](uint4 (&pq)[2], uint32_t rt, uint32_t c) {
+        #pragma unroll
+        for (uint32_t it = 0u; it < 2u; ++it) {
+            const uint32_t rr  = rt + it * 8u + ld_r;
+            const bool     ok  = rr < V;
+            const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
+            pq[it] = ok ? hs_ld_u4<kNT>(qv + idx) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    uint32_t r0 = (blockIdx.x * 8u + wave) * 16u;
+    uint4 pf_q[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+    if (r0 < V) load_q_chunk(pf_q, r0, 0u);
+
+    constexpr uint32_t kM = 0x0F0F0F0Fu;
+    for (; r0 < V; r0 += tstr) {
+        const uint32_t r    = r0 + l_idx;
+        const bool     r_ok = r < V;
+        const uint64_t rr   = r_ok ? static_cast<uint64_t>(r) : 0ULL;
+
+        float acc[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc[j] = 0.0f;
+
+        for (uint32_t c = 0u; c < nch; ++c) {
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t rw = it * 8u + ld_r;
+                s_q[wave][rw][ld_g ^ ((rw >> 1) & 3u)] = pf_q[it];
+            }
+            hs_wave_lds_fence();
+
+            {
+                const bool     more = (c + 1u) < nch;
+                const uint32_t nr0  = more ? r0 : (r0 + tstr);
+                const uint32_t nc   = more ? (c + 1u) : 0u;
+                if (nr0 < V) load_q_chunk(pf_q, nr0, nc);
+            }
+
+            uint32_t gs_arr[4] = {0u, 0u, 0u, 0u};
+            if (r_ok) {
+                const uint64_t gs_base = rr * G + c * 4u;
+                if (gs_a8) {
+                    const uint2 gs4 = *reinterpret_cast<const uint2*>(g16 + gs_base);
+                    gs_arr[0] = gs4.x & 0xFFFFu;
+                    gs_arr[1] = gs4.x >> 16;
+                    gs_arr[2] = gs4.y & 0xFFFFu;
+                    gs_arr[3] = gs4.y >> 16;
+                } else {
+                    #pragma unroll
+                    for (uint32_t gl = 0u; gl < 4u; ++gl) gs_arr[gl] = static_cast<uint32_t>(g16[gs_base + gl]);
+                }
+            }
+
+            #pragma unroll
+            for (uint32_t gp = 0u; gp < 2u; ++gp) {
+                const uint32_t g0_idx = c * 4u + gp * 2u;
+                const uint32_t g1_idx = g0_idx + 1u;
+                const uint4    wA     = s_q[wave][l_idx][(gp * 2u) ^ qsw];
+                const uint4    wB     = s_q[wave][l_idx][(gp * 2u + 1u) ^ qsw];
+                const uint4    a0     = a_ok ? a_row[g0_idx * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4    a1     = a_ok ? a_row[g1_idx * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t wA0    = k_half ? wA.z : wA.x;
+                const uint32_t wA1    = k_half ? wA.w : wA.y;
+                const uint32_t wB0    = k_half ? wB.z : wB.x;
+                const uint32_t wB1    = k_half ? wB.w : wB.y;
+                v8i32 sd0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                v8i32 sd1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                sd0 = fitq_wmma_i32_iu8(make_uint2(a0.x, a0.y), make_uint2(wA0 & kM, (wA0 >> 4) & kM), sd0);
+                sd1 = fitq_wmma_i32_iu8(make_uint2(a1.x, a1.y), make_uint2(wB0 & kM, (wB0 >> 4) & kM), sd1);
+                sd0 = fitq_wmma_i32_iu8(make_uint2(a0.z, a0.w), make_uint2(wA1 & kM, (wA1 >> 4) & kM), sd0);
+                sd1 = fitq_wmma_i32_iu8(make_uint2(a1.z, a1.w), make_uint2(wB1 & kM, (wB1 >> 4) & kM), sd1);
+
+                const uint32_t gs0 = gs_arr[gp * 2u];
+                const uint32_t gs1 = gs_arr[gp * 2u + 1u];
+                const float4 gA0 = *reinterpret_cast<const float4*>(&s_gsumT[g0_idx][k_half * 8u]);
+                const float4 gB0 = *reinterpret_cast<const float4*>(&s_gsumT[g0_idx][k_half * 8u + 4u]);
+                const float4 gA1 = *reinterpret_cast<const float4*>(&s_gsumT[g1_idx][k_half * 8u]);
+                const float4 gB1 = *reinterpret_cast<const float4*>(&s_gsumT[g1_idx][k_half * 8u + 4u]);
+                const float gsum0[8] = {gA0.x, gA0.y, gA0.z, gA0.w, gB0.x, gB0.y, gB0.z, gB0.w};
+                const float gsum1[8] = {gA1.x, gA1.y, gA1.z, gA1.w, gB1.x, gB1.y, gB1.z, gB1.w};
+                const float lo0 = static_cast<float>(gs0 & 0xFFu);
+                const float sp0 = static_cast<float>(gs0 >> 8) * kHsInv15;
+                const float lo1 = static_cast<float>(gs1 & 0xFFu);
+                const float sp1 = static_cast<float>(gs1 >> 8) * kHsInv15;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] += (lo0 * gsum0[j] + sp0 * static_cast<float>(sd0[j]));
+                    acc[j] += (lo1 * gsum1[j] + sp1 * static_cast<float>(sd1[j]));
+                }
+            }
+        }
+
+        const uint4 b4 = r_ok ? hs_ld_u4<kNT>(reinterpret_cast<const uint4*>(args.beta16 + rr * 8u))
+                              : make_uint4(0u, 0u, 0u, 0u);
+        const float sr = r_ok ? __half2float(__ushort_as_half(args.s_row[r])) : 0.0f;
+
+        const uint32_t bw[4] = {b4.x, b4.y, b4.z, b4.w};
+        float pb[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) pb[j] = 0.0f;
+        #pragma unroll
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            const uint32_t hb   = (s & 1u) ? (bw[s >> 1] >> 16) : (bw[s >> 1] & 0xFFFFu);
+            const float    beta = __half2float(__ushort_as_half(static_cast<uint16_t>(hb)));
+            const float4   sA   = *reinterpret_cast<const float4*>(&s_segT[s][k_half * 8u]);
+            const float4   sB   = *reinterpret_cast<const float4*>(&s_segT[s][k_half * 8u + 4u]);
+            const float    sg[8] = {sA.x, sA.y, sA.z, sA.w, sB.x, sB.y, sB.z, sB.w};
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) pb[j] += sg[j] * beta;
+        }
+        float scm[8], sum_m[8], slp[8];
+        {
+            const float4 c0 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u]);
+            const float4 c1 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u + 4u]);
+            const float4 d0 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u]);
+            const float4 d1 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u + 4u]);
+            const float4 e0 = *reinterpret_cast<const float4*>(&s_scal[2][k_half * 8u]);
+            const float4 e1 = *reinterpret_cast<const float4*>(&s_scal[2][k_half * 8u + 4u]);
+            scm[0] = c0.x; scm[1] = c0.y; scm[2] = c0.z; scm[3] = c0.w; scm[4] = c1.x; scm[5] = c1.y; scm[6] = c1.z; scm[7] = c1.w;
+            sum_m[0] = d0.x; sum_m[1] = d0.y; sum_m[2] = d0.z; sum_m[3] = d0.w; sum_m[4] = d1.x; sum_m[5] = d1.y; sum_m[6] = d1.z; sum_m[7] = d1.w;
+            slp[0] = e0.x; slp[1] = e0.y; slp[2] = e0.z; slp[3] = e0.w; slp[4] = e1.x; slp[5] = e1.y; slp[6] = e1.z; slp[7] = e1.w;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t m    = k_half * 8u + j;
+            const float    D    = acc[j] - 128.0f * sum_m[j];
+            const float    cc   = scm[j] * sr;
+            const float    val  = cc * D;
+            const float    slop = slp[j] + 0x1.0p-21f * fabsf(D);
+            float          u    = val + fabsf(cc) * ((pb[j] + slop) * 1.00004f) + 1.0e-20f;
+            if (!ink_isfinite(u)) u = __builtin_inff();
+            if (m < Mact && r_ok) {
+                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                if (ink_argmax_better(val, r, bv[j], bi[j])) {
+                    bv[j] = val;
+                    bi[j] = r;
+                }
+            }
+        }
+    }
+
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
         uint32_t bits = __float_as_uint(bv[j]);
@@ -1112,6 +1423,8 @@ void k_fitq_plain8_hs2_screen_m1(const HsScreenArgs args) {
 // 4-bit WMMA Top-16 approximate screen + top-64 exact Plain8 rescore (for DFlash2 M=1..16).
 // Reuses `q4`, `gs16`, `s_row`, and `ws.u_buf` + `ws.cand_ids`; ZERO extra weight VRAM and HipGraph-safe.
 // ---------------------------------------------------------------------------------------------------------------
+// P23 `kNT` (`MAGNETO_FITQ_HS_OPT_P23`): non-temporal `q4` / `gs16` streaming, see `hs_ld_u4` (0-bit-diff).
+template <bool kNT = false>
 __global__ __launch_bounds__(256, 2)
 void k_fitq_plain8_hs_top16_wmma(const HsScreenArgs args) {
     __shared__ uint4    s_q[8][16][4];
@@ -1157,8 +1470,8 @@ void k_fitq_plain8_hs_top16_wmma(const HsScreenArgs args) {
             const uint32_t rr  = rt + it * 8u + ld_r;
             const bool     ok  = rr < V;
             const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
-            p.q[it]  = ok ? qv[idx] : make_uint4(0u, 0u, 0u, 0u);
-            p.gs[it] = ok ? static_cast<uint32_t>(g16[idx]) : 0u;
+            p.q[it]  = ok ? hs_ld_u4<kNT>(qv + idx) : make_uint4(0u, 0u, 0u, 0u);
+            p.gs[it] = ok ? hs_ld_u16<kNT>(g16 + idx) : 0u;
         }
         #pragma unroll
         for (uint32_t gq = 0u; gq < 4u; ++gq) {
@@ -1221,6 +1534,158 @@ void k_fitq_plain8_hs_top16_wmma(const HsScreenArgs args) {
             }
         }
 
+        const float4 c0 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u]);
+        const float4 c1 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u + 4u]);
+        const float4 d0 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u]);
+        const float4 d1 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u + 4u]);
+        const float scm[8]   = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        const float sum_m[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t m = k_half * 8u + j;
+            if (m < Mact && r_ok) {
+                const float D   = acc[j] - 128.0f * sum_m[j];
+                const float val = (scm[j] * sr) * D;
+                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = ink_isfinite(val) ? val : -__builtin_inff();
+            }
+        }
+    }
+}
+
+template <bool kNT = false>
+__global__ __launch_bounds__(256, 3)
+void k_fitq_plain8_hs_top16_wmma_p25(const HsScreenArgs args) {
+    __shared__ uint4 s_q[8][16][4];
+    __shared__ __attribute__((aligned(16))) float s_gsumT[kHsGMax / 4u][16];
+    __shared__ __attribute__((aligned(16))) float s_scal[2][16];
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t V      = args.V;
+    const uint32_t G      = args.G;
+    const uint32_t K      = args.K;
+    const uint32_t Mact   = args.Mact;
+
+    for (uint32_t i = tid; i < (kHsGMax / 4u) * 16u; i += 256u) {
+        const uint32_t g = i >> 4;
+        const uint32_t m = i & 15u;
+        s_gsumT[g][m] = (m < Mact && g < G) ? args.a_gsum[m * kHsGMax + g] : 0.0f;
+    }
+    if (tid < 32u) {
+        const uint32_t f = tid >> 4;
+        const uint32_t m = tid & 15u;
+        s_scal[f][m] = (m < Mact) ? args.m_scal[f * 16u + m] : 0.0f;
+    }
+    lds_barrier();
+
+    const uint4*    qv    = reinterpret_cast<const uint4*>(args.q4);
+    const uint16_t* g16   = args.gs16;
+    const bool      gs_a8 = ((reinterpret_cast<uintptr_t>(g16) & 7u) == 0u);
+    const bool      a_ok  = l_idx < Mact;
+    const uint4*    a_row = reinterpret_cast<const uint4*>(args.a_i8 + static_cast<uint64_t>(a_ok ? l_idx : 0u) * K);
+    const uint32_t  nch   = G >> 2;
+    const uint32_t  tstr  = gridDim.x * 128u;
+    const uint32_t  ld_r  = lane >> 2;
+    const uint32_t  ld_g  = lane & 3u;
+    const uint32_t  qsw   = (l_idx >> 1) & 3u;
+
+    auto load_q_chunk = [&](uint4 (&pq)[2], uint32_t rt, uint32_t c) {
+        #pragma unroll
+        for (uint32_t it = 0u; it < 2u; ++it) {
+            const uint32_t rr  = rt + it * 8u + ld_r;
+            const bool     ok  = rr < V;
+            const uint64_t idx = static_cast<uint64_t>(ok ? rr : 0u) * G + c * 4u + ld_g;
+            pq[it] = ok ? hs_ld_u4<kNT>(qv + idx) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    uint32_t r0 = (blockIdx.x * 8u + wave) * 16u;
+    uint4 pf_q[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+    if (r0 < V) load_q_chunk(pf_q, r0, 0u);
+
+    constexpr uint32_t kM = 0x0F0F0F0Fu;
+    for (; r0 < V; r0 += tstr) {
+        const uint32_t r    = r0 + l_idx;
+        const bool     r_ok = r < V;
+        const uint64_t rr   = r_ok ? static_cast<uint64_t>(r) : 0ULL;
+
+        float acc[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc[j] = 0.0f;
+
+        for (uint32_t c = 0u; c < nch; ++c) {
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t rw = it * 8u + ld_r;
+                s_q[wave][rw][ld_g ^ ((rw >> 1) & 3u)] = pf_q[it];
+            }
+            hs_wave_lds_fence();
+
+            {
+                const bool     more = (c + 1u) < nch;
+                const uint32_t nr0  = more ? r0 : (r0 + tstr);
+                const uint32_t nc   = more ? (c + 1u) : 0u;
+                if (nr0 < V) load_q_chunk(pf_q, nr0, nc);
+            }
+
+            uint32_t gs_arr[4] = {0u, 0u, 0u, 0u};
+            if (r_ok) {
+                const uint64_t gs_base = rr * G + c * 4u;
+                if (gs_a8) {
+                    const uint2 gs4 = *reinterpret_cast<const uint2*>(g16 + gs_base);
+                    gs_arr[0] = gs4.x & 0xFFFFu;
+                    gs_arr[1] = gs4.x >> 16;
+                    gs_arr[2] = gs4.y & 0xFFFFu;
+                    gs_arr[3] = gs4.y >> 16;
+                } else {
+                    #pragma unroll
+                    for (uint32_t gl = 0u; gl < 4u; ++gl) gs_arr[gl] = static_cast<uint32_t>(g16[gs_base + gl]);
+                }
+            }
+
+            #pragma unroll
+            for (uint32_t gp = 0u; gp < 2u; ++gp) {
+                const uint32_t g0_idx = c * 4u + gp * 2u;
+                const uint32_t g1_idx = g0_idx + 1u;
+                const uint4    wA     = s_q[wave][l_idx][(gp * 2u) ^ qsw];
+                const uint4    wB     = s_q[wave][l_idx][(gp * 2u + 1u) ^ qsw];
+                const uint4    a0     = a_ok ? a_row[g0_idx * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4    a1     = a_ok ? a_row[g1_idx * 2u + k_half] : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t wA0    = k_half ? wA.z : wA.x;
+                const uint32_t wA1    = k_half ? wA.w : wA.y;
+                const uint32_t wB0    = k_half ? wB.z : wB.x;
+                const uint32_t wB1    = k_half ? wB.w : wB.y;
+                v8i32 sd0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                v8i32 sd1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                sd0 = fitq_wmma_i32_iu8(make_uint2(a0.x, a0.y), make_uint2(wA0 & kM, (wA0 >> 4) & kM), sd0);
+                sd1 = fitq_wmma_i32_iu8(make_uint2(a1.x, a1.y), make_uint2(wB0 & kM, (wB0 >> 4) & kM), sd1);
+                sd0 = fitq_wmma_i32_iu8(make_uint2(a0.z, a0.w), make_uint2(wA1 & kM, (wA1 >> 4) & kM), sd0);
+                sd1 = fitq_wmma_i32_iu8(make_uint2(a1.z, a1.w), make_uint2(wB1 & kM, (wB1 >> 4) & kM), sd1);
+
+                const uint32_t gs0 = gs_arr[gp * 2u];
+                const uint32_t gs1 = gs_arr[gp * 2u + 1u];
+                const float4 gA0 = *reinterpret_cast<const float4*>(&s_gsumT[g0_idx][k_half * 8u]);
+                const float4 gB0 = *reinterpret_cast<const float4*>(&s_gsumT[g0_idx][k_half * 8u + 4u]);
+                const float4 gA1 = *reinterpret_cast<const float4*>(&s_gsumT[g1_idx][k_half * 8u]);
+                const float4 gB1 = *reinterpret_cast<const float4*>(&s_gsumT[g1_idx][k_half * 8u + 4u]);
+                const float gsum0[8] = {gA0.x, gA0.y, gA0.z, gA0.w, gB0.x, gB0.y, gB0.z, gB0.w};
+                const float gsum1[8] = {gA1.x, gA1.y, gA1.z, gA1.w, gB1.x, gB1.y, gB1.z, gB1.w};
+                const float lo0 = static_cast<float>(gs0 & 0xFFu);
+                const float sp0 = static_cast<float>(gs0 >> 8) * kHsInv15;
+                const float lo1 = static_cast<float>(gs1 & 0xFFu);
+                const float sp1 = static_cast<float>(gs1 >> 8) * kHsInv15;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] += (lo0 * gsum0[j] + sp0 * static_cast<float>(sd0[j]));
+                    acc[j] += (lo1 * gsum1[j] + sp1 * static_cast<float>(sd1[j]));
+                }
+            }
+        }
+
+        const float sr = r_ok ? __half2float(__ushort_as_half(args.s_row[r])) : 0.0f;
         const float4 c0 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u]);
         const float4 c1 = *reinterpret_cast<const float4*>(&s_scal[0][k_half * 8u + 4u]);
         const float4 d0 = *reinterpret_cast<const float4*>(&s_scal[1][k_half * 8u]);
@@ -1454,6 +1919,10 @@ void k_fitq_plain8_hs_eval_seeds(const int8_t* __restrict__ a_i8,
         ws.cand_cnt[m] = 0u;
         ws.need_fb[m]  = ok ? 0u : 1u;
         ws.late_fb[m]  = 0u;
+        // [P17-W1] NaN seed == "no valid seed": the pruned fallback then scans every row. `k_fitq_plain8_hs_filter` block
+        // 0 overwrites it with the real exact seed (a later launch) only when the seed is valid.
+        ws.seed_bits[m] = kHsNanBits;
+        ws.seed_uid[m]  = kHsNoId;
     }
     uint32_t bits = kHsNanBits;
     uint32_t uid  = kHsNoId;
@@ -1614,8 +2083,10 @@ __global__ __launch_bounds__(32, 1)
 void k_fitq_plain8_hs_force_fallback(HsWs ws, uint32_t M) {
     const uint32_t t = threadIdx.x;
     if (t < M) {
-        ws.need_fb[t] = 1u;
-        ws.late_fb[t] = 0u;
+        ws.need_fb[t]   = 1u;
+        ws.late_fb[t]   = 0u;
+        ws.seed_bits[t] = kHsNanBits; // [P17-W1] no screen ran: the fallback must not prune on a stale `u_buf` / seed
+        ws.seed_uid[t]  = kHsNoId;
     }
 }
 
@@ -1630,15 +2101,148 @@ void k_fitq_plain8_hs_fallback_p1(const int8_t* __restrict__ a_i8,
                                   const uint16_t* __restrict__ s_row_f16,
                                   HsWs ws,
                                   uint32_t V,
+                                  uint32_t Vp,
                                   uint32_t K) {
     const uint32_t m = blockIdx.y;
     if ((ws.need_fb[m] | ws.late_fb[m]) == 0u) return; // block-uniform
+    // [P17-W1] Candidate-list overflow (`late_fb`) is the common trigger (a shard whose maximum sits in the bulk of the
+    // logit distribution): the screen's `u_buf` is complete and the exact seed valid, so rows with `u < seed` are
+    // skipped (exact, see `hs_pruned_block_argmax`). With a NaN seed (need_fb / invalid seed / no screen) nothing is
+    // pruned and this is the original exact full-vocabulary scan.
     uint32_t bb, bi;
-    hs_exact_block_argmax(a_i8 + static_cast<uint64_t>(m) * K, amax_f32[m], sum_a_i32[m], p8_u8, s_row_f16, V, K,
-                          gridDim.x, bb, bi);
+    hs_pruned_block_argmax(a_i8 + static_cast<uint64_t>(m) * K, amax_f32[m], sum_a_i32[m], p8_u8, s_row_f16,
+                           ws.u_buf + static_cast<uint64_t>(m) * Vp, __uint_as_float(ws.seed_bits[m]), V, K,
+                           gridDim.x, bb, bi);
     if (threadIdx.x == 0u) {
         ws.fb_bits[m * kHsFbBlocks + blockIdx.x] = bb;
         ws.fb_uid[m * kHsFbBlocks + blockIdx.x]  = bi;
+    }
+}
+
+// P25 (`MAGNETO_FITQ_HS_DEDUP_P25`): Cross-token deduplicated fallback scan (`mc = 2..16`).
+// Each active candidate vocab row `r` (`u[m, r] >= seed[m]` for any token `m` in `active_fb_mask`) reads
+// `p8_u8[r]` ONCE across all active tokens in `r_mask` (up to `mc`x HBM bandwidth savings, PRIV=0, 0-bit-diff).
+template <uint32_t kMaxNR>
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_hs_fallback_dedup_p1(const int8_t* __restrict__ a_i8,
+                                        const float* __restrict__ amax_f32,
+                                        const int32_t* __restrict__ sum_a_i32,
+                                        const uint8_t* __restrict__ p8_u8,
+                                        const uint16_t* __restrict__ s_row_f16,
+                                        HsWs ws,
+                                        uint32_t V,
+                                        uint32_t Vp,
+                                        uint32_t K,
+                                        uint32_t mc,
+                                        uint32_t row_off = 0u) {
+    __shared__ uint32_t s_active_mask;
+    __shared__ float    s_seed[kMaxNR];
+    __shared__ float    s_tok_s[kMaxNR];
+    __shared__ int32_t  s_suma[kMaxNR];
+    __shared__ uint32_t s_bb[8][kMaxNR];
+    __shared__ uint32_t s_bi[8][kMaxNR];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (tid == 0u) s_active_mask = 0u;
+    lds_barrier();
+    if (tid < kMaxNR) {
+        const uint32_t ridx = row_off + tid;
+        if (tid < mc && (ws.need_fb[ridx] | ws.late_fb[ridx]) != 0u) {
+            s_seed[tid]  = __uint_as_float(ws.seed_bits[ridx]);
+            s_tok_s[tid] = hs_exact_tok_s(amax_f32[ridx]);
+            s_suma[tid]  = sum_a_i32[ridx];
+            atomicOr(&s_active_mask, 1u << tid);
+        } else {
+            s_seed[tid]  = 0.0f;
+            s_tok_s[tid] = 0.0f;
+            s_suma[tid]  = 0;
+        }
+    }
+    lds_barrier();
+
+    const uint32_t active_mask = s_active_mask;
+    if (active_mask == 0u) return; // block-uniform no-op when all rows certified
+
+    uint32_t bb[kMaxNR];
+    uint32_t bi[kMaxNR];
+    #pragma unroll
+    for (uint32_t m = 0u; m < kMaxNR; ++m) {
+        bb[m] = kHsNanBits;
+        bi[m] = kHsNoId;
+    }
+
+    const uint32_t k16          = K >> 4;
+    const uint32_t chunk_stride = gridDim.x * 8u * 32u;
+    for (uint32_t base = (blockIdx.x * 8u + wave) * 32u; base < V; base += chunk_stride) {
+        const uint32_t r0 = base + lane;
+        uint32_t m_need_lane = 0u;
+        if (r0 < V) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < kMaxNR; ++m) {
+                if ((active_mask & (1u << m)) != 0u) {
+                    if (!(ws.u_buf[static_cast<uint64_t>(row_off + m) * Vp + r0] < s_seed[m])) {
+                        m_need_lane |= (1u << m);
+                    }
+                }
+            }
+        }
+        uint32_t union_mask = static_cast<uint32_t>(__ballot(m_need_lane != 0u ? 1 : 0));
+        while (union_mask != 0u) {
+            const uint32_t c      = static_cast<uint32_t>(__builtin_ctz(union_mask));
+            union_mask &= union_mask - 1u;
+            const uint32_t r      = base + c;
+            const uint32_t r_mask = __shfl(m_need_lane, static_cast<int>(c));
+            const float    sr     = __half2float(__ushort_as_half(s_row_f16[r]));
+            const uint4*   w_row  = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
+
+            int32_t acc[kMaxNR];
+            #pragma unroll
+            for (uint32_t m = 0u; m < kMaxNR; ++m) acc[m] = 0;
+
+            for (uint32_t k = lane; k < k16; k += 32u) {
+                const uint4 wv = w_row[k];
+                #pragma unroll
+                for (uint32_t m = 0u; m < kMaxNR; ++m) {
+                    if ((r_mask & (1u << m)) != 0u) {
+                        const uint4 av =
+                            *reinterpret_cast<const uint4*>(a_i8 + static_cast<uint64_t>(row_off + m) * K + (k << 4));
+                        acc[m] = hs_dot16(acc[m], av, wv);
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (uint32_t m = 0u; m < kMaxNR; ++m) {
+                if ((r_mask & (1u << m)) != 0u) {
+                    int32_t tot = acc[m];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) tot += __shfl_xor(tot, off);
+                    const float logit = hs_exact_logit(tot, s_suma[m], s_tok_s[m], sr);
+                    hs_argmax_merge(bb[m], bi[m], __float_as_uint(logit), r);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < kMaxNR; ++m) {
+            s_bb[wave][m] = bb[m];
+            s_bi[wave][m] = bi[m];
+        }
+    }
+    lds_barrier();
+
+    if (wave == 0u && lane < mc && (active_mask & (1u << lane)) != 0u) {
+        uint32_t best_b = s_bb[0][lane];
+        uint32_t best_i = s_bi[0][lane];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) hs_argmax_merge(best_b, best_i, s_bb[w][lane], s_bi[w][lane]);
+        ws.fb_bits[(row_off + lane) * kHsFbBlocks + blockIdx.x] = best_b;
+        ws.fb_uid[(row_off + lane) * kHsFbBlocks + blockIdx.x]  = best_i;
     }
 }
 
@@ -1731,8 +2335,59 @@ void k_fitq_plain8_argmax_p2(const HsArgmaxWorkspace* __restrict__ ws,
 // Host-side launch helpers
 // ---------------------------------------------------------------------------------------------------------------
 
-// Screen grid: persistent-style row striding (row = wave + k * total_waves), <= 480 blocks (<= 3840 waves).
+// P23 `MAGNETO_FITQ_HS_OPT_P23` (default ON; `0` restores the temporal-load screen kernels): see `hs_ld_u4`. Host-read
+// only (selects the kernel instantiation) => HipGraph-capture safe. Test override: -1 = env, 0 = off, 1 = on.
+std::atomic<int>      g_fitq_hs_opt_p23_override{-1};
+std::atomic<int>      g_fitq_hs_dedup_p25_override{-1};
+std::atomic<uint64_t> g_fitq_hs_dedup_p25_screen_launches{0u};
+std::atomic<uint64_t> g_fitq_hs_dedup_p25_fb_launches{0u};
+
+} // namespace
+
+bool fitq_hs_dedup_p25_enabled() noexcept {
+    const int ov = g_fitq_hs_dedup_p25_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_HS_DEDUP_P25");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return env_on;
+}
+
+void fitq_set_hs_dedup_p25_override_for_test(int mode) {
+    g_fitq_hs_dedup_p25_override.store(mode, std::memory_order_relaxed);
+}
+
+uint64_t fitq_hs_dedup_p25_screen_launches() noexcept {
+    return g_fitq_hs_dedup_p25_screen_launches.load(std::memory_order_relaxed);
+}
+
+uint64_t fitq_hs_dedup_p25_fb_launches() noexcept {
+    return g_fitq_hs_dedup_p25_fb_launches.load(std::memory_order_relaxed);
+}
+
+void fitq_reset_hs_p25_counters_for_test() noexcept {
+    g_fitq_hs_dedup_p25_screen_launches.store(0u, std::memory_order_relaxed);
+    g_fitq_hs_dedup_p25_fb_launches.store(0u, std::memory_order_relaxed);
+}
+
+namespace {
+
+// Screen grid: persistent-style row striding (row = wave + k * total_waves), <= 480 blocks (<= 3840 waves) pre-P25,
+// or equalized pass-balanced grid <= kHsSeedCap (e.g. 485 blocks for V=248320 => 4 exact passes, 0 tail) under P25.
 uint32_t hs_screen_blocks(uint32_t V) noexcept {
+    if (fitq_hs_dedup_p25_enabled()) {
+        const uint32_t ntiles = (V + 127u) / 128u;
+        constexpr uint32_t kMax = (kHsSeedCap < 496u) ? kHsSeedCap : 496u;
+        if (ntiles <= kMax) {
+            uint32_t nb = avoid_2048_wave_stall(ntiles == 0u ? 1u : ntiles, 1u, 256u);
+            return (nb > kMax) ? kMax : nb;
+        }
+        const uint32_t passes = (ntiles + kMax - 1u) / kMax;
+        uint32_t nb = (ntiles + passes - 1u) / passes;
+        nb = avoid_2048_wave_stall(nb, 1u, 256u);
+        return (nb > kMax) ? kMax : nb;
+    }
     uint32_t nb = (V + 63u) / 64u;
     nb = (nb > kHsScreenBlkMax) ? kHsScreenBlkMax : nb;
     nb = (nb == 0u) ? 1u : nb;
@@ -1778,7 +2433,20 @@ void hs_launch_screen2_m1(hipStream_t s, uint32_t ni, uint32_t nb, const HsScree
 
 void hs_launch_screen(hipStream_t s, uint32_t mt, uint32_t ni, uint32_t nb, const HsScreenArgs& a) {
     if (a.Mact >= hs_wmma_min_m() && (a.K & 127u) == 0u && a.K <= 2048u && a.Mact <= 16u) {
-        hipLaunchKernelGGL(k_fitq_plain8_hs_screen_wmma, dim3(nb), dim3(256), 0, s, a);
+        if (fitq_hs_dedup_p25_enabled()) {
+            g_fitq_hs_dedup_p25_screen_launches.fetch_add(1u, std::memory_order_relaxed);
+            if (fitq_hs_opt_p23_enabled()) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen_wmma_p25<true>), dim3(nb), dim3(256), 0, s, a);
+            } else {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen_wmma_p25<false>), dim3(nb), dim3(256), 0, s, a);
+            }
+            return;
+        }
+        if (fitq_hs_opt_p23_enabled()) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen_wmma<true>), dim3(nb), dim3(256), 0, s, a);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_screen_wmma<false>), dim3(nb), dim3(256), 0, s, a);
+        }
         return;
     }
     if (mt == 16u) {
@@ -1797,6 +2465,21 @@ void hs_launch_screen(hipStream_t s, uint32_t mt, uint32_t ni, uint32_t nb, cons
 }
 
 } // namespace
+
+// P23 HeadScreen gate (declared in `fitq_launchers.hpp`; opt-in `=1`, pruned default `0` after A/B showed `-46.4 tok/s` on FITQ DF):
+bool fitq_hs_opt_p23_enabled() noexcept {
+    const int ov = g_fitq_hs_opt_p23_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() {
+        const char* v = std::getenv("MAGNETO_FITQ_HS_OPT_P23");
+        return v != nullptr && v[0] == '1';
+    }();
+    return env_on;
+}
+
+void fitq_set_hs_opt_p23_override_for_test(int mode) {
+    g_fitq_hs_opt_p23_override.store(mode, std::memory_order_relaxed);
+}
 
 // ============================================================================
 // Plain8 HeadScreen / fused argmax host API (`fitq_head_screen.hpp`)
@@ -1966,10 +2649,25 @@ void launch_fitq_plain8_hs_pipeline(void* stream,
             hipLaunchKernelGGL(k_fitq_plain8_hs_force_fallback, dim3(1), dim3(32), 0, s, ws, mc);
         }
         // Fallback kernels exit immediately (device-side flags) when every row was certified.
-        const uint32_t fb_blks = (mc == 8u || mc == 16u) ? 92u : kHsFbBlocks;
-        hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p1, dim3(fb_blks, mc), dim3(256), 0, s,
-                           a_c, amax_c, suma_c, p8, srow, ws, V, K);
-        hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p2, dim3(mc), dim3(128), 0, s, ws, ids_c, vals_c, fb_blks);
+        if (mc >= 2u && fitq_hs_dedup_p25_enabled()) {
+            const uint32_t fb_blks = kHsFbBlocks;
+            g_fitq_hs_dedup_p25_fb_launches.fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t mc0 = (mc < 8u) ? mc : 8u;
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_fallback_dedup_p1<8u>),
+                               dim3(fb_blks, 1u), dim3(256), 0, s,
+                               a_c, amax_c, suma_c, p8, srow, ws, V, Vp, K, mc0, 0u);
+            if (mc > 8u) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_fallback_dedup_p1<8u>),
+                                   dim3(fb_blks, 1u), dim3(256), 0, s,
+                                   a_c, amax_c, suma_c, p8, srow, ws, V, Vp, K, mc - 8u, 8u);
+            }
+            hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p2, dim3(mc), dim3(128), 0, s, ws, ids_c, vals_c, fb_blks);
+        } else {
+            const uint32_t fb_blks = (mc == 8u || mc == 16u) ? 92u : kHsFbBlocks;
+            hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p1, dim3(fb_blks, mc), dim3(256), 0, s,
+                               a_c, amax_c, suma_c, p8, srow, ws, V, Vp, K);
+            hipLaunchKernelGGL(k_fitq_plain8_hs_fallback_p2, dim3(mc), dim3(128), 0, s, ws, ids_c, vals_c, fb_blks);
+        }
     }
 }
 
@@ -2018,7 +2716,18 @@ void launch_fitq_plain8_hs_top16_wmma(void* stream,
     a.seed_ids = nullptr;
     a.u_buf    = ws.u_buf;
     a.V = V; a.Vp = Vp; a.K = K; a.G = G; a.Mact = M;
-    hipLaunchKernelGGL(k_fitq_plain8_hs_top16_wmma, dim3(nb), dim3(256), 0, s, a);
+    if (fitq_hs_dedup_p25_enabled()) {
+        g_fitq_hs_dedup_p25_screen_launches.fetch_add(1u, std::memory_order_relaxed);
+        if (fitq_hs_opt_p23_enabled()) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_top16_wmma_p25<true>), dim3(nb), dim3(256), 0, s, a);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_top16_wmma_p25<false>), dim3(nb), dim3(256), 0, s, a);
+        }
+    } else if (fitq_hs_opt_p23_enabled()) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_top16_wmma<true>), dim3(nb), dim3(256), 0, s, a);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_plain8_hs_top16_wmma<false>), dim3(nb), dim3(256), 0, s, a);
+    }
 
     hipLaunchKernelGGL(k_fitq_plain8_hs_top16_pick, dim3(kHsTop16Blks, M), dim3(256), 0, s, ws, V, Vp);
 

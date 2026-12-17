@@ -1,0 +1,327 @@
+#pragma once
+
+// models/qwen4/kernels/qwen4_gdn.hpp -- [P22-W4] GDN chunk-64 prefill: slice-span policy (Lever a) + 0-bit-diff prep / scan
+// kernels (Lever b), both behind MAGNETO_Q4_GDN_SCAN_P22.
+// Pure C++20 (NO HIP / ROCm headers): included by qwen4_gdn_wmma.hip (definitions) and by the GPU test
+// models/qwen4/tests/test_p22_w4_gdn_prefill.inc (declarations of the test hooks).
+//
+// ---- Lever (a): slice span ----
+// launch_gdn_chunk64_prefill (qwen4_kernels.hpp) runs prep (W / U / P, F32, 1280 B per (token, v-head)) and then the sequential
+// state scan. qwen4_graph.cpp hands it `w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))`, i.e. a workspace that ALWAYS
+// holds the full-T un-sliced F32 layout (carved once at start-up for max_tokens). Since Phase 10A-4 / P19-W2 a long
+// single-sequence prefill is processed in fixed 1024-token slices (prep, scan, prep, scan, ...; the scan carries the exact F32 S
+// between slices through a [nv, 128, 128] buffer placed after the slice inside the same workspace). The slicing exists only for
+// Infinity-Cache locality of W / U / P, never for workspace capacity.
+// P22 replaces the fixed 1024-token default with a byte-budgeted, balanced slice span:
+//   * max span S(nv) = the largest 1024 * 2^k (<= kQ4GdnP22MaxSpan) whose W / U / P slice footprint
+//     S * nv * 1280 B stays <= kQ4GdnP22SliceBudgetBytes (80 MiB): nv = 32 (TP=1) -> 2048, nv = 16 (TP=2) -> 4096,
+//     nv = 8 -> 8192. The TP=2 slice then has the same footprint as the TP=1 one.
+//   * T <= S: ONE prep + ONE scan over the whole prefill (the un-sliced path: no carry round trip at all).
+//   * T >  S: n = ceil(T / S) slices of round_up_64(ceil(T / n)) tokens (the last one shorter): never a tiny tail slice,
+//     never more slices than the fixed-span split, and slice + carry always fits a gdn_chunk64_workspace_bytes(T) workspace
+//     (T - slice >= T / 2 - 64 >= 52 rows = the 2 MiB carry at any nv, for every T > S >= 1024).
+//   Slices start on multiples of 64 tokens, so every chunk-64 boundary -- and therefore every FP32 / WMMA operation, the
+//   output o and the final S -- is bit-identical to P22 = 0 and to the un-sliced path (the existing 0-bit slice invariance).
+//   Launches per 8K single-sequence prefill and GDN layer (prep + scan pairs): P22 = 0 -> 8; P22 = 1 -> 4 (TP=1) / 2 (TP=2).
+//   Engagement: only where the P19 1024-token AUTO default would apply (no explicit MAGNETO_Q4_GDN_PREFILL_SUBCHUNK value or
+//   subchunk test override, P19 on), single-sequence batches only. Explicit sizes (including "0" = no slicing) always win.
+//
+// ---- Lever (b): kernels (both in the W17 slot of the FAST_PREFILL=4 dispatch; W / U / P / o / S 0-bit vs the W17 kernels) ----
+//   prep: k_gdn_chunk_prep_p22_pair = k_gdn_chunk_prep_w13_pair (one block per KV-head pair; the exact FP32 Step 1
+//         L_raw = K K^T / P_raw = Q K^T and the Q / K tile loads done ONCE for v-heads 2j, 2j + 1, whose q / k rows are bit copies
+//         under GdnDims::qk_repeated_by_ratio -- what qwen4_graph.cpp sets) + W17's two 0-bit changes per head (diagonal-block-only
+//         Am zeroing on full chunks; the V column tile requested before the four W stores). Used when qk_repeated_by_ratio,
+//         nv == 2 * nk and the launch has >= kQ4GdnP22PairMinBlocks pair blocks (chunks * nk; 64 CUs keep >= 2 blocks each);
+//         otherwise k_gdn_chunk_prep_w10<true> (W17) runs unchanged.
+//   scan: k_gdn_chunk_scan<6, true, true, true, false, true> = scan<6, true, true, true> whose Q S holder waves read their Q row
+//         ONCE (8 x 32 B fragments kept in registers for the |max| scale and the FP16 WMMAs) instead of twice (W8's two-pass
+//         form): same values, same fmaxf / fmaf order -> o and S 0-bit. Register cost: the pre-W8 scan<6, true> holder branch
+//         (~218 VGPRs, an estimate; the ISA dump decides) with a compiler fence between its two 4-slice WMMA groups.
+// The P22 kernels engage on the unpinned production dispatch (no GDN stage / W15 / W16 / W17 / P20 test override set), or wherever
+// their slot is reached when the P22 test override is set explicitly. They count as W17-slot launches as well.
+//
+// ---- MAGNETO_Q4_GDN_SCAN_P22 modes (env read once and cached; test override wins) ----
+//   0 off (P19 slicing, W17 kernels) | 1 span + prep + scan (DEFAULT) | 2 span only | 3 prep + scan with P19 slicing |
+//   4 span + prep | 5 span + scan | >= 64: explicit max span (clamped to [1024, 65536], multiple of 64) + prep + scan.
+//   Unset / empty / non-numeric / 6..63 -> 1; negative -> 0.
+// The knob is host-side only: the slice plan and the kernel choice depend on host shapes only and are baked into captured graphs.
+//
+// ---- [P25] Multi-branch speculative tree verify (`dflash-tree`, c = 1, T = 0) ----
+// The device tree descriptor + every tree-mode launcher (PLE dilated conv, GDN conv + recurrent step, GQA q/k RoPE + KV write,
+// QSA index / score / select, GQA attention, post-commit KV + QSA compaction) are declared at the end of this header (pure C++,
+// shared by qwen4_gdn.hip, qwen4_gqa_qsa.hip, qwen4_graph.cpp and the GPU tests). See "[P25]" below.
+
+#include "qwen4_kernels.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace magneto::qwen4 {
+
+inline constexpr uint32_t kQ4GdnP22MinSpan           = 1024u;        // never finer than the P19 default
+inline constexpr uint32_t kQ4GdnP22MaxSpan           = 65536u;       // > any T (check_batch caps T at 65535)
+inline constexpr uint64_t kQ4GdnP22SliceBudgetBytes  = 80ull << 20;  // W / U / P bytes of one slice (default policy)
+inline constexpr uint32_t kQ4GdnP22BytesPerTokenHead = 1280u;        // F32 W (128) + U (128) + P (64) per (token, v-head)
+inline constexpr uint32_t kQ4GdnP22PairMinBlocks     = 128u;         // pair prep only with >= 2 blocks per CU on 64 CUs
+
+inline constexpr int kQ4GdnP22ModeOff         = 0;
+inline constexpr int kQ4GdnP22ModeAll         = 1;
+inline constexpr int kQ4GdnP22ModeSpanOnly    = 2;
+inline constexpr int kQ4GdnP22ModeKernelsOnly = 3;
+inline constexpr int kQ4GdnP22ModeSpanPrep    = 4;
+inline constexpr int kQ4GdnP22ModeSpanScan    = 5;
+
+// Raw knob / override value -> normalized mode (0..5, or an explicit span in [kQ4GdnP22MinSpan, kQ4GdnP22MaxSpan]).
+constexpr int gdn_p22_norm_mode(long long v) noexcept {
+    if (v <= 0) return kQ4GdnP22ModeOff;
+    if (v <= 5) return static_cast<int>(v);
+    if (v < 64) return kQ4GdnP22ModeAll;
+    if (v < static_cast<long long>(kQ4GdnP22MinSpan)) v = kQ4GdnP22MinSpan;
+    if (v > static_cast<long long>(kQ4GdnP22MaxSpan)) v = kQ4GdnP22MaxSpan;
+    return static_cast<int>(static_cast<uint32_t>(v) & ~63u);
+}
+constexpr bool gdn_p22_mode_has_span(int m) noexcept { return m == 1 || m == 2 || m == 4 || m == 5 || m >= 64; }
+constexpr bool gdn_p22_mode_has_prep(int m) noexcept { return m == 1 || m == 3 || m == 4 || m >= 64; }
+constexpr bool gdn_p22_mode_has_scan(int m) noexcept { return m == 1 || m == 3 || m == 5 || m >= 64; }
+
+// Default max slice span for `nv` v-heads (see above). nv == 0 is not a valid GdnDims; it maps to the minimum span.
+constexpr uint32_t gdn_p22_default_span(uint32_t nv) noexcept {
+    if (nv == 0u) return kQ4GdnP22MinSpan;
+    uint32_t span = kQ4GdnP22MinSpan;
+    while (span < kQ4GdnP22MaxSpan &&
+           uint64_t(span) * 2u * nv * kQ4GdnP22BytesPerTokenHead <= kQ4GdnP22SliceBudgetBytes) {
+        span *= 2u;
+    }
+    return span;
+}
+
+// Max slice span of normalized mode m for nv v-heads; 0 = no P22 slice policy (P19 slicing).
+constexpr uint32_t gdn_p22_mode_span(int m, uint32_t nv) noexcept {
+    if (!gdn_p22_mode_has_span(m)) return 0u;
+    return m >= 64 ? static_cast<uint32_t>(m) : gdn_p22_default_span(nv);
+}
+
+// Balanced slice size (tokens, a multiple of 64 unless the whole prefill is one slice) for T tokens and max span `span`
+// (a multiple of 64, >= 64). T <= span: one slice of T tokens.
+constexpr uint32_t gdn_p22_slice_tokens(uint32_t T, uint32_t span) noexcept {
+    if (span < 64u || T <= span) return T;
+    const uint32_t n   = (T + span - 1u) / span;
+    const uint32_t per = (T + n - 1u) / n;
+    return (per + 63u) & ~63u;
+}
+
+// Number of prep (= scan) launches the policy issues for one single-sequence prefill of T >= 1 tokens.
+constexpr uint32_t gdn_p22_num_slices(uint32_t T, uint32_t span) noexcept {
+    const uint32_t sl = gdn_p22_slice_tokens(T, span);
+    return sl == 0u ? 0u : (T + sl - 1u) / sl;
+}
+
+// Pair-prep occupancy gate: `chunks` real chunk-64 slots of one prep launch, nk KV heads (one pair block each).
+constexpr bool gdn_p22_pair_fills_gpu(uint32_t chunks, uint32_t nk) noexcept {
+    return uint64_t(chunks) * nk >= kQ4GdnP22PairMinBlocks;
+}
+
+static_assert(gdn_p22_default_span(32u) == 2048u, "P22: TP=1 (nv = 32) span");
+static_assert(gdn_p22_default_span(16u) == 4096u, "P22: TP=2 (nv = 16) span");
+static_assert(gdn_p22_default_span(8u) == 8192u, "P22: nv = 8 span");
+static_assert(gdn_p22_default_span(64u) == 1024u, "P22: wide heads never go below the P19 span");
+static_assert(uint64_t(gdn_p22_default_span(32u)) * 32u * kQ4GdnP22BytesPerTokenHead <= kQ4GdnP22SliceBudgetBytes,
+              "P22: the TP=1 slice respects the byte budget");
+static_assert(gdn_p22_slice_tokens(8192u, 2048u) == 2048u && gdn_p22_num_slices(8192u, 2048u) == 4u, "P22: 8K TP=1");
+static_assert(gdn_p22_slice_tokens(8192u, 4096u) == 4096u && gdn_p22_num_slices(8192u, 4096u) == 2u, "P22: 8K TP=2");
+static_assert(gdn_p22_slice_tokens(2048u, 2048u) == 2048u && gdn_p22_num_slices(2048u, 2048u) == 1u, "P22: T == span");
+static_assert(gdn_p22_slice_tokens(2049u, 2048u) == 1088u && gdn_p22_num_slices(2049u, 2048u) == 2u, "P22: balanced tail");
+static_assert(gdn_p22_slice_tokens(8193u, 2048u) == 1664u && gdn_p22_num_slices(8193u, 2048u) == 5u, "P22: 8K + 1");
+static_assert(gdn_p22_slice_tokens(65535u, 1024u) == 1024u && gdn_p22_num_slices(65535u, 1024u) == 64u, "P22: max T");
+static_assert((gdn_p22_slice_tokens(3001u, 1024u) % 64u) == 0u && gdn_p22_slice_tokens(3001u, 1024u) <= 1024u,
+              "P22: slices stay 64-aligned and within the span");
+// Slice + carry fit (per v-head, in bytes: slice * 1280 + 65536 <= T * 1280) at the tightest legal point, T = span + 1:
+static_assert(uint64_t(gdn_p22_slice_tokens(1025u, 1024u)) * kQ4GdnP22BytesPerTokenHead + 128u * 128u * 4u <=
+                  uint64_t(1025u) * kQ4GdnP22BytesPerTokenHead,
+              "P22: slice + carry fits the full-T workspace at T = span + 1");
+static_assert(gdn_p22_norm_mode(-3) == 0 && gdn_p22_norm_mode(0) == 0 && gdn_p22_norm_mode(1) == 1 &&
+                  gdn_p22_norm_mode(5) == 5 && gdn_p22_norm_mode(6) == 1 && gdn_p22_norm_mode(63) == 1 &&
+                  gdn_p22_norm_mode(64) == 1024 && gdn_p22_norm_mode(5000) == 4992 && gdn_p22_norm_mode(1ll << 40) == 65536,
+              "P22: mode normalization");
+static_assert(gdn_p22_mode_span(1, 32u) == 2048u && gdn_p22_mode_span(3, 32u) == 0u && gdn_p22_mode_span(0, 32u) == 0u &&
+                  gdn_p22_mode_span(4096, 32u) == 4096u,
+              "P22: mode -> span");
+static_assert(!gdn_p22_mode_has_prep(2) && !gdn_p22_mode_has_scan(2) && gdn_p22_mode_has_prep(4) &&
+                  !gdn_p22_mode_has_scan(4) && !gdn_p22_mode_has_prep(5) && gdn_p22_mode_has_scan(5) &&
+                  gdn_p22_mode_has_prep(1024) && gdn_p22_mode_has_scan(1024) && !gdn_p22_mode_has_span(3),
+              "P22: mode -> levers");
+static_assert(gdn_p22_pair_fills_gpu(16u, 8u) && !gdn_p22_pair_fills_gpu(15u, 8u) && gdn_p22_pair_fills_gpu(8u, 16u),
+              "P22: pair occupancy gate");
+
+// ---- Test / introspection hooks (defined in qwen4_gdn_wmma.hip). Host-side only; must not flip while a graph that contains
+// a prefill is being captured. ----
+// Override: -1 = MAGNETO_Q4_GDN_SCAN_P22 env / default (mode 1); any other value is normalized by gdn_p22_norm_mode.
+void     qwen4_gdn_set_scan_p22_override_for_test(int mode);
+// Mode in effect (normalized): 0..5 or the explicit max span.
+int      qwen4_gdn_scan_p22_mode_for_test() noexcept;
+// Max slice span the policy uses for `nv` v-heads (0 when the mode has no span policy).
+uint32_t qwen4_gdn_p22_span_for_test(uint32_t nv) noexcept;
+// Host enqueue counters of launch_gdn_chunk64_prefill (every prep / scan launch, any kernel variant, any slice policy; a
+// captured graph counts its launches once at capture, replays never touch them -- no device-side counters exist).
+uint64_t qwen4_gdn_p22_prep_launches_for_test() noexcept;
+uint64_t qwen4_gdn_p22_scan_launches_for_test() noexcept;
+// Enqueues of the Lever (b) kernels: k_gdn_chunk_prep_p22_pair / k_gdn_chunk_scan<6, true, true, true, false, true>.
+uint64_t qwen4_gdn_p22_prep_kernel_launches_for_test() noexcept;
+uint64_t qwen4_gdn_p22_scan_kernel_launches_for_test() noexcept;
+// launch_gdn_chunk64_prefill calls whose slicing was decided by the P22 policy.
+uint64_t qwen4_gdn_p22_engaged_for_test() noexcept;
+// Slice size (tokens) of the most recent launch_gdn_chunk64_prefill call that enqueued work; 0 = un-sliced (one prep + scan).
+uint32_t qwen4_gdn_p22_last_slice_tokens_for_test() noexcept;
+void     qwen4_gdn_reset_p22_launches_for_test() noexcept;
+
+// ---- [P23] MAGNETO_Q4_PF_GDN_P23 (default 1; exactly "0" disables) ----------------------------------------------------------------
+// Lever (b)'s PREP kernel alone: in the W17 prep slot of the FAST_PREFILL=4 dispatch, k_gdn_chunk_prep_pair_w10<true> (one block per
+// KV-head pair: the exact FP32 Step 1 L_raw = K K^T / P_raw = Q K^T and the 2 x 32 KiB Q / K tile loads done ONCE for v-heads 2j and
+// 2j + 1, then per head W17's sequence) replaces k_gdn_chunk_prep_w10<true> under the SAME conditions as P22's prep lever
+// (qk_repeated_by_ratio, nv == 2 nk, chunks * nk >= kQ4GdnP22PairMinBlocks) but WITHOUT P22's slice-span policy and WITHOUT its
+// 218-VGPR scan: the P19 1024-token slicing and the W17 scan are untouched. Why: P22 was A/B-pruned as ONE knob (span + prep + scan,
+// "GDN_SCAN_P22=0"); its prep lever was never measured alone. Per 1024-token slice the pair prep halves the prep grid (512 -> 256
+// blocks at TP = 1, 256 -> 128 at TP = 2) and the q / k HBM reads (the repeat_interleave copies are read once), at ~1.6-1.7x the
+// per-block time (Step 1 once, Steps 2-4 twice): at the 2 blocks / WGP the 32 KiB LDS union allows, 8 -> ~6.8 (TP = 1) / 4 -> ~3.4
+// (TP = 2) residency rounds per slice. W / U / P (hence o and S) are 0-bit-diff vs k_gdn_chunk_prep_w10<true> (the P22 test's
+// contract). Engagement: env / default only on the unpinned production dispatch (no stage / W15 / W16 / W17 / P20 test override)
+// with NO explicit P22 test override (the P22 suites pin their reference kernels through it); an explicit P23 override decides
+// wherever the W17 prep slot is reached. The chunk_scan is
+// NOT changed by P23 (see qwen4_gdn_wmma.hip: its 2-barrier chunk loop is at the floor every W12 / W15 / P20 / P22 variant failed
+// to beat; the remaining lever is residency, capped at 3 blocks / WGP by 21 KiB LDS + ~200 VGPRs).
+// Hooks (defined in qwen4_gdn_wmma.hip): override -1 = env / default, 0 = off, other = on.
+void     qwen4_gdn_set_pf_p23_override_for_test(int mode);
+int      qwen4_gdn_get_pf_p23_override_for_test() noexcept;
+bool     qwen4_gdn_pf_p23_env_enabled_for_test() noexcept;
+uint64_t qwen4_gdn_pf_p23_prep_launches_for_test() noexcept;  // pair-prep enqueues taken because of P23 (not P22)
+void     qwen4_gdn_reset_pf_p23_launches_for_test() noexcept;
+
+// =================================================================================================================================
+// [P25] Tree verify (one sequence, M <= 16 nodes inside the kQ4MaxVerifyRows / BM = 16 window).
+//
+// Node 0 is the anchor; nodes are in topological order (0 <= parent[i] < i), depth[i] = depth[parent[i]] + 1 and
+// mask[i] = (1 << i) | mask[parent[i]]. Node i is computed EXACTLY like sequential T = 1 decode of its root-to-node path:
+//   * logical position  pos0 + depth[i]  (RoPE-64, QSA causal length, PLE n-gram context, GQA dense / sparse list),
+//   * physical KV slot  pos0 + i         (no sibling collision; the winners are compacted after the commit),
+//   * GDN / GDN-conv / PLE-conv records: row i reads the record of parent[i] (written by the same thread earlier in the
+//     same launch) and writes its own record tok_state_out[i].
+// The descriptor lives in the batch blob (one H2D per rank with the rest of the step descriptor; HipGraph-invariant).
+// =================================================================================================================================
+inline constexpr uint32_t kQ4TreeMaxNodes = 16u;
+
+// Device descriptor layout (I32 words).
+inline constexpr uint32_t kQ4TreeOffActive  = 0u;    // 1 = tree step
+inline constexpr uint32_t kQ4TreeOffPos0    = 1u;    // committed length (logical / physical base)
+inline constexpr uint32_t kQ4TreeOffNodes   = 2u;    // node count M
+inline constexpr uint32_t kQ4TreeOffParent  = 16u;   // [16] parent (node 0: -1)
+inline constexpr uint32_t kQ4TreeOffDepth   = 32u;   // [16] depth
+inline constexpr uint32_t kQ4TreeOffMask    = 48u;   // [16] ancestor-or-self bit mask (u32 bits)
+inline constexpr uint32_t kQ4TreeOffKvPos   = 64u;   // [16] physical KV write position pos0 + i (-1 for dummy rows)
+inline constexpr uint32_t kQ4TreeOffAttnPos = 80u;   // [16] attention "position" word: kQ4TreeAttnPosList (or -1)
+inline constexpr uint32_t kQ4TreeOffPath    = 96u;   // [16][16] physical position of node i's depth-d ancestor (-1 past depth)
+inline constexpr uint32_t kQ4TreeDescInts   = kQ4TreeOffPath + kQ4TreeMaxNodes * kQ4TreeMaxNodes;  // 352
+// Tree attention runs the explicit-list split-K path for every row. A non-negative position word that can never equal
+// count - 1 (count <= 2051) keeps the kernels' "list == [0, pos]" dense-prefix shortcut off, so every list entry (a
+// PHYSICAL position) is honoured; the split geometry is a function of the count only (== sequential decode).
+inline constexpr int32_t  kQ4TreeAttnPosList = 0x7FFFFFF0;
+static_assert(kQ4TreeDescInts % 16u == 0u, "tree descriptor is a whole number of 64 B lines");
+
+// Pure host fill of the device descriptor `d` [kQ4TreeDescInts] for a tree of `n` nodes at committed length `pos0`
+// (`parent[0..n)`). Returns false (and leaves `d` with active = 0) when the parents are not a valid topological tree.
+// `dummy` (prewarm only): every position / KV word is -1 so state kernels skip the rows.
+inline bool q4_tree_fill_desc(int32_t* d, uint32_t pos0, uint32_t n, const int32_t* parent, bool dummy = false) noexcept {
+    if (d == nullptr) return false;
+    for (uint32_t i = 0; i < kQ4TreeDescInts; ++i) d[i] = -1;
+    d[kQ4TreeOffActive] = 0;
+    d[kQ4TreeOffPos0]   = int32_t(pos0);
+    d[kQ4TreeOffNodes]  = 0;
+    if (parent == nullptr || n == 0u || n > kQ4TreeMaxNodes || parent[0] != -1) return false;
+    std::array<int32_t, kQ4TreeMaxNodes>  depth{};
+    std::array<uint32_t, kQ4TreeMaxNodes> mask{};
+    depth[0] = 0;
+    mask[0]  = 1u;
+    for (uint32_t i = 1; i < n; ++i) {
+        const int32_t p = parent[i];
+        if (p < 0 || uint32_t(p) >= i) return false;
+        depth[i] = depth[uint32_t(p)] + 1;
+        mask[i]  = (1u << i) | mask[uint32_t(p)];
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        d[kQ4TreeOffParent + i]  = parent[i];
+        d[kQ4TreeOffDepth + i]   = depth[i];
+        d[kQ4TreeOffMask + i]    = int32_t(mask[i]);
+        d[kQ4TreeOffKvPos + i]   = dummy ? -1 : int32_t(pos0 + i);
+        d[kQ4TreeOffAttnPos + i] = dummy ? -1 : kQ4TreeAttnPosList;
+        // ascending bits of mask[i] == ascending depth along the root -> node path (topological order)
+        uint32_t dd = 0u;
+        for (uint32_t j = 0; j <= i; ++j) {
+            if (((mask[i] >> j) & 1u) != 0u) d[kQ4TreeOffPath + i * kQ4TreeMaxNodes + dd++] = dummy ? -1 : int32_t(pos0 + j);
+        }
+    }
+    d[kQ4TreeOffNodes]  = int32_t(n);
+    d[kQ4TreeOffActive] = 1;
+    return true;
+}
+
+// ---- launchers (tree descriptor `tree` = I32 [kQ4TreeDescInts] device view; batch = ONE sequence of M rows) ----
+// PLE `launch_ple_dilated_conv_add` twin (norm_conv -> K = 4 / dilation 3 conv over the node's ancestor path -> h += gv + c).
+// Same per-element FP32 expressions as qwen4_ple.hip's k_ple_conv_add (IEEE-strict TU), records per tok_state_out.
+Status launch_ple_tree_conv_add_p25(HipStream& stream, const Q4Batch& batch, const DeviceView& tree, const DeviceView& h,
+                                    const DeviceView& gv, const DeviceView& norm_conv_w, const DeviceView& conv_w,
+                                    const SlotStateView& conv_state, const DeviceView& workspace, uint32_t hidden,
+                                    uint32_t hc, float eps);
+// GDN conv1d + qk-norm + recurrent step (k_gdn_fused_mt_step body, kTree): row i starts from parent[i]'s conv / S
+// record. `ab_x` valid => the a / b projections are fused (k_q4_gdn_ab_mt_step_p18 body; a_raw / b_raw unused).
+bool   gdn_tree_mt_step_p25_supported(const Q4Batch& batch, const GdnDims& dims) noexcept;
+Status launch_gdn_tree_mt_step_p25(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& tree,
+                                   const DeviceView& qkv_raw, const DeviceView& a_raw, const DeviceView& b_raw,
+                                   const DeviceView& ab_x, const DeviceView& ab_wa, const DeviceView& ab_wb, uint32_t hidden,
+                                   const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                   const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out);
+// launch_gqa_split_q_gate_rope twin: RoPE at tok_pos (logical), K / V written at the tree's physical KV position.
+Status launch_gqa_tree_q_gate_rope_p25(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& tree,
+                                       const DeviceView& qg, const DeviceView& k_raw, const DeviceView& v_raw,
+                                       const DeviceView& q_norm_w, const DeviceView& k_norm_w, const PagedKvView& kv,
+                                       const DeviceView& q_out, const DeviceView& gate_out, float eps);
+// QSA indexer for a tree step: iq / ik (ik -> `ik_tree` [16, 128], persistent per kv layer; NO pending / compress write),
+// per-node scores (committed groups from ik_groups, path-completed groups from virtual keys == k_qsa_compress of the node's
+// own ancestors), the unchanged top-k select on the logical position, then the list is remapped to physical positions.
+// L <= 2051 rows get the dense logical list [0, pos] (remapped). Always writes sel_idx / sel_count (attention needs them).
+Status launch_qsa_tree_index_select_p25(HipStream& stream, const Q4Batch& batch, const QsaDims& dims, const DeviceView& tree,
+                                        const DeviceView& iqk_raw, const DeviceView& q_ln_w, const DeviceView& k_ln_w,
+                                        const QsaBuffers& bufs, const DeviceView& iq_out, const DeviceView& ik_tree,
+                                        const DeviceView& scores, const DeviceView& sel_idx, const DeviceView& sel_count,
+                                        uint32_t max_ctx_tokens, float eps);
+// Class X split-K attention over the per-node PHYSICAL lists produced above (stride kQ4QsaMaxSelected).
+Status launch_gqa_tree_attn_gate_p25(HipStream& stream, const Q4Batch& batch, const GqaDims& dims, const DeviceView& tree,
+                                     const DeviceView& q, const DeviceView& gate, const PagedKvView& kv,
+                                     const DeviceView& sel_idx, const DeviceView& sel_count, const DeviceView& out,
+                                     const DeviceView& workspace);
+
+// Post-commit compaction (ONE launch per rank, eager): for every GQA layer, K / V (+ 1 B KV scales) rows of the winning
+// nodes win[j] (physical pos0 + win[j]) move to pos0 + j (j = 1 .. L - 1, only where win[j] != j; topological order gives
+// win[j] >= j, the kernel stages every source row before any write), then the QSA pending ring / compressed groups of
+// positions pos0 .. pos0 + L - 1 are replayed in order exactly like L sequential T = 1 steps (k_qsa_compress /
+// k_qsa_pending semantics) from the persistent per-layer `ik_tree` rows of the winners.
+inline constexpr uint32_t kQ4TreeMaxKvLayers = 16u;
+struct Q4TreeCompactLayer {
+    PagedKvView kv;
+    QsaBuffers  qsa;      // ik_pending / ik_groups base views of this kv layer (invalid => no QSA replay)
+    DeviceView  ik_tree;  // BF16 [16, 128]
+};
+struct Q4TreeCompactArgs {
+    uint32_t                                                num_layers = 0;
+    std::array<Q4TreeCompactLayer, kQ4TreeMaxKvLayers>     layers{};
+    uint32_t                                                nkv        = 0;   // local kv heads
+    int32_t                                                 slot       = -1;
+    uint32_t                                                pos0       = 0;
+    uint32_t                                                num_kept   = 0;   // L (>= 1)
+    std::array<int32_t, kQ4TreeMaxNodes>                   win{};             // win[0] = 0
+    bool                                                    move_kv    = false;
+    bool                                                    replay_qsa = false;
+    uint32_t                                                qsa_rot    = kQ4RotaryDim;
+    float                                                   qsa_theta  = kQ4RopeTheta;
+};
+Status launch_gqa_compact_tree_kv_p25(HipStream& stream, const Q4TreeCompactArgs& args);
+
+} // namespace magneto::qwen4

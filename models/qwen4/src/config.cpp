@@ -56,6 +56,79 @@ bool get_u32(const object& o, const char* key, uint32_t* out) {
     return true;
 }
 
+bool exl3_k_ok(double d) { return d == 4.0 || d == 5.0 || d == 6.0 || d == 8.0; }
+
+// Module class of an EXL3 linear prefix: 0 = trunk (GDN / MoE / MTP fc / QSA q_proj / indexer), 1 = QSA
+// k_proj / v_proj / o_proj, 2 = lm_head. A trailing `.weight` / `.trellis` is ignored.
+int exl3_k_class(std::string_view p) noexcept {
+    const auto ends = [&p](std::string_view s) { return p.size() >= s.size() && p.substr(p.size() - s.size()) == s; };
+    if (ends(".weight")) p.remove_suffix(7);
+    else if (ends(".trellis")) p.remove_suffix(8);
+    if (p == "lm_head" || ends(".lm_head")) return 2;
+    if (ends(".self_attn.k_proj") || ends(".self_attn.v_proj") || ends(".self_attn.o_proj")) return 1;
+    return 0;
+}
+
+// Applies ONE `quantization_config` object (from config.json, or the root of `quantization_config.json`).
+// `quant_method` other than "exl3" / "exl3_int8" -> no-op. Keys:
+//   codebook       : "mul1" (default for "exl3"), "mul24" / "exl3_int8" (default for "exl3_int8"), or integer 2 / 3
+//   bits           : nominal average bpw
+//   head_bits      : lm_head K (ignored unless 4 / 5 / 6 / 8)
+//   tensor_storage : `{"<linear prefix>": {"bits_per_weight": K, ...}, ...}`; the first valid entry of each module
+//                    class refines `exl3_k_trunk` / `exl3_k_attn_kvo` / `exl3_k_head`
+// EXL3-INT8 nominal defaults: K=4 trunk / MoE / QSA q_proj, K=6 QSA k/v/o_proj and lm_head.
+Status apply_exl3_quant(const object& q, Qwen4Config* c) {
+    std::string_view qm;
+    if (q["quant_method"].get(qm) != simdjson::SUCCESS || (qm != "exl3" && qm != "exl3_int8")) return Status::Ok();
+    c->is_exl3       = true;
+    c->fp8_block     = 0;
+    c->exl3_codebook = (qm == "exl3_int8") ? "mul24" : "mul1";
+    element ce;
+    if (q["codebook"].get(ce) == simdjson::SUCCESS) {
+        std::string_view cb;
+        int64_t          cbi = 0;
+        if (ce.get(cb) == simdjson::SUCCESS) {
+            if (cb == "mul1") c->exl3_codebook = "mul1";
+            else if (cb == "mul24" || cb == "exl3_int8") c->exl3_codebook = "mul24";
+            else return bad("EXL3 codebook must be \"mul1\", \"mul24\", or \"exl3_int8\"");
+        } else if (ce.get(cbi) == simdjson::SUCCESS) {
+            if (cbi == 2) c->exl3_codebook = "mul1";
+            else if (cbi == 3) c->exl3_codebook = "mul24";
+            else return bad("EXL3 integer codebook must be 2 (mul1) or 3 (mul24)");
+        } else {
+            return bad("EXL3 codebook must be a valid string or integer");
+        }
+    }
+    // EXL3-INT8 is named by EITHER key: an "exl3_int8" checkpoint may still spell its codebook "mul1" (after the
+    // `.mul1` tensor name; the loader then decides per tensor from the scalar value). Sticky across the config.json
+    // and quantization_config.json objects.
+    if (qm == "exl3_int8" || c->exl3_codebook == "mul24") c->exl3_int8 = true;
+    double d = 0;
+    if (get_num(q, "bits", &d)) c->exl3_bits = d;
+    if (c->exl3_int8) {
+        if (c->exl3_k_trunk == 0) c->exl3_k_trunk = 4;
+        if (c->exl3_k_attn_kvo == 0) c->exl3_k_attn_kvo = 6;
+        if (c->exl3_k_head == 0) c->exl3_k_head = 6;
+    }
+    if (get_num(q, "head_bits", &d) && exl3_k_ok(d)) c->exl3_k_head = uint32_t(d);
+    element te;
+    object  ts;
+    if (q["tensor_storage"].get(te) == simdjson::SUCCESS && te.get(ts) == simdjson::SUCCESS) {
+        bool            seen[3] = {false, false, false};
+        uint32_t* const dst[3]  = {&c->exl3_k_trunk, &c->exl3_k_attn_kvo, &c->exl3_k_head};
+        for (auto kv : ts) {
+            object ent;
+            if (kv.value.get(ent) != simdjson::SUCCESS || !get_num(ent, "bits_per_weight", &d) || !exl3_k_ok(d)) continue;
+            const int k = exl3_k_class(kv.key);
+            if (seen[k]) continue;
+            seen[k] = true;
+            *dst[k] = uint32_t(d);
+            if (seen[0] && seen[1] && seen[2]) break;
+        }
+    }
+    return Status::Ok();
+}
+
 } // namespace
 
 namespace {
@@ -204,6 +277,17 @@ Status parse_top(object top, Qwen4Config* out) {
         }
     }
 
+    // EXL3 (`quant_method == "exl3"` or `"exl3_int8"`): codebook may be "mul1" (default for "exl3"),
+    // "mul24" / "exl3_int8" (default for "exl3_int8"), or integer 2 / 3; bits optional.
+    // The nominal per-class trellis K lives in `exl3_k_*` (see `apply_exl3_quant`); a sibling
+    // `quantization_config.json` is merged on top by `Qwen4Config::load_file`.
+    for (const object* o : {&top, &tc}) {
+        object  q;
+        element e;
+        if ((*o)["quantization_config"].get(e) != simdjson::SUCCESS || e.get(q) != simdjson::SUCCESS) continue;
+        if (auto s = apply_exl3_quant(q, &c); !s.ok()) return s;
+    }
+
     if (c.hidden_size == 0 || c.vocab_size == 0 || c.num_hidden_layers == 0) return bad("zero core dimension");
     if (c.ple_num_heads() && c.ple_embed_dim % c.ple_num_heads() != 0)
         return bad("ple_embed_dim not divisible by ple heads");
@@ -344,7 +428,46 @@ Status Qwen4Config::load_file(const std::string& path, Qwen4Config* out) {
     if (!f) return Status::Err(ErrorCode::IoError, "qwen4 config: cannot open " + path);
     std::ostringstream ss;
     ss << f.rdbuf();
-    return parse(ss.str(), out);
+    if (auto s = parse(ss.str(), out); !s.ok()) return s;
+
+    // Sibling `quantization_config.json` (exllamav3 / EXL3-INT8 quantizers write it next to config.json).
+    namespace fs = std::filesystem;
+    const fs::path  p(path);
+    const fs::path  side = (p.has_parent_path() ? p.parent_path() : fs::path(".")) / "quantization_config.json";
+    std::error_code ec;
+    if (!fs::is_regular_file(side, ec)) return Status::Ok();
+    std::ifstream qf(side, std::ios::binary);
+    if (!qf) return Status::Err(ErrorCode::IoError, "qwen4 config: cannot open " + side.string());
+    std::ostringstream qs;
+    qs << qf.rdbuf();
+    return out->apply_quantization_config(qs.str());
+}
+
+Status Qwen4Config::apply_quantization_config(std::string_view json) {
+    simdjson::dom::parser parser;
+    element               root;
+    std::string           padded(json);
+    if (auto err = parser.parse(padded).get(root))
+        return bad(std::string("quantization_config.json parse: ") + simdjson::error_message(err));
+    object top;
+    if (root.get(top) != simdjson::SUCCESS) return bad("quantization_config.json root is not an object");
+    Qwen4Config c = *this; // committed only when every object applies cleanly
+    if (auto s = apply_exl3_quant(top, &c); !s.ok()) return s;
+    element e;
+    object  q;
+    if (top["quantization_config"].get(e) == simdjson::SUCCESS && e.get(q) == simdjson::SUCCESS) {
+        if (auto s = apply_exl3_quant(q, &c); !s.ok()) return s;
+    }
+    *this = std::move(c);
+    return Status::Ok();
+}
+
+uint32_t Qwen4Config::exl3_nominal_k_bits(std::string_view prefix) const noexcept {
+    switch (exl3_k_class(prefix)) {
+        case 2: return exl3_k_head;
+        case 1: return exl3_k_attn_kvo;
+        default: return exl3_k_trunk;
+    }
 }
 
 Status Qwen4Config::validate_tp(uint32_t tp) const {
@@ -361,6 +484,32 @@ Status Qwen4Config::validate_tp(uint32_t tp) const {
     if (moe_intermediate_size % mod)
         return fail(fp8_block ? "moe_intermediate_size % (tp * 128) != 0 (FP8 scale-block boundary)"
                               : "moe_intermediate_size % tp != 0");
+    if (is_exl3) {
+        // Every quantized dimension must be a multiple of 128 (EXL3 16x16 trellis tiles + 128-wide Hadamard).
+        const uint64_t qd  = uint64_t(num_attention_heads) * head_dim;
+        const uint64_t kvd = uint64_t(num_key_value_heads) * head_dim;
+        const uint64_t kd = linear_key_dim(), vd = linear_value_dim();
+        struct Dim {
+            const char* what;
+            uint64_t    v;
+        };
+        const Dim dims[] = {
+            {"hidden_size", hidden_size},
+            {"moe_intermediate_size", moe_intermediate_size},
+            {"moe_intermediate_size / tp", moe_intermediate_size / tp},
+            {"shared_expert_intermediate_size / tp", shared_expert_intermediate_size / tp},
+            {"GDN local qkv dim", (2 * kd + vd) / tp},
+            {"GDN local key dim", kd / tp},
+            {"GDN local z/out dim", vd / tp},
+            {"GQA local q_proj dim", 2 * qd / tp},
+            {"GQA local q/o dim", qd / tp},
+            {"GQA local k/v dim", kvd / tp},
+            {"vocab_size / tp", vocab_size / tp},
+        };
+        for (const Dim& d : dims) {
+            if (d.v % 128 != 0) return fail((std::string("EXL3: ") + d.what + " not divisible by 128").c_str());
+        }
+    }
     return Status::Ok();
 }
 

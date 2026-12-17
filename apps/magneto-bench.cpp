@@ -29,6 +29,8 @@
 // Until the build adds them to `magneto-bench` (see `run_qwen4_check_unavailable`) the check compiles to a stub.
 #if __has_include("p2p_allreduce.hpp") && __has_include("qwen4_kernels.hpp")
 #include "../models/qwen4/src/qwen4_graph.hpp"
+// Pure host helpers only (`--prompt-style` parsing + the fixed lru / rpw prompt texts, shared with the CPU tests).
+#include "../models/qwen4/src/qwen4_dflash.hpp"
 #define MAGNETO_BENCH_HAS_QWEN4_GRAPH 1
 #endif
 
@@ -208,6 +210,27 @@ std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed, con
     return ids;
 }
 
+// `--prompt-style` values. `lru` / `rpw` are FIXED single-turn prompts; their exact text and the parser live in
+// `qwen4_dflash.hpp` (pure host helpers) so the CPU unit tests cover what the bench really sends. Without the qwen4
+// headers on the include path only the generated styles exist.
+bool bench_prompt_style_valid(const std::string& s) {
+#ifdef MAGNETO_BENCH_HAS_QWEN4_GRAPH
+    return magneto::qwen4::qwen4_bench_parse_prompt_style(s) != magneto::qwen4::Qwen4BenchPromptStyle::Invalid;
+#else
+    return s == "realistic" || s == "synthetic" || s == "code" || s == "edit";
+#endif
+}
+
+// User-turn text of a fixed-prompt style (`lru` / `rpw`); empty for the generated styles.
+std::string bench_fixed_prompt_text(const std::string& s) {
+#ifdef MAGNETO_BENCH_HAS_QWEN4_GRAPH
+    return std::string(magneto::qwen4::qwen4_bench_fixed_prompt(magneto::qwen4::qwen4_bench_parse_prompt_style(s)));
+#else
+    (void)s;
+    return {};
+#endif
+}
+
 std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::string& model_path) {
     auto looks_valid = [](const std::filesystem::path& p) -> bool {
         if (p.empty() || !std::filesystem::exists(p)) return false;
@@ -313,6 +336,22 @@ public:
             if (chat_prefix_.empty()) {
                 chat_prefix_ = {magneto::inkling2::kTokMsgUser, magneto::inkling2::kTokContentText};
             }
+        }
+
+        // Fixed single-turn prompts (`lru` / `rpw`): chat opener + the exact text + turn close. `make_prompt` returns
+        // these ids verbatim (no session tag, no filler, no padding), so its n_tokens / seed are ignored.
+        if (const std::string fixed = bench_fixed_prompt_text(requested_style); !fixed.empty()) {
+            std::vector<int32_t> body;
+            if (!tok_->encode(fixed, /*allow_special=*/false, &body).ok() || body.empty()) {
+                tok_.reset();
+                style_ = "synthetic";  // main() refuses to run a fixed style without its tokenizer
+                return;
+            }
+            fixed_ids_ = chat_prefix_;
+            fixed_ids_.insert(fixed_ids_.end(), body.begin(), body.end());
+            fixed_ids_.insert(fixed_ids_.end(), specials_.suffix.begin(), specials_.suffix.end());
+            style_ = requested_style;
+            return;
         }
 
         const std::string closing =
@@ -541,8 +580,11 @@ public:
 
     const std::string& style() const noexcept { return style_; }
     const std::string& tokenizer_dir() const noexcept { return tok_dir_; }
+    // Token count of the fixed `lru` / `rpw` prompt (0 for the generated styles).
+    size_t fixed_prompt_tokens() const noexcept { return fixed_ids_.size(); }
 
     std::vector<int32_t> make_prompt(uint32_t n_tokens, uint64_t seed) const {
+        if (!fixed_ids_.empty()) return fixed_ids_;  // lru / rpw: the exact prompt, whatever size was asked for
         if (!tok_ || (style_ != "realistic" && style_ != "code" && style_ != "edit")) {
             return make_synthetic_prompt(n_tokens, seed, specials_);
         }
@@ -612,6 +654,7 @@ private:
     std::string                         tok_dir_;
     std::string                         style_ = "synthetic";
     std::vector<int32_t>                chat_prefix_;
+    std::vector<int32_t>                fixed_ids_;  // lru / rpw: the complete framed prompt (empty otherwise)
     std::vector<int32_t>                closing_ids_;
     std::vector<std::vector<int32_t>>   passages_;
 };
@@ -1039,7 +1082,7 @@ struct BenchCli {
     float                 temperature = 0.0f;
     uint64_t              seed = 42;
     double                stagger_ms = 0.0;
-    std::string           prompt_style = "realistic"; // realistic | synthetic | code | edit
+    std::string           prompt_style = "realistic"; // realistic | synthetic | code | edit | lru | rpw (fixed prompts)
     bool                  same_prompt  = false;
     std::string           golden_path;
     std::string           prompt_ids_csv;
@@ -1103,7 +1146,9 @@ void print_usage() {
         << "  --no-prefix-cache            Disable radix prefix cache\n"
         << "  --ssd-cache-dir <dir>        Enable O_DIRECT NVMe SSD KV cache\n"
         << "  --temp <f>  --seed <N>       Sampling temperature (default: 0.0) and Philox seed (default: 42)\n"
-        << "  --prompt-style <mode>        Prompt source: realistic (default) | synthetic | code | edit\n"
+        << "  --prompt-style <mode>        Prompt source: realistic (default) | synthetic | code | edit | lru | rpw\n"
+        << "                               lru / rpw: one FIXED chat prompt (LRU-cache code task / falling-ball physics\n"
+        << "                               question); --sizes is then only a label, the prompt is never padded\n"
         << "  --same-prompt                Reuse the identical prompt across all concurrent slots (c > 1)\n"
         << "  --json-out <file.json>       Write structured JSON output\n";
 }
@@ -1197,7 +1242,7 @@ BenchCli parse_cli(int argc, char** argv) {
             const uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, a.c_str())));
             raw_spec_k = sk;
             have_raw_spec_k = true;
-            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, magneto::inkling2::kDFlashMaxDraft);
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, magneto::kMaxDraftTokens - 1u);
         } else if (a == "--max-tree-rows") {
             const uint32_t tr = static_cast<uint32_t>(std::stoul(need(i, "--max-tree-rows")));
             c.engine_cfg.spec.max_tree_rows = std::clamp<uint32_t>(tr, 2u, 16u);
@@ -1259,9 +1304,9 @@ BenchCli parse_cli(int argc, char** argv) {
             c.seed = std::stoull(need(i, "--seed"));
         } else if (a == "--prompt-style") {
             c.prompt_style = need(i, "--prompt-style");
-            if (c.prompt_style != "realistic" && c.prompt_style != "synthetic" &&
-                c.prompt_style != "code" && c.prompt_style != "edit") {
-                throw std::invalid_argument("--prompt-style must be 'realistic', 'synthetic', 'code', or 'edit'");
+            if (!bench_prompt_style_valid(c.prompt_style)) {
+                throw std::invalid_argument(
+                    "--prompt-style must be 'realistic', 'synthetic', 'code', 'edit', 'lru', or 'rpw'");
             }
         } else if (a == "--same-prompt") {
             c.same_prompt = true;
@@ -1296,19 +1341,27 @@ BenchCli parse_cli(int argc, char** argv) {
         }
     }
 
-    // qwen4: MTP replaces DFlash2 as the native drafter; K is 1..3 (verify window <= 4 rows).
+    // qwen4: MTP replaces DFlash2 as the native drafter; K is 1..7 (default 3 when `--spec-k` omitted).
     const bool model_is_qwen4 = c.mode != "qwen4-check" && probe_is_qwen4(c.engine_cfg.model_path);
-    constexpr uint32_t kQwen4MtpMaxK = 3u;
+    constexpr uint32_t kQwen4MtpMaxK     = 7u;
+    constexpr uint32_t kQwen4MtpDefaultK = 3u;
     if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp && !model_is_qwen4) {
         throw std::invalid_argument("--spec mtp requires a qwen4 checkpoint (--model probe did not detect qwen4)");
     }
     if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp) {
         if (have_raw_spec_k && (raw_spec_k < 1u || raw_spec_k > kQwen4MtpMaxK)) {
-            throw std::invalid_argument("--spec-k must be 1..3 for --spec mtp");
+            throw std::invalid_argument("--spec-k must be 1..7 for --spec mtp");
         }
         c.engine_cfg.spec.max_draft_k = have_raw_spec_k
                                             ? raw_spec_k
-                                            : std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, kQwen4MtpMaxK);
+                                            : std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, kQwen4MtpDefaultK);
+    } else if (c.engine_cfg.spec.mode == magneto::SpecMode::DFlash2) {
+        if (model_is_qwen4) {
+            c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, 15u) : 0u;
+        } else {
+            c.engine_cfg.spec.max_draft_k =
+                std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, magneto::inkling2::kDFlashMaxDraft);
+        }
     }
     if (c.engine_cfg.tp_size > 1u && c.engine_cfg.ep_size > 1u) {
         throw std::invalid_argument("--tp 2 and --ep 2 are mutually exclusive");
@@ -1332,7 +1385,7 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.mode = model_is_qwen4 ? (qwen4_dflash ? magneto::SpecMode::DFlash2 : magneto::SpecMode::Mtp)
                                                     : magneto::SpecMode::DFlash2;
             if (qwen4_dflash) {
-                if (have_raw_spec_k) c.engine_cfg.spec.max_draft_k = std::clamp<uint32_t>(raw_spec_k, 1u, 7u);
+                c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, 15u) : 0u;
             } else if (model_is_qwen4) {
                 c.engine_cfg.spec.max_draft_k = have_raw_spec_k
                                                     ? std::clamp<uint32_t>(raw_spec_k, 1u, kQwen4MtpMaxK)
@@ -2388,7 +2441,7 @@ int run_parity_check(magneto::Engine& engine, const BenchCli& cli, const PromptB
                                   << " vs spec=" << spec.token_ids[static_cast<size_t>(first_mismatch)] << ")";
                     }
                 }
-                std::cout << "\n";
+                std::cout << std::endl;
 
                 if (!first) json << ",\n";
                 first = false;
@@ -2478,7 +2531,7 @@ int run_parity_check(magneto::Engine& engine, const BenchCli& cli, const PromptB
                     std::cout << " first_mismatch=(slot=" << first_mismatch_slot
                               << ",pos=" << first_mismatch_pos << ")";
                 }
-                std::cout << "\n";
+                std::cout << std::endl;
 
                 if (!first) json << ",\n";
                 first = false;
@@ -2569,6 +2622,16 @@ int main(int argc, char** argv) {
 
         PromptBuilder pb;
         pb.init(cli.engine_cfg.tokenizer_dir, cli.engine_cfg.model_path, cli.prompt_style);
+        if (!bench_fixed_prompt_text(cli.prompt_style).empty()) {
+            // A fixed prompt silently replaced by synthetic filler would benchmark something else entirely.
+            if (pb.fixed_prompt_tokens() == 0u) {
+                std::cerr << "--prompt-style " << cli.prompt_style
+                          << " needs the model's tokenizer (pass --tokenizer-dir); none could be loaded\n";
+                return 2;
+            }
+            std::cerr << "[magneto-bench] prompt_style=" << cli.prompt_style << ": fixed " << pb.fixed_prompt_tokens()
+                      << "-token prompt (--sizes values are labels only)\n";
+        }
 
         std::unique_ptr<magneto::Engine> engine;
         const magneto::Status c_st = magneto::Engine::create(cli.engine_cfg, &engine);

@@ -36,49 +36,49 @@ MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'
 
 KPI_CARDS = [
     {
-        "eyebrow": "QWEN4-35B-A3B · 2× TP=2 FP8",
-        "value": "9,732",
+        "eyebrow": "QWEN4-35B-A3B · 2× TP=2 EXL3-INT8",
+        "value": "1,043.6",
         "unit": "tok/s",
-        "detail": "4K native · 8,379 16K · 758.9 c=16 · 0.960",
-        "accent": PREFILL_4K,
-    },
-    {
-        "eyebrow": "QWEN4-35B-A3B · FITQ 5.00bpw",
-        "value": "836.3",
-        "unit": "tok/s",
-        "detail": "TP=2 c=16 · 9,051 4K · 208.4 GSM8K (0.960)",
+        "detail": "c=16 off · 458.5 lru · BB 358.1 (13.9ms p99) · 8K 12,181",
         "accent": DECODE_C16,
     },
     {
-        "eyebrow": "1× R9700 · FITQ 5.00 + DFLASH2",
-        "value": "101.8",
+        "eyebrow": "QWEN4-35B · 1× R9700 EXL3-INT8",
+        "value": "722.9",
         "unit": "tok/s",
-        "detail": "c=1 off · 668.5 same (581 dist) · 5,025 32K PF",
+        "detail": "c=16 off · 381.0 lru · BB 316.0 (17.9ms p99) · 4K 8,846",
+        "accent": PREFILL_4K,
+    },
+    {
+        "eyebrow": "QWEN4-35B · FITQ v1.0.3+t6 / 5.00",
+        "value": "400.9",
+        "unit": "tok/s",
+        "detail": "c=1 lru · c=16 881.8 (+7.9) · 8K PF 11,778 · BB 298.8",
         "accent": DECODE_C1,
     },
     {
         "eyebrow": "INKLING-2-MINI · 2× EP=2 FITQ 2.89",
         "value": "918.0",
         "unit": "tok/s",
-        "detail": "c=16 6H · 8,603 4K PF (7B) · 9/9 T=0",
+        "detail": "c=16 6H · 8,603 4K PF · 100% T=0 & 0.960",
         "accent": PREFILL_4K,
     },
 ]
 
 PREFILL_GROUPS = [
     (
-        "QWEN4-35B-A3B · PHASE 7B (NATIVE & HTTP)",
+        "QWEN4-35B-A3B · PHASE 25 & 17 W4 (NATIVE, TOK/S)",
         [
-            ("2× TP=2 FP8 (native / HTTP)", 9732, 8379, "9,732 / 8,379", "HTTP 8,457 / 7,449"),
-            ("2× TP=2 FITQ 5.00 (native / HTTP)", 9051, 7886, "9,051 / 7,886", "HTTP 8,337 (8,659 srv)"),
-            ("1× FITQ 5.00 (native / HTTP)", 6191, 5408, "6,191 / 5,408", "32K 5,025 · +4.5% 16K"),
-            ("2× DP=2 FITQ 5.00 (HTTP)", 5640, 5022, "5,640 / 5,022", "6,083 srv · 0.37/0.78s"),
+            ("2× TP=2 EXL3-INT8 4bpw (P25)", 11654, 11513, "11,654 / 11,513", "8K 12,181 · 1× 8,846 / 8,156"),
+            ("2× TP=2 FITQ v1.0.3 (P25)", 11301, 11167, "11,301 / 11,167", "8K 11,778 (+100 vs P24)"),
+            ("2× TP=2 FITQ 5.00bpw (P17-W4)", 10549, 9430, "10,549 / 9,430", "2K 10,885 · 8K 9,990"),
+            ("2× TP=2 FP8 / 1× FITQ v1.0.3", 9732, 8379, "9,732 / 8,379", "1× v1.0.3 7,819 / 6,843"),
         ],
     ),
     (
-        "INKLING-2-MINI · ZERO REGRESSION (7B / 6H / P4C)",
+        "INKLING-2-MINI · ZERO REGRESSION (8B / 6H / P4C)",
         [
-            ("2× EP=2 FITQ 2.89 (native 7B)", 8603, 7904, "8,603 / 7,904", "100% HG · 9/9 T=0"),
+            ("2× EP=2 FITQ 2.89 (native 8B)", 8565, 7904, "8,565 / 7,904", "100% HG · 12/12 T=0"),
             ("2× EP=2 FITQ 2.89 (HTTP P4C)", 7641, 7462, "7,641 / 7,462", "srv 8,095 · 0.54s TTFT"),
             ("1× turbo-v5 .dynamo (HTTP)", 6261, 6338, "6,261 / 6,338", "0.66s 4K TTFT"),
             ("2× DP=2 FITQ 2.89 (HTTP)", 6001, 6139, "6,001 / 6,139", "0.69s 4K TTFT"),
@@ -88,18 +88,18 @@ PREFILL_GROUPS = [
 
 DECODE_GROUPS = [
     (
-        "QWEN4-35B-A3B · PHASE 7B (NATIVE & HTTP)",
+        "QWEN4-35B-A3B · PHASE 25 & 17 W4 (NATIVE / BB, TOK/S)",
         [
-            ("2× TP=2 FP8 (native + MTP)", 758.9, 151.0, "758.9", "262.4 c=4 · 149.0 GSM8K (0.960)"),
-            ("2× TP=2 FITQ 5.00 (DFlash2 k=15)", 836.3, 179.0, "836.3", "119.7 off · 208.4 GSM8K (0.960)"),
-            ("1× FITQ 5.00 (DFlash2 k=15)", 581.2, 156.1, "581.2", "668.5 same · 101.8 off · 170.4 GSM8K"),
-            ("2× DP=2 FITQ 5.00 (HTTP)", 498.7, 125.5, "498.7", "254.2 c=4 · 0.37/0.78s TTFT"),
+            ("2× TP=2 EXL3-INT8 (c=16 off / BB)", 1043.6, 358.1, "1,043.6", "484.3 c=4 · 458.5 lru · BB 358.1"),
+            ("1× EXL3-INT8 (c=16 off / BB c=1)", 722.9, 316.0, "722.9", "390.5 c=4 · 381.0 lru · BB 316.0"),
+            ("2× TP=2 FITQ v1.0.3 (c=16 / c=1 lru)", 881.8, 400.9, "881.8", "400.9 lru (256) · BB 298.8"),
+            ("2× TP=2 FITQ 5.00 (c=8 / c=4 / c=1)", 694.4, 309.2, "694.4", "581.1 c=4 · 309.2 lru (0.960 GSM8K)"),
         ],
     ),
     (
-        "INKLING-2-MINI · ZERO REGRESSION (7B / 6H / P4C)",
+        "INKLING-2-MINI · ZERO REGRESSION (8B / 6H / P4C)",
         [
-            ("2× EP=2 FITQ 2.89 (native 6H / 7B)", 918.0, 259.6, "918.0", "914.0 par · 179.6 1K df · 100% HG"),
+            ("2× EP=2 FITQ 2.89 (native 6H / 8B)", 918.0, 259.6, "918.0", "847.8 8B · 178.3 sust df · 100% HG"),
             ("1× FITQ 2.89 (native)", 679.9, 184.2, "679.9", "184.2 c=1 df · 356.8 burst"),
             ("2× DP=2 FITQ 2.89 (HTTP)", 498.6, 169.2, "498.6", "169.2 c=1 · 1.40s TTFT"),
             ("2× EP=2 FITQ 2.89 (HTTP P4C)", 399.5, 275.0, "399.5", "275.0 GSM8K (0.960)"),
@@ -124,10 +124,10 @@ def render_svg() -> str:
         f'  <circle cx="48" cy="36" r="3.5" fill="{DECODE_C16}" />',
         f'  <text x="60" y="40" font-family=\'{MONO}\' font-size="10.5" font-weight="600" letter-spacing="0.05em" fill="{TEXT_SECONDARY}">AMD RADEON AI PRO R9700 · RDNA 4 (GFX1201) · ROCM 10.2</text>',
         f'  <text x="32" y="82" font-family=\'{SANS}\' font-size="30" font-weight="700" letter-spacing="-0.02em" fill="{TEXT_PRIMARY}">magneto</text>',
-        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Phase 7B · Dual R9700 (Qwen4 &amp; Inkling-2-Mini)</text>',
-        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · QSA 7B Opt · Wave32 GDN · FITQ bm16 rows_exact · bm64/bm16/1x8 Prefetch</text>',
-        f'  <rect x="916" y="32" width="332" height="26" rx="6" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
-        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 1352 / 1352 KERNELS 0 SPILLS</text>',
+        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Phase 25 · Dual R9700 (Qwen4 EXL3-INT8 / FITQ v1.0.3+t6 / 5.00 &amp; Inkling-2-Mini)</text>',
+        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · FITQ BM16 Gather, dflash-tree &amp; KB=3 3bpw Ready · BB 316.0 (1×) / 358.1 (TP=2) / 298.8 (FITQ)</text>',
+        f'  <rect x="892" y="32" width="356" height="26" rx="6" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
+        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 4,357 KERNELS 0 SPILLS</text>',
         f'  <text x="1248" y="82" text-anchor="end" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">0.960 GSM8K (ALL TIERS) · 100% T=0 BITWISE PARITY</text>',
         f'  <text x="1248" y="102" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× R9700 · 2× TP=2 · 2× EP=2 · 2× DP=2</text>',
     ])
@@ -167,7 +167,7 @@ def render_svg() -> str:
 
     bar_x = left_x + 20
     bar_w = panel_w - 40
-    prefill_max = 10200.0
+    prefill_max = 13000.0
     cur_y = panel_y + 72
     for g_idx, (group_title, rows) in enumerate(PREFILL_GROUPS):
         if g_idx > 0:
@@ -193,15 +193,15 @@ def render_svg() -> str:
     parts.extend([
         f'  <rect x="{right_x}" y="{panel_y}" width="{panel_w}" height="{panel_h}" rx="10" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
         f'  <text x="{right_x + 20}" y="{panel_y + 28}" font-family=\'{SANS}\' font-size="15.5" font-weight="600" fill="{TEXT_PRIMARY}">Decode Throughput <tspan font-family=\'{MONO}\' font-size="12" font-weight="500" fill="{TEXT_MUTED}">(tok/s)</tspan></text>',
-        f'  <text x="{right_x + 20}" y="{panel_y + 46}" font-family=\'{SANS}\' font-size="11" fill="{TEXT_MUTED}">16-stream aggregate (c=16) alongside single-stream (c=1)</text>',
+        f'  <text x="{right_x + 20}" y="{panel_y + 46}" font-family=\'{SANS}\' font-size="11" fill="{TEXT_MUTED}">Batched aggregate (c=8 / c=16) alongside single-stream (c=1)</text>',
         f'  <rect x="{right_x + 394}" y="{panel_y + 18}" width="10" height="10" rx="2" fill="{DECODE_C16}" />',
-        f'  <text x="{right_x + 409}" y="{panel_y + 27}" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">c=16</text>',
+        f'  <text x="{right_x + 409}" y="{panel_y + 27}" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">batch</text>',
         f'  <rect x="{right_x + 464}" y="{panel_y + 18}" width="10" height="10" rx="2" fill="{DECODE_C1}" />',
         f'  <text x="{right_x + 479}" y="{panel_y + 27}" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">c=1 / GSM8K</text>',
     ])
 
     d_bar_x = right_x + 20
-    decode_max = 940.0
+    decode_max = 1150.0
     cur_y = panel_y + 72
     for g_idx, (group_title, rows) in enumerate(DECODE_GROUPS):
         if g_idx > 0:
@@ -225,7 +225,7 @@ def render_svg() -> str:
 
     # Footer
     parts.extend([
-        f'  <text x="32" y="798" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Phase 7B · Zero Python · Zero RCCL · QSA 7B Opt · Wave32 GDN · FITQ bm16 rows_exact &amp; Prefetch</text>',
+        f'  <text x="32" y="798" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Phase 25 · Zero Python · Zero RCCL · Qwen4 EXL3-INT8 / FITQ v1.0.3+t6 / 5.00 · 100% T=0 &amp; KL21 PASS</text>',
         f'  <text x="1248" y="798" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: uv run tools/render_benchmarks_chart.py</text>',
         "</svg>",
         "",
