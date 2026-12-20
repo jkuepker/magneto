@@ -3,6 +3,12 @@
 // core/runtime/scheduler.hpp — Continuous Batching Scheduler (`max_batch=16`, `busy_chunk=2048`),
 // Request Lifecycle State Machine, Prefix Match & Async SSD Prefetch Scheduling,
 // and Live Prometheus / Slot Telemetry for `magneto-serve`.
+//
+// Thin adapter over `armature::cache::ContinuousBatchScheduler` (`SchedulerHooks::packed_deferred()` policy:
+// whole-prompt packing + anti-starvation aging + balanced chunks + deferred prompt-boundary snapshot). The
+// scheduling policy and request lifecycle live in third_party/armature; magneto only keeps the discrete-VRAM
+// glue: a `SchedulerKVBackend` over `KVCacheManager` + `HipStream` (seq_id -> `SequenceKVState*`), and the
+// magneto-typed `PrefillTask` / `DecodeTask` that carry `kv_slot` pointers for the GPU engines.
 
 #include "magneto/engine.hpp"
 #include "magneto/kv_cache.hpp"
@@ -21,7 +27,7 @@ namespace magneto::cache {
 
 // Process-local atomic counters coordinating zero-solo-penalty burst coalescing between
 // HTTP handlers (`openai_api.cpp`) / batch submitters and `InklingEngine::worker_loop`.
-// Both counters are 0 on solo c=1 requests -> 0.00 ms added latency.
+// Both counters are 0 on solo c=1 requests -> 0.00 ms added latency. (Forwarded to `armature::cache`.)
 std::atomic<uint32_t>& global_inflight_burst_submits() noexcept;
 std::atomic<uint32_t>& global_inflight_tokenizing() noexcept;
 // Telemetry: number of HTTP submits that entered the burst-coalescing wait path (0 for solo c=1).
@@ -75,7 +81,7 @@ public:
     ContinuousBatchScheduler(const EngineConfig& cfg,
                              KVCacheManager& kv_mgr,
                              HipStream& stream);
-    ~ContinuousBatchScheduler() = default;
+    ~ContinuousBatchScheduler();
 
     ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
     ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
@@ -126,68 +132,12 @@ public:
     uint32_t num_waiting() const noexcept;
     bool     has_work() const noexcept;
 
-private:
-    std::vector<int32_t> eos_token_ids_;
-
-    struct ActiveSlot {
-        uint32_t          slot_id        = 0;
-        bool              occupied       = false;
-        SeqPhase          phase          = SeqPhase::Idle;
-        uint32_t          seq_id         = 0;
-        GenerationRequest req{};
-        TokenCallback     on_event{};
-        SequenceKVState*  kv_slot        = nullptr;
-        uint32_t          prefill_cursor = 0;
-        int32_t           last_token     = 0;
-        bool              has_restored_dflash_state  = false;
-        bool              dflash_state_valid         = false;
-        bool              pending_snapshot           = false;
-        uint32_t          decode_steps_since_prefill = 0;
-        uint32_t          max_ring_offset            = 0;
-        uint32_t          prefill_skips              = 0; // whole-prompt packing skips (anti-starvation aging)
-        std::vector<int32_t> generated_tokens;
-        RequestMetrics    metrics{};
-        std::chrono::steady_clock::time_point t_admit{};
-        std::chrono::steady_clock::time_point t_prefill_done{};
-    };
-
-    struct WaitingEntry {
-        GenerationRequest req;
-        TokenCallback     on_event;
-    };
-
-    bool is_stop_token(const SamplingParams& sp, int32_t tok, uint32_t cur_gen_len) const noexcept;
-    void finish_slot_locked(ActiveSlot& s, FinishReason reason, const std::string& err_msg = "");
-
-    EngineConfig    cfg_;
-    KVCacheManager& kv_mgr_;
-    HipStream&      stream_;
-    uint32_t        max_chunk_rows_override_ = 0;
-
-public:
     // A waiting prompt skipped this many times by whole-prompt packing is scheduled first next pass.
     static constexpr uint32_t kMaxPrefillSkips = 2u;
 
 private:
-    std::vector<uint32_t>      prefill_order_; // reused per-step slot visit order (zero per-step heap churn)
-
-    mutable std::mutex         mu_;
-    std::vector<ActiveSlot>    slots_;
-    std::deque<WaitingEntry>   waiting_queue_;
-    uint32_t                   next_seq_id_ = 1;
-
-    // Global Prometheus counters
-    std::atomic<uint64_t> prompt_tokens_total_{0};
-    std::atomic<uint64_t> generation_tokens_total_{0};
-    std::atomic<uint64_t> prefix_cache_hits_total_{0};
-    std::atomic<uint64_t> prefix_cache_queries_tot_{0};
-    std::atomic<uint64_t> spec_draft_tokens_total_{0};
-    std::atomic<uint64_t> spec_accepted_total_{0};
-    std::atomic<uint64_t> spec_drafts_total_{0};
-    std::atomic<uint64_t> suffix_draft_tokens_tot_{0};
-    std::atomic<uint64_t> suffix_accepted_tot_{0};
-    std::atomic<uint64_t> gpu_step_ns_sum_{0};
-    std::atomic<uint64_t> gpu_step_count_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace magneto::cache

@@ -2004,21 +2004,25 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         CHECK(dp->cancel(801));
         CHECK(r0->is_held_cancelled(801));
         CHECK(!r1->is_held_cancelled(802));
-        CHECK(!dp->replica_for_request(801).has_value());
+        // Release happens on the terminal event, not on cancel(): the request still occupies its GPU slot
+        // while it drains, so the route and load accounting stay until the replica reports completion.
+        CHECK(dp->replica_for_request(801).has_value());
+        CHECK_EQ(*dp->replica_for_request(801), 0u);
         CHECK(dp->replica_for_request(802).has_value());
-        CHECK_EQ(dp->active_requests(0), 0u);
+        CHECK_EQ(dp->active_requests(0), 1u);
         CHECK_EQ(dp->active_requests(1), 1u);
 
-        // Second cancel on already-cancelled ID and unknown ID must return false without underflow
-        CHECK(!dp->cancel(801));
-        CHECK(!dp->cancel(999999));
-        CHECK_EQ(dp->active_requests(0), 0u);
-
-        // Releasing replica 0 delivers FinishReason::Cancelled without double-decrementing!
+        // Releasing replica 0 delivers FinishReason::Cancelled and releases the route exactly once!
         r0->release_all_held();
         CHECK(fr_a == magneto::FinishReason::Cancelled);
         CHECK_EQ(dp->active_requests(0), 0u);
+        CHECK(!dp->replica_for_request(801).has_value());
         CHECK_EQ(dp->active_requests(1), 1u);
+
+        // Cancel on an already-finished ID and an unknown ID must return false without underflow
+        CHECK(!dp->cancel(801));
+        CHECK(!dp->cancel(999999));
+        CHECK_EQ(dp->active_requests(0), 0u);
 
         // Releasing replica 1 completes req_b normally!
         r1->release_all_held();

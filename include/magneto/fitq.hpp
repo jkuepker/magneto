@@ -16,6 +16,8 @@
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
 
+#include "armature/format.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -94,15 +96,30 @@ struct FitqCodeSpec {
     constexpr bool   is_split() const noexcept { return f_bits > 0u; }
 };
 
+// The trellis code table (container constants + split-trellis geometry) is owned by `armature::format`
+// (`armature::format::kFitqCodeSpecs`, FORMAT.md §6.6); magneto only adds the nominal bits-per-weight and
+// its own (0-based) `FitqCodeType` ordering on top of it.
+namespace detail {
+constexpr FitqCodeSpec fitq_spec_from_armature(FitqCodeType type,
+                                               double bits,
+                                               const armature::format::FitqCodeSpec& s) noexcept {
+    return FitqCodeSpec{type, s.name, bits, s.V, s.L, s.kS, s.W, s.centre256,
+                        s.kS_c, s.f_bits, s.is_q2, s.sc, s.delta, s.W_c, s.W_f};
+}
+} // namespace detail
+
 inline constexpr std::array<FitqCodeSpec, kFitqNumCodeTypes> kFitqCodeSpecs = {{
-    {FitqCodeType::T2,   "t2",   2.0, 4, 32,  8, 16, 32347, 0, 0, false, 0, 0, 16,  0},
-    {FitqCodeType::T2P5, "t2p5", 2.5, 4, 32, 10, 20, 32347, 0, 0, false, 0, 0, 20,  0},
-    {FitqCodeType::T3,   "t3",   3.0, 4, 32, 12, 24, 32347, 0, 0, false, 0, 0, 24,  0},
-    {FitqCodeType::T3P5, "t3p5", 3.5, 4, 24, 14, 28,  5376, 6, 2, true,  1, 4, 12, 16},
-    {FitqCodeType::T4,   "t4",   4.0, 4, 32, 16, 32,  7296, 8, 2, false, 1, 4, 16, 16},
-    {FitqCodeType::T5,   "t5",   5.0, 4, 32, 20, 40, 29312, 8, 3, false, 4, 7, 16, 24},
-    {FitqCodeType::T6,   "t6",   6.0, 4, 32, 24, 48, 28800, 8, 4, false, 4, 3, 16, 32},
+    detail::fitq_spec_from_armature(FitqCodeType::T2,   2.0, armature::format::kFitqCodeSpecs[0]),
+    detail::fitq_spec_from_armature(FitqCodeType::T2P5, 2.5, armature::format::kFitqCodeSpecs[1]),
+    detail::fitq_spec_from_armature(FitqCodeType::T3,   3.0, armature::format::kFitqCodeSpecs[2]),
+    detail::fitq_spec_from_armature(FitqCodeType::T3P5, 3.5, armature::format::kFitqCodeSpecs[3]),
+    detail::fitq_spec_from_armature(FitqCodeType::T4,   4.0, armature::format::kFitqCodeSpecs[4]),
+    detail::fitq_spec_from_armature(FitqCodeType::T5,   5.0, armature::format::kFitqCodeSpecs[5]),
+    detail::fitq_spec_from_armature(FitqCodeType::T6,   6.0, armature::format::kFitqCodeSpecs[6]),
 }};
+
+static_assert(static_cast<uint32_t>(armature::format::FitqCode::T6) - 1u == static_cast<uint32_t>(FitqCodeType::T6),
+              "magneto FitqCodeType ordering must mirror armature::format::FitqCode (T2..T6 = 0..6)");
 
 inline constexpr const FitqCodeSpec* fitq_code_spec(FitqCodeType t) noexcept {
     const uint8_t idx = static_cast<uint8_t>(t);

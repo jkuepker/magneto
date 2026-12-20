@@ -863,7 +863,7 @@ static void test_tokenizer_and_chat() {
 // moe_grid_avoid_stall must terminate and keep clear of 2048*k +- 64 waves (ROCm/TheRock#8634) wherever possible.
 static void test_moe_grid_avoid_stall() {
     using namespace magneto::qwen4;
-    using detail::moe_grid_avoid_stall;
+    using magneto::qwen4::detail::moe_grid_avoid_stall;
     const auto in_window = [](uint64_t w) {
         const uint64_t m = w & 2047u;
         return w >= 1984u && (m <= 64u || m >= 1984u);

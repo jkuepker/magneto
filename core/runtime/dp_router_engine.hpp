@@ -2,20 +2,13 @@
 
 // core/runtime/dp_router_engine.hpp — Multi-Card Data-Parallel (`DP=N`) Engine Router
 //
-// Pure C++20 facade implementing `magneto::Engine` over N independent discrete-VRAM Engine
-// replicas (one per GPU, e.g. 2x AMD Radeon AI PRO R9700 via `--devices 0,1` / `--dp 2`).
-// Zero `<hip/hip_runtime.h>` leakage, zero UMA assumptions.
-//
-// Features:
-//   - Parallel multi-card replica initialization on dedicated `std::thread`s (~2x faster cold load)
-//     with leak-free rollback if any card fails to initialize.
-//   - Prefix-sticky + least-loaded request routing: 64-bit FNV-1a + SplitMix64 hash over the first
-//     `min(prompt_tokens.size(), 256)` tokens preserves per-replica KV radix cache locality while
-//     guaranteeing exact balanced distribution (`c=4 -> 2+2`, `c=16 -> 8+8`) under concurrent load.
-//   - Per-request active route tracking (`req_id -> replica_idx`) for exact-replica `cancel(req_id)`
-//     with idempotent, race-free `active_requests` decrement on terminal event or cancellation.
-//   - Aggregated `/health`, `/slots` (replica-strided IDs), `/metrics` (`vllm:*` + conditional
-//     `vllm:spec_decode_*` + `magneto_*` + `magneto_dp_size`), `/server_info`, and parallel `stop()`.
+// Thin adapter: `magneto::Engine` facade over `armature::DpRouterEngine` (third_party/armature), which owns
+// the load-aware, prefix-sticky routing policy, per-request in-flight accounting, exact-replica
+// `cancel(req_id)`, parallel `start()` / `stop()` and replica-strided `/slots` ids. Magneto keeps only what is
+// arch/HAL specific: bridging `magneto::Engine` replicas to `armature::Engine`, the per-card config split
+// (`pinned_staging_mb`, RAM/SSD cache, `dp<i>` SSD sub-directory), `magneto_*` metric aggregation
+// (VRAM, HipGraph, arch/topology labels), `/server_info` merge, and the process-wide `magneto_dp_size` gauge.
+// Pure C++20: zero `<hip/hip_runtime.h>` leakage, zero UMA assumptions.
 
 #include "magneto/engine.hpp"
 
@@ -26,6 +19,10 @@
 #include <memory>
 #include <optional>
 #include <vector>
+
+namespace armature {
+class DpRouterEngine;
+} // namespace armature
 
 namespace magneto::server {
 
@@ -85,7 +82,8 @@ public:
                                        std::vector<int32_t> device_ids = {},
                                        uint32_t max_prefix_skew = 0u);
 
-    // Deterministic 64-bit FNV-1a + SplitMix64 hash over the first `min(len, max_prefix_tokens)` tokens.
+    // Deterministic 64-bit FNV-1a + SplitMix64 hash over the first `min(len, max_prefix_tokens)` tokens
+    // (`armature::DpRouterEngine::hash_prompt_prefix`).
     static uint64_t hash_prompt_prefix(const std::vector<int32_t>& prompt_tokens,
                                        size_t max_prefix_tokens = kDefaultPrefixTokens) noexcept;
 
@@ -123,20 +121,16 @@ public:
     PrometheusSnapshot          replica_metrics_snapshot(size_t replica_idx) const;
 
 private:
-    struct InFlightEntry;
-    struct SharedRouterState;
+    struct Impl;
 
-    size_t select_replica_locked(size_t preferred_idx) const noexcept;
-    size_t select_least_loaded_locked(size_t tie_start_idx) const noexcept;
+    // Adopts an already-built armature router; `replicas` are non-owning views of its bridged replicas.
+    DpRouterEngine(std::unique_ptr<armature::DpRouterEngine> router,
+                   std::vector<Engine*> replicas,
+                   std::vector<int32_t> device_ids);
 
-    std::vector<std::unique_ptr<Engine>> replicas_;
-    std::vector<int32_t>                 device_ids_;
-    uint32_t                             max_prefix_skew_ = 0u;
-    std::shared_ptr<SharedRouterState>   state_;
-    std::atomic<uint64_t>                next_internal_req_id_{1ULL << 56};
-    std::atomic<uint64_t>                plp_tie_cursor_{0};
-    std::atomic<bool>                    stopped_{false};
-    uint32_t                             prev_dp_size_ = 1u;
+    void install_dp_size_gauge() noexcept;
+
+    std::unique_ptr<Impl> impl_;
 };
 
 // Free factory helper matching `create_dp_engine(base_cfg, device_ids, &out)`.

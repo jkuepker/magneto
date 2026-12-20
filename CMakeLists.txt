@@ -175,7 +175,7 @@ set(ARMATURE_BUILD_TESTS        OFF CACHE BOOL "magneto runs its own ctest suite
 set(ARMATURE_BUILD_EXAMPLES     OFF CACHE BOOL "magneto does not build armature examples" FORCE)
 set(ARMATURE_WERROR             ON  CACHE BOOL "armature TUs build with -Wall -Wextra -Werror" FORCE)
 add_subdirectory(third_party/armature)
-foreach(_t IN ITEMS headers tokenizer cache server format)
+foreach(_t IN ITEMS headers tokenizer cache runtime server format)
     if(NOT TARGET armature::${_t})
         message(FATAL_ERROR "third_party/armature did not define armature::${_t} (submodule not checked out?)")
     endif()
@@ -329,7 +329,7 @@ magneto_add_host_library(magneto_core_tokenizer
 magneto_add_host_library(magneto_core_runtime
     SOURCE_DIRS core/runtime core/runtime/formats
     PUBLIC_DEPS magneto_core_cache magneto_core_tokenizer magneto_kernels_common magneto_core_hip magneto::simdjson
-                armature::cache armature::format
+                armature::cache armature::runtime armature::format
     PRIVATE_INCLUDES "${_core}/runtime"
 )
 

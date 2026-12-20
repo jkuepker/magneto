@@ -161,344 +161,9 @@ private:
 };
 
 // ============================================================================
-// 2. Strict JSON Parser (Exact Raw Byte Spans, Int-vs-Real, Duplicate-Key Refusal)
+// 2. Low-level helpers & normative FITQ math (§6)
+// (The container header parser itself lives in `armature::format::parse_fitq`.)
 // ============================================================================
-
-struct JsonVal {
-    enum class Kind { Null, Bool, Int, Real, String, Array, Object };
-    Kind kind = Kind::Null;
-    bool bval = false;
-    int64_t ival = 0;
-    bool ival_overflow = false; // huge arbitrary-precision ints in meta.model.config
-    double dval = 0.0;
-    std::string sval;
-    std::vector<JsonVal> arr;
-    std::map<std::string, JsonVal> obj;
-    size_t raw_begin = 0;
-    size_t raw_end   = 0;
-
-    const JsonVal* find(const std::string& key) const noexcept {
-        if (kind != Kind::Object) return nullptr;
-        auto it = obj.find(key);
-        return (it == obj.end()) ? nullptr : &it->second;
-    }
-};
-
-class StrictJsonParser {
-public:
-    explicit StrictJsonParser(std::string_view src) : s_(src) {}
-
-    JsonVal parse() {
-        skip_ws();
-        JsonVal v = parse_val(0);
-        skip_ws();
-        if (pos_ != s_.size()) {
-            throw std::runtime_error("FITQ JSON: trailing characters after root value");
-        }
-        return v;
-    }
-
-private:
-    static constexpr int kMaxDepth = 128;
-
-    void skip_ws() noexcept {
-        while (pos_ < s_.size()) {
-            const char c = s_[pos_];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                ++pos_;
-            } else {
-                break;
-            }
-        }
-    }
-
-    char peek() const {
-        if (pos_ >= s_.size()) throw std::runtime_error("FITQ JSON: unexpected EOF");
-        return s_[pos_];
-    }
-
-    static uint32_t parse_hex4(std::string_view s, size_t p) {
-        if (p + 4 > s.size()) throw std::runtime_error("FITQ JSON: truncated \\uXXXX escape");
-        uint32_t v = 0;
-        for (size_t i = 0; i < 4; ++i) {
-            const char c = s[p + i];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(10 + c - 'A');
-            else throw std::runtime_error("FITQ JSON: invalid hex digit in \\uXXXX escape");
-        }
-        return v;
-    }
-
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7Fu) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FFu) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-
-    std::string parse_string() {
-        if (peek() != '"') throw std::runtime_error("FITQ JSON: expected '\"'");
-        ++pos_;
-        std::string out;
-        while (pos_ < s_.size()) {
-            const unsigned char c = static_cast<unsigned char>(s_[pos_++]);
-            if (c == '"') return out;
-            if (c < 0x20u) throw std::runtime_error("FITQ JSON: unescaped control character in string");
-            if (c != '\\') {
-                out.push_back(static_cast<char>(c));
-                continue;
-            }
-            if (pos_ >= s_.size()) throw std::runtime_error("FITQ JSON: truncated string escape");
-            const char e = s_[pos_++];
-            switch (e) {
-                case '"':  out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/'); break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u': {
-                    uint32_t cp = parse_hex4(s_, pos_);
-                    pos_ += 4;
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (pos_ + 6 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
-                            throw std::runtime_error("FITQ JSON: unpaired high surrogate");
-                        }
-                        pos_ += 2;
-                        const uint32_t lo = parse_hex4(s_, pos_);
-                        pos_ += 4;
-                        if (lo < 0xDC00u || lo > 0xDFFFu) {
-                            throw std::runtime_error("FITQ JSON: invalid low surrogate");
-                        }
-                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-                        throw std::runtime_error("FITQ JSON: unpaired low surrogate");
-                    }
-                    append_utf8(out, cp);
-                    break;
-                }
-                default:
-                    throw std::runtime_error("FITQ JSON: invalid escape sequence");
-            }
-        }
-        throw std::runtime_error("FITQ JSON: unterminated string");
-    }
-
-    JsonVal parse_number() {
-        JsonVal v;
-        v.raw_begin = pos_;
-        if (s_[pos_] == '-') ++pos_;
-        if (pos_ >= s_.size()) throw std::runtime_error("FITQ JSON: invalid number");
-        if (s_[pos_] == '0') {
-            ++pos_;
-            if (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
-                throw std::runtime_error("FITQ JSON: leading zero in number");
-            }
-        } else if (s_[pos_] >= '1' && s_[pos_] <= '9') {
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
-        } else {
-            throw std::runtime_error("FITQ JSON: invalid number");
-        }
-        bool is_real = false;
-        if (pos_ < s_.size() && s_[pos_] == '.') {
-            is_real = true;
-            ++pos_;
-            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
-                throw std::runtime_error("FITQ JSON: expected digit after '.'");
-            }
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
-        }
-        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
-            is_real = true;
-            ++pos_;
-            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
-                throw std::runtime_error("FITQ JSON: expected digit in exponent");
-            }
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
-        }
-        v.raw_end = pos_;
-        std::string tok(s_.substr(v.raw_begin, v.raw_end - v.raw_begin));
-        if (is_real) {
-            v.kind = JsonVal::Kind::Real;
-            char* endp = nullptr;
-            v.dval = std::strtod(tok.c_str(), &endp);
-            if (!endp || *endp != '\0' || !std::isfinite(v.dval)) {
-                throw std::runtime_error("FITQ JSON: non-finite or malformed real: " + tok);
-            }
-        } else {
-            v.kind = JsonVal::Kind::Int;
-            char* endp = nullptr;
-            errno = 0;
-            long long ll = std::strtoll(tok.c_str(), &endp, 10);
-            if (errno == ERANGE) {
-                v.ival_overflow = true;
-                v.ival = 0;
-            } else if (!endp || *endp != '\0') {
-                throw std::runtime_error("FITQ JSON: malformed integer: " + tok);
-            } else {
-                v.ival = static_cast<int64_t>(ll);
-            }
-        }
-        return v;
-    }
-
-    JsonVal parse_val(int depth) {
-        if (depth > kMaxDepth) throw std::runtime_error("FITQ JSON: max nesting depth exceeded");
-        skip_ws();
-        const char c = peek();
-        if (c == '"') {
-            JsonVal v;
-            v.kind = JsonVal::Kind::String;
-            v.raw_begin = pos_;
-            v.sval = parse_string();
-            v.raw_end = pos_;
-            return v;
-        }
-        if (c == '{') {
-            JsonVal v;
-            v.kind = JsonVal::Kind::Object;
-            v.raw_begin = pos_;
-            ++pos_;
-            skip_ws();
-            if (peek() == '}') {
-                ++pos_;
-                v.raw_end = pos_;
-                return v;
-            }
-            for (;;) {
-                skip_ws();
-                std::string k = parse_string();
-                skip_ws();
-                if (peek() != ':') throw std::runtime_error("FITQ JSON: expected ':'");
-                ++pos_;
-                JsonVal val = parse_val(depth + 1);
-                auto [it, inserted] = v.obj.emplace(std::move(k), std::move(val));
-                if (!inserted) {
-                    throw std::runtime_error("FITQ JSON: duplicate key '" + it->first + "'");
-                }
-                skip_ws();
-                const char sep = peek();
-                if (sep == ',') {
-                    ++pos_;
-                    continue;
-                }
-                if (sep == '}') {
-                    ++pos_;
-                    v.raw_end = pos_;
-                    return v;
-                }
-                throw std::runtime_error("FITQ JSON: expected ',' or '}'");
-            }
-        }
-        if (c == '[') {
-            JsonVal v;
-            v.kind = JsonVal::Kind::Array;
-            v.raw_begin = pos_;
-            ++pos_;
-            skip_ws();
-            if (peek() == ']') {
-                ++pos_;
-                v.raw_end = pos_;
-                return v;
-            }
-            for (;;) {
-                v.arr.push_back(parse_val(depth + 1));
-                skip_ws();
-                const char sep = peek();
-                if (sep == ',') {
-                    ++pos_;
-                    continue;
-                }
-                if (sep == ']') {
-                    ++pos_;
-                    v.raw_end = pos_;
-                    return v;
-                }
-                throw std::runtime_error("FITQ JSON: expected ',' or ']'");
-            }
-        }
-        if (c == 't' && s_.substr(pos_, 4) == "true") {
-            JsonVal v;
-            v.kind = JsonVal::Kind::Bool;
-            v.bval = true;
-            v.raw_begin = pos_;
-            pos_ += 4;
-            v.raw_end = pos_;
-            return v;
-        }
-        if (c == 'f' && s_.substr(pos_, 5) == "false") {
-            JsonVal v;
-            v.kind = JsonVal::Kind::Bool;
-            v.bval = false;
-            v.raw_begin = pos_;
-            pos_ += 5;
-            v.raw_end = pos_;
-            return v;
-        }
-        if (c == 'n' && s_.substr(pos_, 4) == "null") {
-            JsonVal v;
-            v.kind = JsonVal::Kind::Null;
-            v.raw_begin = pos_;
-            pos_ += 4;
-            v.raw_end = pos_;
-            return v;
-        }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            return parse_number();
-        }
-        throw std::runtime_error("FITQ JSON: unexpected character");
-    }
-
-    std::string_view s_;
-    size_t pos_ = 0;
-};
-
-// ============================================================================
-// 3. Low-level helpers & normative FITQ math (§6)
-// ============================================================================
-
-constexpr bool is_power_of_two(uint64_t x) noexcept {
-    return x > 0ULL && ((x & (x - 1ULL)) == 0ULL);
-}
-
-constexpr uint64_t align_up_64(uint64_t x) noexcept {
-    return (x + 63ULL) & ~63ULL;
-}
-
-bool is_hex64_lower(std::string_view s) noexcept {
-    if (s.size() != 64) return false;
-    for (char c : s) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
-bool is_valid_source_filename(std::string_view name) noexcept {
-    if (name.empty() || name == "." || name == "..") return false;
-    if (name.size() >= 5 && name.substr(name.size() - 5) == ".fitq") return false;
-    for (char c : name) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
-        if (!ok) return false;
-    }
-    return true;
-}
 
 void pread_exact(int fd, void* dst, size_t nbytes, uint64_t offset) {
     auto* p = static_cast<uint8_t*>(dst);
@@ -514,18 +179,6 @@ void pread_exact(int fd, void* dst, size_t nbytes, uint64_t offset) {
         }
         done += static_cast<size_t>(n);
     }
-}
-
-uint32_t read_u32_le(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-uint64_t read_u64_le(const uint8_t* p) noexcept {
-    return static_cast<uint64_t>(read_u32_le(p)) |
-           (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
 }
 
 // Normative bit extraction matching FORMAT.md §6.6 (`stream_bit` / `window`).
@@ -1046,110 +699,60 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
         throw std::runtime_error("FITQ: file too short (< 64 bytes)");
     }
 
-    // 1. 16-byte prefix (§3.1)
-    uint8_t prefix[16];
-    pread_exact(out.fd_, prefix, 16, 0);
-    if (std::memcmp(prefix, "FITQ", 4) != 0) {
-        throw std::runtime_error("FITQ: bad magic (expected 'FITQ')");
-    }
-    const uint32_t ver = read_u32_le(prefix + 4);
-    if (ver != 1u) {
-        throw std::runtime_error("FITQ: unsupported container version " + std::to_string(ver));
-    }
-    const uint64_t H = read_u64_le(prefix + 8);
-    if (H == 0ULL || H > (128ULL << 20) || ((16ULL + H) & 63ULL) != 0ULL || (16ULL + H) > out.file_bytes_) {
-        throw std::runtime_error("FITQ: invalid header length H=" + std::to_string(H));
+    // 1. 16-byte prefix (§3.1), validated against the true file size BEFORE any allocation
+    //    (`armature::format::parse_fitq_prefix`: magic, version == 1, 0 < H <= 128 MiB, 64 B alignment).
+    uint8_t prefix[armature::format::kFitqPrefixBytes];
+    pread_exact(out.fd_, prefix, sizeof(prefix), 0);
+    uint64_t H = 0;
+    {
+        const Status pst = armature::format::parse_fitq_prefix(
+            std::span<const uint8_t>(prefix, sizeof(prefix)), out.file_bytes_, &H);
+        if (!pst.ok()) {
+            throw std::runtime_error("FITQ: " + pst.message);
+        }
     }
     out.header_bytes_ = H;
 
-    // 2. Read header & enforce minimal ASCII space padding (§3.1, §3.2)
-    std::string header_raw(static_cast<size_t>(H), '\0');
-    pread_exact(out.fd_, header_raw.data(), static_cast<size_t>(H), 16ULL);
-    size_t json_len = static_cast<size_t>(H);
-    while (json_len > 0 && header_raw[json_len - 1] == ' ') --json_len;
-    const size_t pad_len = static_cast<size_t>(H) - json_len;
-    if (json_len == 0 || pad_len >= 64) {
-        throw std::runtime_error("FITQ: header padding is not minimal (pad_len=" + std::to_string(pad_len) + ")");
-    }
-    for (size_t i = 0; i < json_len; ++i) {
-        const unsigned char c = static_cast<unsigned char>(header_raw[i]);
-        if (c < 0x20u || c > 0x7Eu) {
-            throw std::runtime_error("FITQ: non-printable-ASCII byte in canonical JSON header");
-        }
-    }
-    const std::string_view json_text(header_raw.data(), json_len);
+    // 2. Read prefix + header, then parse the whole container header strictly with armature (§3.2, §3.3,
+    //    §4, §5, §11.1): padding, canonical ASCII JSON, duplicate-key refusal, int-vs-real, meta shape,
+    //    exact canonical part layout (`strict_layout`), per-kind record validation (`accept_packedrow`),
+    //    engine block limits, sign_in cross-references and the exact file-size check.
+    std::vector<uint8_t> header(static_cast<size_t>(armature::format::kFitqPrefixBytes + H));
+    std::memcpy(header.data(), prefix, sizeof(prefix));
+    pread_exact(out.fd_, header.data() + sizeof(prefix), static_cast<size_t>(H), armature::format::kFitqPrefixBytes);
 
-    // 3. Parse header strictly (rejects duplicate keys & preserves int-vs-real + raw byte spans)
-    StrictJsonParser parser(json_text);
-    const JsonVal root = parser.parse();
-    if (root.kind != JsonVal::Kind::Object) {
-        throw std::runtime_error("FITQ: header root is not a JSON object");
-    }
-    if (root.obj.size() != 4) {
-        throw std::runtime_error("FITQ: header must have exactly 4 top-level keys (format, version, meta, tensors)");
-    }
-    const JsonVal* j_format  = root.find("format");
-    const JsonVal* j_version = root.find("version");
-    const JsonVal* j_meta    = root.find("meta");
-    const JsonVal* j_tensors = root.find("tensors");
-    if (!j_format || j_format->kind != JsonVal::Kind::String || j_format->sval != "FITQ") {
-        throw std::runtime_error("FITQ: missing or invalid top-level 'format' (expected \"FITQ\")");
-    }
-    if (!j_version || j_version->kind != JsonVal::Kind::Int || j_version->ival != 1) {
-        throw std::runtime_error("FITQ: missing or invalid top-level 'version' (expected 1)");
-    }
-    if (!j_meta || j_meta->kind != JsonVal::Kind::Object) {
-        throw std::runtime_error("FITQ: missing or invalid 'meta' object");
-    }
-    if (!j_tensors || j_tensors->kind != JsonVal::Kind::Object) {
-        throw std::runtime_error("FITQ: missing or invalid 'tensors' object");
-    }
-
-    // 4. Integrity keys in `meta` (§4.2.1)
-    if (const JsonVal* js = j_meta->find("snapshot")) {
-        if (js->kind == JsonVal::Kind::String) out.snapshot_ = js->sval;
-    }
-    if (j_meta->find("sizes") != nullptr || j_meta->find("stats") != nullptr) {
-        throw std::runtime_error("FITQ 1.0 header MUST NOT carry meta.sizes or meta.stats");
-    }
-    if (const JsonVal* ja = j_meta->find("activation_route")) {
-        if (ja->kind == JsonVal::Kind::String) out.activation_route_ = ja->sval;
-    }
-    if (const JsonVal* jp = j_meta->find("partial")) {
-        out.is_partial_ = (jp->kind != JsonVal::Kind::Null);
-        if (out.is_partial_ && !opts.allow_partial) {
-            throw std::runtime_error("FITQ: file is partial (pass allow_partial=true to open test/cut files)");
-        }
-    }
-
-    const JsonVal* j_tsha = j_meta->find("tensor_sha256");
-    const JsonVal* j_wsha = j_meta->find("weights_sha256");
-    const JsonVal* j_sig  = j_meta->find("signature");
-    if (!j_tsha || j_tsha->kind != JsonVal::Kind::Object) {
-        throw std::runtime_error("FITQ: missing or invalid meta.tensor_sha256");
-    }
-    if (!j_wsha || j_wsha->kind != JsonVal::Kind::String || !is_hex64_lower(j_wsha->sval)) {
-        throw std::runtime_error("FITQ: missing or invalid meta.weights_sha256");
-    }
-    if (!j_sig || j_sig->kind != JsonVal::Kind::String || !is_hex64_lower(j_sig->sval)) {
-        throw std::runtime_error("FITQ: missing or invalid meta.signature");
-    }
-    out.weights_sha256_   = j_wsha->sval;
-    out.signature_sha256_ = j_sig->sval;
-
-    // 4a. Verify `meta.signature` (exact 13-byte marker `"signature":"` occurs once; zero 64 hex bytes)
+    armature::format::FitqParseOptions popts;
+    popts.allow_partial         = opts.allow_partial;
+    popts.strict_layout         = true;
+    popts.accept_packedrow      = true;
+    popts.enforce_engine_blocks = opts.enforce_engine_blocks;
+    armature::format::FitqInfo info;
     {
-        const std::string_view marker = "\"signature\":\"";
-        const size_t first = json_text.find(marker);
-        if (first == std::string_view::npos || json_text.find(marker, first + 1) != std::string_view::npos) {
-            throw std::runtime_error("FITQ: header must contain \"signature\":\" exactly once");
+        const Status hst = armature::format::parse_fitq(
+            std::span<const uint8_t>(header.data(), header.size()), out.file_bytes_, popts, &info);
+        if (!hst.ok()) {
+            throw std::runtime_error("FITQ: " + hst.message);
         }
-        const size_t hex_off = first + marker.size();
-        if (hex_off + 64 >= json_text.size() || json_text[hex_off + 64] != '"') {
-            throw std::runtime_error("FITQ: malformed signature field in header text");
-        }
-        std::string zeroed(json_text);
-        std::memset(zeroed.data() + hex_off, '0', 64);
+    }
+    const armature::format::FitqMetaSummary& meta = info.meta;
+    const armature::format::FitqRawSpans&    raw  = info.raw;
+
+    // 3. Integrity keys in `meta` (§4.2.1)
+    out.snapshot_         = meta.snapshot;
+    out.activation_route_ = meta.activation_route;
+    out.is_partial_       = meta.partial;
+    out.weights_sha256_   = meta.weights_sha256;
+    out.signature_sha256_ = meta.signature;
+
+    // 3a. Recompute `meta.signature` = sha256(header JSON with the 64 signature hex digits zeroed).
+    if (raw.signature_hex.size() != 64ULL || raw.signature_hex.begin < raw.json_text.begin ||
+        raw.signature_hex.end > raw.json_text.end) {
+        throw std::runtime_error("FITQ: malformed signature field in header text");
+    }
+    {
+        std::string zeroed(reinterpret_cast<const char*>(header.data()) + raw.json_text.begin,
+                           static_cast<size_t>(raw.json_text.size()));
+        std::memset(zeroed.data() + (raw.signature_hex.begin - raw.json_text.begin), '0', 64);
         const std::string computed_sig = fitq_sha256_hex(zeroed.data(), zeroed.size());
         if (computed_sig != out.signature_sha256_) {
             throw std::runtime_error("FITQ: meta.signature mismatch (expected " + out.signature_sha256_ +
@@ -1157,15 +760,14 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
         }
     }
 
-    // 4b. Verify `meta.weights_sha256` = sha256(`{"tensor_sha256":T,"tensors":R}`)
+    // 3b. Recompute `meta.weights_sha256` = sha256(`{"tensor_sha256":T,"tensors":R}`).
     {
-        const std::string_view T = json_text.substr(j_tsha->raw_begin, j_tsha->raw_end - j_tsha->raw_begin);
-        const std::string_view R = json_text.substr(j_tensors->raw_begin, j_tensors->raw_end - j_tensors->raw_begin);
+        const auto* base = reinterpret_cast<const char*>(header.data());
         Sha256 wh;
         wh.update("{\"tensor_sha256\":", 17);
-        wh.update(T.data(), T.size());
+        wh.update(base + raw.tensor_sha256_json.begin, static_cast<size_t>(raw.tensor_sha256_json.size()));
         wh.update(",\"tensors\":", 11);
-        wh.update(R.data(), R.size());
+        wh.update(base + raw.tensors_json.begin, static_cast<size_t>(raw.tensors_json.size()));
         wh.update("}", 1);
         const std::string computed_w = wh.final_hex();
         if (computed_w != out.weights_sha256_) {
@@ -1174,484 +776,123 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
         }
     }
 
-    // 4c. Verify `meta.names` (§4.2.3: exactly embedding, experts, head, layers; all non-empty strings)
-    {
-        const JsonVal* j_names = j_meta->find("names");
-        if (!j_names || j_names->kind != JsonVal::Kind::Object || j_names->obj.size() != 4) {
-            throw std::runtime_error("FITQ: missing or malformed meta.names (must have 4 non-empty string keys)");
-        }
-        auto req_nonempty = [&](const char* k) -> std::string {
-            const JsonVal* v = j_names->find(k);
-            if (!v || v->kind != JsonVal::Kind::String || v->sval.empty()) {
-                throw std::runtime_error(std::string("FITQ: meta.names.") + k + " must be a non-empty string");
-            }
-            return v->sval;
-        };
-        out.names_.layers    = req_nonempty("layers");
-        out.names_.experts   = req_nonempty("experts");
-        out.names_.embedding = req_nonempty("embedding");
-        out.names_.head      = req_nonempty("head");
-    }
-
-    // 4d. Optional `meta.model` provenance (for drafter target checks)
-    if (const JsonVal* jm = j_meta->find("model"); jm && jm->kind == JsonVal::Kind::Object) {
-        if (const JsonVal* mt = jm->find("model_type"); mt && mt->kind == JsonVal::Kind::String) {
-            out.model_type_ = mt->sval;
-        }
-        if (const JsonVal* cs = jm->find("config_sha256"); cs && cs->kind == JsonVal::Kind::String) {
-            out.model_config_sha256_ = cs->sval;
-        }
-    }
-
-    // 4e. Optional `meta.drafter` (§4.2.4)
-    if (const JsonVal* jd = j_meta->find("drafter"); jd && jd->kind != JsonVal::Kind::Null) {
-        if (jd->kind != JsonVal::Kind::Object) {
-            throw std::runtime_error("FITQ: meta.drafter must be an object");
-        }
-        const JsonVal* jt = jd->find("target");
-        if (!jt || jt->kind != JsonVal::Kind::Object) {
-            throw std::runtime_error("FITQ: meta.drafter.target missing");
-        }
-        const JsonVal* jmt = jt->find("model_type");
-        const JsonVal* jcs = jt->find("config_sha256");
-        if (!jmt || jmt->kind != JsonVal::Kind::String || jmt->sval.empty()) {
-            throw std::runtime_error("FITQ: meta.drafter.target.model_type missing or empty");
-        }
-        if (!jcs || jcs->kind != JsonVal::Kind::String || !is_hex64_lower(jcs->sval)) {
-            throw std::runtime_error("FITQ: meta.drafter.target.config_sha256 missing or invalid");
-        }
+    // 3c. `meta.names`, optional `meta.model` provenance, optional `meta.drafter` (§4.2.3, §4.2.4)
+    out.names_.layers    = meta.names_layers;
+    out.names_.experts   = meta.names_experts;
+    out.names_.embedding = meta.names_embedding;
+    out.names_.head      = meta.names_head;
+    // Only the explicit `meta.model.model_type` counts (the `meta.model.config.model_type` fallback is not used).
+    if (!meta.model_type_from_config) out.model_type_ = meta.model_type;
+    out.model_config_sha256_ = meta.model_config_sha256;
+    if (meta.has_drafter) {
         out.drafter_.present              = true;
-        out.drafter_.target_model_type    = jmt->sval;
-        out.drafter_.target_config_sha256 = jcs->sval;
-        if (const JsonVal* jws = jt->find("weights_sha256"); jws && jws->kind != JsonVal::Kind::Null) {
-            if (jws->kind != JsonVal::Kind::String || !is_hex64_lower(jws->sval)) {
-                throw std::runtime_error("FITQ: meta.drafter.target.weights_sha256 invalid");
-            }
-            out.drafter_.target_weights_sha256 = jws->sval;
-        }
-        if (const JsonVal* jl = jd->find("linear"); jl && jl->kind == JsonVal::Kind::String) {
-            out.drafter_.linear_kind = jl->sval;
-        }
+        out.drafter_.target_model_type    = meta.drafter_target_model_type;
+        out.drafter_.target_config_sha256 = meta.drafter_target_config_sha256;
+        out.drafter_.target_weights_sha256 = meta.drafter_target_weights_sha256;
+        out.drafter_.linear_kind          = meta.drafter_linear;
     }
 
-    // 4f. Optional `meta.source_files` (§4.2.1, §11.1)
-    if (const JsonVal* jsf = j_meta->find("source_files"); jsf && jsf->kind != JsonVal::Kind::Null) {
-        if (jsf->kind != JsonVal::Kind::Object) {
-            throw std::runtime_error("FITQ: meta.source_files must be an object");
-        }
-        for (const auto& [fname, finfo] : jsf->obj) {
-            if (!is_valid_source_filename(fname)) {
-                throw std::runtime_error("FITQ: invalid meta.source_files entry name '" + fname + "'");
-            }
-            if (finfo.kind != JsonVal::Kind::Object || finfo.obj.size() != 2) {
-                throw std::runtime_error("FITQ: meta.source_files['" + fname + "'] must have exactly {bytes, sha256}");
-            }
-            const JsonVal* jb = finfo.find("bytes");
-            const JsonVal* jh = finfo.find("sha256");
-            if (!jb || jb->kind != JsonVal::Kind::Int || jb->ival < 0 ||
-                !jh || jh->kind != JsonVal::Kind::String || !is_hex64_lower(jh->sval)) {
-                throw std::runtime_error("FITQ: invalid meta.source_files['" + fname + "'] fields");
-            }
-            if (opts.verify_source_files && !folder.empty()) {
-                const fs::path fp = folder / fname;
-                if (fs::exists(fp)) {
-                    uint64_t actual_sz = 0;
-                    const std::string actual_sha = sha256_file_hex(fp, &actual_sz);
-                    if (actual_sz != static_cast<uint64_t>(jb->ival) || actual_sha != jh->sval) {
-                        throw std::runtime_error("FITQ: source_files mismatch for '" + fname + "'");
-                    }
+    // 3d. Optional `meta.source_files` (§4.2.1, §11.1): sibling files present next to the `.fitq` must match.
+    if (opts.verify_source_files && !folder.empty()) {
+        for (const auto& sf : meta.source_file_entries) {
+            const fs::path fp = folder / sf.name;
+            if (fs::exists(fp)) {
+                uint64_t actual_sz = 0;
+                const std::string actual_sha = sha256_file_hex(fp, &actual_sz);
+                if (actual_sz != sf.bytes || actual_sha != sf.sha256) {
+                    throw std::runtime_error("FITQ: source_files mismatch for '" + sf.name + "'");
                 }
             }
         }
     }
 
-    // 5. Verify tensor_sha256 keys match `tensors` keys 1-to-1
-    if (j_tsha->obj.size() != j_tensors->obj.size()) {
-        throw std::runtime_error("FITQ: meta.tensor_sha256 key count does not match tensors");
-    }
-    for (const auto& [tname, tsha] : j_tsha->obj) {
-        if (tsha.kind != JsonVal::Kind::String || !is_hex64_lower(tsha.sval)) {
-            throw std::runtime_error("FITQ: invalid tensor_sha256 for '" + tname + "'");
-        }
-        if (j_tensors->find(tname) == nullptr) {
-            throw std::runtime_error("FITQ: tensor_sha256 contains unknown tensor '" + tname + "'");
-        }
-    }
-
-    // 6. Parse all tensor records & validate §3.3 exact part layout + §5 per-kind rules
-    uint64_t expected_off = 0ULL;
-    uint64_t last_end     = 0ULL;
-    std::vector<std::pair<uint64_t, uint64_t>> gaps; // (payload_offset, len)
-
-    for (const auto& [tname, jrec] : j_tensors->obj) {
-        if (jrec.kind != JsonVal::Kind::Object) {
-            throw std::runtime_error("FITQ: tensor record '" + tname + "' is not an object");
-        }
+    // 4. Tensor records (armature's `FitqRecord` -> magneto's public `FitqTensorRecord`)
+    std::map<std::string, std::string> tensor_sha256;
+    for (const armature::format::FitqRecord& r : info.records) {
         FitqTensorRecord rec;
-        rec.name = tname;
-
-        // Common keys: kind, layer, role, shape, parts
-        const JsonVal* jk = jrec.find("kind");
-        const JsonVal* jl = jrec.find("layer");
-        const JsonVal* jr = jrec.find("role");
-        const JsonVal* js = jrec.find("shape");
-        const JsonVal* jp = jrec.find("parts");
-        if (!jk || jk->kind != JsonVal::Kind::String ||
-            !jl || jl->kind != JsonVal::Kind::Int ||
-            !jr || jr->kind != JsonVal::Kind::String ||
-            !js || js->kind != JsonVal::Kind::Array ||
-            !jp || jp->kind != JsonVal::Kind::Object || jp->obj.empty()) {
-            throw std::runtime_error("FITQ: malformed common keys in tensor record '" + tname + "'");
+        rec.name     = r.name;
+        rec.kind_raw = r.kind_raw;
+        rec.layer    = r.layer;
+        rec.role     = r.role;
+        rec.shape    = r.shape;
+        for (const auto& p : r.parts) {
+            rec.parts[p.name] = FitqPartSpan{p.offset, p.nbytes};
         }
-        rec.kind_raw = jk->sval;
-        rec.kind     = fitq_parse_storage_kind(jk->sval);
-        rec.layer    = static_cast<int32_t>(jl->ival);
-        rec.role     = jr->sval;
-        rec.shape.reserve(js->arr.size());
-        for (const auto& dim : js->arr) {
-            if (dim.kind != JsonVal::Kind::Int || dim.ival < 0 || dim.ival_overflow) {
-                throw std::runtime_error("FITQ: invalid shape entry in '" + tname + "'");
-            }
-            rec.shape.push_back(static_cast<uint64_t>(dim.ival));
+        rec.is_unknown     = r.is_unknown;
+        rec.unknown_reason = r.unknown_reason;
+        tensor_sha256[r.name] = r.tensor_sha256;
+
+        using RK = armature::format::FitqRecordKind;
+        switch (r.kind) {
+            case RK::Packed:    rec.kind = FitqStorageKind::Packed; break;
+            case RK::Plain8:    rec.kind = FitqStorageKind::Plain8; break;
+            case RK::Int8Row:   rec.kind = FitqStorageKind::Int8Row; break;
+            case RK::PackedRow: rec.kind = FitqStorageKind::PackedRow; break;
+            case RK::Exact:     rec.kind = FitqStorageKind::Exact; break;
+            case RK::Signs:     rec.kind = FitqStorageKind::Signs; break;
+            case RK::Unknown:   rec.kind = FitqStorageKind::Unknown; break;
         }
 
-        // Parts layout check (§3.3: code-point order, 64 B aligned, non-zero nbytes)
-        for (const auto& [pname, pval] : jp->obj) {
-            if (pval.kind != JsonVal::Kind::Array || pval.arr.size() != 2 ||
-                pval.arr[0].kind != JsonVal::Kind::Int || pval.arr[0].ival < 0 ||
-                pval.arr[1].kind != JsonVal::Kind::Int || pval.arr[1].ival <= 0) {
-                throw std::runtime_error("FITQ: invalid part span '" + pname + "' in '" + tname + "'");
-            }
-            const uint64_t off = static_cast<uint64_t>(pval.arr[0].ival);
-            const uint64_t len = static_cast<uint64_t>(pval.arr[1].ival);
-            if (off != expected_off) {
-                throw std::runtime_error("FITQ: part '" + tname + "." + pname + "' offset " +
-                                         std::to_string(off) + " != expected " + std::to_string(expected_off));
-            }
-            if (off > last_end) {
-                gaps.emplace_back(last_end, off - last_end);
-            }
-            rec.parts[pname] = FitqPartSpan{off, len};
-            last_end     = off + len;
-            expected_off = align_up_64(last_end);
-        }
-
-        // Helper for exact key set verification (extra keys -> unknown record per §11.1)
-        auto check_allowed_keys = [&](std::initializer_list<const char*> allowed) -> bool {
-            for (const auto& kv : jrec.obj) {
-                const std::string& k = kv.first;
-                bool ok = false;
-                for (const char* a : allowed) {
-                    if (k == a) { ok = true; break; }
-                }
-                if (!ok) {
-                    rec.is_unknown = true;
-                    rec.unknown_reason = "unknown key '" + k + "'";
-                    return false;
-                }
-            }
-            return true;
-        };
-        auto check_allowed_parts = [&](std::initializer_list<const char*> allowed) -> bool {
-            for (const auto& kv : rec.parts) {
-                const std::string& pn = kv.first;
-                bool ok = false;
-                for (const char* a : allowed) {
-                    if (pn == a) { ok = true; break; }
-                }
-                if (!ok) {
-                    rec.is_unknown = true;
-                    rec.unknown_reason = "unknown part '" + pn + "'";
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        if (rec.kind == FitqStorageKind::Unknown) {
-            rec.is_unknown = true;
-            rec.unknown_reason = "unknown kind '" + rec.kind_raw + "'";
-        } else if (rec.kind == FitqStorageKind::Packed) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts",
-                                    "code", "effort", "unit", "centre", "L", "kS", "V",
-                                    "rot_in", "rot_out", "sign_in"}) &&
-                check_allowed_parts({"streams", "s_row", "out_signs"})) {
-                const JsonVal* jc  = jrec.find("code");
-                const JsonVal* je  = jrec.find("effort");
-                const JsonVal* ju  = jrec.find("unit");
-                const JsonVal* jce = jrec.find("centre");
-                const JsonVal* jL  = jrec.find("L");
-                const JsonVal* jkS = jrec.find("kS");
-                const JsonVal* jV  = jrec.find("V");
-                const JsonVal* jri = jrec.find("rot_in");
-                const JsonVal* jro = jrec.find("rot_out");
-                const JsonVal* jsi = jrec.find("sign_in");
-                if (!jc || jc->kind != JsonVal::Kind::String) {
-                    throw std::runtime_error("FITQ packed '" + tname + "': missing/invalid code");
-                }
-                rec.code_raw = jc->sval;
-                rec.code     = fitq_parse_code_type(jc->sval);
-                if (rec.code == FitqCodeType::Unknown) {
-                    rec.is_unknown = true;
-                    rec.unknown_reason = "unknown code type '" + rec.code_raw + "'";
-                } else {
-                    const FitqCodeSpec* sp = fitq_code_spec(rec.code);
-                    if (!je || je->kind != JsonVal::Kind::String ||
-                        !ju || ju->kind != JsonVal::Kind::Real ||
-                        !jce || jce->kind != JsonVal::Kind::Real ||
-                        !jL || jL->kind != JsonVal::Kind::Int ||
-                        !jkS || jkS->kind != JsonVal::Kind::Int ||
-                        !jV || jV->kind != JsonVal::Kind::Int ||
-                        !jri || jri->kind != JsonVal::Kind::Int || jri->ival <= 0 ||
-                        !jro || jro->kind != JsonVal::Kind::Int || jro->ival <= 0 ||
-                        !jsi || (jsi->kind != JsonVal::Kind::String && jsi->kind != JsonVal::Kind::Null)) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': invalid field types");
-                    }
-                    rec.effort  = je->sval;
-                    const double ud = ju->dval;
-                    const float  uf = static_cast<float>(ud);
-                    if (!std::isfinite(ud) || ud <= 0.0 || static_cast<double>(uf) != ud) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': unit must be finite positive exact fp32");
-                    }
-                    rec.unit   = uf;
-                    rec.centre = jce->dval;
-                    rec.L      = static_cast<uint32_t>(jL->ival);
-                    rec.kS     = static_cast<uint32_t>(jkS->ival);
-                    rec.V      = static_cast<uint32_t>(jV->ival);
-                    if (rec.centre != sp->centre() || rec.L != sp->L || rec.kS != sp->kS || rec.V != sp->V) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': redundant code constants mismatch");
-                    }
-                    if (rec.shape.size() != 2 || rec.shape[0] == 0 || rec.shape[1] == 0 ||
-                        (rec.shape[0] % 16ULL) != 0 || (rec.shape[1] % 16ULL) != 0) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': shape must be [N,K] multiples of 16");
-                    }
-                    rec.rot_in  = static_cast<uint32_t>(jri->ival);
-                    rec.rot_out = static_cast<uint32_t>(jro->ival);
-                    if (!is_power_of_two(rec.rot_in) || (rec.shape[1] % rec.rot_in) != 0 ||
-                        !is_power_of_two(rec.rot_out) || (rec.shape[0] % rec.rot_out) != 0) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': invalid rot_in/rot_out");
-                    }
-                    if (opts.enforce_engine_blocks && (rec.rot_in > 4096u || rec.rot_out > 128u)) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': block exceeds engine limit");
-                    }
-                    rec.has_sign_in = (jsi->kind == JsonVal::Kind::String);
-                    if (rec.has_sign_in) rec.sign_in = jsi->sval;
-                    if ((rec.rot_in > 1u) != rec.has_sign_in) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': sign_in/rot_in mismatch");
-                    }
-                    const uint64_t N = rec.shape[0], K = rec.shape[1];
-                    const uint64_t exp_streams = (N / 16ULL) * (K / 16ULL) * sp->W * 4ULL;
-                    const uint64_t exp_srow    = 2ULL * N;
-                    auto it_st = rec.parts.find("streams");
-                    auto it_sr = rec.parts.find("s_row");
-                    auto it_os = rec.parts.find("out_signs");
-                    if (it_st == rec.parts.end() || it_st->second.nbytes != exp_streams ||
-                        it_sr == rec.parts.end() || it_sr->second.nbytes != exp_srow) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': streams/s_row size mismatch");
-                    }
-                    if (rec.rot_out > 1u) {
-                        const uint64_t exp_os = 4ULL * ((N + 31ULL) / 32ULL);
-                        if (it_os == rec.parts.end() || it_os->second.nbytes != exp_os) {
-                            throw std::runtime_error("FITQ packed '" + tname + "': out_signs missing or wrong size");
-                        }
-                    } else if (it_os != rec.parts.end()) {
-                        throw std::runtime_error("FITQ packed '" + tname + "': unexpected out_signs when rot_out=1");
-                    }
-                }
-            }
-        } else if (rec.kind == FitqStorageKind::Plain8) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts",
-                                    "rot_in", "rot_out", "sign_in"}) &&
-                check_allowed_parts({"u8", "s_row", "out_signs"})) {
-                const JsonVal* jri = jrec.find("rot_in");
-                const JsonVal* jro = jrec.find("rot_out");
-                const JsonVal* jsi = jrec.find("sign_in");
-                if (!jri || jri->kind != JsonVal::Kind::Int || jri->ival <= 0 ||
-                    !jro || jro->kind != JsonVal::Kind::Int || jro->ival <= 0 ||
-                    !jsi || (jsi->kind != JsonVal::Kind::String && jsi->kind != JsonVal::Kind::Null)) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': invalid field types");
-                }
-                if (rec.shape.size() != 2 || rec.shape[0] == 0 || rec.shape[1] == 0 ||
-                    (rec.shape[0] % 16ULL) != 0 || (rec.shape[1] % 16ULL) != 0) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': shape must be [N,K] multiples of 16");
-                }
-                rec.rot_in  = static_cast<uint32_t>(jri->ival);
-                rec.rot_out = static_cast<uint32_t>(jro->ival);
-                if (!is_power_of_two(rec.rot_in) || (rec.shape[1] % rec.rot_in) != 0 ||
-                    !is_power_of_two(rec.rot_out) || (rec.shape[0] % rec.rot_out) != 0) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': invalid rot_in/rot_out");
-                }
-                rec.has_sign_in = (jsi->kind == JsonVal::Kind::String);
-                if (rec.has_sign_in) rec.sign_in = jsi->sval;
-                if ((rec.rot_in > 1u) != rec.has_sign_in) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': sign_in/rot_in mismatch");
-                }
-                const uint64_t N = rec.shape[0], K = rec.shape[1];
-                auto it_u8 = rec.parts.find("u8");
-                auto it_sr = rec.parts.find("s_row");
-                auto it_os = rec.parts.find("out_signs");
-                if (it_u8 == rec.parts.end() || it_u8->second.nbytes != N * K ||
-                    it_sr == rec.parts.end() || it_sr->second.nbytes != 2ULL * N) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': u8/s_row size mismatch");
-                }
-                if (rec.rot_out > 1u) {
-                    const uint64_t exp_os = 4ULL * ((N + 31ULL) / 32ULL);
-                    if (it_os == rec.parts.end() || it_os->second.nbytes != exp_os) {
-                        throw std::runtime_error("FITQ plain8 '" + tname + "': out_signs missing or wrong size");
-                    }
-                } else if (it_os != rec.parts.end()) {
-                    throw std::runtime_error("FITQ plain8 '" + tname + "': unexpected out_signs when rot_out=1");
-                }
-            }
-        } else if (rec.kind == FitqStorageKind::Int8Row) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts"}) &&
-                check_allowed_parts({"scale", "u8"})) {
-                if (rec.shape.size() != 2 || rec.shape[0] == 0 || rec.shape[1] == 0) {
-                    throw std::runtime_error("FITQ int8row '" + tname + "': shape must be [R, d]");
-                }
-                const uint64_t R = rec.shape[0], d = rec.shape[1];
-                auto it_sc = rec.parts.find("scale");
-                auto it_u8 = rec.parts.find("u8");
-                if (it_sc == rec.parts.end() || it_sc->second.nbytes != 2ULL * R ||
-                    it_u8 == rec.parts.end() || it_u8->second.nbytes != R * d) {
-                    throw std::runtime_error("FITQ int8row '" + tname + "': scale/u8 size mismatch");
-                }
-            }
-        } else if (rec.kind == FitqStorageKind::PackedRow) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts",
-                                    "code", "effort", "unit", "centre", "L", "kS", "V"}) &&
-                check_allowed_parts({"scale", "streams"})) {
-                const JsonVal* jc  = jrec.find("code");
-                const JsonVal* je  = jrec.find("effort");
-                const JsonVal* ju  = jrec.find("unit");
-                const JsonVal* jce = jrec.find("centre");
-                const JsonVal* jL  = jrec.find("L");
-                const JsonVal* jkS = jrec.find("kS");
-                const JsonVal* jV  = jrec.find("V");
-                if (!jc || jc->kind != JsonVal::Kind::String) {
-                    throw std::runtime_error("FITQ packedrow '" + tname + "': missing/invalid code");
-                }
-                rec.code_raw = jc->sval;
-                rec.code     = fitq_parse_code_type(jc->sval);
-                if (rec.code == FitqCodeType::Unknown) {
-                    rec.is_unknown = true;
-                    rec.unknown_reason = "unknown code type '" + rec.code_raw + "'";
-                } else {
-                    const FitqCodeSpec* sp = fitq_code_spec(rec.code);
-                    if (!je || je->kind != JsonVal::Kind::String ||
-                        !ju || ju->kind != JsonVal::Kind::Real ||
-                        !jce || jce->kind != JsonVal::Kind::Real ||
-                        !jL || jL->kind != JsonVal::Kind::Int ||
-                        !jkS || jkS->kind != JsonVal::Kind::Int ||
-                        !jV || jV->kind != JsonVal::Kind::Int) {
-                        throw std::runtime_error("FITQ packedrow '" + tname + "': invalid field types");
-                    }
-                    rec.effort = je->sval;
-                    const double ud = ju->dval;
-                    const float  uf = static_cast<float>(ud);
-                    if (!std::isfinite(ud) || ud <= 0.0 || static_cast<double>(uf) != ud) {
-                        throw std::runtime_error("FITQ packedrow '" + tname + "': unit must be finite positive exact fp32");
-                    }
-                    rec.unit   = uf;
-                    rec.centre = jce->dval;
-                    rec.L      = static_cast<uint32_t>(jL->ival);
-                    rec.kS     = static_cast<uint32_t>(jkS->ival);
-                    rec.V      = static_cast<uint32_t>(jV->ival);
-                    if (rec.centre != sp->centre() || rec.L != sp->L || rec.kS != sp->kS || rec.V != sp->V) {
-                        throw std::runtime_error("FITQ packedrow '" + tname + "': redundant code constants mismatch");
-                    }
-                    if (rec.shape.size() != 2 || rec.shape[0] == 0 || rec.shape[1] == 0 || (rec.shape[1] % 32ULL) != 0) {
-                        throw std::runtime_error("FITQ packedrow '" + tname + "': shape must be [R, d] with d % 32 == 0");
-                    }
-                    const uint64_t R = rec.shape[0];
-                    const uint32_t d = static_cast<uint32_t>(rec.shape[1]);
-                    const uint64_t S = fitq_packedrow_stride_words(rec.code, d);
-                    auto it_sc = rec.parts.find("scale");
-                    auto it_st = rec.parts.find("streams");
-                    if (it_sc == rec.parts.end() || it_sc->second.nbytes != 2ULL * R ||
-                        it_st == rec.parts.end() || it_st->second.nbytes != 4ULL * R * S) {
-                        throw std::runtime_error("FITQ packedrow '" + tname + "': scale/streams size mismatch");
-                    }
-                }
-            }
+        if (rec.kind == FitqStorageKind::Packed || rec.kind == FitqStorageKind::PackedRow) {
+            rec.code_raw = r.code_raw;
+            rec.code     = fitq_parse_code_type(r.code_raw);
         } else if (rec.kind == FitqStorageKind::Exact) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts", "dtype"}) &&
-                check_allowed_parts({"data"})) {
-                const JsonVal* jdt = jrec.find("dtype");
-                if (!jdt || jdt->kind != JsonVal::Kind::String) {
-                    throw std::runtime_error("FITQ exact '" + tname + "': missing/invalid dtype");
-                }
-                rec.exact_dtype_raw = jdt->sval;
-                rec.exact_dtype     = fitq_parse_exact_dtype(jdt->sval);
-                if (rec.exact_dtype == FitqExactDType::Unknown) {
-                    rec.is_unknown = true;
-                    rec.unknown_reason = "unknown dtype '" + rec.exact_dtype_raw + "'";
-                } else {
-                    uint64_t nelem = 1ULL;
-                    for (uint64_t dim : rec.shape) nelem *= dim;
-                    const uint64_t exp_bytes = nelem * fitq_exact_dtype_size(rec.exact_dtype);
-                    auto it_d = rec.parts.find("data");
-                    if (it_d == rec.parts.end() || it_d->second.nbytes != exp_bytes) {
-                        throw std::runtime_error("FITQ exact '" + tname + "': data size mismatch");
-                    }
-                }
-            }
-        } else if (rec.kind == FitqStorageKind::Signs) {
-            if (check_allowed_keys({"kind", "layer", "role", "shape", "parts", "n", "block"}) &&
-                check_allowed_parts({"bits"})) {
-                const JsonVal* jn = jrec.find("n");
-                const JsonVal* jb = jrec.find("block");
-                if (!jn || jn->kind != JsonVal::Kind::Int || jn->ival <= 0 ||
-                    !jb || jb->kind != JsonVal::Kind::Int || jb->ival <= 0) {
-                    throw std::runtime_error("FITQ signs '" + tname + "': invalid n/block");
-                }
-                if (rec.shape.size() != 1 || rec.shape[0] != static_cast<uint64_t>(jn->ival)) {
-                    throw std::runtime_error("FITQ signs '" + tname + "': shape != [n]");
-                }
-                rec.signs_n     = static_cast<uint64_t>(jn->ival);
-                rec.signs_block = static_cast<uint32_t>(jb->ival);
-                if (!is_power_of_two(rec.signs_block) || (rec.signs_n % rec.signs_block) != 0) {
-                    throw std::runtime_error("FITQ signs '" + tname + "': block must be power of two dividing n");
-                }
-                const uint64_t exp_bytes = 4ULL * ((rec.signs_n + 31ULL) / 32ULL);
-                auto it_b = rec.parts.find("bits");
-                if (it_b == rec.parts.end() || it_b->second.nbytes != exp_bytes) {
-                    throw std::runtime_error("FITQ signs '" + tname + "': bits size mismatch");
-                }
-            }
+            rec.exact_dtype_raw = r.exact_dtype;
+            rec.exact_dtype     = fitq_parse_exact_dtype(r.exact_dtype);
         }
-
-        if (rec.is_unknown) {
+        if (r.is_unknown) {
+            // Forward-compat record (§11.1): only name/kind/raw strings/parts are kept; it is skipped, not decoded.
             out.skipped_.push_back(FitqSkippedRecord{rec.name, rec.unknown_reason});
+            out.tensors_.emplace(r.name, std::move(rec));
+            continue;
         }
-        out.tensors_.emplace(tname, std::move(rec));
-    }
 
-    // Exact file size check (§3.3: file ends exactly at end of last part)
-    if (16ULL + H + last_end != out.file_bytes_) {
-        throw std::runtime_error("FITQ: file size " + std::to_string(out.file_bytes_) +
-                                 " != expected " + std::to_string(16ULL + H + last_end));
-    }
-
-    // 7. Cross-record `sign_in` checks (§5.5, §11.1)
-    for (const auto& [tname, rec] : out.tensors_) {
-        if (rec.is_unknown) continue;
-        if ((rec.kind == FitqStorageKind::Packed || rec.kind == FitqStorageKind::Plain8) && rec.rot_in > 1u) {
-            const FitqTensorRecord* sr = out.find_tensor(rec.sign_in);
-            if (!sr || sr->kind != FitqStorageKind::Signs) {
-                throw std::runtime_error("FITQ '" + tname + "': sign_in '" + rec.sign_in + "' does not name a signs record");
-            }
-            if (sr->signs_n != rec.shape[1] || sr->signs_block != rec.rot_in) {
-                throw std::runtime_error("FITQ '" + tname + "': sign_in '" + rec.sign_in + "' (n,block) mismatch");
-            }
+        switch (rec.kind) {
+            case FitqStorageKind::Packed:
+                rec.effort      = r.effort;
+                rec.unit        = r.unit;
+                rec.centre      = r.centre;
+                rec.L           = r.L;
+                rec.kS          = r.kS;
+                rec.V           = r.V;
+                rec.rot_in      = r.rot_in;
+                rec.rot_out     = r.rot_out;
+                rec.has_sign_in = r.has_sign_in;
+                rec.sign_in     = r.sign_in;
+                break;
+            case FitqStorageKind::Plain8:
+                rec.rot_in      = r.rot_in;
+                rec.rot_out     = r.rot_out;
+                rec.has_sign_in = r.has_sign_in;
+                rec.sign_in     = r.sign_in;
+                break;
+            case FitqStorageKind::PackedRow:
+                rec.effort = r.effort;
+                rec.unit   = r.unit;
+                rec.centre = r.centre;
+                rec.L      = r.L;
+                rec.kS     = r.kS;
+                rec.V      = r.V;
+                break;
+            case FitqStorageKind::Signs:
+                rec.signs_n     = r.signs_n;
+                rec.signs_block = r.signs_block;
+                break;
+            case FitqStorageKind::Int8Row:
+            case FitqStorageKind::Exact:
+            case FitqStorageKind::Unknown:
+                break;
         }
+        out.tensors_.emplace(r.name, std::move(rec));
     }
 
-    // 8. Optional full payload integrity checks (zero gaps, tensor_sha256, finite scales, pad bits, BOOL)
+    // 5. Optional full payload integrity checks (zero gaps, tensor_sha256, finite scales, pad bits, BOOL)
     if (opts.verify_payload_sha256) {
         std::vector<uint8_t> buf(65536);
-        // 8a. Zero gap bytes
-        for (const auto& [goff, glen] : gaps) {
+        // 5a. Zero gap bytes (`strict_layout` reports every skipped payload range)
+        for (const armature::format::JsonSpan& gap : info.gaps) {
+            const uint64_t goff = gap.begin;
+            const uint64_t glen = gap.size();
             if (glen > buf.size()) buf.resize(static_cast<size_t>(glen));
             pread_exact(out.fd_, buf.data(), static_cast<size_t>(glen), out.payload_offset() + goff);
             for (uint64_t i = 0; i < glen; ++i) {
@@ -1661,7 +902,7 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
                 }
             }
         }
-        // 8b. Per-tensor SHA-256 & payload value constraints
+        // 5b. Per-tensor SHA-256 & payload value constraints
         for (const auto& [tname, rec] : out.tensors_) {
             Sha256 th;
             for (const auto& [pname, span] : rec.parts) {
@@ -1676,11 +917,10 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
                 }
             }
             const std::string got_sha = th.final_hex();
-            const std::string& exp_sha = j_tsha->obj.at(tname).sval;
+            const std::string& exp_sha = tensor_sha256.at(tname);
             if (got_sha != exp_sha) {
                 throw std::runtime_error("FITQ: tensor_sha256 mismatch for '" + tname + "'");
             }
-
             if (rec.is_unknown) continue;
             if (rec.kind == FitqStorageKind::Signs) {
                 auto bits = out.read_signs_bits(tname);
@@ -1719,9 +959,9 @@ FitqFile FitqFile::open(const std::string& path_in, const FitqOpenOptions& opts)
                     }
                 }
             } else if (rec.kind == FitqStorageKind::Exact && rec.exact_dtype == FitqExactDType::BOOL) {
-                auto raw = out.read_part_bytes(rec, "data");
-                for (size_t i = 0; i < raw.size(); ++i) {
-                    if (raw[i] != 0u && raw[i] != 1u) {
+                auto raw_bytes = out.read_part_bytes(rec, "data");
+                for (size_t i = 0; i < raw_bytes.size(); ++i) {
+                    if (raw_bytes[i] != 0u && raw_bytes[i] != 1u) {
                         throw std::runtime_error("FITQ exact BOOL '" + tname + "': byte != 0/1");
                     }
                 }
