@@ -551,8 +551,10 @@ public:
         }
 
         if (!cfg_.ssd_cache_dir.empty() && cfg_.enable_prefix_cache) {
+            // The page geometry is fixed for the lifetime of the store (persisted in every `.ips` header).
             st = ssd_.init(cfg_.ssd_cache_dir, build_fp_,
-                           cfg_.ssd_cache_max_bytes, cfg_.ssd_io_threads);
+                           cfg_.ssd_cache_max_bytes, cfg_.ssd_io_threads,
+                           geom_.page_tokens, cfg_.kv_dtype);
             if (!st.ok()) return st;
             AlignedBuffer::prewarm(geom_.global_page_bytes, 4);
         }

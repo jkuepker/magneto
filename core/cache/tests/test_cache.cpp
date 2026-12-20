@@ -5,9 +5,16 @@
 #include "../cache_internal.hpp"
 #include "magneto/state_pool.hpp"
 
+#include <unistd.h>
+
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <memory>
+#include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -54,6 +61,107 @@ void test_resume_alignment() {
     CHECK(align_resume_len_bitwise(100, 90, 0) == 83);          // rem 10 -> back off 7
     CHECK(align_resume_len_bitwise(100, 100, 0) == 83);         // clamp to prompt_len - 1 then back off
     CHECK(align_resume_len_bitwise(100, 50, 20) == 0);          // outside ring margin of snapshot
+}
+
+// armature-backed adapters: SSD write -> close -> reopen (warm-restart tail discovery), field/payload round trip,
+// and a RadixPrefixTree lookup that must find the persisted tail through the snapshot's OWN entry hash.
+void test_ssd_roundtrip_warm_restart_and_tree() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("magneto_test_cache_ssd_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    Hash256 fp{};
+    fp[0] = 0x42;
+    std::vector<int32_t> toks(400);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int32_t>(1000 + i);
+    constexpr uint32_t kPrompt = 300;
+    const Hash256 eh = cache::compute_leaf_tail_hash(toks.data(), kPrompt, fp);
+
+    std::vector<Hash256> page_hashes;
+    uint64_t payload_pattern_bytes = 0;
+    {
+        cache::SsdStore ssd;
+        CHECK(ssd.init(dir.string(), fp, 1ULL << 30, 2, 256, KVDtype::BF16).ok());
+        CHECK(ssd.is_enabled());
+
+        cache::LeafRingSnapshotData snap;
+        snap.entry_hash      = eh;
+        snap.build_fp        = fp;
+        snap.prompt_len      = kPrompt;
+        snap.swa_rows        = 300;
+        snap.draft_ctx_rows  = 7;
+        snap.kv_dtype        = KVDtype::BF16;
+        snap.has_draft_state = cache::kDraftStateDFlash2;
+        snap.swa_bytes       = 20000;
+        snap.conv_bytes      = 5000;
+        snap.draft_bytes     = 0;
+        snap.hot_bf16_bytes  = 100;
+        payload_pattern_bytes = snap.total_payload_bytes();
+        CHECK(cache::AlignedBuffer::allocate(payload_pattern_bytes, &snap.payload).ok());
+        for (uint64_t i = 0; i < payload_pattern_bytes; ++i) snap.payload.ptr[i] = static_cast<uint8_t>(i * 7u + 3u);
+        CHECK(ssd.write_leaf_tail(snap).ok());
+        CHECK(ssd.has_leaf_tail(eh));
+
+        // Global page: payload is not a 16 KiB multiple -> adapter bounce path on write AND read.
+        cache::RadixPrefixTree tree(fp, 256, 1ULL << 20);
+        tree.insert_pages(toks.data(), 1, nullptr, /*on_ssd=*/true, &page_hashes);
+        CHECK(page_hashes.size() == 1);
+        constexpr uint64_t kPageBytes = 20000;
+        cache::AlignedBuffer pg;
+        CHECK(cache::AlignedBuffer::allocate(kPageBytes, &pg).ok());
+        for (uint64_t i = 0; i < kPageBytes; ++i) pg.ptr[i] = static_cast<uint8_t>(i * 5u + 1u);
+        CHECK(ssd.write_global_page(page_hashes[0], 256, KVDtype::BF16, pg.ptr, kPageBytes).ok());
+        CHECK(ssd.has_global_page(page_hashes[0]));
+        CHECK(!ssd.write_global_page(page_hashes[0], 64, KVDtype::BF16, pg.ptr, kPageBytes).ok()); // geometry fixed
+
+        cache::AlignedBuffer pg_back;
+        CHECK(cache::AlignedBuffer::allocate(kPageBytes, &pg_back).ok());
+        uint64_t pg_read = 0;
+        CHECK(ssd.read_global_page(page_hashes[0], 256, KVDtype::BF16, pg_back.ptr, kPageBytes, &pg_read, nullptr).ok());
+        CHECK(std::memcmp(pg.ptr, pg_back.ptr, kPageBytes) == 0);
+        CHECK(pg_read == kSsdFileAlign + 2 * kSsdFileAlign);
+        ssd.flush_pending();
+    } // ~SsdStore drains + closes
+
+    {
+        // Warm restart: a fresh store over the same directory must rediscover the validated tail.
+        cache::SsdStore ssd;
+        CHECK(ssd.init(dir.string(), fp, 1ULL << 30, 2, 256, KVDtype::BF16).ok());
+        const std::vector<uint32_t> lens = ssd.tail_prompt_lengths();
+        CHECK(lens.size() == 1 && lens[0] == kPrompt);
+        CHECK(ssd.has_leaf_tail(eh));
+        CHECK(!ssd.try_claim_async_write(eh)); // already persisted
+
+        cache::LeafRingSnapshotData out;
+        uint64_t bytes_read = 0;
+        double   ms         = 0.0;
+        CHECK(ssd.read_leaf_tail(eh, KVDtype::BF16, &out, &bytes_read, &ms).ok());
+        CHECK(out.prompt_len == kPrompt);
+        CHECK(out.swa_rows == 300u && out.draft_ctx_rows == 7u);
+        CHECK(out.kv_dtype == KVDtype::BF16 && out.has_draft_state == cache::kDraftStateDFlash2);
+        CHECK(out.swa_bytes == 20000u && out.conv_bytes == 5000u && out.draft_bytes == 0u && out.hot_bf16_bytes == 100u);
+        CHECK(out.payload.valid() && out.payload.size == 2 * kSsdFileAlign);
+        bool same = out.payload.valid();
+        for (uint64_t i = 0; same && i < payload_pattern_bytes; ++i) {
+            same = (out.payload.ptr[i] == static_cast<uint8_t>(i * 7u + 3u));
+        }
+        CHECK(same);
+        CHECK(bytes_read == kSsdFileAlign + out.payload.size);
+        // dtype mismatch is rejected like the v0.5.0 header check.
+        cache::LeafRingSnapshotData wrong;
+        CHECK(!ssd.read_leaf_tail(eh, KVDtype::Q8_B32, &wrong).ok());
+
+        // Tree lookup must resolve the tail through the same entry hash that names the .idt file.
+        cache::RadixPrefixTree tree(fp, 256, 1ULL << 20);
+        tree.insert_pages(toks.data(), 1, nullptr, /*on_ssd=*/true);
+        const cache::RadixLookupResult r = tree.lookup(toks.data(), 400, &ssd, /*require_ring_snapshot=*/true);
+        CHECK(r.matched_full_pages == 1);
+        CHECK(r.has_leaf_snapshot && r.leaf_on_ssd && !r.leaf_in_ram);
+        CHECK(r.snapshot_len == kPrompt && r.effective_resume == kPrompt);
+        CHECK(r.leaf_entry_hash == eh);
+    }
+    fs::remove_all(dir, ec);
 }
 
 void test_geometry_bytes() {
@@ -119,6 +227,7 @@ int main() {
     test_ssd_headers();
     test_blake3();
     test_resume_alignment();
+    test_ssd_roundtrip_warm_restart_and_tree();
     test_geometry_bytes();
     test_state_layout_defaults();
     test_generic_pool_gpu_optional();

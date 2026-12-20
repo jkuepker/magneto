@@ -31,6 +31,10 @@
 #include <utility>
 #include <vector>
 
+namespace armature::cache {
+class SsdStore; // wrapped by `magneto::cache::SsdStore`; defined in <armature/cache.hpp> (included by the adapters)
+} // namespace armature::cache
+
 namespace magneto::cache {
 
 // ============================================================================
@@ -495,27 +499,38 @@ std::vector<uint32_t> find_inkling_turn_boundaries(const int32_t* token_ids, uin
 // ============================================================================
 // Persistent Linux NVMe SSD `O_DIRECT | O_CLOEXEC` Store (ssd_store.cpp)
 // ============================================================================
+// Thin adapter over `armature::cache::SsdStore` (third_party/armature): 16 KiB-aligned direct-I/O (`O_DIRECT` /
+// buffered `posix_fadvise` fallback), atomic temp+rename writes, LRU quota eviction, striped multi-threaded
+// tail reads, bounded async writeback and the validated warm-restart tail index all live in armature. The
+// adapter keeps magneto's inkling2 call surface (`LeafRingSnapshotData`, per-call page geometry checks, claim
+// semantics) and persists with `SsdChecksumMode::Strided16K`. Files live flat under `<cache_dir>/<fp16>/`.
 class SsdStore {
 public:
-    SsdStore() = default;
+    SsdStore();
     ~SsdStore();
 
     SsdStore(const SsdStore&) = delete;
     SsdStore& operator=(const SsdStore&) = delete;
 
+    // `page_tokens` / `kv_dtype` fix the global-page geometry persisted in every `.ips` header; later
+    // `write_global_page` / `read_global_page*` calls must use the same values.
     Status init(const std::string& cache_dir,
                 const Hash256& build_fp,
                 uint64_t max_bytes,
-                uint32_t io_threads);
+                uint32_t io_threads,
+                uint32_t page_tokens = kDefaultGlobalPageTokens,
+                KVDtype kv_dtype = KVDtype::BF16);
 
     void shutdown();
 
-    bool is_enabled() const noexcept { return enabled_; }
+    bool is_enabled() const noexcept;
 
-    // For unit testing: force buffered + posix_fadvise(POSIX_FADV_DONTNEED) fallback path.
-    void set_force_buffered_io(bool force) noexcept {
-        force_buffered_io_.store(force, std::memory_order_relaxed);
-    }
+    // For unit testing: force buffered + posix_fadvise(POSIX_FADV_DONTNEED) fallback path (applies to the
+    // next `init`).
+    void set_force_buffered_io(bool force) noexcept;
+
+    // The wrapped armature store (nullptr when disabled); consumed by `RadixPrefixTree::lookup`.
+    const armature::cache::SsdStore* backend() const noexcept;
 
     // Synchronous or thread-pool batched 16 KiB-aligned O_DIRECT pread of Global Pages (.ips).
     bool has_global_page(const Hash256& page_hash) const;
@@ -557,106 +572,37 @@ public:
     static constexpr uint64_t kDefaultMaxPendingWriteBytes = 2ULL * 1024 * 1024 * 1024;
     bool try_enqueue_async_write(uint64_t payload_bytes, std::function<void()> job);
     void enqueue_async_write(std::function<void()> job);
+    // 0 means "unbounded" (the pre-armature semantics).
     void set_max_pending_write_bytes(uint64_t max_bytes) noexcept;
-    uint64_t max_pending_write_bytes() const noexcept {
-        std::lock_guard<std::mutex> lk(write_mu_);
-        return max_pending_write_bytes_;
-    }
+    uint64_t max_pending_write_bytes() const noexcept;
     uint64_t pending_write_bytes() const noexcept;
-    uint64_t dropped_writes_total() const noexcept {
-        return dropped_writes_total_.load(std::memory_order_relaxed);
-    }
+    uint64_t dropped_writes_total() const noexcept;
 
     // Enqueue high-priority read helper job at the front of the read I/O worker queue.
     void enqueue_priority_read(std::function<void()> job);
-    // Drain and wait for all pending background writes to complete.
+    // Drain and wait for all pending background writes to complete. MUST NOT be called from inside an SSD
+    // pool job (`try_enqueue_async_write` / `enqueue_priority_read` bodies).
     void flush_pending();
     void flush_async_writes() { flush_pending(); }
 
-    // Quota & Telemetry
-    uint64_t current_disk_bytes() const noexcept { return current_bytes_.load(std::memory_order_relaxed); }
-    uint64_t max_disk_bytes() const noexcept { return max_bytes_; }
-    uint64_t hits_total() const noexcept { return hits_total_.load(std::memory_order_relaxed); }
-    uint64_t read_bytes_total() const noexcept { return read_bytes_total_.load(std::memory_order_relaxed); }
-    double   read_seconds_total() const noexcept {
-        return static_cast<double>(read_ns_total_.load(std::memory_order_relaxed)) * 1e-9;
-    }
-    uint64_t writes_total() const noexcept { return writes_total_.load(std::memory_order_relaxed); }
-    uint64_t evictions_total() const noexcept { return evictions_total_.load(std::memory_order_relaxed); }
-    uint64_t direct_io_opens_total() const noexcept { return direct_io_opens_.load(std::memory_order_relaxed); }
-    uint64_t buffered_fallback_opens_total() const noexcept { return buffered_fallback_opens_.load(std::memory_order_relaxed); }
+    // Quota & Telemetry (all sourced from `armature::cache::SsdStore::stats()`)
+    uint64_t current_disk_bytes() const noexcept;
+    uint64_t max_disk_bytes() const noexcept;
+    uint64_t hits_total() const noexcept;
+    uint64_t read_bytes_total() const noexcept;
+    double   read_seconds_total() const noexcept;
+    uint64_t writes_total() const noexcept;
+    uint64_t evictions_total() const noexcept;
+    uint64_t direct_io_opens_total() const noexcept;
+    uint64_t buffered_fallback_opens_total() const noexcept;
 
+    // `<cache_dir>/<fp16>/<hex>.ips` / `.idt` (empty when disabled).
     std::string page_path(const Hash256& page_hash) const;
     std::string tail_path(const Hash256& entry_hash) const;
 
 private:
-    struct DiskEntry {
-        Hash256     hash{};
-        bool        is_tail    = false;
-        uint32_t    prompt_len = 0;
-        uint64_t    file_bytes = 0;
-        std::string path;
-    };
-
-    struct WriteJob {
-        uint64_t              bytes = 0;
-        std::function<void()> fn;
-    };
-
-    int open_direct_or_fallback(const char* path, int base_flags, uint32_t mode, bool* out_used_direct) noexcept;
-    void finish_fd(int fd, bool used_direct) noexcept;
-    void touch_lru_locked(const Hash256& key);
-    void record_file_locked(const Hash256& key, bool is_tail, uint64_t file_bytes,
-                            const std::string& path, uint32_t prompt_len = 0);
-    void evict_to_quota_locked(uint64_t incoming_bytes);
-    Status pread_striped_aligned(int fd, void* dst, uint64_t aligned_bytes, uint64_t file_offset);
-    Status pwrite_striped_aligned(int fd, const void* src, uint64_t aligned_bytes, uint64_t file_offset);
-
-    bool        enabled_ = false;
-    std::string base_dir_;
-    std::string fp_dir_;
-    std::string pages_dir_;
-    std::string tails_dir_;
-    Hash256     build_fp_{};
-    uint64_t    max_bytes_ = 0;
-
-    mutable std::mutex                                                  mu_;
-    std::list<Hash256>                                                  lru_list_; // front = most recent, back = oldest
-    std::unordered_map<Hash256, std::pair<DiskEntry, std::list<Hash256>::iterator>, Hash256Hasher> entries_;
-    std::unordered_set<Hash256, Hash256Hasher>                          pending_writes_;
-    std::atomic<uint64_t>                                               current_bytes_{0};
-
-    // High-priority multi-threaded worker pool for parallel O_DIRECT pread
-    std::vector<std::thread>          workers_;
-    std::mutex                        queue_mu_;
-    std::condition_variable           queue_cv_;
-    std::condition_variable           idle_cv_;
-    std::deque<std::function<void()>> task_queue_;
-    uint32_t                          active_tasks_ = 0;
-    bool                              stop_workers_ = false;
-
-    // Bounded background async writer thread pool (3 threads, 2 GiB memory cap)
-    std::vector<std::thread>          write_workers_;
-    mutable std::mutex                write_mu_;
-    std::condition_variable           write_cv_;
-    std::condition_variable           write_idle_cv_;
-    std::deque<WriteJob>              write_queue_;
-    uint64_t                          pending_write_bytes_     = 0;
-    uint64_t                          max_pending_write_bytes_ = kDefaultMaxPendingWriteBytes;
-    uint32_t                          active_writes_           = 0;
-    bool                              stop_write_workers_      = false;
-    std::atomic<uint64_t>             dropped_writes_total_{0};
-
-    // Live Prometheus & I/O mode counters
-    std::atomic<bool>     force_buffered_io_{false};
-    std::atomic<uint64_t> direct_io_opens_{0};
-    std::atomic<uint64_t> buffered_fallback_opens_{0};
-    std::atomic<uint64_t> hits_total_{0};
-    std::atomic<uint64_t> read_bytes_total_{0};
-    std::atomic<uint64_t> read_ns_total_{0};
-    std::atomic<uint64_t> writes_total_{0};
-    std::atomic<uint64_t> evictions_total_{0};
-    std::atomic<uint64_t> tmp_seq_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // ============================================================================
@@ -678,9 +624,16 @@ struct RadixLookupResult {
     std::vector<int32_t> ram_page_ids;
 };
 
+// Thin adapter over `armature::cache::RadixPrefixTree` (BLAKE3-chained pages seeded by `build_fp`, LRU RAM
+// snapshot budget, two-tier RAM/SSD lookup). magneto supplies the inkling2 `ResumePolicy` (turn boundaries =
+// `kTokEndMessage` / `kTokEos`, `kMinPrefillPassRows`, `kRingMargin`) and the `LeafRingSnapshotData` RAM charge.
 class RadixPrefixTree {
 public:
     RadixPrefixTree(const Hash256& build_fp, uint32_t page_tokens, uint64_t max_ram_snapshot_bytes);
+    ~RadixPrefixTree();
+
+    RadixPrefixTree(const RadixPrefixTree&) = delete;
+    RadixPrefixTree& operator=(const RadixPrefixTree&) = delete;
 
     void insert_pages(const int32_t* token_ids,
                       uint32_t num_pages,
@@ -714,46 +667,12 @@ public:
 
     uint64_t ram_snapshot_bytes_used() const noexcept;
     uint32_t cached_ram_pages_count() const noexcept;
-    uint64_t hits_total() const noexcept { return hits_total_.load(std::memory_order_relaxed); }
-    uint64_t queries_total() const noexcept { return queries_total_.load(std::memory_order_relaxed); }
+    uint64_t hits_total() const noexcept;
+    uint64_t queries_total() const noexcept;
 
 private:
-    struct PageNode {
-        Hash256              page_hash{};
-        Hash256              parent_hash{};
-        std::vector<int32_t> tokens;
-        int32_t              ram_page_id      = -1;
-        bool                 on_ssd           = false;
-        uint32_t             ref_count        = 0;
-        mutable uint64_t     last_access_tick = 0;
-        std::unordered_map<int32_t, Hash256> children_by_first_tok;
-    };
-
-    struct LeafEntry {
-        Hash256                               entry_hash{};
-        uint32_t                              prompt_len = 0;
-        std::vector<int32_t>                  prefix_tokens;
-        std::shared_ptr<LeafRingSnapshotData> ram_snap;
-        bool                                  on_ssd = false;
-        mutable uint64_t                      last_access_tick = 0;
-    };
-
-    void evict_ram_snapshots_to_budget_locked(uint64_t incoming_bytes);
-
-    Hash256  build_fp_{};
-    uint32_t page_tokens_ = kDefaultGlobalPageTokens;
-    uint64_t max_ram_snapshot_bytes_ = 0;
-    uint64_t current_ram_snapshot_bytes_ = 0;
-
-    mutable std::mutex                                              mu_;
-    mutable uint64_t                                                tick_{0};
-    std::unordered_map<Hash256, PageNode, Hash256Hasher>            page_nodes_;
-    std::unordered_map<int32_t, Hash256>                            root_children_;
-    std::unordered_map<Hash256, LeafEntry, Hash256Hasher>           leaf_snapshots_;
-    std::unordered_map<uint32_t, std::vector<Hash256>>              leaves_by_len_;
-
-    mutable std::atomic<uint64_t> hits_total_{0};
-    mutable std::atomic<uint64_t> queries_total_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Flush any pending async background SSD writeback jobs queued by KVCacheManager.

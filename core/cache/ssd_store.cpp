@@ -1,135 +1,93 @@
-// src/cache/ssd_store.cpp — Persistent Linux NVMe SSD Store with Strict 16 KiB (kSsdFileAlign)
-// `O_DIRECT | O_CLOEXEC` I/O (with transparent buffered + `posix_fadvise(POSIX_FADV_DONTNEED)`
-// fallback when filesystem rejects `O_DIRECT`), Multi-Threaded Parallel pread/pwrite, BLAKE3
-// Checksums, Atomic Temp+Rename Writes, LRU Quota Eviction, and Prometheus Telemetry.
+// core/cache/ssd_store.cpp — magneto's inkling2 SSD tier: a thin adapter over `armature::cache::SsdStore`.
+//
+// armature owns the mechanics (16 KiB-aligned direct I/O with buffered fallback, atomic temp+rename writes, LRU
+// quota eviction, validated warm-restart `.idt` tail index, striped multi-threaded tail pread, bounded async
+// writeback + priority-read pools, `SsdChecksumMode::Strided16K` payload checksums). This file only maps
+// magneto's call surface onto it:
+//   - `LeafRingSnapshotData` <-> `RecurrentStateSnapshot` (4 tagged sections swa|conv|draft|hot + `RingSnapshotMeta`),
+//     zero-copy in BOTH directions (borrowed write view, `read_leaf_snapshot_into` straight into a magneto buffer);
+//   - fixed page geometry (`page_tokens`, `kv_dtype`) captured at `init()` and re-checked on every page call;
+//   - unaligned page payload bounce buffers, legacy claim semantics, `0 == unbounded` pending-write cap.
+// Files live flat under `<cache_dir>/<fp16>/{<hex>.ips,<hex>.idt}` (armature's on-disk V2 headers).
 
 #include "cache_internal.hpp"
 
+#include "armature/cache.hpp"
+
 #include <algorithm>
-#include <cerrno>
+#include <atomic>
 #include <chrono>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
-#include <pthread.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <limits>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 namespace magneto::cache {
 
 namespace {
 
-inline constexpr uint16_t kChecksumTag = 0xB301u;
-thread_local bool g_in_ssd_worker = false;
+// Persisted in every `.idt` header and validated by `armature::cache::SsdStore` at open() and on every read:
+// the family string and layout version MUST be identical on the write and the validate side.
+inline constexpr uint16_t kSnapshotLayoutVersion = 1;
+inline constexpr uint64_t kMaxLeafTailBytes      = 2ULL * 1024 * 1024 * 1024; // armature's safety cap
 
-void set_current_thread_name(const char* name) noexcept {
-#if defined(__linux__)
-    (void)::pthread_setname_np(::pthread_self(), name);
-#elif defined(__APPLE__)
-    (void)::pthread_setname_np(name);
-#else
-    (void)name;
-#endif
-}
-
-Status pread_all_aligned(int fd, void* dst, uint64_t bytes, uint64_t file_offset) noexcept {
-    auto* ptr = static_cast<uint8_t*>(dst);
-    uint64_t remaining = bytes;
-    uint64_t off       = file_offset;
-    while (remaining > 0) {
-        ssize_t n = ::pread(fd, ptr, static_cast<size_t>(remaining), static_cast<off_t>(off));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return Status::Err(ErrorCode::IoError,
-                               std::string("pread failed: ") + std::strerror(errno));
-        }
-        if (n == 0) {
-            return Status::Err(ErrorCode::IoError, "pread hit unexpected EOF");
-        }
-        ptr       += n;
-        off       += static_cast<uint64_t>(n);
-        remaining -= static_cast<uint64_t>(n);
-    }
-    return Status::Ok();
-}
-
-Status pwrite_all_aligned(int fd, const void* src, uint64_t bytes, uint64_t file_offset) noexcept {
-    const auto* ptr = static_cast<const uint8_t*>(src);
-    uint64_t remaining = bytes;
-    uint64_t off       = file_offset;
-    while (remaining > 0) {
-        ssize_t n = ::pwrite(fd, ptr, static_cast<size_t>(remaining), static_cast<off_t>(off));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return Status::Err(ErrorCode::IoError,
-                               std::string("pwrite failed: ") + std::strerror(errno));
-        }
-        ptr       += n;
-        off       += static_cast<uint64_t>(n);
-        remaining -= static_cast<uint64_t>(n);
-    }
-    return Status::Ok();
-}
+const uint32_t kTagSwa   = armature::snapshot_tag('S', 'W', 'A', 'K');
+const uint32_t kTagConv  = armature::snapshot_tag('C', 'O', 'N', 'V');
+const uint32_t kTagDraft = armature::snapshot_tag('D', 'R', 'F', 'T');
+const uint32_t kTagHot   = armature::snapshot_tag('H', 'O', 'T', 'B');
 
 bool is_16k_aligned_ptr(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) % kSsdFileAlign) == 0;
 }
 
+double elapsed_ms_since(std::chrono::steady_clock::time_point t0) noexcept {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Non-owning view of a magneto `AlignedBuffer` inside an armature snapshot. Declared AFTER the snapshot so it is
+// destroyed FIRST and nulls the borrowed pointer: armature's pool must never free (or pool) magneto memory.
+struct BorrowedPayload {
+    armature::cache::AlignedBuffer* buf;
+    explicit BorrowedPayload(armature::cache::AlignedBuffer* b, uint8_t* ptr, uint64_t bytes) noexcept : buf(b) {
+        buf->ptr      = ptr;
+        buf->size     = bytes;
+        buf->capacity = bytes;
+    }
+    ~BorrowedPayload() {
+        buf->ptr      = nullptr;
+        buf->size     = 0;
+        buf->capacity = 0;
+    }
+    BorrowedPayload(const BorrowedPayload&) = delete;
+    BorrowedPayload& operator=(const BorrowedPayload&) = delete;
+};
+
 } // namespace
 
-int SsdStore::open_direct_or_fallback(const char* path, int base_flags, uint32_t mode,
-                                      bool* out_used_direct) noexcept {
-    if (out_used_direct != nullptr) {
-        *out_used_direct = false;
+struct SsdStore::Impl {
+    armature::cache::SsdStore store;
+
+    // Written by init()/shutdown() only (never concurrently with I/O, as before).
+    std::atomic<bool> enabled{false};
+    std::string       dir; // `<cache_dir>/<fp16>`
+    uint64_t          max_bytes   = 0;
+    uint32_t          io_threads  = 4;
+    uint32_t          page_tokens = kDefaultGlobalPageTokens;
+    KVDtype           kv_dtype    = KVDtype::BF16;
+    Hash256           build_fp{};
+
+    std::string path_for(const Hash256& h, const char* ext) const {
+        return dir + "/" + hash_to_hex(h) + ext;
     }
 
-#if defined(O_DIRECT)
-    if (!force_buffered_io_.load(std::memory_order_relaxed)) {
-        int fd = ::open(path, base_flags | O_DIRECT | O_CLOEXEC, static_cast<mode_t>(mode));
-        if (fd >= 0) {
-            if (out_used_direct != nullptr) {
-                *out_used_direct = true;
-            }
-            direct_io_opens_.fetch_add(1, std::memory_order_relaxed);
-            return fd;
-        }
-        // Transparently fall back only when the filesystem rejects O_DIRECT (e.g., tmpfs/overlayfs).
-        if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) {
-            return -1;
-        }
+    bool geometry_matches(uint32_t pt, KVDtype dt) const noexcept {
+        return pt == page_tokens && dt == kv_dtype;
     }
-#endif
+};
 
-    int fd_buf = ::open(path, base_flags | O_CLOEXEC, static_cast<mode_t>(mode));
-    if (fd_buf >= 0) {
-        buffered_fallback_opens_.fetch_add(1, std::memory_order_relaxed);
-#if defined(POSIX_FADV_RANDOM)
-        (void)::posix_fadvise(fd_buf, 0, 0, POSIX_FADV_RANDOM);
-#endif
-#if defined(POSIX_FADV_DONTNEED)
-        (void)::posix_fadvise(fd_buf, 0, 0, POSIX_FADV_DONTNEED);
-#endif
-#if defined(F_NOCACHE)
-        (void)::fcntl(fd_buf, F_NOCACHE, 1);
-#endif
-#if defined(F_RDAHEAD)
-        (void)::fcntl(fd_buf, F_RDAHEAD, 0);
-#endif
-    }
-    return fd_buf;
-}
-
-void SsdStore::finish_fd(int fd, bool used_direct) noexcept {
-    if (fd < 0) return;
-#if defined(POSIX_FADV_DONTNEED)
-    if (!used_direct) {
-        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    }
-#else
-    (void)used_direct;
-#endif
-    ::close(fd);
-}
+SsdStore::SsdStore() : impl_(std::make_unique<Impl>()) {}
 
 SsdStore::~SsdStore() {
     shutdown();
@@ -138,314 +96,147 @@ SsdStore::~SsdStore() {
 Status SsdStore::init(const std::string& cache_dir,
                       const Hash256& build_fp,
                       uint64_t max_bytes,
-                      uint32_t io_threads) {
+                      uint32_t io_threads,
+                      uint32_t page_tokens,
+                      KVDtype kv_dtype) {
     shutdown();
     if (cache_dir.empty() || max_bytes == 0) {
-        enabled_ = false;
-        return Status::Ok();
+        return Status::Ok(); // disabled (RAM-only), exactly as before
     }
 
-    base_dir_  = cache_dir;
-    build_fp_  = build_fp;
-    max_bytes_ = max_bytes;
-    fp_dir_    = base_dir_ + "/" + hash_to_hex(build_fp_).substr(0, 16);
-    pages_dir_ = fp_dir_ + "/pages";
-    tails_dir_ = fp_dir_ + "/tails";
+    Impl& m       = *impl_;
+    m.build_fp    = build_fp;
+    m.max_bytes   = max_bytes;
+    m.io_threads  = std::clamp<uint32_t>(io_threads > 0 ? io_threads : 4u, 1u, 16u);
+    m.page_tokens = page_tokens > 0 ? page_tokens : kDefaultGlobalPageTokens;
+    m.kv_dtype    = kv_dtype;
+    m.dir         = cache_dir + "/" + hash_to_hex(build_fp).substr(0, 16);
 
-    std::error_code ec;
-    std::filesystem::create_directories(pages_dir_, ec);
-    if (ec) {
-        return Status::Err(ErrorCode::IoError, "Failed to create SSD pages directory: " + ec.message());
-    }
-    std::filesystem::create_directories(tails_dir_, ec);
-    if (ec) {
-        return Status::Err(ErrorCode::IoError, "Failed to create SSD tails directory: " + ec.message());
-    }
+    armature::KVPoolGeometry geom{};
+    geom.spec.num_full_layers = kNumFullVisits;
+    geom.spec.num_kv_heads    = kNumKVHeads;
+    geom.spec.head_dim        = kHeadDim;
+    geom.kv_dtype             = static_cast<armature::KVDtype>(static_cast<uint8_t>(kv_dtype));
+    geom.page_tokens          = m.page_tokens;
 
-    // Scan existing .ips and .idt files on disk to populate warm cache index
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        entries_.clear();
-        lru_list_.clear();
-        pending_writes_.clear();
-        current_bytes_.store(0, std::memory_order_relaxed);
+    armature::cache::SsdStoreIdentity identity;
+    identity.model_family  = std::string(armature::families::kInkling2);
+    identity.layout_version = kSnapshotLayoutVersion;
 
-        auto scan_dir = [&](const std::string& dir, const std::string& ext, bool is_tail) {
-            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-                if (!entry.is_regular_file()) continue;
-                const auto& p = entry.path();
-                if (p.extension() != ext) continue;
-                std::string stem = p.stem().string();
-                Hash256 h{};
-                if (!hex_to_hash(stem, &h)) continue;
-                uint64_t fsize = static_cast<uint64_t>(entry.file_size(ec));
-                if (ec || fsize < kSsdFileAlign || (fsize % kSsdFileAlign) != 0) continue;
-                uint32_t plen = 0;
-                if (is_tail) {
-                    int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
-                    if (fd < 0) continue;
-                    SsdLeafTailHeader thdr{};
-                    ssize_t nr = ::pread(fd, &thdr, sizeof(thdr), 0);
-                    ::close(fd);
-                    if (nr != static_cast<ssize_t>(sizeof(thdr)) ||
-                        std::memcmp(thdr.magic, kSsdLeafTailMagic, 4) != 0 ||
-                        thdr.format_version != 1 ||
-                        thdr.prompt_len == 0 ||
-                        std::memcmp(thdr.build_fp, build_fp_.data(), 32) != 0) {
-                        continue;
-                    }
-                    plen = thdr.prompt_len;
-                }
-                record_file_locked(h, is_tail, fsize, p.string(), plen);
-            }
-        };
-        scan_dir(pages_dir_, ".ips", false);
-        scan_dir(tails_dir_, ".idt", true);
-    }
+    // open() scans `m.dir`, validates every `.idt` header (build_fp / family / layout / sizes) and indexes only the
+    // valid tails: warm-restart `tail_prompt_lengths()` discovery.
+    Status st = m.store.open(m.dir, m.max_bytes, build_fp, geom, identity, m.io_threads);
+    if (!st.ok()) return st;
 
-    // Start multi-threaded read worker pool (4..16 workers)
-    uint32_t n_threads = std::clamp<uint32_t>(io_threads > 0 ? io_threads : 4u, 1u, 16u);
-    stop_workers_ = false;
-    active_tasks_ = 0;
-    workers_.reserve(n_threads);
-    for (uint32_t i = 0; i < n_threads; ++i) {
-        workers_.emplace_back([this]() {
-            set_current_thread_name("magneto-ssd-rd");
-            g_in_ssd_worker = true;
-            while (true) {
-                std::function<void()> task;
-                {
-                    std::unique_lock<std::mutex> lk(queue_mu_);
-                    queue_cv_.wait(lk, [this]() { return stop_workers_ || !task_queue_.empty(); });
-                    if (stop_workers_ && task_queue_.empty()) {
-                        return;
-                    }
-                    task = std::move(task_queue_.front());
-                    task_queue_.pop_front();
-                    active_tasks_ += 1;
-                }
-                task();
-                {
-                    std::unique_lock<std::mutex> lk(queue_mu_);
-                    active_tasks_ -= 1;
-                    if (task_queue_.empty() && active_tasks_ == 0) {
-                        idle_cv_.notify_all();
-                    }
-                }
-            }
-        });
-    }
-
-    // Start bounded background async writer thread pool (3 threads, 2 GiB memory cap)
-    constexpr uint32_t kWriteThreads = 3u;
-    stop_write_workers_  = false;
-    active_writes_       = 0;
-    pending_write_bytes_ = 0;
-    write_workers_.reserve(kWriteThreads);
-    for (uint32_t i = 0; i < kWriteThreads; ++i) {
-        write_workers_.emplace_back([this]() {
-            set_current_thread_name("magneto-ssd-wr");
-            g_in_ssd_worker = true;
-            while (true) {
-                WriteJob job;
-                {
-                    std::unique_lock<std::mutex> lk(write_mu_);
-                    write_cv_.wait(lk, [this]() { return stop_write_workers_ || !write_queue_.empty(); });
-                    if (stop_write_workers_ && write_queue_.empty()) {
-                        return;
-                    }
-                    job = std::move(write_queue_.front());
-                    write_queue_.pop_front();
-                    active_writes_ += 1;
-                }
-                if (job.fn) {
-                    job.fn();
-                    job.fn = nullptr;
-                }
-                {
-                    std::unique_lock<std::mutex> lk(write_mu_);
-                    pending_write_bytes_ = (pending_write_bytes_ >= job.bytes)
-                                               ? (pending_write_bytes_ - job.bytes)
-                                               : 0ULL;
-                    active_writes_ -= 1;
-                    if (write_queue_.empty() && active_writes_ == 0) {
-                        write_idle_cv_.notify_all();
-                    }
-                }
-            }
-        });
-    }
-
-    enabled_ = true;
+    // Multi-100 MB ring snapshots: strided BLAKE3 (first 256 B of every 16 KiB page + length), same coverage as the
+    // pre-armature `blake3_ssd_payload_checksum`. Readers always verify with the mode stored on disk.
+    m.store.set_checksum_mode(armature::cache::SsdChecksumMode::Strided16K);
+    m.enabled.store(true, std::memory_order_release);
     return Status::Ok();
 }
 
 void SsdStore::shutdown() {
-    if (enabled_) {
-        flush_pending();
-    }
-    {
-        std::unique_lock<std::mutex> lk(write_mu_);
-        stop_write_workers_ = true;
-    }
-    write_cv_.notify_all();
-    for (auto& w : write_workers_) {
-        if (w.joinable()) w.join();
-    }
-    write_workers_.clear();
-
-    {
-        std::unique_lock<std::mutex> lk(queue_mu_);
-        stop_workers_ = true;
-    }
-    queue_cv_.notify_all();
-    for (auto& w : workers_) {
-        if (w.joinable()) w.join();
-    }
-    workers_.clear();
-    enabled_ = false;
+    // close() drains queued async writes / priority reads BEFORE we flip `enabled`, so in-flight writeback jobs
+    // (which call back into this adapter) still see an enabled store and complete.
+    impl_->store.close();
+    impl_->enabled.store(false, std::memory_order_release);
 }
 
-void SsdStore::set_max_pending_write_bytes(uint64_t max_bytes) noexcept {
-    std::lock_guard<std::mutex> lk(write_mu_);
-    max_pending_write_bytes_ = max_bytes;
+bool SsdStore::is_enabled() const noexcept {
+    return impl_->enabled.load(std::memory_order_acquire);
 }
 
-uint64_t SsdStore::pending_write_bytes() const noexcept {
-    std::lock_guard<std::mutex> lk(write_mu_);
-    return pending_write_bytes_;
+void SsdStore::set_force_buffered_io(bool force) noexcept {
+    impl_->store.set_force_buffered_io(force);
+}
+
+const armature::cache::SsdStore* SsdStore::backend() const noexcept {
+    return is_enabled() ? &impl_->store : nullptr;
+}
+
+std::string SsdStore::page_path(const Hash256& page_hash) const {
+    return is_enabled() ? impl_->path_for(page_hash, ".ips") : std::string();
+}
+
+std::string SsdStore::tail_path(const Hash256& entry_hash) const {
+    return is_enabled() ? impl_->path_for(entry_hash, ".idt") : std::string();
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// Async writeback / claims / priority reads
+// ----------------------------------------------------------------------------------------------------------------
+
+bool SsdStore::try_claim_async_write(const Hash256& key) {
+    if (!is_enabled()) return false;
+    // A key that is already persisted never needs another writer (armature only de-duplicates concurrent claims).
+    if (impl_->store.has_page(key) || impl_->store.has_leaf_snapshot(key)) return false;
+    return impl_->store.try_claim_async_write(key);
+}
+
+void SsdStore::release_async_write_claim(const Hash256& key) {
+    if (!is_enabled()) return;
+    impl_->store.release_async_write_claim(key);
 }
 
 bool SsdStore::try_enqueue_async_write(uint64_t payload_bytes, std::function<void()> job) {
-    if (!enabled_ || !job) return false;
-    {
-        std::unique_lock<std::mutex> lk(write_mu_);
-        if (stop_write_workers_) return false;
-        if (max_pending_write_bytes_ > 0 &&
-            (payload_bytes > max_pending_write_bytes_ ||
-             (pending_write_bytes_ + payload_bytes) > max_pending_write_bytes_)) {
-            dropped_writes_total_.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        pending_write_bytes_ += payload_bytes;
-        write_queue_.push_back(WriteJob{payload_bytes, std::move(job)});
-    }
-    write_cv_.notify_one();
-    return true;
+    if (!is_enabled() || !job) return false;
+    return impl_->store.try_enqueue_async_write(payload_bytes, std::move(job));
 }
 
 void SsdStore::enqueue_async_write(std::function<void()> job) {
     (void)try_enqueue_async_write(0ULL, std::move(job));
 }
 
+void SsdStore::set_max_pending_write_bytes(uint64_t max_bytes) noexcept {
+    // magneto semantics: 0 == unbounded (armature treats the cap literally).
+    impl_->store.set_max_pending_write_bytes(max_bytes == 0 ? std::numeric_limits<uint64_t>::max() : max_bytes);
+}
+
+uint64_t SsdStore::max_pending_write_bytes() const noexcept {
+    const uint64_t cap = impl_->store.max_pending_write_bytes();
+    return cap == std::numeric_limits<uint64_t>::max() ? 0ULL : cap;
+}
+
+uint64_t SsdStore::pending_write_bytes() const noexcept {
+    return impl_->store.pending_write_bytes();
+}
+
+uint64_t SsdStore::dropped_writes_total() const noexcept {
+    return impl_->store.dropped_writes_total();
+}
+
 void SsdStore::enqueue_priority_read(std::function<void()> job) {
-    if (!enabled_) return;
-    {
-        std::unique_lock<std::mutex> lk(queue_mu_);
-        task_queue_.push_front(std::move(job));
-    }
-    queue_cv_.notify_one();
+    if (!is_enabled() || !job) return;
+    impl_->store.enqueue_priority_read(std::move(job));
 }
 
 void SsdStore::flush_pending() {
-    auto drain_writes = [this]() {
-        const bool prev_worker = g_in_ssd_worker;
-        g_in_ssd_worker = true;
-        while (true) {
-            WriteJob job;
-            {
-                std::unique_lock<std::mutex> lk(write_mu_);
-                if (write_queue_.empty()) break;
-                job = std::move(write_queue_.front());
-                write_queue_.pop_front();
-                active_writes_ += 1;
-            }
-            if (job.fn) {
-                job.fn();
-                job.fn = nullptr;
-            }
-            {
-                std::unique_lock<std::mutex> lk(write_mu_);
-                pending_write_bytes_ = (pending_write_bytes_ >= job.bytes)
-                                           ? (pending_write_bytes_ - job.bytes)
-                                           : 0ULL;
-                active_writes_ -= 1;
-                if (write_queue_.empty() && active_writes_ == 0) {
-                    write_idle_cv_.notify_all();
-                }
-            }
-        }
-        g_in_ssd_worker = prev_worker;
-    };
-
-    size_t queued = 0;
-    {
-        std::lock_guard<std::mutex> lk(write_mu_);
-        queued = write_queue_.size();
-    }
-    if (queued > 0 && !g_in_ssd_worker) {
-        const size_t helpers = std::min(workers_.size(), queued > 1 ? (queued - 1) : 0);
-        for (size_t h = 0; h < helpers; ++h) {
-            enqueue_priority_read(drain_writes);
-        }
-        drain_writes();
-    }
-    {
-        std::unique_lock<std::mutex> lk(write_mu_);
-        write_idle_cv_.wait(lk, [this]() { return write_queue_.empty() && active_writes_ == 0; });
-    }
-    if (!g_in_ssd_worker) {
-        std::unique_lock<std::mutex> lk(queue_mu_);
-        idle_cv_.wait(lk, [this]() { return task_queue_.empty() && active_tasks_ == 0; });
-    }
+    if (!is_enabled()) return;
+    impl_->store.flush_pending();
 }
 
-std::string SsdStore::page_path(const Hash256& page_hash) const {
-    return pages_dir_ + "/" + hash_to_hex(page_hash) + ".ips";
+// ----------------------------------------------------------------------------------------------------------------
+// Telemetry
+// ----------------------------------------------------------------------------------------------------------------
+
+uint64_t SsdStore::current_disk_bytes() const noexcept { return impl_->store.stats().disk_bytes; }
+uint64_t SsdStore::max_disk_bytes() const noexcept { return is_enabled() ? impl_->max_bytes : 0ULL; }
+uint64_t SsdStore::hits_total() const noexcept { return impl_->store.stats().hits; }
+uint64_t SsdStore::read_bytes_total() const noexcept { return impl_->store.stats().read_bytes; }
+double   SsdStore::read_seconds_total() const noexcept { return impl_->store.stats().read_secs; }
+uint64_t SsdStore::writes_total() const noexcept { return impl_->store.stats().writes_total; }
+uint64_t SsdStore::evictions_total() const noexcept { return impl_->store.stats().evictions_total; }
+uint64_t SsdStore::direct_io_opens_total() const noexcept { return impl_->store.stats().direct_io_opens; }
+uint64_t SsdStore::buffered_fallback_opens_total() const noexcept {
+    return impl_->store.stats().buffered_fallback_opens;
 }
 
-std::string SsdStore::tail_path(const Hash256& entry_hash) const {
-    return tails_dir_ + "/" + hash_to_hex(entry_hash) + ".idt";
-}
+// ----------------------------------------------------------------------------------------------------------------
+// Global pages (.ips)
+// ----------------------------------------------------------------------------------------------------------------
 
 bool SsdStore::has_global_page(const Hash256& page_hash) const {
-    if (!enabled_) return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = entries_.find(page_hash);
-    return it != entries_.end() && !it->second.first.is_tail;
-}
-
-bool SsdStore::has_leaf_tail(const Hash256& entry_hash) const {
-    if (!enabled_) return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = entries_.find(entry_hash);
-    return it != entries_.end() && it->second.first.is_tail;
-}
-
-std::vector<uint32_t> SsdStore::tail_prompt_lengths() const {
-    std::vector<uint32_t> out;
-    if (!enabled_) return out;
-    std::lock_guard<std::mutex> lock(mu_);
-    out.reserve(entries_.size());
-    for (const auto& kv : entries_) {
-        if (kv.second.first.is_tail && kv.second.first.prompt_len > 0) {
-            out.push_back(kv.second.first.prompt_len);
-        }
-    }
-    return out;
-}
-
-bool SsdStore::try_claim_async_write(const Hash256& key) {
-    if (!enabled_) return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (entries_.find(key) != entries_.end()) return false;
-    auto [it, inserted] = pending_writes_.insert(key);
-    return inserted;
-}
-
-void SsdStore::release_async_write_claim(const Hash256& key) {
-    std::lock_guard<std::mutex> lock(mu_);
-    pending_writes_.erase(key);
+    return is_enabled() && impl_->store.has_page(page_hash);
 }
 
 Status SsdStore::write_global_page(const Hash256& page_hash,
@@ -453,83 +244,35 @@ Status SsdStore::write_global_page(const Hash256& page_hash,
                                    KVDtype kv_dtype,
                                    const void* payload_16k_aligned,
                                    uint64_t payload_bytes) {
-    if (!enabled_) {
+    if (!is_enabled()) {
         return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
     }
     if (payload_16k_aligned == nullptr || payload_bytes == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "write_global_page: empty payload");
     }
+    if (!impl_->geometry_matches(page_tokens, kv_dtype)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "write_global_page: page geometry differs from SsdStore::init()");
+    }
 
     const uint64_t aligned_payload_bytes = align_up(payload_bytes, kSsdFileAlign);
-    const uint64_t total_file_bytes      = kSsdFileAlign + aligned_payload_bytes;
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        evict_to_quota_locked(total_file_bytes);
-    }
-
-    AlignedBuffer hdr_buf;
-    Status st = AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf);
-    if (!st.ok()) return st;
-
-    auto* hdr = reinterpret_cast<SsdGlobalPageHeader*>(hdr_buf.ptr);
-    std::memset(hdr, 0, sizeof(SsdGlobalPageHeader));
-    std::memcpy(hdr->magic, kSsdGlobalPageMagic, 4);
-    hdr->format_version  = 1;
-    hdr->page_tokens     = page_tokens;
-    hdr->kv_dtype        = static_cast<uint8_t>(kv_dtype);
-    hdr->num_full_visits = static_cast<uint8_t>(kNumFullVisits);
-    hdr->reserved_u16    = kChecksumTag;
-    hdr->kv_heads        = kNumKVHeads;
-    hdr->head_dim        = kHeadDim;
-    hdr->payload_bytes   = aligned_payload_bytes;
-    std::memcpy(hdr->build_fp, build_fp_.data(), 32);
-    std::memcpy(hdr->prefix_hash, page_hash.data(), 32);
-
-    const void* write_payload_ptr = payload_16k_aligned;
-    AlignedBuffer bounce_buf;
+    const void*    write_ptr             = payload_16k_aligned;
+    AlignedBuffer  bounce;
     if (!is_16k_aligned_ptr(payload_16k_aligned) || aligned_payload_bytes != payload_bytes) {
-        st = AlignedBuffer::allocate(aligned_payload_bytes, &bounce_buf);
+        Status st = AlignedBuffer::allocate(aligned_payload_bytes, &bounce);
         if (!st.ok()) return st;
-        std::memcpy(bounce_buf.ptr, payload_16k_aligned, static_cast<size_t>(payload_bytes));
-        write_payload_ptr = bounce_buf.ptr;
+        std::memcpy(bounce.ptr, payload_16k_aligned, static_cast<size_t>(payload_bytes));
+        if (aligned_payload_bytes > payload_bytes) {
+            std::memset(bounce.ptr + payload_bytes, 0, static_cast<size_t>(aligned_payload_bytes - payload_bytes));
+        }
+        write_ptr = bounce.ptr;
     }
 
-    Hash256 payload_csum = blake3_ssd_payload_checksum(write_payload_ptr, aligned_payload_bytes);
-    std::memcpy(hdr->padding, payload_csum.data(), 32);
-
-    std::string final_path = page_path(page_hash);
-    uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-    std::string tmp_path = final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
-
-    bool used_direct = false;
-    int fd = open_direct_or_fallback(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644, &used_direct);
-    if (fd < 0) {
-        return Status::Err(ErrorCode::IoError, "Failed to open temporary .ips file for write");
-    }
-
-    st = pwrite_all_aligned(fd, hdr_buf.ptr, kSsdFileAlign, 0);
-    if (st.ok()) {
-        st = pwrite_all_aligned(fd, write_payload_ptr, aligned_payload_bytes, kSsdFileAlign);
-    }
-    finish_fd(fd, used_direct);
-
-    if (!st.ok()) {
-        ::unlink(tmp_path.c_str());
-        return st;
-    }
-
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-        ::unlink(tmp_path.c_str());
-        return Status::Err(ErrorCode::IoError, "Failed to atomically rename .ips file");
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        record_file_locked(page_hash, false, total_file_bytes, final_path);
-    }
-    writes_total_.fetch_add(1, std::memory_order_relaxed);
-    return Status::Ok();
+    Status st = impl_->store.write_page(page_hash, write_ptr, aligned_payload_bytes);
+    // The pre-armature store dropped the async-write claim when the file was recorded; armature keeps it until
+    // released, which would block re-writing a page that quota eviction later removed.
+    if (st.ok()) impl_->store.release_async_write_claim(page_hash);
+    return st;
 }
 
 Status SsdStore::read_global_page(const Hash256& page_hash,
@@ -539,88 +282,35 @@ Status SsdStore::read_global_page(const Hash256& page_hash,
                                   uint64_t expected_payload_bytes,
                                   uint64_t* out_bytes_read,
                                   double* out_elapsed_ms) {
-    if (!enabled_) {
+    if (!is_enabled()) {
         return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
     }
     if (dst_16k_aligned == nullptr || expected_payload_bytes == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "read_global_page: invalid destination");
     }
-
-    auto t0 = std::chrono::steady_clock::now();
-    std::string path = page_path(page_hash);
-
-    bool used_direct = false;
-    int fd = open_direct_or_fallback(path.c_str(), O_RDONLY, 0, &used_direct);
-    if (fd < 0) {
-        return Status::Err(ErrorCode::IoError, "Global page .ips file not found");
+    if (!impl_->geometry_matches(expected_page_tokens, expected_dtype)) {
+        return Status::Err(ErrorCode::FormatError, "SsdGlobalPageHeader validation failed (geometry mismatch)");
     }
 
-    alignas(16384) thread_local uint8_t tl_ips_hdr[kSsdFileAlign];
-    Status st = pread_all_aligned(fd, tl_ips_hdr, kSsdFileAlign, 0);
-    if (!st.ok()) {
-        finish_fd(fd, used_direct);
-        return st;
-    }
-
-    const auto* hdr = reinterpret_cast<const SsdGlobalPageHeader*>(tl_ips_hdr);
+    const auto     t0              = std::chrono::steady_clock::now();
     const uint64_t aligned_expected = align_up(expected_payload_bytes, kSsdFileAlign);
 
-    if (std::memcmp(hdr->magic, kSsdGlobalPageMagic, 4) != 0 ||
-        hdr->format_version != 1 ||
-        hdr->page_tokens != expected_page_tokens ||
-        hdr->kv_dtype != static_cast<uint8_t>(expected_dtype) ||
-        hdr->num_full_visits != kNumFullVisits ||
-        hdr->kv_heads != kNumKVHeads ||
-        hdr->head_dim != kHeadDim ||
-        hdr->payload_bytes != aligned_expected ||
-        std::memcmp(hdr->build_fp, build_fp_.data(), 32) != 0 ||
-        std::memcmp(hdr->prefix_hash, page_hash.data(), 32) != 0) {
-        finish_fd(fd, used_direct);
-        return Status::Err(ErrorCode::FormatError, "SsdGlobalPageHeader validation failed");
-    }
-
-    void* read_target = dst_16k_aligned;
+    void*         read_target = dst_16k_aligned;
     AlignedBuffer bounce;
     if (!is_16k_aligned_ptr(dst_16k_aligned) || aligned_expected != expected_payload_bytes) {
-        st = AlignedBuffer::allocate(aligned_expected, &bounce);
-        if (!st.ok()) {
-            finish_fd(fd, used_direct);
-            return st;
-        }
+        Status st = AlignedBuffer::allocate(aligned_expected, &bounce);
+        if (!st.ok()) return st;
         read_target = bounce.ptr;
     }
 
-    st = pread_all_aligned(fd, read_target, aligned_expected, kSsdFileAlign);
-    finish_fd(fd, used_direct);
+    Status st = impl_->store.read_page(page_hash, read_target, aligned_expected);
     if (!st.ok()) return st;
-
-    if (hdr->reserved_u16 == kChecksumTag) {
-        Hash256 actual_csum = blake3_ssd_payload_checksum(read_target, aligned_expected);
-        if (std::memcmp(actual_csum.data(), hdr->padding, 32) != 0) {
-            return Status::Err(ErrorCode::FormatError, "SsdGlobalPage payload BLAKE3 checksum mismatch");
-        }
-    }
-
     if (read_target != dst_16k_aligned) {
         std::memcpy(dst_16k_aligned, read_target, static_cast<size_t>(expected_payload_bytes));
     }
 
-    auto t1 = std::chrono::steady_clock::now();
-    uint64_t ns = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-    uint64_t total_read = kSsdFileAlign + aligned_expected;
-
-    hits_total_.fetch_add(1, std::memory_order_relaxed);
-    read_bytes_total_.fetch_add(total_read, std::memory_order_relaxed);
-    read_ns_total_.fetch_add(ns, std::memory_order_relaxed);
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        touch_lru_locked(page_hash);
-    }
-
-    if (out_bytes_read != nullptr) *out_bytes_read = total_read;
-    if (out_elapsed_ms != nullptr) *out_elapsed_ms = static_cast<double>(ns) * 1e-6;
+    if (out_bytes_read != nullptr) *out_bytes_read = kSsdFileAlign + aligned_expected;
+    if (out_elapsed_ms != nullptr) *out_elapsed_ms = elapsed_ms_since(t0);
     return Status::Ok();
 }
 
@@ -631,158 +321,133 @@ Status SsdStore::read_global_pages_batch(const std::vector<Hash256>& page_hashes
                                          uint64_t expected_page_bytes,
                                          uint64_t* out_total_bytes_read,
                                          double* out_elapsed_ms) {
+    if (out_total_bytes_read != nullptr) *out_total_bytes_read = 0;
+    if (out_elapsed_ms != nullptr) *out_elapsed_ms = 0.0;
     if (page_hashes.size() != dst_ptrs_16k_aligned.size()) {
         return Status::Err(ErrorCode::InvalidArgument, "read_global_pages_batch: size mismatch");
     }
-    if (page_hashes.empty()) {
-        if (out_total_bytes_read) *out_total_bytes_read = 0;
-        if (out_elapsed_ms) *out_elapsed_ms = 0.0;
-        return Status::Ok();
+    if (page_hashes.empty()) return Status::Ok();
+    if (!is_enabled()) {
+        return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
+    }
+    if (expected_page_bytes == 0) {
+        return Status::Err(ErrorCode::InvalidArgument, "read_global_pages_batch: invalid page size");
+    }
+    if (!impl_->geometry_matches(expected_page_tokens, expected_dtype)) {
+        return Status::Err(ErrorCode::FormatError, "SsdGlobalPageHeader validation failed (geometry mismatch)");
     }
 
-    if (page_hashes.size() == 1 || workers_.empty()) {
-        uint64_t total_b = 0;
-        double   total_ms = 0.0;
-        for (size_t i = 0; i < page_hashes.size(); ++i) {
-            uint64_t b = 0;
-            double ms = 0.0;
-            Status st = read_global_page(page_hashes[i], expected_page_tokens, expected_dtype,
-                                         dst_ptrs_16k_aligned[i], expected_page_bytes, &b, &ms);
-            if (!st.ok()) return st;
-            total_b  += b;
-            total_ms += ms;
+    // Fast path: exact 16 KiB multiples into aligned destinations -> armature's parallel batch reader.
+    bool direct = (align_up(expected_page_bytes, kSsdFileAlign) == expected_page_bytes);
+    for (void* d : dst_ptrs_16k_aligned) {
+        if (d == nullptr || !is_16k_aligned_ptr(d)) {
+            direct = false;
+            break;
         }
-        if (out_total_bytes_read) *out_total_bytes_read = total_b;
-        if (out_elapsed_ms) *out_elapsed_ms = total_ms;
-        return Status::Ok();
+    }
+    if (direct) {
+        return impl_->store.read_pages_batch(page_hashes, dst_ptrs_16k_aligned, expected_page_bytes,
+                                             out_total_bytes_read, out_elapsed_ms);
     }
 
-    auto t0 = std::chrono::steady_clock::now();
-    const size_t n = page_hashes.size();
-    std::vector<Status> statuses(n);
-    std::atomic<size_t> next_page{0};
+    // Bounce path (padded geometries): per-page reads fanned out over up to `io_threads` threads.
+    const auto   t0 = std::chrono::steady_clock::now();
+    const size_t n  = page_hashes.size();
+    std::atomic<size_t>   next{0};
     std::atomic<uint64_t> bytes_acc{0};
-    std::mutex done_mu;
-    std::condition_variable done_cv;
+    std::mutex            err_mu;
+    Status                first_err = Status::Ok();
 
-    auto run_pages = [&]() {
-        while (true) {
-            size_t i = next_page.fetch_add(1, std::memory_order_relaxed);
-            if (i >= n) break;
-            uint64_t b = 0;
-            statuses[i] = read_global_page(page_hashes[i], expected_page_tokens, expected_dtype,
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) return;
+            uint64_t b  = 0;
+            Status   st = read_global_page(page_hashes[i], expected_page_tokens, expected_dtype,
                                            dst_ptrs_16k_aligned[i], expected_page_bytes, &b, nullptr);
-            bytes_acc.fetch_add(b, std::memory_order_relaxed);
+            if (st.ok()) {
+                bytes_acc.fetch_add(b, std::memory_order_relaxed);
+            } else {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (first_err.ok()) first_err = std::move(st);
+            }
         }
     };
+    const size_t spawn = std::min<size_t>(impl_->io_threads, n);
+    std::vector<std::thread> threads;
+    threads.reserve(spawn > 0 ? spawn - 1 : 0);
+    for (size_t i = 1; i < spawn; ++i) threads.emplace_back(worker);
+    worker();
+    for (auto& t : threads) t.join();
 
-    const size_t helpers = g_in_ssd_worker ? 0 : std::min(workers_.size(), n - 1);
-    size_t active_runners = helpers + 1;
-    for (size_t h = 0; h < helpers; ++h) {
-        enqueue_priority_read([&]() {
-            run_pages();
-            std::lock_guard<std::mutex> lk(done_mu);
-            if (--active_runners == 0) {
-                done_cv.notify_all();
-            }
-        });
-    }
-    run_pages();
-    {
-        std::unique_lock<std::mutex> lk(done_mu);
-        --active_runners;
-        done_cv.wait(lk, [&]() { return active_runners == 0; });
-    }
-
-    auto t1 = std::chrono::steady_clock::now();
-    double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    for (size_t i = 0; i < n; ++i) {
-        if (!statuses[i].ok()) return statuses[i];
-    }
-
-    if (out_total_bytes_read) *out_total_bytes_read = bytes_acc.load(std::memory_order_relaxed);
-    if (out_elapsed_ms) *out_elapsed_ms = wall_ms;
+    if (!first_err.ok()) return first_err;
+    if (out_total_bytes_read != nullptr) *out_total_bytes_read = bytes_acc.load(std::memory_order_relaxed);
+    if (out_elapsed_ms != nullptr) *out_elapsed_ms = elapsed_ms_since(t0);
     return Status::Ok();
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// Leaf tails (.idt)
+// ----------------------------------------------------------------------------------------------------------------
+
+bool SsdStore::has_leaf_tail(const Hash256& entry_hash) const {
+    return is_enabled() && impl_->store.has_leaf_snapshot(entry_hash);
+}
+
+std::vector<uint32_t> SsdStore::tail_prompt_lengths() const {
+    if (!is_enabled()) return {};
+    return impl_->store.tail_prompt_lengths();
+}
+
 Status SsdStore::write_leaf_tail(const LeafRingSnapshotData& snap) {
-    if (!enabled_) {
+    if (!is_enabled()) {
         return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
     }
     if (!snap.payload.valid() || snap.prompt_len == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "write_leaf_tail: invalid snapshot");
     }
-
     const uint64_t raw_payload_bytes     = snap.total_payload_bytes();
     const uint64_t aligned_payload_bytes = align_up(raw_payload_bytes, kSsdFileAlign);
-    const uint64_t total_file_bytes      = kSsdFileAlign + aligned_payload_bytes;
-
+    if (raw_payload_bytes == 0) {
+        return Status::Err(ErrorCode::InvalidArgument, "write_leaf_tail: empty payload");
+    }
     if (snap.payload.size < aligned_payload_bytes) {
         return Status::Err(ErrorCode::InvalidArgument, "write_leaf_tail: payload buffer smaller than aligned size");
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        evict_to_quota_locked(total_file_bytes);
+    armature::cache::RecurrentStateSnapshot rs;
+    BorrowedPayload view(&rs.payload, snap.payload.ptr, aligned_payload_bytes); // zero-copy; declared after `rs`
+
+    rs.entry_hash     = snap.entry_hash;
+    rs.build_fp       = impl_->build_fp;
+    rs.prompt_len     = snap.prompt_len;
+    rs.model_family   = std::string(armature::families::kInkling2);
+    rs.layout_version = kSnapshotLayoutVersion;
+    rs.num_sections   = 4;
+
+    // Payload layout (unchanged from v0.5.0): swa | conv | draft | hot-bf16, each as a tagged section.
+    const uint32_t tags[4]  = {kTagSwa, kTagConv, kTagDraft, kTagHot};
+    const uint64_t bytes[4] = {snap.swa_bytes, snap.conv_bytes, snap.draft_bytes, snap.hot_bf16_bytes};
+    uint64_t       off      = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        armature::SnapshotSectionDesc d{};
+        d.tag    = tags[i];
+        d.flags  = 0;
+        d.offset = off;
+        d.bytes  = bytes[i];
+        rs.sections[i] = d;
+        off += bytes[i];
     }
 
-    AlignedBuffer hdr_buf;
-    Status st = AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf);
-    if (!st.ok()) return st;
+    rs.ring.swa_rows        = snap.swa_rows;
+    rs.ring.draft_ctx_rows  = snap.draft_ctx_rows;
+    rs.ring.kv_dtype        = static_cast<uint8_t>(snap.kv_dtype);
+    rs.ring.has_draft_state = snap.has_draft_state;
 
-    auto* hdr = reinterpret_cast<SsdLeafTailHeader*>(hdr_buf.ptr);
-    std::memset(hdr, 0, sizeof(SsdLeafTailHeader));
-    std::memcpy(hdr->magic, kSsdLeafTailMagic, 4);
-    hdr->format_version  = 1;
-    hdr->prompt_len      = snap.prompt_len;
-    hdr->swa_rows        = snap.swa_rows;
-    hdr->draft_ctx_rows  = snap.draft_ctx_rows;
-    hdr->kv_dtype        = static_cast<uint8_t>(snap.kv_dtype);
-    hdr->has_draft_state = snap.has_draft_state;
-    hdr->reserved_u16    = kChecksumTag;
-    hdr->swa_bytes       = snap.swa_bytes;
-    hdr->conv_bytes      = snap.conv_bytes;
-    hdr->draft_bytes     = snap.draft_bytes;
-    hdr->hot_bf16_bytes  = snap.hot_bf16_bytes;
-    std::memcpy(hdr->build_fp, build_fp_.data(), 32);
-    std::memcpy(hdr->entry_hash, snap.entry_hash.data(), 32);
-
-    Hash256 payload_csum = blake3_ssd_payload_checksum(snap.payload.ptr, aligned_payload_bytes);
-    std::memcpy(hdr->padding, payload_csum.data(), 32);
-
-    std::string final_path = tail_path(snap.entry_hash);
-    uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-    std::string tmp_path = final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
-
-    bool used_direct = false;
-    int fd = open_direct_or_fallback(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644, &used_direct);
-    if (fd < 0) {
-        return Status::Err(ErrorCode::IoError, "Failed to open temporary .idt file for write");
-    }
-
-    st = pwrite_all_aligned(fd, hdr_buf.ptr, kSsdFileAlign, 0);
-    if (st.ok()) {
-        st = pwrite_striped_aligned(fd, snap.payload.ptr, aligned_payload_bytes, kSsdFileAlign);
-    }
-    finish_fd(fd, used_direct);
-
-    if (!st.ok()) {
-        ::unlink(tmp_path.c_str());
-        return st;
-    }
-
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-        ::unlink(tmp_path.c_str());
-        return Status::Err(ErrorCode::IoError, "Failed to atomically rename .idt file");
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        record_file_locked(snap.entry_hash, true, total_file_bytes, final_path, snap.prompt_len);
-    }
-    writes_total_.fetch_add(1, std::memory_order_relaxed);
-    return Status::Ok();
+    Status st = impl_->store.write_leaf_snapshot(rs);
+    // See write_global_page(): armature does not auto-release async-write claims.
+    if (st.ok()) impl_->store.release_async_write_claim(snap.entry_hash);
+    return st;
 }
 
 Status SsdStore::read_leaf_tail(const Hash256& entry_hash,
@@ -790,242 +455,84 @@ Status SsdStore::read_leaf_tail(const Hash256& entry_hash,
                                 LeafRingSnapshotData* out_snap,
                                 uint64_t* out_bytes_read,
                                 double* out_elapsed_ms) {
-    if (!enabled_) {
+    if (!is_enabled()) {
         return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
     }
     if (out_snap == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "read_leaf_tail: out_snap is null");
     }
 
-    auto t0 = std::chrono::steady_clock::now();
-    std::string path = tail_path(entry_hash);
+    const auto        t0   = std::chrono::steady_clock::now();
+    const std::string path = tail_path(entry_hash);
 
-    bool used_direct = false;
-    int fd = open_direct_or_fallback(path.c_str(), O_RDONLY, 0, &used_direct);
-    if (fd < 0) {
-        return Status::Err(ErrorCode::IoError, "Leaf tail .idt file not found");
+    // The payload size is only known from the file: stat it, allocate a magneto (pooled, pre-faulted) buffer of
+    // exactly that size and let armature pread (striped across its read pool) + verify straight into it.
+    // A concurrent rewrite of the same key can change the size between stat and read: retry once.
+    AlignedBuffer                           payload;
+    armature::cache::RecurrentStateSnapshot meta;
+    uint64_t                                payload_bytes = 0;
+    Status                                  st = Status::Ok();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::error_code ec;
+        const uintmax_t fsize = std::filesystem::file_size(path, ec);
+        if (ec) {
+            return Status::Err(ErrorCode::IoError, "Leaf tail .idt file not found");
+        }
+        if (fsize <= kSsdFileAlign || ((fsize - kSsdFileAlign) % kSsdFileAlign) != 0 ||
+            (fsize - kSsdFileAlign) > kMaxLeafTailBytes) {
+            return Status::Err(ErrorCode::FormatError, "SsdLeafTail file size invalid");
+        }
+        const uint64_t expect_payload = static_cast<uint64_t>(fsize) - kSsdFileAlign;
+        st = AlignedBuffer::allocate(expect_payload, &payload);
+        if (!st.ok()) return st;
+
+        payload_bytes = 0;
+        st = impl_->store.read_leaf_snapshot_into(entry_hash, payload.ptr, payload.size, &meta, &payload_bytes);
+        if (st.ok()) break;
+        payload.reset();
+        if (st.code != ErrorCode::InvalidArgument) return st; // genuine miss / corruption: no retry
     }
-
-    alignas(16384) thread_local uint8_t tl_idt_hdr[kSsdFileAlign];
-    Status st = pread_all_aligned(fd, tl_idt_hdr, kSsdFileAlign, 0);
-    if (!st.ok()) {
-        finish_fd(fd, used_direct);
-        return st;
-    }
-
-    const auto* hdr = reinterpret_cast<const SsdLeafTailHeader*>(tl_idt_hdr);
-    if (std::memcmp(hdr->magic, kSsdLeafTailMagic, 4) != 0 ||
-        hdr->format_version != 1 ||
-        hdr->prompt_len == 0 ||
-        hdr->kv_dtype != static_cast<uint8_t>(expected_dtype) ||
-        std::memcmp(hdr->build_fp, build_fp_.data(), 32) != 0 ||
-        std::memcmp(hdr->entry_hash, entry_hash.data(), 32) != 0) {
-        finish_fd(fd, used_direct);
-        return Status::Err(ErrorCode::FormatError, "SsdLeafTailHeader validation failed");
-    }
-
-    uint64_t raw_payload = hdr->swa_bytes + hdr->conv_bytes + hdr->draft_bytes + hdr->hot_bf16_bytes;
-    uint64_t aligned_payload = align_up(raw_payload, kSsdFileAlign);
-
-    out_snap->entry_hash      = entry_hash;
-    out_snap->build_fp        = build_fp_;
-    out_snap->prompt_len      = hdr->prompt_len;
-    out_snap->swa_rows        = hdr->swa_rows;
-    out_snap->draft_ctx_rows  = hdr->draft_ctx_rows;
-    out_snap->kv_dtype        = expected_dtype;
-    out_snap->has_draft_state = hdr->has_draft_state;
-    out_snap->swa_bytes       = hdr->swa_bytes;
-    out_snap->conv_bytes      = hdr->conv_bytes;
-    out_snap->draft_bytes     = hdr->draft_bytes;
-    out_snap->hot_bf16_bytes  = hdr->hot_bf16_bytes;
-
-    st = AlignedBuffer::allocate(aligned_payload, &out_snap->payload);
-    if (!st.ok()) {
-        finish_fd(fd, used_direct);
-        return st;
-    }
-
-    st = pread_striped_aligned(fd, out_snap->payload.ptr, aligned_payload, kSsdFileAlign);
-    finish_fd(fd, used_direct);
     if (!st.ok()) return st;
 
-    if (hdr->reserved_u16 == kChecksumTag) {
-        Hash256 actual_csum = blake3_ssd_payload_checksum(out_snap->payload.ptr, aligned_payload);
-        if (std::memcmp(actual_csum.data(), hdr->padding, 32) != 0) {
-            out_snap->payload.reset();
-            return Status::Err(ErrorCode::FormatError, "SsdLeafTail payload BLAKE3 checksum mismatch");
+    if (meta.ring.kv_dtype != static_cast<uint8_t>(expected_dtype)) {
+        payload.reset();
+        return Status::Err(ErrorCode::FormatError, "SsdLeafTailHeader validation failed (kv_dtype mismatch)");
+    }
+
+    uint64_t swa = 0, conv = 0, draft = 0, hot = 0;
+    bool     sections_ok = (meta.num_sections <= armature::kMaxSnapshotSections);
+    for (uint32_t i = 0; sections_ok && i < meta.num_sections; ++i) {
+        const armature::SnapshotSectionDesc& d = meta.sections[i];
+        if (d.bytes > payload_bytes) {
+            sections_ok = false;
+            break;
         }
+        if (d.tag == kTagSwa) swa = d.bytes;
+        else if (d.tag == kTagConv) conv = d.bytes;
+        else if (d.tag == kTagDraft) draft = d.bytes;
+        else if (d.tag == kTagHot) hot = d.bytes;
+    }
+    if (!sections_ok || align_up(swa + conv + draft + hot, kSsdFileAlign) != payload_bytes) {
+        payload.reset();
+        return Status::Err(ErrorCode::FormatError, "SsdLeafTail section table inconsistent with payload size");
     }
 
-    auto t1 = std::chrono::steady_clock::now();
-    uint64_t ns = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-    uint64_t total_read = kSsdFileAlign + aligned_payload;
+    out_snap->entry_hash      = entry_hash;
+    out_snap->build_fp        = impl_->build_fp;
+    out_snap->prompt_len      = meta.prompt_len;
+    out_snap->swa_rows        = meta.ring.swa_rows;
+    out_snap->draft_ctx_rows  = meta.ring.draft_ctx_rows;
+    out_snap->kv_dtype        = expected_dtype;
+    out_snap->has_draft_state = meta.ring.has_draft_state;
+    out_snap->swa_bytes       = swa;
+    out_snap->conv_bytes      = conv;
+    out_snap->draft_bytes     = draft;
+    out_snap->hot_bf16_bytes  = hot;
+    out_snap->payload         = std::move(payload);
 
-    hits_total_.fetch_add(1, std::memory_order_relaxed);
-    read_bytes_total_.fetch_add(total_read, std::memory_order_relaxed);
-    read_ns_total_.fetch_add(ns, std::memory_order_relaxed);
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        touch_lru_locked(entry_hash);
-    }
-
-    if (out_bytes_read != nullptr) *out_bytes_read = total_read;
-    if (out_elapsed_ms != nullptr) *out_elapsed_ms = static_cast<double>(ns) * 1e-6;
+    if (out_bytes_read != nullptr) *out_bytes_read = kSsdFileAlign + payload_bytes;
+    if (out_elapsed_ms != nullptr) *out_elapsed_ms = elapsed_ms_since(t0);
     return Status::Ok();
-}
-
-void SsdStore::touch_lru_locked(const Hash256& key) {
-    auto it = entries_.find(key);
-    if (it == entries_.end()) return;
-    lru_list_.erase(it->second.second);
-    lru_list_.push_front(key);
-    it->second.second = lru_list_.begin();
-}
-
-Status SsdStore::pread_striped_aligned(int fd, void* dst, uint64_t aligned_bytes, uint64_t file_offset) {
-    constexpr uint64_t kMinStripeBytes = 2ULL * 1024 * 1024;
-    if (workers_.empty() || g_in_ssd_worker || aligned_bytes <= kMinStripeBytes) {
-        return pread_all_aligned(fd, dst, aligned_bytes, file_offset);
-    }
-
-    uint64_t raw_stripe = align_up(aligned_bytes / std::min<uint64_t>(16ULL, workers_.size() + 1ULL), kSsdFileAlign);
-    uint64_t stripe_bytes = std::max<uint64_t>(kMinStripeBytes, raw_stripe);
-    size_t num_stripes = static_cast<size_t>((aligned_bytes + stripe_bytes - 1ULL) / stripe_bytes);
-    if (num_stripes <= 1) {
-        return pread_all_aligned(fd, dst, aligned_bytes, file_offset);
-    }
-
-    auto* base = static_cast<uint8_t*>(dst);
-    std::vector<Status> statuses(num_stripes);
-    std::atomic<size_t> next_stripe{0};
-    std::mutex done_mu;
-    std::condition_variable done_cv;
-
-    auto run_stripes = [&]() {
-        while (true) {
-            size_t idx = next_stripe.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= num_stripes) break;
-            uint64_t off = static_cast<uint64_t>(idx) * stripe_bytes;
-            uint64_t len = std::min<uint64_t>(stripe_bytes, aligned_bytes - off);
-            statuses[idx] = pread_all_aligned(fd, base + off, len, file_offset + off);
-        }
-    };
-
-    size_t helpers = std::min(workers_.size(), num_stripes - 1);
-    size_t active_runners = helpers + 1;
-    for (size_t i = 0; i < helpers; ++i) {
-        enqueue_priority_read([&]() {
-            run_stripes();
-            std::lock_guard<std::mutex> lk(done_mu);
-            if (--active_runners == 0) {
-                done_cv.notify_all();
-            }
-        });
-    }
-    run_stripes();
-
-    {
-        std::unique_lock<std::mutex> lk(done_mu);
-        --active_runners;
-        done_cv.wait(lk, [&]() { return active_runners == 0; });
-    }
-
-    for (size_t i = 0; i < num_stripes; ++i) {
-        if (!statuses[i].ok()) return statuses[i];
-    }
-    return Status::Ok();
-}
-
-Status SsdStore::pwrite_striped_aligned(int fd, const void* src, uint64_t aligned_bytes, uint64_t file_offset) {
-    constexpr uint64_t kMinStripeBytes = 2ULL * 1024 * 1024;
-    if (workers_.empty() || g_in_ssd_worker || aligned_bytes <= kMinStripeBytes) {
-        return pwrite_all_aligned(fd, src, aligned_bytes, file_offset);
-    }
-
-    uint64_t raw_stripe = align_up(aligned_bytes / std::min<uint64_t>(16ULL, workers_.size() + 1ULL), kSsdFileAlign);
-    uint64_t stripe_bytes = std::max<uint64_t>(kMinStripeBytes, raw_stripe);
-    size_t num_stripes = static_cast<size_t>((aligned_bytes + stripe_bytes - 1ULL) / stripe_bytes);
-    if (num_stripes <= 1) {
-        return pwrite_all_aligned(fd, src, aligned_bytes, file_offset);
-    }
-
-    const auto* base = static_cast<const uint8_t*>(src);
-    std::vector<Status> statuses(num_stripes);
-    std::atomic<size_t> next_stripe{0};
-    std::mutex done_mu;
-    std::condition_variable done_cv;
-
-    auto run_stripes = [&]() {
-        while (true) {
-            size_t idx = next_stripe.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= num_stripes) break;
-            uint64_t off = static_cast<uint64_t>(idx) * stripe_bytes;
-            uint64_t len = std::min<uint64_t>(stripe_bytes, aligned_bytes - off);
-            statuses[idx] = pwrite_all_aligned(fd, base + off, len, file_offset + off);
-        }
-    };
-
-    size_t helpers = std::min(workers_.size(), num_stripes - 1);
-    size_t active_runners = helpers + 1;
-    for (size_t i = 0; i < helpers; ++i) {
-        enqueue_priority_read([&]() {
-            run_stripes();
-            std::lock_guard<std::mutex> lk(done_mu);
-            if (--active_runners == 0) {
-                done_cv.notify_all();
-            }
-        });
-    }
-    run_stripes();
-
-    {
-        std::unique_lock<std::mutex> lk(done_mu);
-        --active_runners;
-        done_cv.wait(lk, [&]() { return active_runners == 0; });
-    }
-
-    for (size_t i = 0; i < num_stripes; ++i) {
-        if (!statuses[i].ok()) return statuses[i];
-    }
-    return Status::Ok();
-}
-
-void SsdStore::record_file_locked(const Hash256& key, bool is_tail, uint64_t file_bytes,
-                                  const std::string& path, uint32_t prompt_len) {
-    pending_writes_.erase(key);
-    auto it = entries_.find(key);
-    if (it != entries_.end()) {
-        uint64_t old_bytes = it->second.first.file_bytes;
-        if (current_bytes_.load(std::memory_order_relaxed) >= old_bytes) {
-            current_bytes_.fetch_sub(old_bytes, std::memory_order_relaxed);
-        }
-        lru_list_.erase(it->second.second);
-        entries_.erase(it);
-    }
-    lru_list_.push_front(key);
-    DiskEntry de{key, is_tail, prompt_len, file_bytes, path};
-    entries_.emplace(key, std::make_pair(std::move(de), lru_list_.begin()));
-    current_bytes_.fetch_add(file_bytes, std::memory_order_relaxed);
-}
-
-void SsdStore::evict_to_quota_locked(uint64_t incoming_bytes) {
-    if (max_bytes_ == 0) return;
-    while (!lru_list_.empty() &&
-           (current_bytes_.load(std::memory_order_relaxed) + incoming_bytes) > max_bytes_) {
-        Hash256 victim = lru_list_.back();
-        lru_list_.pop_back();
-        auto it = entries_.find(victim);
-        if (it != entries_.end()) {
-            ::unlink(it->second.first.path.c_str());
-            uint64_t fbytes = it->second.first.file_bytes;
-            uint64_t cur = current_bytes_.load(std::memory_order_relaxed);
-            current_bytes_.store((cur >= fbytes) ? (cur - fbytes) : 0ULL, std::memory_order_relaxed);
-            entries_.erase(it);
-            evictions_total_.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
 }
 
 } // namespace magneto::cache

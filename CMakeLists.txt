@@ -305,11 +305,11 @@ magneto_add_host_library(magneto_kernels_common
 )
 
 # -----------------------------------------------------------------------------
-# core/cache -> magneto_core_cache (IStatePool, ring snapshots, RadixTree, SsdStore, blake3)
+# core/cache -> magneto_core_cache (IStatePool, ring snapshots, RadixTree/SsdStore adapters over armature::cache, blake3)
 # -----------------------------------------------------------------------------
 magneto_add_host_library(magneto_core_cache
     SOURCE_DIRS core/cache
-    PUBLIC_DEPS magneto_core_hip magneto_kernels_common
+    PUBLIC_DEPS magneto_core_hip magneto_kernels_common armature::cache
     PRIVATE_INCLUDES "${_core}/cache"
 )
 
