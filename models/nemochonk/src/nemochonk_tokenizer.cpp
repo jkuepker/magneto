@@ -40,8 +40,11 @@ std::string scan_version(std::string_view json) {
     const std::string_view head = json.substr(0, std::min<size_t>(json.size(), 1u << 16));
     const size_t k = head.find("\"version\"");
     if (k == std::string_view::npos) return {};
-    const size_t q1 = head.find('"', head.find(':', k) == std::string_view::npos ? k : head.find(':', k));
-    if (q1 == std::string_view::npos) return {};
+    const size_t colon = head.find(':', k + 9); // 9 == strlen("\"version\"")
+    if (colon == std::string_view::npos) return {};
+    size_t q1 = colon + 1;
+    while (q1 < head.size() && (head[q1] == ' ' || head[q1] == '\t' || head[q1] == '\n' || head[q1] == '\r')) ++q1;
+    if (q1 >= head.size() || head[q1] != '"') return {}; // null / non-string value
     const size_t q2 = head.find('"', q1 + 1);
     if (q2 == std::string_view::npos) return {};
     return std::string(head.substr(q1 + 1, q2 - q1 - 1));
@@ -81,7 +84,7 @@ Status TekkenTokenizer::finish(std::unique_ptr<armature::Tokenizer> tok, std::st
 
     eos_.clear();
     if (ids_.eos >= 0) eos_.push_back(ids_.eos);
-    pad_ = ids_.pad;
+    pad_ = inner_->pad_token_id(); // `<pad>` if present, else the `</s>` fallback resolved by armature
 
     const auto* fv = dynamic_cast<const armature::detail::VocabFastView*>(inner_.get());
     num_bpe_       = fv ? fv->num_bpe_tokens() : 0u;

@@ -301,8 +301,14 @@ void OpenAiApiHandler::handle(const HttpRequest& req,
     // armature's router does not read `add_generation_prompt`; extract it here (top level, then
     // `chat_template_kwargs` overriding) and let the foreign renderer apply it to `ChatRenderOptions`.
     struct AgpGuard {
-        ~AgpGuard() { magneto::detail::request_add_generation_prompt().reset(); }
+        // Also drop any parser stashed by `encode_chat` that an early return (HTTP 400) never collected, so it
+        // cannot outlive the request on this worker thread while holding a reference to the tokenizer.
+        ~AgpGuard() {
+            magneto::detail::request_add_generation_prompt().reset();
+            (void)magneto::detail::take_pending_stream_parser();
+        }
     } agp_guard;
+    (void)magneto::detail::take_pending_stream_parser();
     if (req.method == "POST" && req.body.find("add_generation_prompt") != std::string::npos) {
         simdjson::dom::parser  parser;
         simdjson::dom::element root;

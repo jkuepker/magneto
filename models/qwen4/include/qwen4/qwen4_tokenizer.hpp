@@ -1,9 +1,11 @@
 #pragma once
 
 // models/qwen4/include/qwen4/qwen4_tokenizer.hpp — Qwen4 tiktoken tokenizer, segment-based chat encoder and
-// streaming reasoning / XML tool-call parser: thin `ITokenizer` / `IChatEncoder` adapters over
-// `armature::tokenizer` (third_party/armature `hf_bpe_loader.cpp`, `qwen4_template.cpp`, `qwen4_parser.cpp`).
-// Pure C++20; the BPE core, ChatML template and `<think>` / `<tool_call>` state machine live in armature.
+// streaming reasoning / XML tool-call parser. The tokenizer is a thin `ITokenizer` adapter over
+// `armature::tokenizer` (third_party/armature `hf_bpe_loader.cpp`: BPE core, specials, pre-tokenizer).
+// The ChatML framing (`Qwen4ChatEncoder`) and `<think>` / `<tool_call>` parser (`Qwen4StreamParser`) are
+// magneto-owned (`qwen4_chat.cpp`): armature's `qwen4_template.cpp` / `qwen4_parser.cpp` follow a different
+// reference encoder and are intentionally NOT used here. Pure C++20.
 
 #include "magneto/tokenizer.hpp"
 
@@ -113,14 +115,13 @@ public:
 
     // ArmatureBacked
     const armature::Tokenizer&            armature_tokenizer() const noexcept override { return *inner_; }
-    const armature::ChatTemplateRenderer* armature_renderer() const noexcept override { return renderer_.get(); }
+    const armature::ChatTemplateRenderer* armature_renderer() const noexcept override { return nullptr; }
 
 private:
     Qwen4Tokenizer() : chat_(*this) {}
     Status finish(std::unique_ptr<armature::Tokenizer> tok);
 
     std::unique_ptr<armature::Tokenizer>            inner_;
-    std::unique_ptr<armature::ChatTemplateRenderer> renderer_;
     std::vector<int32_t>                            eos_;
     Qwen4ChatEncoder                                chat_;
 };
