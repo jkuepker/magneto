@@ -34,6 +34,10 @@ constexpr uint64_t kMaxFitqHeaderBytes = 128ULL << 20;
 bool arch_from_model_type(std::string_view model_type, ModelArch* out) noexcept {
     if (model_type == "inkling2_loop") { *out = ModelArch::Inkling2; return true; }
     if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text") { *out = ModelArch::Qwen4; return true; }
+    if (model_type == "nemochonk" || model_type == "mistral_large5" || model_type == "mistral5_nemochonk") {
+        *out = ModelArch::NemoChonk;
+        return true;
+    }
     return false;
 }
 
@@ -180,6 +184,61 @@ Status probe_hf_config(const std::string& dir, const std::string& config_path, M
     return Status::Ok();
 }
 
+// Mistral consolidated directory (`params.json` with `hybrid_layer_pattern` / `gdp` / `wide_residual`).
+Status probe_mistral_params(const std::string& dir, const std::string& params_path, ModelProbe* out) {
+    bool has_hybrid_pattern = false;
+    bool has_gdp            = false;
+    bool has_wide_residual  = false;
+    std::string explicit_model_type;
+    try {
+        simdjson::padded_string      json = simdjson::padded_string::load(params_path);
+        simdjson::ondemand::parser   parser;
+        simdjson::ondemand::document doc  = parser.iterate(json);
+        simdjson::ondemand::object   root = doc.get_object();
+        for (auto field : root) {
+            std::string_view key = field.unescaped_key();
+            if (key == "model_type") {
+                simdjson::ondemand::value v = field.value();
+                if (v.type() == simdjson::ondemand::json_type::string) {
+                    std::string_view s = v.get_string();
+                    explicit_model_type.assign(s.data(), s.size());
+                }
+            } else if (key == "hybrid_layer_pattern") {
+                has_hybrid_pattern = true;
+            } else if (key == "gdp") {
+                has_gdp = true;
+            } else if (key == "wide_residual") {
+                has_wide_residual = true;
+            }
+        }
+    } catch (const simdjson::simdjson_error& e) {
+        return Status::Err(ErrorCode::FormatError,
+                           "probe_model: cannot parse '" + params_path + "': " + e.what());
+    }
+
+    if (!explicit_model_type.empty()) {
+        ModelArch arch{};
+        if (arch_from_model_type(explicit_model_type, &arch)) {
+            out->arch       = arch;
+            out->kind       = CheckpointKind::HfSafetensors;
+            out->model_type = explicit_model_type;
+            out->root       = dir;
+            return Status::Ok();
+        }
+    }
+
+    if (has_hybrid_pattern && (has_gdp || has_wide_residual)) {
+        out->arch       = ModelArch::NemoChonk;
+        out->kind       = CheckpointKind::HfSafetensors;
+        out->model_type = "nemochonk";
+        out->root       = dir;
+        return Status::Ok();
+    }
+
+    return Status::Err(ErrorCode::Unsupported,
+                       "probe_model: params.json in '" + dir + "' is not a recognized NemoChonk/Mistral5 checkpoint");
+}
+
 } // namespace
 
 Status probe_model(const std::string& path, ModelProbe* out) {
@@ -258,8 +317,14 @@ Status probe_model(const std::string& path, ModelProbe* out) {
             *out = std::move(probe);
             return Status::Ok();
         }
+        const fs::path params = p / "params.json";
+        if (fs::is_regular_file(params, ec)) {
+            if (Status st = probe_mistral_params(path, params.string(), &probe); !st.ok()) return st;
+            *out = std::move(probe);
+            return Status::Ok();
+        }
         return Status::Err(ErrorCode::Unsupported,
-                           "probe_model: directory '" + path + "' has neither a single *.fitq nor config.json");
+                           "probe_model: directory '" + path + "' has neither a single *.fitq, config.json, nor params.json");
     }
 
     return Status::Err(ErrorCode::Unsupported, "probe_model: '" + path + "' is not a file or directory");

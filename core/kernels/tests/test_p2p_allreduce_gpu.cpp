@@ -3197,6 +3197,152 @@ void test_prefill_modes_dual_gpu(HipDevice& d0, HipDevice& d1) {
     CHECK_OK(d0.set_current());
 }
 
+// ---------------------------------------------------------------------------------------------------
+// [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32 (vec8 elimination: 1wg main-channel kernel for T <= 16, BulkF32 / Vec8Chunked for T >= 64) and
+// MAGNETO_Q4_P2P_1WG_OPT_P32 (prefetch-lean legacy 1wg hc_write_norm): 0-bit-diff vs strict vec8 / legacy 1wg across T, a 32-iteration
+// interleaved epoch / parity stress mixing every main-channel kernel, and HipGraph capture / replay == eager.
+// ---------------------------------------------------------------------------------------------------
+constexpr uint32_t kP32Ts[] = {1u, 2u, 4u, 8u, 16u, 64u, 128u, 256u, 512u};
+
+// F32-wire hc_write on `rk` (loopback = 1 rank, dual = 2): (a) per T x round: strict Vec8 (override 0) vs fast (default / override 1)
+// vs host h', bitwise, rank0 == rank1; (b) HipGraph capture of the fast route replayed == eager; (c) 32 back-to-back interleaved
+// calls with mixed T on one state (epoch / parity stress), all enqueued before any sync, strict + fast alternating.
+void run_p32_suite(const std::vector<RankCtx>& rk, uint32_t seed, const char* label) {
+    const bool loopback = (rk.size() == 1u);
+    bool       all_ok   = true;
+    p2p_reset_vec8_fast_p32_launches_for_test();
+    for (const uint32_t T : kP32Ts) {
+        for (const bool rnd : {false, true}) {
+            const NormInputs in = make_norm_inputs(T, seed += 3u, loopback);
+            RankNorm         strict[2], fast[2], gph[2];
+            for (size_t r = 0; r < rk.size(); ++r) {
+                alloc_rank_norm(*rk[r].d, *rk[r].st, in, T, static_cast<int>(r), &strict[r]);
+                alloc_rank_norm(*rk[r].d, *rk[r].st, in, T, static_cast<int>(r), &fast[r]);
+                alloc_rank_norm(*rk[r].d, *rk[r].st, in, T, static_cast<int>(r), &gph[r]);
+            }
+            p2p_set_vec8_fast_p32_override_for_test(0);
+            for (size_t r = 0; r < rk.size(); ++r) CHECK_OK(launch_hcw(*rk[r].st, *rk[r].s, strict[r], T, rnd, false));
+            p2p_set_vec8_fast_p32_override_for_test(1);
+            for (size_t r = 0; r < rk.size(); ++r) CHECK_OK(launch_hcw(*rk[r].st, *rk[r].s, fast[r], T, rnd, false));
+            sync_group(rk);
+            bool ok = (group_errors(rk) == 0);
+            // HipGraph capture / replay of the fast route.
+            std::vector<std::unique_ptr<HipGraphExec>> G(rk.size());
+            p2p_set_vec8_fast_p32_override_for_test(1);  // explicit on: main() pins legacy overrides, which make the env default yield
+            for (size_t r = 0; r < rk.size(); ++r) {
+                CHECK_OK(rk[r].d->set_current());
+                CHECK_OK(rk[r].st->begin_capture());
+                CHECK_OK(launch_hcw(*rk[r].st, *rk[r].s, gph[r], T, rnd, false));
+                CHECK_OK(rk[r].st->end_capture(&G[r]));
+            }
+            p2p_set_vec8_fast_p32_override_for_test(-1);
+            CHECK_OK(rk[0].d->set_current());
+            for (size_t r = 0; r < rk.size(); ++r) ok = ok && static_cast<bool>(G[r]);
+            if (ok) {
+                for (uint32_t rep = 0; rep < 3u; ++rep) {
+                    for (size_t r = 0; r < rk.size(); ++r) reload_h(*rk[r].st, in, T, gph[r]);
+                    for (size_t r = 0; r < rk.size(); ++r) CHECK_OK(rk[r].st->launch_graph(*G[r]));
+                    sync_group(rk);
+                    ok = ok && (group_errors(rk) == 0);
+                    const std::vector<uint16_t> href = ref_hc_write(in, T, rnd, false);
+                    for (size_t r = 0; r < rk.size(); ++r) {
+                        ok = ok && same_bits(dl_vec<uint16_t>(*rk[r].st, gph[r].h, href.size()), href);
+                    }
+                }
+            }
+            const std::vector<uint16_t> href = ref_hc_write(in, T, rnd, false);
+            for (size_t r = 0; r < rk.size(); ++r) {
+                const std::vector<uint16_t> hs = dl_vec<uint16_t>(*rk[r].st, strict[r].h, href.size());
+                const std::vector<uint16_t> hf = dl_vec<uint16_t>(*rk[r].st, fast[r].h, href.size());
+                ok = ok && same_bits(hs, href) && same_bits(hf, hs);
+            }
+            if (!ok) std::fprintf(stderr, "  [FAIL] %s: P32 T=%u %s mismatch (fast vs Vec8 vs host / graph)\n", label, T, rnd ? "round" : "exact");
+            CHECK(ok);
+            all_ok = all_ok && ok;
+        }
+    }
+    // Knob off => the 1wg_p32 kernel is never enqueued.
+    {
+        const uint64_t before = p2p_vec8_fast_p32_launches_for_test();
+        const NormInputs in   = make_norm_inputs(4u, seed + 7u, loopback);
+        RankNorm         b[2];
+        for (size_t r = 0; r < rk.size(); ++r) alloc_rank_norm(*rk[r].d, *rk[r].st, in, 4u, static_cast<int>(r), &b[r]);
+        p2p_set_vec8_fast_p32_override_for_test(0);
+        for (size_t r = 0; r < rk.size(); ++r) CHECK_OK(launch_hcw(*rk[r].st, *rk[r].s, b[r], 4u, false, false));
+        p2p_set_vec8_fast_p32_override_for_test(-1);
+        sync_group(rk);
+        CHECK(group_errors(rk) == 0);
+        CHECK(p2p_vec8_fast_p32_launches_for_test() == before);
+    }
+    // (c) epoch / parity stress.
+    {
+        constexpr uint32_t kIters = 32u;
+        struct It {
+            uint32_t  T;
+            bool      rnd, fast;
+            NormInputs in;
+            RankNorm  b[2];
+        };
+        std::vector<It> its(kIters);
+        for (uint32_t i = 0; i < kIters; ++i) {
+            It& e = its[i];
+            e.T    = kP32Ts[(i * 5u + 2u) % 9u];
+            e.rnd  = (i & 2u) != 0u;
+            e.fast = (i & 1u) == 0u;
+            e.in   = make_norm_inputs(e.T, seed + 100u + i, loopback);
+            for (size_t r = 0; r < rk.size(); ++r) alloc_rank_norm(*rk[r].d, *rk[r].st, e.in, e.T, static_cast<int>(r), &e.b[r]);
+        }
+        for (It& e : its) {
+            p2p_set_vec8_fast_p32_override_for_test(e.fast ? 1 : 0);
+            for (size_t r = 0; r < rk.size(); ++r) CHECK_OK(launch_hcw(*rk[r].st, *rk[r].s, e.b[r], e.T, e.rnd, false));
+        }
+        p2p_set_vec8_fast_p32_override_for_test(-1);
+        sync_group(rk);
+        bool ok = (group_errors(rk) == 0);
+        for (It& e : its) {
+            const std::vector<uint16_t> href = ref_hc_write(e.in, e.T, e.rnd, false);
+            for (size_t r = 0; r < rk.size(); ++r) ok = ok && same_bits(dl_vec<uint16_t>(*rk[r].st, e.b[r].h, href.size()), href);
+        }
+        if (!ok) std::fprintf(stderr, "  [FAIL] %s: P32 epoch stress mismatch\n", label);
+        CHECK(ok);
+        all_ok = all_ok && ok;
+    }
+    std::printf("  %s: P32 vec8-fast T={1,2,4,8,16,64,128,256,512} x round, graph x3, 32-call epoch stress: %s\n", label,
+                all_ok ? "BITEXACT vs Vec8 / host" : "FAILURES");
+}
+
+void test_p32_loopback(HipDevice& d0) {
+    std::printf("[p2p] [p32] vec8 elimination (loopback)\n");
+    HipStream&        st = d0.compute_stream();
+    P2PAllReduceState s;
+    CHECK_OK(p2p_allreduce_create(d0, 0, 512ULL * kH * 4u, 8u, &s));
+    CHECK_OK(p2p_allreduce_connect_loopback(s));
+    s.spin_limit = kTestSpinLimit;
+    const std::vector<RankCtx> g{{&d0, &st, &s}};
+    run_p32_suite(g, 32000u, "loopback nb=8");
+    p2p_set_vec8_fast_p32_override_for_test(-1);
+}
+
+void test_p32_dual(HipDevice& d0, HipDevice& d1) {
+    std::printf("[p2p] [p32] vec8 elimination (dual-GPU)\n");
+    bool can01 = false, can10 = false;
+    CHECK_OK(d0.can_access_peer(d1.caps().device_id, &can01));
+    CHECK_OK(d1.can_access_peer(d0.caps().device_id, &can10));
+    if (!can01 || !can10) return;
+    CHECK_OK(d0.enable_peer_access(d1.caps().device_id));
+    CHECK_OK(d1.enable_peer_access(d0.caps().device_id));
+    P2PAllReduceState s0, s1;
+    CHECK_OK(p2p_allreduce_create(d0, 0, 512ULL * kH * 4u, kP2PDefaultBlocks, &s0));
+    CHECK_OK(p2p_allreduce_create(d1, 1, 512ULL * kH * 4u, kP2PDefaultBlocks, &s1));
+    CHECK_OK(p2p_allreduce_connect(s0, s1));
+    s0.spin_limit = kTestSpinLimit;
+    s1.spin_limit = kTestSpinLimit;
+    const std::vector<RankCtx> g{{&d0, &d0.compute_stream(), &s0}, {&d1, &d1.compute_stream(), &s1}};
+    run_p32_suite(g, 33000u, "dual-GPU");
+    p2p_set_vec8_fast_p32_override_for_test(-1);
+    CHECK_OK(d0.set_current());
+}
+
 void test_dual_gpu(HipDevice& d0, HipDevice& d1) {
     const int32_t id0 = d0.caps().device_id;
     const int32_t id1 = d1.caps().device_id;
@@ -3363,6 +3509,7 @@ void test_dual_gpu(HipDevice& d0, HipDevice& d1) {
 
     // [P16-W4] prefill hc_write modes + 1wg prefetch parity (own state pairs; the pairs above stay alive meanwhile).
     test_prefill_modes_dual_gpu(d0, d1);
+    test_p32_dual(d0, d1);  // [P32]
 }
 
 } // namespace
@@ -3383,12 +3530,16 @@ int main() {
     }
 
     test_validation(*d0);
+    // [P31W1] pin P31 P2P defaults off for legacy loopback / dual-GPU tests (tested by qwen4_p31w1_prefill_gdn_p2p_gpu_test):
+    magneto::k_p2p::p2p_set_pf_p2p_bulk_all_p31_override_for_test(0);
+    magneto::k_p2p::p2p_set_dec_mwg_p31_override_for_test(0);
     test_loopback(*d0);
     test_hc_norm_1wg_loopback(*d0);
     test_mode4_loopback(*d0);  // [P16-W6]
     test_bulk_opt_loopback(*d0);  // [P16-W8]
     test_mode5_loopback(*d0);     // [P16-W9]
     test_two_rank_single_gpu(*d0);
+    test_p32_loopback(*d0);  // [P32]
 
     std::unique_ptr<HipDevice> d1;
     const Status st1 = HipDevice::create(1, kPinnedCap, &d1);

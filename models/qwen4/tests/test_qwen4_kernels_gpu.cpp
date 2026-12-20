@@ -32,6 +32,8 @@
 #include "dflash_launchers.hpp"
 #include "fitq_head_screen.hpp"
 #include "fitq_launchers.hpp"
+#include "fitq_p30_decode.hpp"
+#include "fitq_wmma_p30.hpp"
 #include "fitq_wmma_tiles.hpp"
 #include "p2p_allreduce.hpp"
 #include "magneto/fitq.hpp"
@@ -74,6 +76,7 @@ void hc_set_bm64_override_for_test(int mode);
 void hc_set_f16_wmma_override_for_test(int mode);
 void hc_set_fuse_write_norm_override_for_test(int mode);
 void hc_set_int8_direct_override_for_test(int mode);
+void qwen4_hc_set_bf16_fused_p30_override_for_test(int mode) noexcept;
 void hc_set_norm_x_override_for_test(int mode);
 void qsa_set_7b_opt_override_for_test(int mode);
 void gqa_wmma_set_7b_opt_override_for_test(int mode);
@@ -10402,7 +10405,9 @@ void test_hc_int8_w32_12_8_property() {
 
         // BF16-dequantized weights on the exact BF16 kernels and on the per-row INT8 shadow kernels.
         hc_set_int8_direct_override_for_test(0);
+        qwen4_hc_set_bf16_fused_p30_override_for_test(0);
         const Out bfo = run_read(hw_bf, hR.data(), R, false);
+        qwen4_hc_set_bf16_fused_p30_override_for_test(-1);
         const Out sho = run_read(hw_sh, hR.data(), R, false);
         const Out abo = run_read(hw_all, hR.data(), R, false);  // DIRECT=0 on the full object == the shadow dispatch
         hc_set_int8_direct_override_for_test(1);
@@ -10652,6 +10657,7 @@ void test_hc_int8_w32_12_8_property() {
 
     // ---- MAGNETO_Q4_HC_NORM_X: k_hc_norm_w32_x<0, false> == k_rmsnorm in the shadow / BF16 collapse (0-bit) ----
     hc_set_int8_direct_override_for_test(0);
+    qwen4_hc_set_bf16_fused_p30_override_for_test(0);
     for (const size_t R : {size_t(1), size_t(2), size_t(8), size_t(17), size_t(64)}) {  // 64: 2048-wave stall padding
         const auto        hR   = rand_bf16(r, R * N, 1.5);
         const std::string rtag = " [norm_x R=" + std::to_string(R) + "]";
@@ -10670,6 +10676,7 @@ void test_hc_int8_w32_12_8_property() {
     }
 
     hc_set_int8_direct_override_for_test(-1);
+    qwen4_hc_set_bf16_fused_p30_override_for_test(-1);
     hc_set_norm_x_override_for_test(-1);
     hc_set_fuse_write_norm_override_for_test(-1);
     hc_set_x_mtile_override_for_test(-1);
@@ -10746,6 +10753,43 @@ void test_hc_int8_w32_12_8_property() {
 #include "test_p25_w2_fitq.inc"
 #include "test_p25_w3_mhc_p2p.inc"
 #include "test_p26_calib.inc"
+#define MAGNETO_P27A_SPEC_GPU_SECTION 1
+#include "test_p27a_spec.inc"
+#include "test_p27a_df_kern.inc"
+#include "test_p27b_nonmoe_pf.inc"
+#include "test_p28_hc_router.inc"
+#include "test_p28_hs_gdn.inc"
+#include "test_p29_gdn_mt_preq.inc"
+#include "test_p29_dflash_p2p.inc"
+#include "test_p29w2_p2p_mhc.inc"
+#include "test_p29w2_df_head.inc"
+#include "test_p29w2_hs_p2p_seed.inc"
+#include "test_p29w3_mhc_fast.inc"
+#include "test_p29w3_gdn.inc"
+#include "test_p29w3_exl3_w4a8.inc"
+#include "test_p29w4_exl3_hs.inc"
+#include "test_p29w4_dflash.inc"
+#include "test_p29w5_dflash_tp2.inc"
+#include "test_p29w6_dflash_tp2_fast.inc"
+#include "test_p29w5_mhc_gdn.inc"
+#include "test_p29w6_gqa_mhc.inc"
+#include "test_p30_fitq_dflash_ple.inc"
+#include "test_p30_fitq_decode.inc"
+#include "test_p30_fitq_prefill.inc"
+#include "test_p30_mhc_p2p.inc"
+#include "test_p30w2_fitq_dense.inc"
+#include "test_p30w2_fitq_moe.inc"
+#include "test_p30w2_dflash_mhc.inc"
+#include "test_p30w2_prefill_attn.inc"
+#include "test_p31w1_fitq_dense.inc"
+#include "test_p31w1_fitq_moe.inc"
+#include "test_p31w1_dflash_mhc.inc"
+#include "test_p31w1_prefill_gdn_p2p.inc"
+#include "test_p32_dflash_tp2_tree.inc"
+#include "test_p32_fitq_dense_mhc.inc"
+#include "test_p33_fitq_hs2_wmma.inc"
+#include "test_p33_mhc_wmma_dec.inc"
+#include "test_p33_fitq_moe_dec.inc"
 
 } // namespace
 
@@ -10772,6 +10816,21 @@ int main() {
     // [P16-W15] existing tests compare default dispatch against pinned W12/W10 kernels bit-for-bit:
     qwen4_gqa_set_w15_override_for_test(0);
     gdn_set_w15_override_for_test(0);
+    // [P31W1] pin new default-ON GDN/P2P paths off for legacy suites; test_p31w1_prefill_gdn_p2p restores -1:
+    magneto::k_p2p::p2p_set_pf_p2p_bulk_all_p31_override_for_test(0);
+    magneto::k_p2p::p2p_set_dec_mwg_p31_override_for_test(0);
+    qwen4_gdn_set_pf_p31_override_for_test(0);
+    qwen4_gdn_set_scan6_opt_p31w2_override_for_test(0);
+    qwen4_gdn_set_prep_p31w2_override_for_test(0);
+    // [P32] pin new default-ON P32 paths off for legacy suites; P32 tests restore -1:
+    magneto::kernels::fitq_p31_dense_set_dec_small_n_override_for_test(0);
+    qwen4_set_mhc_dec_opt_p32_override_for_test(0);
+    magneto::kernels::fitq_hs_set_2bit_wmma_p33_override_for_test(0);
+    qwen4_set_mhc_down_wmma_p33_override_for_test(0);
+    qwen4_set_mhc_up_opt_p33_override_for_test(0);
+    magneto::kernels::fitq_p33_moe_set_comb_override_for_test(0);
+    magneto::kernels::fitq_p33_moe_set_w13_dec_override_for_test(0);
+    qwen4_set_df_tp2_f32_ar_p32_override_for_test(0);
     // [P16-W16] pre-W16 suites (6j-3, p15-w3, p16-w12/w14/w15) assert FP16 mHC tolerance or unpinned pre-W16 kernels:
     qwen4_hc_set_prefill_i8_w16_override_for_test(0);
     qwen4_gqa_set_w16_override_for_test(0);
@@ -10816,6 +10875,18 @@ int main() {
     set_hc_wn_down_p25_override(0);
     magneto::k_p2p::p2p_set_hc_norm_p25_override_for_test(0);
     qwen4_dflash_set_kern_p25_override_for_test(0);
+    qwen4_dflash_set_fuse_p27_override_for_test(0);
+    // [P30W2] legacy QSA/GDN suites assert pre-P30W2 default dispatch, counters, or bits:
+    qwen4_gqa_set_pf_qsa_p30w2_override_for_test(0);
+    qwen4_gdn_set_pf_bf16_p30w2_override_for_test(0);
+    qwen4_gqa_set_pf_qsa_p27_override_for_test(0);
+    qwen4_gdn_set_pf_p27_override_for_test(0);
+    set_pf_mhc_p27_override(0);
+    set_hc_planar_pf_p28_override(0);
+    qwen4_gdn_set_p28_override_for_test(0);
+    qwen4_hc_set_down_p29w3_override_for_test(0);
+    qwen4_hc_set_router_p29w3_override_for_test(0);
+    set_qwen4_gdn_mt_p29w3_override_for_test(0);
 
     test_rmsnorm();
     test_mhc();
@@ -11010,6 +11081,71 @@ int main() {
     qwen4_dflash_set_kern_p25_override_for_test(-1);
     run_p25_w3_mhc_p2p_tests();
     test_p26_calib_property();
+    qwen4_dflash_set_fuse_p27_override_for_test(-1);
+    p27a_spec_gpu_test();
+    p27a_df_kern_gpu_test();
+    qwen4_gqa_set_pf_qsa_p27_override_for_test(-1);
+    qwen4_gdn_set_pf_p27_override_for_test(-1);
+    set_pf_mhc_p27_override(-1);
+    p27b_nonmoe_pf_gpu_test();
+    set_hc_router_fuse_p28_override(-1);
+    set_hc_planar_pf_p28_override(-1);
+    CHECK(qwen4_p28_hc_router_gpu_test());
+    qwen4_gdn_set_p28_override_for_test(-1);
+    magneto::kernels::exl3_hs_set_mall_p28_override_for_test(-1);
+    CHECK(qwen4_p28_hs_gdn_gpu_test());
+    set_qwen4_gdn_mt_preq_p29_override_for_test(-1);
+    CHECK(qwen4_p29_gdn_mt_preq_gpu_test());
+    magneto::k_p2p::p2p_set_1wg_opt_p29_override_for_test(-1);
+    qwen4_dflash_set_q4_opt_p29_override_for_test(-1);
+    CHECK(qwen4_p29_dflash_p2p_gpu_test());
+    CHECK(qwen4_p29w2_p2p_mhc_gpu_test());
+    CHECK(qwen4_p29w2_df_head_gpu_test());
+    CHECK(qwen4_p29w2_hs_p2p_seed_gpu_test());
+    qwen4_hc_set_down_p29w3_override_for_test(-1);
+    qwen4_hc_set_router_p29w3_override_for_test(-1);
+    set_qwen4_gdn_mt_p29w3_override_for_test(-1);
+    CHECK(qwen4_p29w3_mhc_fast_gpu_test());
+    CHECK(qwen4_p29w3_gdn_gpu_test());
+    CHECK(qwen4_p29w3_exl3_w4a8_gpu_test());
+    CHECK(qwen4_p29w4_exl3_hs_gpu_test());
+    CHECK(qwen4_p29w4_dflash_gpu_test());
+    CHECK(qwen4_p29w5_dflash_tp2_gpu_test());
+    CHECK(qwen4_p29w6_dflash_tp2_fast_gpu_test());
+    CHECK(qwen4_p29w5_mhc_gdn_gpu_test());
+    CHECK(qwen4_p29w6_gqa_mhc_gpu_test());
+    test_p30_fitq_dflash_ple();
+    test_p30_fitq_decode();
+    test_p30_fitq_prefill();
+    CHECK(qwen4_p30_mhc_p2p_gpu_test());
+    test_p30w2_fitq_dense();
+    test_p30w2_fitq_moe();
+    CHECK(qwen4_p30w2_dflash_mhc_gpu_test());
+    qwen4_gqa_set_pf_qsa_p30w2_override_for_test(-1);
+    qwen4_gdn_set_pf_bf16_p30w2_override_for_test(-1);
+    p30w2_prefill_attn_gpu_test();
+    p31w1_dense_test::run();
+    test_p31w1_fitq_moe();
+    CHECK(qwen4_p31w1_dflash_mhc_gpu_test());
+    magneto::k_p2p::p2p_set_pf_p2p_bulk_all_p31_override_for_test(-1);
+    magneto::k_p2p::p2p_set_dec_mwg_p31_override_for_test(-1);
+    qwen4_gdn_set_pf_p31_override_for_test(-1);
+    qwen4_gdn_set_scan6_opt_p31w2_override_for_test(-1);
+    qwen4_gdn_set_prep_p31w2_override_for_test(-1);
+    CHECK(qwen4_p31w1_prefill_gdn_p2p_gpu_test());
+    magneto::kernels::fitq_p31_dense_set_dec_small_n_override_for_test(-1);
+    qwen4_set_mhc_dec_opt_p32_override_for_test(-1);
+    qwen4_set_df_tp2_f32_ar_p32_override_for_test(-1);
+    CHECK(qwen4_p32_dflash_tp2_tree_gpu_test());
+    CHECK(qwen4_p32_fitq_dense_mhc_gpu_test());
+    magneto::kernels::fitq_hs_set_2bit_wmma_p33_override_for_test(-1);
+    qwen4_set_mhc_down_wmma_p33_override_for_test(-1);
+    qwen4_set_mhc_up_opt_p33_override_for_test(-1);
+    magneto::kernels::fitq_p33_moe_set_comb_override_for_test(-1);
+    magneto::kernels::fitq_p33_moe_set_w13_dec_override_for_test(-1);
+    CHECK(qwen4_p33_fitq_hs2_wmma_gpu_test());
+    CHECK(qwen4_p33_mhc_wmma_dec_gpu_test());
+    CHECK(qwen4_p33_fitq_moe_dec_gpu_test());
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

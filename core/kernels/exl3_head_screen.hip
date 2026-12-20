@@ -30,6 +30,14 @@
 // vocabulary shard WITHOUT the dominant token has a low seed in a flat logit region; its list routinely overflowed
 // 8192 rows and every verify step paid `k_exl3_hs_fallback_p1` (~226 us). Legacy rescore (`MAGNETO_EXL3_HS_DEDUP=0`
 // or V / 128 > 8192) keeps the old overflow -> fallback behaviour.
+// [P28] `MAGNETO_EXL3_HS_MALL_P28` (default 1, "0" = everything above unchanged): the pipeline's bound screens store FP16
+// round-toward-+inf bounds (`exl3_hs_f16_ceil_bits`, first half of the unchanged `u_buf` region; filters / rescore widen them
+// exactly), and the dedup rescore chain is ONE single-pass launch (`k_exl3_hs_rescore_p28`: static block split over the filters'
+// `dd_bflag`, cross-row decode, zero-`global_inv` last-arriver reduction). Exact `(id, value bits)` either way; see the header.
+// [P29-W4] (1) 2-bit top-16 defaults: vocab threshold 100000 (TP = 2 shard included), rescore width 96. (2)
+// `MAGNETO_EXL3_HS_TOP16_FUSE_P29W4` (default 1): `k_exl3_hs_top16_pick_p29w4` (register wave top-16, 1 barrier) and
+// `k_exl3_hs_top16_sort_compact_p29w4` / `k_exl3_hs_top16_sort_p29w4` (register bitonic sort of the legacy network, fused
+// with the dedup compaction). Bit-identical to `0`; see the kernel block comment.
 
 #include "exl3_device.cuh"
 #include "exl3_head_screen.hpp"
@@ -66,9 +74,14 @@ constexpr uint32_t kHsTop16Rescore = 64u; // exact rescore width after the 4-bit
 // [P13-W2] The 2-bit screen is ~5x noisier (rel L2 err ~0.34 vs ~0.07): a true top-16 token routinely lands at
 // approximate rank 17..100, so the 2-bit path rescores the WHOLE pick pool (15 blocks x 16 = 240 candidates) exactly
 // instead of the top 64 (measured: 64 -> 96.6 % recall of the true top-16). `kHsTop16PoolMax` is the pool size;
-// `MAGNETO_EXL3_HS_TOP16_2BIT_RESCORE` (default 240, clamped to [64, 240]) tunes the 2-bit rescore width.
-constexpr uint32_t kHsTop16PoolMax = kHsTop16Blks * kHsTop16PerBlk;
-constexpr uint32_t kHsTop16Rescore2 = kHsTop16PoolMax;
+// `MAGNETO_EXL3_HS_TOP16_2BIT_RESCORE` (clamped to [64, 240]) tunes the 2-bit rescore width.
+// [P29-W4] The unset-env default is `kHsTop16Rescore2Def` = 96 (was the whole 240-candidate pool): the exact top-16 then runs
+// over the 96 best approximate candidates (sorted by `k_exl3_hs_top16_sort[_compact]_p29w4` / `k_exl3_hs_top16_sort`).
+// [P29-W5] Default 64 (was 96): measured `decode-bench` +13.3 tok/s with unchanged accept_len; the finish kernel then
+// runs `k_exl3_hs_top16_finish<2u>` (n_resc <= 64), and env overrides 65..128 use `<3u>` / `<4u>` instead of `<8u>`.
+constexpr uint32_t kHsTop16PoolMax    = kHsTop16Blks * kHsTop16PerBlk;
+constexpr uint32_t kHsTop16Rescore2Def = 64u;
+static_assert(kHsTop16Rescore2Def >= kHsTop16Rescore && kHsTop16Rescore2Def <= kHsTop16PoolMax, "2-bit rescore default in [64, 240]");
 constexpr float    kHsInv15        = 1.0f / 15.0f;
 constexpr float    kHsU8ToNorm     = 2.0f / 255.0f;
 constexpr float    kHsNormToU8     = 127.5f;
@@ -115,6 +128,9 @@ struct HsWs {
     uint32_t* eval_bits;   // [16][8]   exact value bits of top-8 seeds
     uint32_t* eval_ids;    // [16][8]
     uint32_t* seed_bits;   // [16]
+    // [P29-W2] [16] cross-rank filter / rescore-membership threshold bits, written by `k_exl3_hs_p2p_seed_max` (only read when the
+    // exchange is active for the chunk). Lives in the spare words 16..31 of the 256 B `seed_bits` slot: no layout change.
+    uint32_t* filter_seed_bits;
     uint32_t* seed_uid;    // [16]
     uint32_t* cand_cnt;    // [16]
     uint32_t* need_fb;     // [16]
@@ -134,8 +150,16 @@ struct HsWs {
     // `k_exl3_hs_pick_top8_seeds`. The dedup compaction builds its block queue from it, so a candidate-list overflow no
     // longer needs the full-vocabulary fallback when the dedup rescore is active.
     uint8_t*  dd_bflag;
-    float*    u_buf;       // [rows][Vp]
+    float*    u_buf;       // [rows][Vp] F32, or ([P28] `u16 != 0`) [rows][Vp] FP16 round-up bounds in the first half of the region
+    uint32_t  u16;         // [P28] 0 = F32 bounds (pre-P28), 1 = FP16 `exl3_hs_f16_ceil_bits` bounds (set by the pipeline host)
 };
+
+// [P28] Spare words of the 256 B `dd_cur` slot (words 0 / 1 = the dedup queue cursor / length of the pre-P28 and top-16 paths):
+// `k_exl3_hs_rescore_p28`'s last-arriver ticket and its per-row distinct-block scratch counters. Both are cleared by
+// `k_exl3_hs_pick_top8_seeds` at the start of every pipeline chunk (robust to a poisoned workspace) AND self-reset to 0 by the rescore.
+constexpr uint32_t kHsP28TicketWord = 32u;
+constexpr uint32_t kHsP28CntWord    = 48u;
+static_assert(kHsP28CntWord + kHsRows <= 64u, "P28 counters live inside the 256 B dd_cur slot");
 
 struct HsLayout {
     uint64_t a_i8, a_gsum, a_seg, m_scal, seed_ids, seed_approx, eval_bits, eval_ids, seed_bits, seed_uid, cand_cnt,
@@ -211,6 +235,8 @@ HsWs hs_bind(void* base, uint32_t V, uint32_t rows) noexcept {
     w.eval_bits   = reinterpret_cast<uint32_t*>(b + L.eval_bits);
     w.eval_ids    = reinterpret_cast<uint32_t*>(b + L.eval_ids);
     w.seed_bits   = reinterpret_cast<uint32_t*>(b + L.seed_bits);
+    static_assert(2u * kHsRows * sizeof(uint32_t) <= 256u, "filter_seed_bits fits in 256B seed_bits slot");
+    w.filter_seed_bits = w.seed_bits + kHsRows;  // [P29-W2] words 16..31 of the (256 B aligned) `seed_bits` slot
     w.seed_uid    = reinterpret_cast<uint32_t*>(b + L.seed_uid);
     w.cand_cnt    = reinterpret_cast<uint32_t*>(b + L.cand_cnt);
     w.need_fb     = reinterpret_cast<uint32_t*>(b + L.need_fb);
@@ -225,6 +251,7 @@ HsWs hs_bind(void* base, uint32_t V, uint32_t rows) noexcept {
     w.dd_uid      = reinterpret_cast<uint32_t*>(b + L.dd_uid);
     w.dd_bflag    = b + L.dd_bflag;
     w.u_buf       = reinterpret_cast<float*>(b + L.u_buf);
+    w.u16         = 0u;
     return w;
 }
 
@@ -253,6 +280,37 @@ __device__ __forceinline__ uint16_t hs_f32_to_f16_up(float x) {
     uint16_t h = __half_as_ushort(__float2half_rn(x));
     if (h < 0x7C00u && __half2float(__ushort_as_half(h)) < x) ++h;
     return h;
+}
+
+// [P28] Exact binary16 -> binary32 widening on the raw bits (integer path + one exact power-of-two scale for subnormals, so the
+// result never depends on the FP16 / FP32 denormal modes): the inverse embedding of `exl3_hs_f16_ceil_bits`.
+__device__ __forceinline__ float hs_f16_bits_to_f32(uint32_t h) {
+    const uint32_t s = (h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x3FFu;
+    if (e == 0x1Fu) return __uint_as_float(s | 0x7F800000u | (m << 13));
+    if (e != 0u) return __uint_as_float(s | ((e + 112u) << 23) | (m << 13));
+    const float mag = static_cast<float>(m) * 0x1.0p-24f;  // m < 2^10: exact, and a NORMAL f32 (or +0) result
+    return (s != 0u) ? -mag : mag;
+}
+
+// [P28] `u_buf` element store in the active width: `u16 != 0` stores the FP16 round-toward-+inf bound (half(stored) >= u).
+__device__ __forceinline__ void hs_store_u(float* u_buf, uint32_t u16, uint64_t i, float u) {
+    if (u16 != 0u) {
+        reinterpret_cast<uint16_t*>(u_buf)[i] = exl3_hs_f16_ceil_bits(__float_as_uint(u));
+    } else {
+        u_buf[i] = u;
+    }
+}
+
+// [P28] 4 consecutive `u_buf` elements starting at element `i4` (a multiple of 4: 16 B F32 / 8 B FP16 aligned loads).
+__device__ __forceinline__ float4 hs_load_u4(const float* u_buf, uint32_t u16, uint64_t i4) {
+    if (u16 != 0u) {
+        const uint2 h = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(u_buf) + i4);
+        return make_float4(hs_f16_bits_to_f32(h.x & 0xFFFFu), hs_f16_bits_to_f32(h.x >> 16), hs_f16_bits_to_f32(h.y & 0xFFFFu),
+                           hs_f16_bits_to_f32(h.y >> 16));
+    }
+    return *reinterpret_cast<const float4*>(u_buf + i4);
 }
 
 __device__ __forceinline__ int32_t hs_group_sdot(const uint4& w, const uint32_t (&a)[8]) {
@@ -694,6 +752,7 @@ struct HsScreenArgs {
     uint32_t*       seed_approx;
     float*          u_buf;
     uint32_t        V, Vp, K, G, Mact;
+    uint32_t        u16;  // [P28] bound screens: 1 = store FP16 round-up bounds (`hs_store_u`); top-16 screens never set it
 };
 
 template <int NI>
@@ -839,7 +898,7 @@ void k_exl3_hs_screen(const HsScreenArgs args) {
                 }
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc, sum_m[m], scm[m], cur.sr, cur.wl2, pb, slp[m], exm[m], val);
-                if (lane == 0u) args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                if (lane == 0u) hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * args.Vp + r, u);
                 if (ink_argmax_better(val, r, bv[m], bi[m])) {
                     bv[m] = val;
                     bi[m] = r;
@@ -1057,7 +1116,7 @@ void k_exl3_hs_screen_wmma_lds(const HsScreenArgs args) {
             if (m < Mact && r_ok) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], sum_m[j], scm[j], sr, wl2, pb[j], slp[j], exm[j], val);
-                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * args.Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -1313,7 +1372,7 @@ void k_exl3_hs_screen_wmma(const HsScreenArgs args) {
             if (m < Mact && r_ok) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], sum_m[j], scm[j], sr, wl2, pb[j], slp[j], exm[j], val);
-                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * args.Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -1520,7 +1579,7 @@ void k_exl3_hs_screen_wmma_opt(const HsScreenArgs args) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], s_scal[1][m], s_scal[0][m], sr, wl2, pb[j], s_scal[2][m],
                                                       s_scal[3][m], val);
-                args.u_buf[static_cast<uint64_t>(m) * Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -1740,7 +1799,7 @@ void k_exl3_hs_screen_wmma_v2(const HsScreenArgs args) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], s_scal[1][m], s_scal[0][m], sr, wl2, pb[j], s_scal[2][m],
                                                       s_scal[3][m], val);
-                args.u_buf[static_cast<uint64_t>(m) * Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -1927,7 +1986,7 @@ void k_exl3_hs_screen_wmma_p21(const HsScreenArgs args) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], s_scal[1][m], s_scal[0][m], sr, wl2, pb[j], s_scal[2][m],
                                                       s_scal[3][m], val);
-                args.u_buf[static_cast<uint64_t>(m) * Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -2126,7 +2185,7 @@ void k_exl3_hs_screen_wmma_w10(const HsScreenArgs args) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], s_scal[1][m], s_scal[0][m], sr, wl2, pb[j], s_scal[2][m],
                                                       s_scal[3][m], val);
-                args.u_buf[static_cast<uint64_t>(m) * Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -2250,7 +2309,7 @@ void k_exl3_hs2_screen_m1(const HsScreenArgs args) {
         }
         float       val = 0.0f;
         const float u   = exl3_hs_upper_bound(acc, 0.0f, scale_a, cur.sr, cur.wl2, pb, slop_d, ex_margin, val);
-        if (lane == 0u) args.u_buf[r] = u;
+        if (lane == 0u) hs_store_u(args.u_buf, args.u16, r, u);
         if (ink_argmax_better(val, r, bv, bi)) {
             bv = val;
             bi = r;
@@ -2411,6 +2470,15 @@ void k_exl3_hs_pick_top8_seeds(HsWs ws, uint32_t nb) {
         ws.cand_cnt[m] = 0u;
         ws.need_fb[m]  = ink_isfinite(ws.m_scal[48u + m]) ? 0u : 1u;
         ws.late_fb[m]  = 0u;
+        // [P28] `k_exl3_hs_rescore_p28` (launched later in this same chunk, after a kernel boundary) accumulates this row's
+        // distinct-block count in `dd_cur[kHsP28CntWord + m]` and draws its last-arriver ticket on `dd_cur[kHsP28TicketWord]`. It
+        // self-resets both to 0 on exit, but a caller may poison the whole workspace between calls (e.g. a 0x5A / 0x01 memset of
+        // `ws_dev` before the next pipeline call): a poisoned ticket < the grid size would mis-elect the last arriver, a poisoned
+        // counter would corrupt `uniq_blks`. Clearing them here, once per pipeline chunk and before the rescore, makes the P28 rescore
+        // independent of the workspace's prior contents. Rows >= mc are never touched by the rescore. Plain stores suffice: the kernel
+        // boundary orders them before the rescore's agent-scope atomics. Harmless for P28 = 0 (these words are unused there).
+        ws.dd_cur[kHsP28CntWord + m] = 0u;
+        if (m == 0u) ws.dd_cur[kHsP28TicketWord] = 0u;
     }
     {   // [P14-W3b] clear this row's candidate block flags (consumed by the filters -> dedup compaction of this call)
         uint4* const fw = reinterpret_cast<uint4*>(ws.dd_bflag + static_cast<uint64_t>(m) * kHsDdLdsBlks);
@@ -2490,14 +2558,138 @@ void k_exl3_hs_eval_top8(const __half* __restrict__ x_rot,
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// [P29-W2] TP = 2 cross-rank seed-threshold exchange (`MAGNETO_EXL3_HS_P2P_SEED_P29W2`, see the header for the contract).
+//
+// ONE wave32 (`dim3(1) x dim3(32)`, no LDS, no barrier), launched between `k_exl3_hs_eval_top8` and the filter of the chunk:
+//   1. lane m < mc: local best seed `(bb, bi)` = the `hs_argmax_merge` of `eval_bits / eval_ids[m][0..7]` (ascending s). The merge is a
+//      strict total order on valid (value, id) pairs, so `bb` is bit-identical to the filters' `hs_wave_argmax` seed `s_sb`.
+//   2. epoch `seq = ++seq_dev` (device-side: a HipGraph replay advances it without host involvement), slot = seq & 1 (ping-pong: the
+//      peer of step s + 1 writes the OTHER slot, and step s + 2 cannot start before this rank's flag s + 1 is posted, i.e. after this
+//      kernel finished reading slot s & 1).
+//   3. posted P2P write of the per-row local seed bits (NaN for fallback / invalid rows) into the peer's `local_seed_buf[slot]`, SYSTEM
+//      release fence (every lane: covers the wave's payload store), SYSTEM release store `peer_flag[slot] = seq` (lane 0).
+//   4. lane 0 polls `local_flag[slot]` (relaxed SYSTEM loads; back-to-back for the first 64 polls, then `s_sleep(1)` every 64th poll)
+//      while it is < seq, at most `spin_limit` polls (0 = `kHsP2PSpinDefault`). The peer value is used only if the flag equals seq
+//      EXACTLY (a newer epoch = desynchronized peer -> local fallback); then one SYSTEM acquire fence on every lane.
+//   5. `filter_seed_bits[m]` = the peer value iff (peer acknowledged && local seed valid && peer value finite && peer > local as
+//      IEEE floats), else the local `bb`. This kernel is the ONLY sanitizer: the stored value is always either `bb` (== the filters'
+//      local seed bits) or a finite value strictly above it, so the filters and every rescore read the identical threshold.
+// Only this kernel uses SYSTEM-scope fences / atomics; every compute kernel of this file is unchanged in that respect.
+constexpr uint64_t kHsP2PSpinDefault = 200000000ull;
+
+struct HsP2PSeedArgs {
+    const uint32_t* need_fb;          // [16]
+    const uint32_t* eval_bits;        // [16][8]
+    const uint32_t* eval_ids;         // [16][8]
+    uint32_t*       filter_seed_bits; // [16] output threshold bits
+    uint32_t*       local_seed_buf;   // [2][max_rows] written by the peer
+    uint32_t*       peer_seed_buf;    // [2][max_rows] the peer's `local_seed_buf`
+    uint64_t*       local_flag;       // [2] written by the peer
+    uint64_t*       peer_flag;        // [2] the peer's `local_flag`
+    uint64_t*       seq_dev;          // [1] own epoch counter
+    uint64_t        spin_limit;       // 0 = kHsP2PSpinDefault
+    uint32_t        max_rows;         // slot stride of the seed buffers (>= mc)
+    uint32_t        mc;               // rows of this chunk (<= kHsRows, <= max_rows)
+};
+
+__global__ __launch_bounds__(32)
+void k_exl3_hs_p2p_seed_max(const HsP2PSeedArgs a) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t mc   = a.mc;
+
+    // (1) local best exact seed of row `lane`
+    uint32_t bb  = kHsNanBits;
+    uint32_t bi  = kHsNoId;
+    uint32_t nfb = 1u;
+    if (lane < mc) {
+        nfb = a.need_fb[lane];
+        if (nfb == 0u) {
+#pragma unroll
+            for (uint32_t s = 0u; s < kHsTopSeeds; ++s) {
+                hs_argmax_merge(bb, bi, a.eval_bits[lane * kHsTopSeeds + s], a.eval_ids[lane * kHsTopSeeds + s]);
+            }
+        }
+    }
+    const float    lval      = __uint_as_float(bb);
+    const bool     local_ok  = (lane < mc) && (nfb == 0u) && (bi != kHsNoId) && ink_isfinite(lval);
+    const uint32_t send_bits = local_ok ? bb : kHsNanBits;
+
+    // (2) device-side epoch (HipGraph-replay invariant), broadcast from lane 0
+    uint32_t seq_lo = 0u;
+    uint32_t seq_hi = 0u;
+    if (lane == 0u) {
+        const uint64_t s = *a.seq_dev + 1ull;
+        *a.seq_dev       = s;
+        seq_lo           = static_cast<uint32_t>(s);
+        seq_hi           = static_cast<uint32_t>(s >> 32);
+    }
+    seq_lo                = static_cast<uint32_t>(__shfl(static_cast<int>(seq_lo), 0));
+    seq_hi                = static_cast<uint32_t>(__shfl(static_cast<int>(seq_hi), 0));
+    const uint64_t seq    = (static_cast<uint64_t>(seq_hi) << 32) | static_cast<uint64_t>(seq_lo);
+    const uint32_t slot   = static_cast<uint32_t>(seq & 1ull);
+    const uint64_t s_base = static_cast<uint64_t>(slot) * a.max_rows;
+
+    // (3) posted P2P payload write + SYSTEM release flag
+    if (lane < mc) a.peer_seed_buf[s_base + lane] = send_bits;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // "" = system scope
+#else
+    __threadfence_system();
+#endif
+    if (lane == 0u) __hip_atomic_store(a.peer_flag + slot, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+
+    // (4) bounded SYSTEM poll (lane 0) + acquire
+    uint32_t got_peer = 0u;
+    if (lane == 0u) {
+        const uint64_t limit = (a.spin_limit != 0ull) ? a.spin_limit : kHsP2PSpinDefault;
+        uint64_t       spins = 0ull;
+        uint64_t       f     = __hip_atomic_load(a.local_flag + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        got_peer             = 1u;
+        while (f < seq) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+            if (spins >= 64ull && (spins & 63ull) == 63ull) __builtin_amdgcn_s_sleep(1);
+#endif
+            if (++spins >= limit) {
+                got_peer = 0u;  // timeout: graceful fallback to the local seed
+                break;
+            }
+            f = __hip_atomic_load(a.local_flag + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        if (f != seq) got_peer = 0u;  // older (timeout) or NEWER (desynchronized peer) epoch: never trust that payload
+    }
+    got_peer = static_cast<uint32_t>(__shfl(static_cast<int>(got_peer), 0));
+    if (got_peer != 0u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");  // "" = system scope
+#else
+        __threadfence_system();
+#endif
+    }
+
+    // (5) threshold: strict IEEE float `>` (raw uint32 order is inverted for negative floats)
+    if (lane < mc) {
+        uint32_t fbits = bb;
+        if (got_peer != 0u && local_ok) {
+            const uint32_t pbits = __hip_atomic_load(a.local_seed_buf + s_base + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            const float    pval  = __uint_as_float(pbits);
+            if (ink_isfinite(pval) && (pval > lval)) fbits = pbits;
+        }
+        a.filter_seed_bits[lane] = fbits;
+    }
+}
+
 // [P14-W3b] `ovf_ok != 0` (the dedup rescore is active, == `mark_u4` of the refine filter): a candidate list longer than
 // `kHsCandCap` is NOT a fallback. Every predicate row also sets its block flag `dd_bflag[m][r >> 7]`, the dedup
 // compaction queues exactly the flagged blocks and the dedup rescore re-applies the unchanged predicate
 // `!(u_buf[m][r] < seed)` per lane, so the rescored SET is the complete predicate set however long it is (only the
 // truncated `cand_ids` list, which the dedup path no longer reads, is capped). `ovf_ok == 0` (legacy per-candidate
 // rescore reads `cand_ids`): overflow still routes the row to the exact full-vocabulary fallback (`late_fb`).
+// [P29-W2] `use_filter_seed != 0` (cross-rank exchange active for this chunk): the candidate predicate uses the exchanged threshold
+// `ws.filter_seed_bits[m]` (>= the local seed, written by `k_exl3_hs_p2p_seed_max`) instead of the local seed value; the LOCAL seed is
+// still what `seed_bits / seed_uid` record (argmax fallback) and what decides `late_fb`. `use_filter_seed == 0`: unchanged.
 __global__ __launch_bounds__(256, 2)
-void k_exl3_hs_filter(HsWs ws, uint32_t V, uint32_t Vp, uint32_t ovf_ok) {
+void k_exl3_hs_filter(HsWs ws, uint32_t V, uint32_t Vp, uint32_t ovf_ok, uint32_t use_filter_seed) {
     __shared__ uint32_t s_sb;
     __shared__ uint32_t s_si;
     const uint32_t m = blockIdx.y;
@@ -2531,8 +2723,14 @@ void k_exl3_hs_filter(HsWs ws, uint32_t V, uint32_t Vp, uint32_t ovf_ok) {
         ws.seed_bits[m] = sbits;
         ws.seed_uid[m]  = sid;
     }
+    // [P29-W2] candidate threshold (the non-finite guard never fires: `k_exl3_hs_p2p_seed_max` stores `sbits` or a finite larger value)
+    float thr_val = seed_val;
+    if (use_filter_seed != 0u) {
+        const float f = __uint_as_float(ws.filter_seed_bits[m]);
+        thr_val       = ink_isfinite(f) ? f : seed_val;
+    }
 
-    const float4*  ub    = reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp);
+    const uint64_t urow  = static_cast<uint64_t>(m) * Vp;  // [P28] element index of row m (F32 or FP16 view)
     uint32_t*      cand  = ws.cand_ids + m * kHsCandCap;
     uint8_t*       bflag = ws.dd_bflag + static_cast<uint64_t>(m) * kHsDdLdsBlks;
     const uint32_t nvec  = Vp >> 2;
@@ -2541,13 +2739,14 @@ void k_exl3_hs_filter(HsWs ws, uint32_t V, uint32_t Vp, uint32_t ovf_ok) {
     for (uint32_t base = wg * 32u; base < nvec; base += tw * 32u) {
         const uint32_t idx   = base + lane;
         const bool     valid = idx < nvec;
-        const float4   u4    = valid ? ub[idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4   u4    = valid ? hs_load_u4(ws.u_buf, ws.u16, urow + static_cast<uint64_t>(idx) * 4u)
+                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const float    uu[4] = {u4.x, u4.y, u4.z, u4.w};
         bool           any   = false;  // `base` is a multiple of 32 -> this wave pass covers exactly block `base / 32`
 #pragma unroll
         for (uint32_t e = 0u; e < 4u; ++e) {
             const uint32_t rr   = idx * 4u + e;
-            const bool     pred = valid && (rr < V) && !(uu[e] < seed_val);
+            const bool     pred = valid && (rr < V) && !(uu[e] < thr_val);
             const uint32_t mask = static_cast<uint32_t>(__ballot(pred ? 1 : 0));
             if (mask != 0u) {
                 any                  = true;
@@ -2581,9 +2780,14 @@ void k_exl3_hs_filter(HsWs ws, uint32_t V, uint32_t Vp, uint32_t ovf_ok) {
 // whole `float4` in registers. `mark_u4 == 0` is the untouched legacy behaviour.
 // [P14-W3b] Every appended row (also past `kHsCandCap`) sets `dd_bflag[m][r >> 7]`; with `mark_u4 != 0` an overflow is
 // no longer a fallback (see `k_exl3_hs_filter`).
+// [P28] `ws.u16 != 0`: `u_buf` holds FP16 round-up 2-bit bounds (read back exactly). The 4-bit test itself stays FP32
+// (`!(u4 < seed)`, unchanged), and a REJECTED survivor is marked with FP16 -inf (0xFC00) instead of `u4`: a rounded-up `u4`
+// could land at or above `seed` and silently re-admit the row in the rescore. -inf keeps the rescore membership == the appended set.
+// [P29-W2] `use_filter_seed != 0`: the u2 pre-filter, the 4-bit append test AND the `mark_u4` reject test all use the SAME exchanged
+// threshold `thr_val` (so `!(u_buf[m][r] < thr)` still holds for exactly the appended rows); seed / `late_fb` semantics stay local.
 template <int NI>
 __global__ __launch_bounds__(256, 2)
-void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4) {
+void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4, uint32_t use_filter_seed) {
     __shared__ uint32_t s_sb;
     __shared__ uint32_t s_si;
     const uint32_t m = blockIdx.y;
@@ -2620,6 +2824,12 @@ void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4
         ws.seed_bits[m] = sbits;
         ws.seed_uid[m]  = sid;
     }
+    // [P29-W2] candidate threshold (see `k_exl3_hs_filter`)
+    float thr_val = seed_val;
+    if (use_filter_seed != 0u) {
+        const float f = __uint_as_float(ws.filter_seed_bits[m]);
+        thr_val       = ink_isfinite(f) ? f : seed_val;
+    }
 
     // Per-row activation state (identical layout/indexing to `k_exl3_hs_screen<1, NI>` rows, indexed by `m`).
     float gsr[NI];
@@ -2649,7 +2859,7 @@ void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4
         areg[i][4] = v1.x; areg[i][5] = v1.y; areg[i][6] = v1.z; areg[i][7] = v1.w;
     }
 
-    const float4*  ub   = reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp);
+    const uint64_t urow = static_cast<uint64_t>(m) * Vp;  // [P28] element index of row m (F32 or FP16 view)
     uint32_t*      cand = ws.cand_ids + m * kHsCandCap;
     const uint32_t nvec = Vp >> 2;
     const uint32_t tw   = gridDim.x * 8u;
@@ -2657,12 +2867,13 @@ void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4
     for (uint32_t base = wg * 32u; base < nvec; base += tw * 32u) {
         const uint32_t idx   = base + lane;
         const bool     valid = idx < nvec;
-        const float4   u4    = valid ? ub[idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4   u4    = valid ? hs_load_u4(ws.u_buf, ws.u16, urow + static_cast<uint64_t>(idx) * 4u)
+                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const float    uu[4] = {u4.x, u4.y, u4.z, u4.w};
 #pragma unroll
         for (uint32_t e = 0u; e < 4u; ++e) {
             const uint32_t rr   = idx * 4u + e;
-            const bool     pred = valid && (rr < V) && !(uu[e] < seed_val);
+            const bool     pred = valid && (rr < V) && !(uu[e] < thr_val);
             uint32_t       mask = static_cast<uint32_t>(__ballot(pred ? 1 : 0));
             while (mask != 0u) {   // wave-uniform: every lane iterates the same survivors
                 const uint32_t src = static_cast<uint32_t>(__builtin_ctz(mask));
@@ -2699,7 +2910,7 @@ void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4
                 }
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc, suma_f, scale_a, sr, wl2, pb, slop_d, ex_margin, val);
-                if (lane == 0u && !(u < seed_val)) {
+                if (lane == 0u && !(u < thr_val)) {
                     const uint32_t slot = atomicAdd(&ws.cand_cnt[m], 1u);
                     if (slot < kHsCandCap) {
                         cand[slot] = r;
@@ -2708,8 +2919,12 @@ void k_exl3_hs_filter_refine4(const HsScreenArgs args, HsWs ws, uint32_t mark_u4
                     }
                     if ((r >> 7) < kHsDdLdsBlks) ws.dd_bflag[static_cast<uint64_t>(m) * kHsDdLdsBlks + (r >> 7)] = 1u;
                 }
-                if (lane == 0u && mark_u4 != 0u && (u < seed_val)) {
-                    ws.u_buf[static_cast<uint64_t>(m) * Vp + r] = u;
+                if (lane == 0u && mark_u4 != 0u && (u < thr_val)) {
+                    if (ws.u16 != 0u) {
+                        reinterpret_cast<uint16_t*>(ws.u_buf)[urow + r] = static_cast<uint16_t>(0xFC00u);  // [P28] FP16 -inf
+                    } else {
+                        ws.u_buf[urow + r] = u;
+                    }
                 }
             }
         }
@@ -2844,6 +3059,8 @@ void k_exl3_hs_rescore_compact(HsWs ws, uint32_t V, uint32_t seg) {
     if (tid == 0u) ws.dd_cnt[m] = (total < seg) ? total : seg;
 }
 
+// [P29-W2] `thr_bits` = the filters' candidate threshold (`ws.seed_bits`, or `ws.filter_seed_bits` when the cross-rank exchange is
+// active): used ONLY for the per-lane membership re-test. The final seed merge (`k_exl3_hs_rescore_dedup_p2`) keeps the local seed.
 template <uint32_t KB, bool kMul24>
 __global__ __launch_bounds__(256, 2)
 void k_exl3_hs_rescore_dedup_p1(const __half* __restrict__ x_rot,
@@ -2855,7 +3072,8 @@ void k_exl3_hs_rescore_dedup_p1(const __half* __restrict__ x_rot,
                                 uint32_t Vp,
                                 uint32_t m_off,
                                 uint32_t mc,
-                                uint32_t seg) {
+                                uint32_t seg,
+                                const uint32_t* __restrict__ thr_bits) {
     __shared__ __attribute__((aligned(16))) float sm[128];
     __shared__ uint32_t s_task;
 
@@ -2889,8 +3107,8 @@ void k_exl3_hs_rescore_dedup_p1(const __half* __restrict__ x_rot,
         if (wave == 0u) {
             const uint32_t c4    = lane * 4u;
             const uint32_t id0   = nb * 128u + c4;
-            const float    seed  = __uint_as_float(ws.seed_bits[m]);
-            const float4   u4    = *reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp + id0);
+            const float    seed  = __uint_as_float(thr_bits[m]);  // [P29-W2] membership threshold (== the filter's)
+            const float4   u4    = hs_load_u4(ws.u_buf, ws.u16, static_cast<uint64_t>(m) * Vp + id0);
             const float4   e4    = *reinterpret_cast<const float4*>(&sm[c4]);
             const float    uu[4] = {u4.x, u4.y, u4.z, u4.w};
             const float    ev[4] = {e4.x, e4.y, e4.z, e4.w};
@@ -3132,7 +3350,9 @@ void k_exl3_hs_rescore_compact_x(HsWs ws, uint32_t V, uint32_t mc) {
 // Slim kernel args (only what `k_exl3_hs_rescore_dedup_p1_x` touches): the full `HsWs` (21 pointers) cost ~42 SGPRs
 // and spilled (SSP > 0).
 struct HsDedupXArgs {
-    const uint32_t* seed_bits; // [16]
+    // [16] candidate-membership threshold ONLY (`!(u < seed)` per lane; never merged as a fallback -- `k_exl3_hs_rescore_dedup_p2`
+    // merges the local `ws.seed_bits / seed_uid`). [P29-W2] = `ws.filter_seed_bits` when the cross-rank exchange is active.
+    const uint32_t* seed_bits;
     uint32_t*       dd_cur;    // [0] task cursor, [1] queue length
     const uint32_t* dd_tasks;
     uint32_t*       dd_bits;
@@ -3142,6 +3362,7 @@ struct HsDedupXArgs {
     uint32_t        K;
     uint32_t        V;
     uint32_t        Vp;
+    uint32_t        u16;  // [P28] `u_buf` width (see `hs_load_u4`)
 };
 
 template <uint32_t KB, bool kMul24>
@@ -3190,7 +3411,7 @@ void k_exl3_hs_rescore_dedup_p1_x(const __half* __restrict__ x_rot,
                 const float4 hh = had128_sg(p, lane);
                 const float  ev[4] = {hh.x * sv.x, hh.y * sv.y, hh.z * sv.z, hh.w * sv.w};
                 const float  seed  = __uint_as_float(ws.seed_bits[m]);
-                const float4 u4    = *reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp + id0);
+                const float4 u4    = hs_load_u4(ws.u_buf, ws.u16, static_cast<uint64_t>(m) * Vp + id0);
                 const float  uu[4] = {u4.x, u4.y, u4.z, u4.w};
                 uint32_t     tb    = kHsNanBits;
                 uint32_t     ti    = kHsNoId;
@@ -3284,7 +3505,7 @@ void k_exl3_hs_rescore_dedup_p1_x_pf(const __half* __restrict__ x_rot,
                 const float4 hh = had128_sg(p, lane);
                 const float  ev[4] = {hh.x * sv.x, hh.y * sv.y, hh.z * sv.z, hh.w * sv.w};
                 const float  seed  = __uint_as_float(ws.seed_bits[m]);
-                const float4 u4    = *reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp + id0);
+                const float4 u4    = hs_load_u4(ws.u_buf, ws.u16, static_cast<uint64_t>(m) * Vp + id0);
                 const float  uu[4] = {u4.x, u4.y, u4.z, u4.w};
                 uint32_t     tb    = kHsNanBits;
                 uint32_t     ti    = kHsNoId;
@@ -3313,6 +3534,190 @@ void k_exl3_hs_rescore_dedup_p1_x_pf(const __half* __restrict__ x_rot,
             ws.dd_uid[(wave + 8u) * kHsDdGridMax + blockIdx.x]  = bi_hi;
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// [P28] Single-pass exact rescore (`MAGNETO_EXL3_HS_MALL_P28`, default on; only when the dedup rescore is active): ONE launch replaces
+// `k_exl3_hs_rescore_compact[_x]` -> `k_exl3_hs_rescore_dedup_p1[_x[_pf]]` -> `k_exl3_hs_rescore_dedup_p2`.
+//   * Work split: grid block b statically owns the 128-column blocks nb = b, b + gridDim.x, ... (block-uniform loop). Its row mask is
+//     read straight from the filters' `dd_bflag` bytes (the [P14-W3b] complete predicate block set, also past `kHsCandCap`) of the
+//     non-fallback rows -- the same per-(row, block) set the compaction kernels queue, so no compaction, task queue or atomic cursor is
+//     needed. Per-block worst case = ceil(V / 128 / grid) block dots, equal to the queue's worst case with every block flagged.
+//   * Per flagged nb: `hs_exact_dot_rows` decodes each trellis tile once for every row of the mask (per row exactly `hs_exact_dot`'s op
+//     sequence), then wave w merges rows w and w + 8 over the lanes whose token passes the UNCHANGED predicate `!(u_buf[m][id] < seed)`
+//     (`hs_load_u4` reads the active width) -- verbatim `k_exl3_hs_rescore_dedup_p1_x`.
+//   * Reduction in the same launch: every block stores its per-row partials (all rows < mc, "none" when idle), release-fences at agent
+//     scope (write-back only), and draws a ticket (`dd_cur[kHsP28TicketWord]`, relaxed agent-scope fetch-add; NO acquire fence, so no
+//     `global_inv`). The last arriver resets the ticket, reads every partial through agent-scope atomic loads (L2, never a stale L0 line),
+//     merges the seed exactly like `k_exl3_hs_rescore_dedup_p2` and writes `(id, value bits)` of every non-fallback row, plus the
+//     per-row distinct-block count `dd_cnt` (accumulated in the self-resetting `dd_cur[kHsP28CntWord + m]` scratch).
+// 0-bit-diff: the evaluated (row, block) set and each value are those of the dedup chain; `ink_argmax_better` is a strict total order,
+// so neither the static split nor the reduction grouping can change the result.
+struct HsP28Args {
+    const uint32_t* need_fb;   // [16]
+    const uint32_t* late_fb;   // [16]
+    const uint8_t*  dd_bflag;  // [16][kHsDdLdsBlks]
+    const uint32_t* seed_bits; // [16] LOCAL seed: final argmax fallback merge only
+    const uint32_t* seed_uid;  // [16]
+    // [P29-W2] [16] candidate-membership threshold (`seed_lo` / `seed_hi`): `seed_bits`, or `filter_seed_bits` when the cross-rank
+    // exchange is active (identical to the filters' threshold).
+    const uint32_t* filter_seed_bits;
+    const float*    u_buf;     // F32 or FP16 view (`u16`)
+    uint32_t*       dd_cur;    // [kHsP28TicketWord] ticket, [kHsP28CntWord + m] distinct-block scratch (both self-resetting)
+    uint32_t*       dd_cnt;    // [16] `uniq_blks` stats
+    uint32_t*       dd_bits;   // [16][kHsDdGridMax] partial argmax value bits
+    uint32_t*       dd_uid;    // [16][kHsDdGridMax] partial argmax ids
+    int32_t*        out_ids;   // chunk outputs (+ m0)
+    uint32_t*       out_vals;
+    uint32_t        mc;
+    uint32_t        K;
+    uint32_t        V;
+    uint32_t        Vp;
+    uint32_t        u16;
+};
+
+template <uint32_t KB, bool kMul24, uint32_t NR>
+__global__ __launch_bounds__(256, 2)
+void k_exl3_hs_rescore_p28(const __half* __restrict__ x_rot,
+                           const uint32_t* __restrict__ trellis,
+                           const __half* __restrict__ svh,
+                           const HsP28Args a) {
+    static_assert(NR == 8u || NR == kHsRows, "NR in {8, 16}");
+    __shared__ __attribute__((aligned(16))) float sm[NR][128];
+    __shared__ uint32_t s_last;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t K    = a.K;
+    const uint32_t V    = a.V;
+    const uint32_t Vp   = a.Vp;
+    const uint32_t mc   = a.mc;
+    const uint32_t nb_v = V >> 7;
+    const uint32_t nblk = (nb_v < kHsDdLdsBlks) ? nb_v : kHsDdLdsBlks;  // host only launches this for V / 128 <= cap
+
+    // Rows that take part (block-uniform): m < mc and not routed to the exact full-vocabulary fallback.
+    uint32_t vmask = 0u;
+    for (uint32_t m = 0u; m < mc; ++m) {
+        if ((a.need_fb[m] | a.late_fb[m]) == 0u) vmask |= (1u << m);
+    }
+    // Wave w merges rows w (lo) and w + 8 (hi); their seeds and running exact argmax live in registers (wave-uniform).
+    const uint32_t m_lo    = wave;
+    const uint32_t m_hi    = wave + 8u;
+    const float    seed_lo = (((vmask >> m_lo) & 1u) != 0u) ? __uint_as_float(a.filter_seed_bits[m_lo]) : 0.0f;
+    const float    seed_hi = (NR > 8u && ((vmask >> m_hi) & 1u) != 0u) ? __uint_as_float(a.filter_seed_bits[m_hi]) : 0.0f;
+    uint32_t       bb_lo = kHsNanBits, bi_lo = kHsNoId, cnt_lo = 0u;
+    uint32_t       bb_hi = kHsNanBits, bi_hi = kHsNoId, cnt_hi = 0u;
+
+    for (uint32_t nb = blockIdx.x; nb < nblk; nb += gridDim.x) {  // block-uniform trip count
+        uint32_t rmask = 0u;
+        for (uint32_t m = 0u; m < mc; ++m) {  // block-uniform (same bytes read by every thread)
+            if (((vmask >> m) & 1u) != 0u && a.dd_bflag[static_cast<uint64_t>(m) * kHsDdLdsBlks + nb] != 0u) rmask |= (1u << m);
+        }
+        if (rmask == 0u) continue;  // block-uniform
+
+        hs_exact_dot_rows<KB, kMul24, NR>(x_rot, trellis, sm, nb, K, V, rmask);  // ends with an LDS-only barrier
+
+        const uint32_t c4  = lane * 4u;
+        const uint32_t id0 = nb * 128u + c4;
+        const float4   sv  = ld_f16x4(svh + nb * 128u + c4);
+#pragma unroll
+        for (uint32_t h = 0u; h < NR / 8u; ++h) {
+            const uint32_t m = wave + 8u * h;
+            if (((rmask >> m) & 1u) != 0u) {  // wave-uniform
+                const float4 p     = *reinterpret_cast<const float4*>(&sm[m][c4]);
+                const float4 hh    = had128_sg(p, lane);
+                const float  ev[4] = {hh.x * sv.x, hh.y * sv.y, hh.z * sv.z, hh.w * sv.w};
+                const float  seed  = (h == 0u) ? seed_lo : seed_hi;
+                const float4 u4    = hs_load_u4(a.u_buf, a.u16, static_cast<uint64_t>(m) * Vp + id0);
+                const float  uu[4] = {u4.x, u4.y, u4.z, u4.w};
+                uint32_t     tb    = kHsNanBits;
+                uint32_t     ti    = kHsNoId;
+#pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) {
+                    // Candidate membership == the filter predicate (`cand_ids` holds exactly these ids of row m).
+                    if (!(uu[e] < seed)) hs_argmax_merge(tb, ti, __float_as_uint(ev[e]), id0 + e);
+                }
+                hs_wave_argmax(tb, ti);  // every lane now holds this block's candidate argmax (or the canonical "none")
+                if (h == 0u) {
+                    hs_argmax_merge(bb_lo, bi_lo, tb, ti);
+                    ++cnt_lo;
+                } else {
+                    hs_argmax_merge(bb_hi, bi_hi, tb, ti);
+                    ++cnt_hi;
+                }
+            }
+        }
+        lds_barrier();  // every wave's `sm` reads of this nb complete before the next nb's dot overwrites `sm`
+    }
+
+    // Per-row partials: every grid block writes every row slot < mc ("none" when it evaluated nothing), so the reduction below never
+    // reads a stale partial. Distinct-block counts go to the self-resetting scratch words (agent-scope atomics, L2).
+    if (lane == 0u) {
+        if (m_lo < mc) {
+            a.dd_bits[m_lo * kHsDdGridMax + blockIdx.x] = bb_lo;
+            a.dd_uid[m_lo * kHsDdGridMax + blockIdx.x]  = bi_lo;
+            if (cnt_lo != 0u) {
+                (void)__hip_atomic_fetch_add(a.dd_cur + kHsP28CntWord + m_lo, cnt_lo, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        if (m_hi < mc) {  // never true for NR == 8 (mc <= 8): the hi accumulators stay "none" / 0 there
+            a.dd_bits[m_hi * kHsDdGridMax + blockIdx.x] = bb_hi;
+            a.dd_uid[m_hi * kHsDdGridMax + blockIdx.x]  = bi_hi;
+            if (cnt_hi != 0u) {
+                (void)__hip_atomic_fetch_add(a.dd_cur + kHsP28CntWord + m_hi, cnt_hi, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+
+    // Zero-`global_inv` last-arriver ticket (the `w4_moe_fin_ticket` protocol of exl3_w4a8_wmma.hip).
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    if (tid == 0u) {
+        uint32_t* const tk    = a.dd_cur + kHsP28TicketWord;
+        const uint32_t  limit = gridDim.x;
+        const uint32_t  v     = __hip_atomic_load(tk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (v >= limit) (void)atomicCAS(tk, v, 0u);  // sanitize a poisoned counter (never happens in a healthy run)
+        const bool last = __hip_atomic_fetch_add(tk, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (limit - 1u);
+        if (last) __hip_atomic_store(tk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = last ? 1u : 0u;
+    }
+    lds_barrier();
+    if (s_last == 0u) return;  // block-uniform
+
+    // Last arriver: `k_exl3_hs_rescore_dedup_p2`'s per-row reduction (+ seed merge) for rows w and w + 8 of wave w.
+#pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const uint32_t m = wave + 8u * h;
+        if (m < mc) {  // wave-uniform
+            if (((vmask >> m) & 1u) != 0u) {
+                uint32_t bb = kHsNanBits;
+                uint32_t bi = kHsNoId;
+                for (uint32_t b = lane; b < gridDim.x; b += 32u) {
+                    const uint32_t ob = __hip_atomic_load(a.dd_bits + m * kHsDdGridMax + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const uint32_t ou = __hip_atomic_load(a.dd_uid + m * kHsDdGridMax + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    hs_argmax_merge(bb, bi, ob, ou);
+                }
+                hs_wave_argmax(bb, bi);
+                if (lane == 0u) {
+                    hs_argmax_merge(bb, bi, a.seed_bits[m], a.seed_uid[m]);
+                    a.out_ids[m]  = (bi == kHsNoId) ? 0 : static_cast<int32_t>(bi);
+                    a.out_vals[m] = (bi == kHsNoId) ? kHsNanBits : bb;
+                }
+            }
+            if (lane == 0u) {  // `uniq_blks` (0 for fallback rows, like the compaction kernels), scratch reset for the next launch
+                uint32_t* const cw = a.dd_cur + kHsP28CntWord + m;
+                a.dd_cnt[m]        = __hip_atomic_load(cw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(cw, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+}
+
+// [P28] Device instance of `exl3_hs_f16_ceil_bits` for `exl3_hs_f16_ceil_for_test`.
+__global__ __launch_bounds__(256)
+void k_exl3_hs_f16_ceil_test(const uint32_t* __restrict__ in, uint16_t* __restrict__ out, uint32_t n) {
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < n; i += gridDim.x * 256u) out[i] = exl3_hs_f16_ceil_bits(in[i]);
 }
 
 __global__ __launch_bounds__(32, 1)
@@ -3962,7 +4367,7 @@ void k_exl3_hs_screen2_wmma_lds(const HsScreenArgs args) {
             if (m < Mact && r_ok) {
                 float       val = 0.0f;
                 const float u   = exl3_hs_upper_bound(acc[j], 0.0f, scm[j], sr, wl2, pb[j], slp[j], exm[j], val);
-                args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * args.Vp + r, u);
                 if (ink_argmax_better(val, r, bv[j], bi[j])) {
                     bv[j] = val;
                     bi[j] = r;
@@ -4179,7 +4584,7 @@ __device__ __forceinline__ void hs2_wmma_body(const HsScreenArgs& args) {
                 if (m < Mact && r_ok) {
                     float       val = 0.0f;
                     const float u   = exl3_hs_upper_bound(acc[j], 0.0f, scm[j], sr, wl2, pb[j], slp[j], exm[j], val);
-                    args.u_buf[static_cast<uint64_t>(m) * args.Vp + r] = u;
+                    hs_store_u(args.u_buf, args.u16, static_cast<uint64_t>(m) * args.Vp + r, u);
                     if (ink_argmax_better(val, r, bv[j], bi[j])) {
                         bv[j] = val;
                         bi[j] = r;
@@ -4496,6 +4901,374 @@ void k_exl3_hs_top16_dedup_compact(const HsTop16DdArgs a) {
             }
         }
     }
+    if (tid == 0u) a.dd_cur[1] = total_u;  // queue length (own 256 B slot shared with the cursor)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// [P29-W4] `MAGNETO_EXL3_HS_TOP16_FUSE_P29W4` (default 1; exactly "0" = the legacy kernels above): barrier-lean top-16 pick
+// and a fused sort + dedup compaction. Bit-identical outputs:
+//   * `k_exl3_hs_top16_pick_p29w4`: the SAME per-thread top-2 scan as `k_exl3_hs_top16_pick` (same `vi` stride, same `push2`),
+//     so the 512-slot pool is the legacy pool: valid items (non-NaN value, id != kHsNoId, ids unique: the blocks / threads
+//     partition the vocabulary) plus identical `(kHsNanBits, kHsNoId)` sentinels (`push2` never admits a NaN / kHsNoId item).
+//     On such a pool `ink_argmax_better` is a strict total order (sentinels are indistinguishable), so the legacy
+//     16 x (block argmax + remove) sequence is the top-16 of the pool in descending order, sentinel-padded. Here every wave
+//     extracts the top-16 of its 64 slots with 16 register rounds (`hs_wave_argmax` + pop of the winning lane's head; zero
+//     barriers), the 8 x 16 survivors go to LDS (ONE `lds_barrier`), and wave 0 extracts the top-16 of those 128 the same
+//     way (lane l holds 4 consecutive = descending entries of wave l / 4's list). top-16(pool) = top-16(union of the per-wave
+//     top-16s) -> identical `(id, bits)` in identical slots. 1 barrier (legacy: 33).
+//   * `k_exl3_hs_top16_sort_p29w4` (one wave per row: M == 1 or the dedup rescore inactive) and
+//     `k_exl3_hs_top16_sort_compact_p29w4` (ONE block: replaces `k_exl3_hs_top16_sort` + `k_exl3_hs_top16_dedup_compact`):
+//     each row is sorted by ONE wave in registers (lane l holds elements 8 l .. 8 l + 7) running EXACTLY the legacy bitonic
+//     network (same (k, j) stage order, same pairs / directions / `ink_argmax_better` swap predicate; strides < 8 inside a
+//     lane, strides >= 8 via `__shfl_xor`) -> bit-identical sorted ids for ANY input (NaN / sentinel ties included). The
+//     compaction then works from the sorted ids kept in registers (wave w owns rows w and w + 8): the legacy LDS histogram
+//     (same atomics), a per-wave-segment ascending-`nb` scan (2 passes, ONE barrier, instead of 2 barriers per 256 blocks)
+//     emitting the SAME `tasks` / `offs` / queue length, and the legacy item scatter. 4 barriers in total (legacy: 36 in the
+//     sort + 2 + 2 * ceil(V / 32768) in the compaction, and one more launch). As in the legacy kernel, the ORDER of the items
+//     inside one block's `[beg, beg + cnt)` range follows LDS-atomic arrival (unspecified in both); the rescore writes each
+//     item to its own `(m, c)` slot, so scores / ids / values are bit-identical regardless.
+// Launch grids depend only on (M, V, n_resc): HipGraph-capture safe. The env is read once per process.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 2)
+void k_exl3_hs_top16_pick_p29w4(HsWs ws, uint32_t V, uint32_t Vp) {
+    __shared__ __attribute__((aligned(16))) uint32_t s_cb[8u * kHsTop16PerBlk];
+    __shared__ __attribute__((aligned(16))) uint32_t s_ci[8u * kHsTop16PerBlk];
+
+    const uint32_t m    = blockIdx.y;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const float4*  ub      = reinterpret_cast<const float4*>(ws.u_buf + static_cast<uint64_t>(m) * Vp);
+    const uint32_t nvec    = (V + 3u) >> 2;
+    const uint32_t per_blk = (nvec + gridDim.x - 1u) / gridDim.x;
+    const uint32_t v0      = blockIdx.x * per_blk;
+    const uint32_t v1      = (v0 + per_blk < nvec) ? (v0 + per_blk) : nvec;
+
+    // Per-thread top-2: verbatim `k_exl3_hs_top16_pick` (same slots -> the same 512-entry pool).
+    uint32_t b0 = kHsNanBits, i0 = kHsNoId;
+    uint32_t b1 = kHsNanBits, i1 = kHsNoId;
+    auto push2 = [&](uint32_t vb, uint32_t id) {
+        if (ink_argmax_better(__uint_as_float(vb), id, __uint_as_float(b0), i0)) {
+            b1 = b0; i1 = i0; b0 = vb; i0 = id;
+        } else if (ink_argmax_better(__uint_as_float(vb), id, __uint_as_float(b1), i1)) {
+            b1 = vb; i1 = id;
+        }
+    };
+
+    for (uint32_t vi = v0 + tid; vi < v1; vi += 256u) {
+        const float4   u4    = ub[vi];
+        const uint32_t r0    = vi * 4u;
+        const float    uu[4] = {u4.x, u4.y, u4.z, u4.w};
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t rr = r0 + e;
+            if (rr < V) push2(__float_as_uint(uu[e]), rr);
+        }
+    }
+
+    // Wave top-16 of its 64 pool slots. (b0, i0) is never worse than (b1, i1), so a lane's head is its best remaining slot;
+    // the (unique) owner of a winning VALID id pops its head. Round `it`'s winner is kept by lane `it`.
+    uint32_t kb = kHsNanBits, ki = kHsNoId;
+#pragma unroll
+    for (uint32_t it = 0u; it < kHsTop16PerBlk; ++it) {
+        uint32_t wb = b0, wi = i0;
+        hs_wave_argmax(wb, wi);
+        if (lane == it) {
+            kb = wb;
+            ki = wi;
+        }
+        if (wi != kHsNoId && i0 == wi) {
+            b0 = b1; i0 = i1;
+            b1 = kHsNanBits; i1 = kHsNoId;
+        }
+    }
+    if (lane < kHsTop16PerBlk) {
+        s_cb[wave * kHsTop16PerBlk + lane] = kb;
+        s_ci[wave * kHsTop16PerBlk + lane] = ki;
+    }
+    lds_barrier();
+    if (wave != 0u) return;
+
+    // Wave 0: top-16 of the 8 x 16 survivors. Lane l holds entries 4 l .. 4 l + 3 = ranks 4 (l & 3) .. + 3 of wave l / 4.
+    const uint4 cb4 = *reinterpret_cast<const uint4*>(&s_cb[lane * 4u]);
+    const uint4 ci4 = *reinterpret_cast<const uint4*>(&s_ci[lane * 4u]);
+    uint32_t    h0b = cb4.x, h1b = cb4.y, h2b = cb4.z, h3b = cb4.w;
+    uint32_t    h0i = ci4.x, h1i = ci4.y, h2i = ci4.z, h3i = ci4.w;
+    uint32_t    ob = kHsNanBits, oi = kHsNoId;
+#pragma unroll
+    for (uint32_t it = 0u; it < kHsTop16PerBlk; ++it) {
+        uint32_t wb = h0b, wi = h0i;
+        hs_wave_argmax(wb, wi);
+        if (lane == it) {
+            ob = wb;
+            oi = wi;
+        }
+        if (wi != kHsNoId && h0i == wi) {
+            h0b = h1b; h0i = h1i;
+            h1b = h2b; h1i = h2i;
+            h2b = h3b; h2i = h3i;
+            h3b = kHsNanBits; h3i = kHsNoId;
+        }
+    }
+    if (lane < kHsTop16PerBlk) {
+        uint32_t* const row = ws.cand_ids + static_cast<uint64_t>(m) * kHsCandCap;
+        row[blockIdx.x * kHsTop16PerBlk + lane]        = oi;
+        row[256u + blockIdx.x * kHsTop16PerBlk + lane] = ob;
+    }
+}
+
+// One compare-exchange of `k_exl3_hs_top16_sort`: (lo, hi) = (element i, element i ^ j), i < i ^ j, desc = (i & k) == 0.
+// Returns whether the pair swaps (legacy: `(desc && o_better) || (!desc && !o_better)`, o_better = hi beats lo).
+__device__ __forceinline__ bool hs_p29w4_swap(uint32_t lb, uint32_t li, uint32_t hb, uint32_t hi, bool desc) {
+    const bool o_better = ink_argmax_better(__uint_as_float(hb), hi, __uint_as_float(lb), li);
+    return desc ? o_better : !o_better;
+}
+
+// Stage (k = K, j = J) of the legacy 256-element bitonic network on one wave's registers, element i = 8 * lane + r.
+template <uint32_t K, uint32_t J>
+__device__ __forceinline__ void hs_p29w4_sort_stage(uint32_t (&vb)[8], uint32_t (&vi)[8], uint32_t lane) {
+    if constexpr (J >= 8u) {
+        // Partner i ^ J lives in lane ^ (J / 8), same r. Both lanes evaluate the same (lo, hi) predicate.
+        constexpr int kLx   = static_cast<int>(J >> 3);
+        const bool    is_lo = (lane & (J >> 3)) == 0u;
+        const bool    desc  = ((lane * 8u) & K) == 0u;  // K > J >= 8: bit K of i is a lane bit
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint32_t ob = __shfl_xor(vb[r], kLx);
+            const uint32_t oi = __shfl_xor(vi[r], kLx);
+            const bool     sw = is_lo ? hs_p29w4_swap(vb[r], vi[r], ob, oi, desc) : hs_p29w4_swap(ob, oi, vb[r], vi[r], desc);
+            vb[r]             = sw ? ob : vb[r];
+            vi[r]             = sw ? oi : vi[r];
+        }
+    } else {
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if ((r & J) == 0u) {
+                const uint32_t p    = r | J;
+                const bool     desc = (((lane * 8u) | r) & K) == 0u;
+                if (hs_p29w4_swap(vb[r], vi[r], vb[p], vi[p], desc)) {
+                    const uint32_t tb = vb[r], ti = vi[r];
+                    vb[r] = vb[p]; vi[r] = vi[p];
+                    vb[p] = tb;    vi[p] = ti;
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t K, uint32_t J>
+__device__ __forceinline__ void hs_p29w4_sort_k(uint32_t (&vb)[8], uint32_t (&vi)[8], uint32_t lane) {
+    hs_p29w4_sort_stage<K, J>(vb, vi, lane);
+    if constexpr (J > 1u) hs_p29w4_sort_k<K, (J >> 1)>(vb, vi, lane);
+}
+
+template <uint32_t K>
+__device__ __forceinline__ void hs_p29w4_sort_from(uint32_t (&vb)[8], uint32_t (&vi)[8], uint32_t lane) {
+    hs_p29w4_sort_k<K, (K >> 1)>(vb, vi, lane);
+    if constexpr (K < 256u) hs_p29w4_sort_from<(K << 1)>(vb, vi, lane);
+}
+
+// Descending 256-element sort of one wave's registers: `k_exl3_hs_top16_sort`'s network, stage for stage.
+__device__ __forceinline__ void hs_p29w4_wave_sort256(uint32_t (&vb)[8], uint32_t (&vi)[8], uint32_t lane) {
+    hs_p29w4_sort_from<2u>(vb, vi, lane);
+}
+
+// Row pool in the legacy sort's slot order: slot i < num_cands -> (bits [256 + i], id [i]), else the sentinel.
+__device__ __forceinline__ void hs_p29w4_load_row(const uint32_t* row, uint32_t num_cands, uint32_t lane, uint32_t (&vb)[8],
+                                                  uint32_t (&vi)[8]) {
+    const uint32_t i0 = lane * 8u;
+    if (i0 + 8u <= num_cands) {  // 32 B aligned: row base is 32 KiB aligned, + 1 KiB for the bits
+        const uint4* const pi = reinterpret_cast<const uint4*>(row + i0);
+        const uint4* const pb = reinterpret_cast<const uint4*>(row + 256u + i0);
+        const uint4        a0 = pi[0], a1 = pi[1], c0 = pb[0], c1 = pb[1];
+        vi[0] = a0.x; vi[1] = a0.y; vi[2] = a0.z; vi[3] = a0.w; vi[4] = a1.x; vi[5] = a1.y; vi[6] = a1.z; vi[7] = a1.w;
+        vb[0] = c0.x; vb[1] = c0.y; vb[2] = c0.z; vb[3] = c0.w; vb[4] = c1.x; vb[5] = c1.y; vb[6] = c1.z; vb[7] = c1.w;
+    } else {
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const bool ok = (i0 + r) < num_cands;
+            vi[r]         = ok ? row[i0 + r] : kHsNoId;
+            vb[r]         = ok ? row[256u + i0 + r] : kHsNanBits;
+        }
+    }
+}
+
+// Legacy sort epilogue: ids of slots [0, n_resc) (the bits are never written back).
+__device__ __forceinline__ void hs_p29w4_store_ids(uint32_t* row, uint32_t n_resc, uint32_t lane, const uint32_t (&vi)[8]) {
+    const uint32_t i0 = lane * 8u;
+    if (i0 + 8u <= n_resc) {
+        uint4* const p = reinterpret_cast<uint4*>(row + i0);
+        p[0]           = make_uint4(vi[0], vi[1], vi[2], vi[3]);
+        p[1]           = make_uint4(vi[4], vi[5], vi[6], vi[7]);
+    } else {
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if (i0 + r < n_resc) row[i0 + r] = vi[r];
+        }
+    }
+}
+
+// Sort only (grid M x 32 threads, zero barriers): `k_exl3_hs_top16_sort` when the dedup compaction does not run (M == 1 /
+// dedup rescore off).
+__global__ __launch_bounds__(32)
+void k_exl3_hs_top16_sort_p29w4(HsWs ws, uint32_t num_cands, uint32_t n_resc) {
+    const uint32_t  lane = threadIdx.x;
+    uint32_t* const row  = ws.cand_ids + static_cast<uint64_t>(blockIdx.x) * kHsCandCap;
+    uint32_t        vb[8], vi[8];
+    hs_p29w4_load_row(row, num_cands, lane, vb, vi);
+    hs_p29w4_wave_sort256(vb, vi, lane);
+    hs_p29w4_store_ids(row, n_resc, lane, vi);
+}
+
+// (1) of `k_exl3_hs_top16_sort_compact_p29w4`: row m's ids for this lane's slots 8 lane .. 8 lane + 7 -- sorted (and written
+// back for slots < n_resc, the legacy sort epilogue) when `do_sort`, else as stored. kHsNoId for m >= M (wave-uniform).
+__device__ __forceinline__ void hs_p29w4_row_ids(const HsTop16DdArgs& a, uint32_t m, uint32_t num_cands, uint32_t do_sort, uint32_t lane,
+                                                 uint32_t (&ids)[8]) {
+#pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) ids[r] = kHsNoId;
+    if (m >= a.M) return;
+    uint32_t* const row = a.cand_ids + static_cast<uint64_t>(m) * kHsCandCap;
+    if (do_sort != 0u) {
+        uint32_t vb[8];
+        hs_p29w4_load_row(row, num_cands, lane, vb, ids);
+        hs_p29w4_wave_sort256(vb, ids, lane);
+        hs_p29w4_store_ids(row, a.n_resc, lane, ids);
+    } else {
+#pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint32_t c = lane * 8u + r;
+            ids[r]           = (c < a.n_resc) ? row[c] : kHsNoId;
+        }
+    }
+}
+
+// (2): the legacy histogram (commutative atomics -> the same s_pair words); out-of-range slots get NaN score bits.
+__device__ __forceinline__ void hs_p29w4_hist_row(const HsTop16DdArgs& a, uint32_t (&s_pair)[kHsTop16DdBlks], uint32_t m, uint32_t lane,
+                                                  const uint32_t (&ids)[8]) {
+    if (m >= a.M) return;
+    uint32_t* const row = a.cand_ids + static_cast<uint64_t>(m) * kHsCandCap;
+#pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t c = lane * 8u + r;
+        if (c < a.n_resc) {  // n_resc <= 240: score slots [256, ..) never alias the ids
+            const uint32_t id = ids[r];
+            if (id < a.V) {
+                const uint32_t nb = id >> 7;
+                atomicAdd(&s_pair[nb], 1u);              // count <= 3840 < 2^16: never carries into the mask half
+                atomicOr(&s_pair[nb], 1u << (16u + m));  // mask half only
+            } else {
+                row[256u + c] = kHsNanBits;
+            }
+        }
+    }
+}
+
+// (4): the legacy item scatter (s_pair[nb] = the block's item cursor).
+__device__ __forceinline__ void hs_p29w4_scatter_row(const HsTop16DdArgs& a, uint32_t (&s_pair)[kHsTop16DdBlks], uint32_t m, uint32_t lane,
+                                                     const uint32_t (&ids)[8]) {
+    if (m >= a.M) return;
+#pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t c = lane * 8u + r;
+        if (c < a.n_resc) {
+            const uint32_t id = ids[r];
+            if (id < a.V) {
+                const uint32_t pos = atomicAdd(&s_pair[id >> 7], 1u);
+                a.items[pos]       = (m << 16) | (c << 8) | (id & 127u);
+            }
+        }
+    }
+}
+
+// `k_exl3_hs_top16_sort` (iff `do_sort`) + `k_exl3_hs_top16_dedup_compact` in ONE block (grid 1 x 256; same `HsTop16DdArgs`).
+__global__ __launch_bounds__(256, 2)
+void k_exl3_hs_top16_sort_compact_p29w4(const HsTop16DdArgs a, uint32_t num_cands, uint32_t do_sort) {
+    __shared__ uint32_t s_pair[kHsTop16DdBlks];  // per block: [15:0] slot count, [31:16] row mask; later the item cursor
+    __shared__ uint32_t s_wu[8];
+    __shared__ uint32_t s_wi[8];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t nb_v = a.V >> 7;
+    const uint32_t nblk = (nb_v < kHsTop16DdBlks) ? nb_v : kHsTop16DdBlks;  // host only launches this for V / 128 <= cap
+
+    if (tid == 0u) a.dd_cur[0] = 0u;  // pop cursor (consumed by the NEXT kernel)
+    for (uint32_t i = tid; i < nblk; i += 256u) s_pair[i] = 0u;
+
+    // (1) Wave w sorts rows w and w + 8 in registers (wave-uniform `m < M`; no barrier) and keeps their ids for (2) / (4).
+    uint32_t ida[8], idb[8];
+    hs_p29w4_row_ids(a, wave, num_cands, do_sort, lane, ida);
+    hs_p29w4_row_ids(a, wave + 8u, num_cands, do_sort, lane, idb);
+    lds_barrier();  // s_pair zeroed
+
+    // (2) Histogram.
+    hs_p29w4_hist_row(a, s_pair, wave, lane, ida);
+    hs_p29w4_hist_row(a, s_pair, wave + 8u, lane, idb);
+    lds_barrier();
+
+    // (3) Ascending-`nb` compaction. Wave w scans the contiguous segment [w * seg, min((w + 1) * seg, nblk)) (seg a multiple of
+    // 32, 8 * seg >= nblk): pass 1 sums its hit / item counts, ONE barrier publishes the 8 wave totals, pass 2 emits `tasks` /
+    // `offs` at the exclusive prefix (wave ballot + wave scan, as the legacy pass) and turns s_pair[nb] into the block's item
+    // cursor. Every nb gets the legacy slot (= # hit blocks below nb) and base (= # items below nb).
+    const uint32_t seg = ((nblk + 255u) >> 8) << 5;
+    const uint32_t sb  = wave * seg;
+    const uint32_t se  = (sb + seg < nblk) ? (sb + seg) : nblk;  // se <= sb: empty segment
+    uint32_t       lu  = 0u, li = 0u;
+    for (uint32_t nb = sb + lane; nb < se; nb += 32u) {
+        const uint32_t cnt = s_pair[nb] & 0xFFFFu;
+        lu += (cnt != 0u) ? 1u : 0u;
+        li += cnt;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lu += __shfl_xor(lu, off);
+        li += __shfl_xor(li, off);
+    }
+    if (lane == 0u) {
+        s_wu[wave] = lu;
+        s_wi[wave] = li;
+    }
+    lds_barrier();
+    uint32_t run_u = 0u, run_i = 0u, total_u = 0u;
+#pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t wu = s_wu[w];
+        const uint32_t wi = s_wi[w];
+        run_u += (w < wave) ? wu : 0u;
+        run_i += (w < wave) ? wi : 0u;
+        total_u += wu;
+    }
+    const uint32_t lane_lt = (1u << lane) - 1u;
+    for (uint32_t b0 = sb; b0 < se; b0 += 32u) {  // wave-uniform trip count
+        const uint32_t nb    = b0 + lane;
+        const uint32_t p     = (nb < se) ? s_pair[nb] : 0u;
+        const uint32_t cnt   = p & 0xFFFFu;
+        const uint32_t rmask = p >> 16;
+        const bool     hit   = (cnt != 0u);
+        const uint32_t bal   = static_cast<uint32_t>(__ballot(hit ? 1 : 0));
+        uint32_t       incl  = cnt;  // wave-inclusive scan of the slot counts
+#pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1) {
+            const uint32_t t = __shfl_up(incl, off, 32);
+            if (lane >= off) incl += t;
+        }
+        if (hit) {
+            const uint32_t slot = run_u + static_cast<uint32_t>(__popc(bal & lane_lt));
+            const uint32_t base = run_i + (incl - cnt);
+            a.tasks[slot] = (rmask << 16) | nb;
+            a.offs[slot]  = (base << 16) | cnt;
+            s_pair[nb]    = base;  // becomes the item cursor of this block (only this lane touches nb in this pass)
+        }
+        run_u += static_cast<uint32_t>(__popc(bal));
+        run_i += static_cast<uint32_t>(__shfl(static_cast<int>(incl), 31));
+    }
+    lds_barrier();  // cursor writes before the scatter
+
+    // (4) Item scatter.
+    hs_p29w4_scatter_row(a, s_pair, wave, lane, ida);
+    hs_p29w4_scatter_row(a, s_pair, wave + 8u, lane, idb);
     if (tid == 0u) a.dd_cur[1] = total_u;  // queue length (own 256 B slot shared with the cursor)
 }
 
@@ -4853,6 +5626,34 @@ void k_exl3_hs_top16_finish(HsWs ws, int32_t* __restrict__ out_ids, float* __res
 // ---------------------------------------------------------------------------------------------------------------
 // Host Helpers
 // ---------------------------------------------------------------------------------------------------------------
+
+// [P29-W5] Top-16 finish dispatch. `nj == 0` = production bucket NJ = ceil(n_resc / 32) rounded up to {2, 3, 4, 8}
+// (n_resc <= 64 -> <2u>, <= 96 -> <3u>, <= 128 -> <4u>, else <8u>; was <2u> / <8u> only, so 65..128 paid the 256-slot
+// scan). `nj in {2, 3, 4, 8}` forces that instantiation (tests). Slots >= n_resc are masked to "none" and
+// `ink_argmax_better` is a strict total order, so every NJ with 32 * NJ >= n_resc yields bit-identical `[M, 16]` ids /
+// values. Returns false (nothing launched) when the forced NJ cannot cover n_resc or is not instantiated.
+bool hs_launch_top16_finish(hipStream_t s, const HsWs& ws, uint32_t M, uint32_t n_resc, uint32_t nj,
+                            int32_t* out_ids, float* out_vals) {
+    if (nj == 0u) nj = (n_resc <= 64u) ? 2u : (n_resc <= 96u) ? 3u : (n_resc <= 128u) ? 4u : 8u;
+    if (32u * nj < n_resc) return false;
+    switch (nj) {
+    case 2u:
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<2u>), dim3(M), dim3(32), 0, s, ws, out_ids, out_vals, n_resc);
+        return true;
+    case 3u:
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<3u>), dim3(M), dim3(32), 0, s, ws, out_ids, out_vals, n_resc);
+        return true;
+    case 4u:
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<4u>), dim3(M), dim3(32), 0, s, ws, out_ids, out_vals, n_resc);
+        return true;
+    case 8u:
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<8u>), dim3(M), dim3(32), 0, s, ws, out_ids, out_vals, n_resc);
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint32_t hs_screen_blocks(uint32_t V) noexcept {
     uint32_t nb = (V + 63u) / 64u;
     nb = (nb > kHsScreenBlkMax) ? kHsScreenBlkMax : nb;
@@ -5045,38 +5846,132 @@ void hs_launch_exact_evals(hipStream_t s, uint32_t mc, const __half* xr, const u
 
 // Candidate filter: plain `u >= seed` append (4-bit screens) or 2-bit -> 4-bit hierarchical refine.
 // `mark_u4` (dedup rescore only) makes the refine filter leave the plain-filter membership predicate in `u_buf`.
+// [P29-W2] `use_filter_seed` (cross-rank exchange active for this chunk): threshold = `ws.filter_seed_bits` instead of the local seed.
 void hs_launch_filter(hipStream_t s, uint32_t fx, uint32_t mc, const HsWs& ws, uint32_t V, uint32_t Vp, bool refine,
-                      uint32_t ni, const HsScreenArgs& a4, uint32_t mark_u4) {
+                      uint32_t ni, const HsScreenArgs& a4, uint32_t mark_u4, uint32_t use_filter_seed) {
     if (!refine) {
         // [P14-W3b] `mark_u4` == "dedup rescore active" == candidate-list overflow is tolerated (no `late_fb`).
-        hipLaunchKernelGGL(k_exl3_hs_filter, dim3(fx, mc), dim3(256), 0, s, ws, V, Vp, mark_u4);
+        hipLaunchKernelGGL(k_exl3_hs_filter, dim3(fx, mc), dim3(256), 0, s, ws, V, Vp, mark_u4, use_filter_seed);
     } else if (ni <= 1u) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_filter_refine4<1>), dim3(fx, mc), dim3(256), 0, s, a4, ws,
-                           mark_u4);
+                           mark_u4, use_filter_seed);
     } else if (ni == 2u) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_filter_refine4<2>), dim3(fx, mc), dim3(256), 0, s, a4, ws,
-                           mark_u4);
+                           mark_u4, use_filter_seed);
     } else if (ni == 4u) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_filter_refine4<4>), dim3(fx, mc), dim3(256), 0, s, a4, ws,
-                           mark_u4);
+                           mark_u4, use_filter_seed);
     } else {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_filter_refine4<8>), dim3(fx, mc), dim3(256), 0, s, a4, ws,
-                           mark_u4);
+                           mark_u4, use_filter_seed);
     }
 }
 
-// `dd_grid != 0`: [12-9A] compact -> flat dedup rescore (`dim3(dd_grid)`) -> per-row reduce. `dd_grid == 0`: legacy
-// per-candidate rescore. Every grid here is a launch-time constant (`mc`, V and the process-wide mode only), so the
-// launch sequence is identical on every step of a captured HipGraph; counts and the cursor live in `HsWs`.
+// [P29-W2] `MAGNETO_EXL3_HS_P2P_SEED_P29W2` (default 1; exactly "0" disables): cross-rank seed-threshold exchange of
+// `launch_exl3_hs_pipeline` (only with a valid `Exl3HsP2PSeed`). Read ONCE per process (HipGraph-capture invariant); the atomic test
+// override is host-side only (-1 = env/default, 0 = off, != 0 = on).
+std::atomic<int>      g_hs_p2p_seed_p29w2_override{-1};
+std::atomic<uint64_t> g_hs_p2p_seed_p29w2_launches{0u};
+
+bool hs_p2p_seed_p29w2_enabled() noexcept {
+    const int o = g_hs_p2p_seed_p29w2_override.load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("MAGNETO_EXL3_HS_P2P_SEED_P29W2");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+// [P29-W2] Exchange launch (graph-invariant: every argument is a fixed device address or a launch-time constant).
+void hs_launch_p2p_seed_max(hipStream_t s, uint32_t mc, const HsWs& ws, const Exl3HsP2PSeed& p) {
+    HsP2PSeedArgs a{};
+    a.need_fb          = ws.need_fb;
+    a.eval_bits        = ws.eval_bits;
+    a.eval_ids         = ws.eval_ids;
+    a.filter_seed_bits = ws.filter_seed_bits;
+    a.local_seed_buf   = p.local_seed_buf;
+    a.peer_seed_buf    = p.peer_seed_buf;
+    a.local_flag       = p.local_flag;
+    a.peer_flag        = p.peer_flag;
+    a.seq_dev          = p.seq_dev;
+    a.spin_limit       = p.spin_limit;
+    a.max_rows         = p.max_rows;
+    a.mc               = mc;
+    hipLaunchKernelGGL(k_exl3_hs_p2p_seed_max, dim3(1), dim3(32), 0, s, a);
+    g_hs_p2p_seed_p29w2_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+// [P28] `MAGNETO_EXL3_HS_MALL_P28` (default 0 opt-in after A/B pruning; non-empty != "0" enables): FP16 round-up `u_buf` + the single-pass rescore
+// `k_exl3_hs_rescore_p28`. Read ONCE per process (HipGraph-capture invariant); the atomic test override is host-side only
+// (-1 = env/default, 0 = off, > 0 = on).
+std::atomic<int>      g_hs_mall_p28_override{-1};
+std::atomic<uint64_t> g_hs_p28_rescore_launches{0u};
+
+bool hs_mall_p28_enabled() noexcept {
+    const int o = g_hs_mall_p28_override.load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("MAGNETO_EXL3_HS_MALL_P28");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+// [P28] Single-pass rescore launch (`dd_grid` = the process-constant dedup grid, so the captured launch never changes).
+// [P29-W2] `thr_bits` = the filters' candidate threshold (membership only); the fallback merge keeps the local `seed_bits / seed_uid`.
+template <uint32_t KB, bool kMul24>
+void hs_launch_rescore_p28(hipStream_t s, uint32_t mc, const __half* xr_c, const uint32_t* tr, const __half* svh, const HsWs& ws,
+                           int32_t* ids_c, uint32_t* vals_c, uint32_t K, uint32_t V, uint32_t Vp, uint32_t dd_grid,
+                           const uint32_t* thr_bits) {
+    HsP28Args pa{};
+    pa.need_fb   = ws.need_fb;
+    pa.late_fb   = ws.late_fb;
+    pa.dd_bflag  = ws.dd_bflag;
+    pa.seed_bits = ws.seed_bits;
+    pa.seed_uid  = ws.seed_uid;
+    pa.filter_seed_bits = thr_bits;
+    pa.u_buf     = ws.u_buf;
+    pa.dd_cur    = ws.dd_cur;
+    pa.dd_cnt    = ws.dd_cnt;
+    pa.dd_bits   = ws.dd_bits;
+    pa.dd_uid    = ws.dd_uid;
+    pa.out_ids   = ids_c;
+    pa.out_vals  = vals_c;
+    pa.mc        = mc;
+    pa.K         = K;
+    pa.V         = V;
+    pa.Vp        = Vp;
+    pa.u16       = ws.u16;
+    if (mc <= 8u) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_rescore_p28<KB, kMul24, 8u>), dim3(dd_grid), dim3(256), 0, s, xr_c, tr, svh,
+                           pa);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_rescore_p28<KB, kMul24, kHsRows>), dim3(dd_grid), dim3(256), 0, s, xr_c, tr,
+                           svh, pa);
+    }
+    g_hs_p28_rescore_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+// `dd_grid != 0`: [12-9A] compact -> flat dedup rescore (`dim3(dd_grid)`) -> per-row reduce ([P28] `p28`: ONE single-pass launch).
+// `dd_grid == 0`: legacy per-candidate rescore. Every grid here is a launch-time constant (`mc`, V and the process-wide modes only), so
+// the launch sequence is identical on every step of a captured HipGraph; counts, the cursor and the P28 ticket live in `HsWs`.
+// [P29-W2] `use_filter_seed` (cross-rank exchange active for this chunk): every rescore's candidate-MEMBERSHIP threshold is
+// `ws.filter_seed_bits` (the exact threshold the filter used); every final seed merge (`dedup_p2`, `p2`, the P28 last arriver) keeps the
+// LOCAL `ws.seed_bits / seed_uid`. The legacy per-candidate rescore reads the filtered `cand_ids` directly (no threshold needed).
 template <uint32_t KB, bool kMul24>
 void hs_launch_exact_rescore(hipStream_t s, uint32_t mc, const __half* xr, const uint32_t* tr, const __half* svh,
                              const HsWs& ws, int32_t* ids_c, uint32_t* vals_c, uint32_t K, uint32_t V, uint32_t Vp,
-                             uint32_t m_off, uint32_t fb_blks, uint32_t dd_grid, bool xrow) {
-    if (dd_grid != 0u) {
+                             uint32_t m_off, uint32_t fb_blks, uint32_t dd_grid, bool xrow, bool p28, bool use_filter_seed) {
+    const uint32_t* const thr_bits = use_filter_seed ? ws.filter_seed_bits : ws.seed_bits;
+    if (dd_grid != 0u && p28) {
+        hs_launch_rescore_p28<KB, kMul24>(s, mc, xr + static_cast<uint64_t>(m_off) * K, tr, svh, ws, ids_c, vals_c, K, V, Vp,
+                                          dd_grid, thr_bits);
+    } else if (dd_grid != 0u) {
         if (xrow) { // [P13-W2] cross-row block dedup: ONE decode per unique block for all rows holding a candidate in it
             hipLaunchKernelGGL(k_exl3_hs_rescore_compact_x, dim3(1), dim3(256), 0, s, ws, V, mc);
             HsDedupXArgs xa{};
-            xa.seed_bits = ws.seed_bits;
+            xa.seed_bits = thr_bits;  // membership threshold only
             xa.dd_cur    = ws.dd_cur;
             xa.dd_tasks  = ws.dd_tasks;
             xa.dd_bits   = ws.dd_bits;
@@ -5086,6 +5981,7 @@ void hs_launch_exact_rescore(hipStream_t s, uint32_t mc, const __half* xr, const
             xa.K         = K;
             xa.V         = V;
             xa.Vp        = Vp;
+            xa.u16       = ws.u16;
             const __half* const xr_c = xr + static_cast<uint64_t>(m_off) * K;
             if (!hs_opt_enabled()) {
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_rescore_dedup_p1_x<KB, kMul24>), dim3(dd_grid), dim3(256), 0,
@@ -5101,7 +5997,7 @@ void hs_launch_exact_rescore(hipStream_t s, uint32_t mc, const __half* xr, const
             const uint32_t seg = hs_dd_seg(V);
             hipLaunchKernelGGL(k_exl3_hs_rescore_compact, dim3(mc), dim3(256), 0, s, ws, V, seg);
             hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_rescore_dedup_p1<KB, kMul24>), dim3(dd_grid), dim3(256), 0, s,
-                               xr, tr, svh, ws, K, V, Vp, m_off, mc, seg);
+                               xr, tr, svh, ws, K, V, Vp, m_off, mc, seg, thr_bits);
         }
         hipLaunchKernelGGL(k_exl3_hs_rescore_dedup_p2, dim3(mc), dim3(256), 0, s, ws, ids_c, vals_c, dd_grid);
     } else {
@@ -5144,21 +6040,74 @@ bool hs_top16_w13_enabled() noexcept {
 
 uint32_t hs_dd_grid_sanitize(uint32_t g) noexcept;  // defined below (steps out of the 2048 k +- 64 wave stall bands)
 
+// [P29-W4] `MAGNETO_EXL3_HS_TOP16_FUSE_P29W4` (pruned to opt-in default 0 after A/B; non-empty non-'0' opts in). Read ONCE per
+// process (HipGraph-capture invariant); the test override is host-side only (-1 = env/default, 0 = off, other = on). The counter
+// is the number of P29W4 kernel enqueues (pick + sort / sort_compact; a captured graph counts its launches once, at capture).
+std::atomic<int>      g_hs_top16_fuse_p29w4_override{-1};
+std::atomic<uint64_t> g_hs_top16_fuse_p29w4_launches{0u};
+
+bool hs_top16_fuse_p29w4_enabled() noexcept {
+    const int o = g_hs_top16_fuse_p29w4_override.load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("MAGNETO_EXL3_HS_TOP16_FUSE_P29W4");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
+}
+
+// The cross-row dedup top-16 rescore (`*_dedup_compact` -> `k_exl3_hs_top16_rescore_dedup[_w13]`) runs for (M, V, n_resc).
+bool hs_top16_dd_applies(uint32_t M, uint32_t V, uint32_t n_resc) noexcept {
+    return hs_top16_dedup_enabled() && M >= 2u && M <= kHsRows && (V >> 7) <= kHsTop16DdBlks && n_resc <= kHsTop16PoolMax;
+}
+
+HsTop16DdArgs hs_top16_dd_args(const HsWs& ws, uint32_t M, uint32_t n_resc, uint32_t K, uint32_t V) noexcept {
+    HsTop16DdArgs da{};
+    da.cand_ids = ws.cand_ids;
+    da.tasks    = ws.seed_ids;     // dead in the top-16 path (16 x 512 words)
+    da.offs     = ws.seed_approx;  // dead in the top-16 path
+    da.items    = ws.dd_bits;      // dead in the top-16 path
+    da.dd_cur   = ws.dd_cur;
+    da.M        = M;
+    da.n_resc   = n_resc;
+    da.K        = K;
+    da.V        = V;
+    return da;
+}
+
+// Top-16 candidate selection after the approximate screen: pick (240-candidate pool), sort to the best `n_resc` when
+// `n_resc < 240`, and -- P29W4 with `dd` -- the dedup worklist in the SAME launch as the sort. Returns true iff the dedup
+// worklist was built here (the rescore launcher then skips `k_exl3_hs_top16_dedup_compact`).
+bool hs_top16_select(hipStream_t s, const HsWs& ws, uint32_t M, uint32_t V, uint32_t Vp, uint32_t n_resc, bool dd, bool fuse) {
+    const uint32_t num_cands = kHsTop16PoolMax;
+    const bool     do_sort   = n_resc < num_cands;  // 240: no sort (the finish kernel ranks the exact values anyway)
+    if (!fuse) {
+        hipLaunchKernelGGL(k_exl3_hs_top16_pick, dim3(kHsTop16Blks, M), dim3(256), 0, s, ws, V, Vp);
+        if (do_sort) hipLaunchKernelGGL(k_exl3_hs_top16_sort, dim3(M), dim3(256), 0, s, ws, num_cands, n_resc);
+        return false;
+    }
+    hipLaunchKernelGGL(k_exl3_hs_top16_pick_p29w4, dim3(kHsTop16Blks, M), dim3(256), 0, s, ws, V, Vp);
+    uint64_t n_launch = 1u;
+    bool     built    = false;
+    if (dd) {
+        const HsTop16DdArgs da = hs_top16_dd_args(ws, M, n_resc, 0u, V);  // K is not read by the compaction
+        hipLaunchKernelGGL(k_exl3_hs_top16_sort_compact_p29w4, dim3(1), dim3(256), 0, s, da, num_cands, do_sort ? 1u : 0u);
+        ++n_launch;
+        built = true;
+    } else if (do_sort) {
+        hipLaunchKernelGGL(k_exl3_hs_top16_sort_p29w4, dim3(M), dim3(32), 0, s, ws, num_cands, n_resc);
+        ++n_launch;
+    }
+    g_hs_top16_fuse_p29w4_launches.fetch_add(n_launch, std::memory_order_relaxed);
+    return built;
+}
+
 template <uint32_t KB, bool kMul24>
 void hs_launch_top16_rescore(hipStream_t s, uint32_t M, const __half* xr, const uint32_t* tr, const __half* svh,
-                             const HsWs& ws, uint32_t K, uint32_t V, uint32_t n_resc) {
-    if (hs_top16_dedup_enabled() && M >= 2u && M <= kHsRows && (V >> 7) <= kHsTop16DdBlks && n_resc <= kHsTop16PoolMax) {
-        HsTop16DdArgs da{};
-        da.cand_ids = ws.cand_ids;
-        da.tasks    = ws.seed_ids;     // dead in the top-16 path (16 x 512 words)
-        da.offs     = ws.seed_approx;  // dead in the top-16 path
-        da.items    = ws.dd_bits;      // dead in the top-16 path
-        da.dd_cur   = ws.dd_cur;
-        da.M        = M;
-        da.n_resc   = n_resc;
-        da.K        = K;
-        da.V        = V;
-        hipLaunchKernelGGL(k_exl3_hs_top16_dedup_compact, dim3(1), dim3(256), 0, s, da);
+                             const HsWs& ws, uint32_t K, uint32_t V, uint32_t n_resc, bool dd, bool dd_built) {
+    if (dd) {
+        const HsTop16DdArgs da = hs_top16_dd_args(ws, M, n_resc, K, V);
+        if (!dd_built) hipLaunchKernelGGL(k_exl3_hs_top16_dedup_compact, dim3(1), dim3(256), 0, s, da);
         // At most min(M * n_resc, V / 128) unique blocks. A grid >= that runs one block per task with no overflow pops; a
         // smaller one pulls the rest off the cursor. Both are launch-time constants of (M, V, n_resc).
         const uint32_t max_tasks = std::min<uint32_t>(M * n_resc, V >> 7);
@@ -5237,7 +6186,8 @@ bool hs_env_flag(const char* name, bool def) noexcept {
 }
 
 // [P16-W7] Smallest local vocabulary for which the 2-bit top-16 screen is the unset-env default.
-constexpr uint32_t kHsTop16TwoBitMinVocab = 200000u;
+// [P29-W4] 100000 (was 200000): the TP = 2 124,160-row shard now takes the 2-bit screen by default too.
+constexpr uint32_t kHsTop16TwoBitMinVocab = 100000u;
 
 bool hs_top16_2bit_enabled() noexcept {
     const int o = g_hs_top16_2bit_override.load(std::memory_order_relaxed);
@@ -5249,9 +6199,9 @@ bool hs_top16_2bit_enabled() noexcept {
 }
 
 // [P16-W7] Vocab-aware 2-bit top-16 policy. Precedence: test override > explicit env (`MAGNETO_EXL3_HS_TOP16_2BIT`
-// set and non-empty: "0" off, anything else on, same parse as `hs_env_flag`) > default `vocab_local >= 200000`
-// (ON for the 1x 248,320-row shard where the 2-bit screen's halved weight traffic wins, OFF for the TP=2 124,160-row
-// shard where the 4-bit screen stays faster). The env is read ONCE per process (HipGraph-capture invariant).
+// set and non-empty: "0" off, anything else on, same parse as `hs_env_flag`) > default `vocab_local >= 100000`
+// ([P29-W4]: ON for both the 1x 248,320-row shard and the TP=2 124,160-row shard). The env is read ONCE per process
+// (HipGraph-capture invariant).
 bool hs_top16_2bit_enabled_for_vocab(uint32_t vocab_local) noexcept {
     const int o = g_hs_top16_2bit_override.load(std::memory_order_relaxed);
     if (o >= 0) return o != 0;
@@ -5264,17 +6214,26 @@ bool hs_top16_2bit_enabled_for_vocab(uint32_t vocab_local) noexcept {
     return vocab_local >= kHsTop16TwoBitMinVocab;
 }
 
-// [P13-W2] Exact-rescore width of the 2-bit top-16 path: `MAGNETO_EXL3_HS_TOP16_2BIT_RESCORE` (default = the whole
-// 240-candidate pick pool, clamped to [64, 240]; read once per process). The 4-bit path always rescores 64.
+// [P13-W2] Exact-rescore width of the 2-bit top-16 path: `MAGNETO_EXL3_HS_TOP16_2BIT_RESCORE` (clamped to [64, 240]; read
+// once per process). [P29-W4] Unset-env default `kHsTop16Rescore2Def` = 96 (was 240). The 4-bit path always rescores 64.
+// Test override (host-side, between launches): <= 0 = env/default, > 0 = forced width (same clamp).
+std::atomic<int> g_hs_top16_rescore2_override{0};
+
+constexpr uint32_t hs_top16_rescore2_clamp(unsigned long x) noexcept {
+    const uint32_t xv = (x > kHsTop16PoolMax) ? kHsTop16PoolMax : static_cast<uint32_t>(x);
+    return (xv < kHsTop16Rescore) ? kHsTop16Rescore : xv;
+}
+
 uint32_t hs_top16_rescore2() noexcept {
+    const int o = g_hs_top16_rescore2_override.load(std::memory_order_relaxed);
+    if (o > 0) return hs_top16_rescore2_clamp(static_cast<unsigned long>(o));
     static const uint32_t v = []() -> uint32_t {
         const char* e = std::getenv("MAGNETO_EXL3_HS_TOP16_2BIT_RESCORE");
-        if (e == nullptr || *e == '\0') return kHsTop16Rescore2;
+        if (e == nullptr || *e == '\0') return kHsTop16Rescore2Def;
         char* end = nullptr;
         const unsigned long x = std::strtoul(e, &end, 10);
-        if (end == e) return kHsTop16Rescore2;
-        const uint32_t xv = (x > kHsTop16PoolMax) ? kHsTop16PoolMax : static_cast<uint32_t>(x);
-        return (xv < kHsTop16Rescore) ? kHsTop16Rescore : xv;
+        if (end == e) return kHsTop16Rescore2Def;
+        return hs_top16_rescore2_clamp(x);
     }();
     return v;
 }
@@ -5450,6 +6409,104 @@ bool exl3_hs_top16_2bit_active() noexcept { return hs_top16_2bit_enabled(); }
 
 bool exl3_hs_top16_2bit_for_vocab(uint32_t vocab_local) noexcept { return hs_top16_2bit_enabled_for_vocab(vocab_local); }
 
+void exl3_hs_set_mall_p28_override_for_test(int v) noexcept {
+    g_hs_mall_p28_override.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool exl3_hs_mall_p28_active() noexcept { return hs_mall_p28_enabled(); }
+
+uint64_t exl3_hs_p28_rescore_launch_count_for_test() noexcept { return g_hs_p28_rescore_launches.load(std::memory_order_relaxed); }
+
+void exl3_hs_reset_p28_rescore_launch_count_for_test() noexcept { g_hs_p28_rescore_launches.store(0u, std::memory_order_relaxed); }
+
+void exl3_hs_set_p2p_seed_p29w2_override_for_test(int v) noexcept {
+    g_hs_p2p_seed_p29w2_override.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int exl3_hs_get_p2p_seed_p29w2_override_for_test() noexcept { return g_hs_p2p_seed_p29w2_override.load(std::memory_order_relaxed); }
+
+bool exl3_hs_p2p_seed_p29w2_active() noexcept { return hs_p2p_seed_p29w2_enabled(); }
+
+uint64_t exl3_hs_p2p_seed_p29w2_launches_for_test() noexcept { return g_hs_p2p_seed_p29w2_launches.load(std::memory_order_relaxed); }
+
+void exl3_hs_reset_p2p_seed_p29w2_launches_for_test() noexcept { g_hs_p2p_seed_p29w2_launches.store(0u, std::memory_order_relaxed); }
+
+void exl3_hs_set_top16_fuse_p29w4_override_for_test(int v) noexcept {
+    g_hs_top16_fuse_p29w4_override.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int exl3_hs_get_top16_fuse_p29w4_override_for_test() noexcept { return g_hs_top16_fuse_p29w4_override.load(std::memory_order_relaxed); }
+
+bool exl3_hs_top16_fuse_p29w4_active() noexcept { return hs_top16_fuse_p29w4_enabled(); }
+
+uint64_t exl3_hs_top16_fuse_p29w4_launch_count_for_test() noexcept {
+    return g_hs_top16_fuse_p29w4_launches.load(std::memory_order_relaxed);
+}
+
+void exl3_hs_reset_top16_fuse_p29w4_launch_count_for_test() noexcept {
+    g_hs_top16_fuse_p29w4_launches.store(0u, std::memory_order_relaxed);
+}
+
+void exl3_hs_set_top16_rescore2_override_for_test(int n) noexcept {
+    g_hs_top16_rescore2_override.store(n > 0 ? n : 0, std::memory_order_relaxed);
+}
+
+uint32_t exl3_hs_top16_rescore2() noexcept { return hs_top16_rescore2(); }
+
+Exl3HsTop16WsOffsets exl3_hs_top16_ws_offsets_for_test(uint32_t V, uint32_t M) noexcept {
+    Exl3HsTop16WsOffsets o;
+    if (V == 0u || M == 0u || M > kHsRows) return o;
+    const HsLayout L = hs_layout(V, M);
+    o.u_buf          = L.u_buf;
+    o.cand_ids       = L.cand_ids;
+    o.tasks          = L.seed_ids;
+    o.offs           = L.seed_approx;
+    o.items          = L.dd_bits;
+    o.dd_cur         = L.dd_cur;
+    o.Vp             = static_cast<uint32_t>(hs_vpad(V));
+    o.cand_stride    = kHsCandCap;
+    o.pool           = kHsTop16PoolMax;
+    return o;
+}
+
+int exl3_hs_top16_select_for_test(void* stream, void* ws_dev, uint32_t V, uint32_t M, uint32_t n_resc, int fuse) {
+    if (ws_dev == nullptr || M == 0u || M > kHsRows || V < 128u || (V & 127u) != 0u || n_resc == 0u || n_resc > kHsTop16PoolMax) {
+        return -1;
+    }
+    hipStream_t    s  = static_cast<hipStream_t>(stream);
+    const HsWs     ws = hs_bind(ws_dev, V, M);
+    const uint32_t Vp = static_cast<uint32_t>(hs_vpad(V));
+    const bool     f  = (fuse < 0) ? hs_top16_fuse_p29w4_enabled() : (fuse != 0);
+    const bool     dd = hs_top16_dd_applies(M, V, n_resc);
+    const bool     built = hs_top16_select(s, ws, M, V, Vp, n_resc, dd, f);
+    if (dd && !built) {
+        const HsTop16DdArgs da = hs_top16_dd_args(ws, M, n_resc, 0u, V);
+        hipLaunchKernelGGL(k_exl3_hs_top16_dedup_compact, dim3(1), dim3(256), 0, s, da);
+    }
+    return dd ? 1 : 0;
+}
+
+int exl3_hs_top16_finish_for_test(void* stream, void* ws_dev, uint32_t V, uint32_t M, uint32_t n_resc, uint32_t nj,
+                                  void* out_ids_i32, void* out_vals_f32) {
+    if (ws_dev == nullptr || out_ids_i32 == nullptr || out_vals_f32 == nullptr || M == 0u || M > kHsRows || V < 128u ||
+        (V & 127u) != 0u || n_resc == 0u || n_resc > kHsTop16PoolMax) {
+        return -1;
+    }
+    hipStream_t s  = static_cast<hipStream_t>(stream);
+    const HsWs  ws = hs_bind(ws_dev, V, M);
+    return hs_launch_top16_finish(s, ws, M, n_resc, nj, static_cast<int32_t*>(out_ids_i32), static_cast<float*>(out_vals_f32))
+               ? 0 : -1;
+}
+
+void exl3_hs_f16_ceil_for_test(void* stream, const void* in_f32_bits, void* out_u16, uint32_t n) {
+    if (n == 0u || in_f32_bits == nullptr || out_u16 == nullptr) return;
+    uint32_t gx = (n + 255u) / 256u;
+    gx          = (gx > 1024u) ? 1024u : gx;
+    gx          = avoid_2048_wave_stall(gx, 1u, 256u);
+    hipLaunchKernelGGL(k_exl3_hs_f16_ceil_test, dim3(gx), dim3(256), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const uint32_t*>(in_f32_bits), static_cast<uint16_t*>(out_u16), n);
+}
+
 Exl3HsTableSizes exl3_hs_table_sizes(uint32_t V, uint32_t K) noexcept {
     Exl3HsTableSizes t;
     if (V == 0u || K == 0u) return t;
@@ -5533,7 +6590,8 @@ void launch_exl3_hs_pipeline(void* stream,
                              uint32_t M,
                              const void* q2_data,
                              const void* beta2_f16,
-                             void* /*full_logits_fb_scratch*/) {
+                             void* /*full_logits_fb_scratch*/,
+                             const Exl3HsP2PSeed* p2p_seed) {
     const uint32_t V = w.N;
     const uint32_t K = w.K;
     if (M == 0u || V == 0u || K == 0u || (V & 127u) != 0u || (K & 127u) != 0u) return;
@@ -5578,10 +6636,15 @@ void launch_exl3_hs_pipeline(void* stream,
     fx0 = (fx0 == 0u) ? 1u : fx0;
     // [12-9A] 0 = legacy per-candidate rescore, else the flat grid of the block-deduplicated rescore.
     const uint32_t dd_grid = hs_dd_active_grid(V);
+    // [P28] FP16 round-up bounds in `u_buf` + (when `dd_grid != 0`) the single-pass rescore. Process-wide mode (graph-invariant).
+    const bool     p28     = hs_mall_p28_enabled();
+    // [P29-W2] TP = 2 cross-rank seed-threshold exchange (knob + a valid exchange descriptor; the per-chunk `mc <= max_rows` test is below).
+    const bool     p2p_on  = hs_p2p_seed_p29w2_enabled() && p2p_seed != nullptr && p2p_seed->valid();
 
     for (uint32_t m0 = 0u; m0 < M; m0 += kHsRows) {
         const uint32_t mc      = ((M - m0) < kHsRows) ? (M - m0) : kHsRows;
-        const HsWs     ws      = hs_bind(ws_dev, V, mc);
+        HsWs           ws      = hs_bind(ws_dev, V, mc);
+        ws.u16                 = p28 ? 1u : 0u;
         const uint16_t* x_c    = static_cast<const uint16_t*>(x_bf16) + static_cast<uint64_t>(m0) * K;
         int32_t*        ids_c  = static_cast<int32_t*>(out_ids_i32) + m0;
         uint32_t*       vals_c = static_cast<uint32_t*>(out_vals_f32) + m0;
@@ -5613,6 +6676,7 @@ void launch_exl3_hs_pipeline(void* stream,
                 a.seed_approx = ws.seed_approx;
                 a.u_buf       = ws.u_buf;
                 a.V = V; a.Vp = Vp; a.K = K; a.G = G; a.Mact = 1u;
+                a.u16         = ws.u16;
                 hs_launch_screen2_m1(s, ni, nb, a);
             } else if (mc >= 2u && multi2_ok) {
                 screened_2bit = true;
@@ -5630,6 +6694,7 @@ void launch_exl3_hs_pipeline(void* stream,
                 a.seed_approx = ws.seed_approx;
                 a.u_buf       = ws.u_buf;
                 a.V = V; a.Vp = Vp; a.K = K; a.G = G; a.Mact = mc;
+                a.u16         = ws.u16;
                 if (multi2_mode == 2u) {
                     hipLaunchKernelGGL(k_exl3_hs_screen2_wmma_lds, dim3(nb), dim3(256), 0, s, a);
                 } else {
@@ -5649,9 +6714,13 @@ void launch_exl3_hs_pipeline(void* stream,
                     a.m_scal      = ws.m_scal + ms;
                     a.seed_ids    = ws.seed_ids + static_cast<uint64_t>(ms) * kHsSeedCap;
                     a.seed_approx = ws.seed_approx + static_cast<uint64_t>(ms) * kHsSeedCap;
-                    a.u_buf       = ws.u_buf + static_cast<uint64_t>(ms) * Vp;
+                    // [P28] row `ms` of the active width: `ms * Vp` FP16 elements (8 B aligned: Vp % 4 == 0) or F32 elements.
+                    a.u_buf       = (ws.u16 != 0u)
+                                        ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(ws.u_buf) + static_cast<uint64_t>(ms) * Vp)
+                                        : ws.u_buf + static_cast<uint64_t>(ms) * Vp;
                     a.V = V; a.Vp = Vp; a.K = K; a.G = G;
                     a.Mact = ((mc - ms) < mt) ? (mc - ms) : mt;
+                    a.u16  = ws.u16;
                     hs_launch_screen(s, mt, ni, nb, a);
                 }
             }
@@ -5661,6 +6730,9 @@ void launch_exl3_hs_pipeline(void* stream,
                 hs_launch_exact_evals<decltype(cb)::kb, decltype(cb)::mul24>(s, mc, xr, tr, svh, ws, K, V, m0,
                                                                               fb_blks);
             });
+            // [P29-W2] cross-rank exchange of the exact local seeds -> `ws.filter_seed_bits` (read by the filter + rescore below).
+            const bool use_p2p_seed = p2p_on && mc <= p2p_seed->max_rows;
+            if (use_p2p_seed) hs_launch_p2p_seed_max(s, mc, ws, *p2p_seed);
             const uint32_t fx = avoid_2048_wave_stall(fx0, mc, 256u);
             // 2-bit screens hand the loose `u2` bounds to the 4-bit refine filter (needs the 4-bit tables).
             const bool refine = screened_2bit && has_q4;
@@ -5678,12 +6750,12 @@ void launch_exl3_hs_pipeline(void* stream,
                 a4.u_buf  = ws.u_buf;
                 a4.V = V; a4.Vp = Vp; a4.K = K; a4.G = G; a4.Mact = mc;
             }
-            hs_launch_filter(s, fx, mc, ws, V, Vp, refine, ni, a4, (dd_grid != 0u) ? 1u : 0u);
+            hs_launch_filter(s, fx, mc, ws, V, Vp, refine, ni, a4, (dd_grid != 0u) ? 1u : 0u, use_p2p_seed ? 1u : 0u);
             (void)hs_dispatch_cb(w, [&](auto cb) {
                 (void)cb;
                 hs_launch_exact_rescore<decltype(cb)::kb, decltype(cb)::mul24>(
                     s, mc, xr, tr, svh, ws, ids_c, vals_c, K, V, Vp, m0, fb_blks, dd_grid,
-                    xrow_on && mc >= 2u && dd_grid != 0u);
+                    xrow_on && mc >= 2u && dd_grid != 0u, p28, use_p2p_seed);
             });
         } else {
             hipLaunchKernelGGL(k_exl3_hs_force_fallback, dim3(1), dim3(32), 0, s, ws, mc);
@@ -5819,31 +6891,22 @@ void launch_exl3_hs_top16_wmma(void* stream,
         }
     }
 
-    hipLaunchKernelGGL(k_exl3_hs_top16_pick, dim3(kHsTop16Blks, M), dim3(256), 0, s, ws, V, Vp);
-
     // 4-bit screen: exact-rescore the 64 best approximate candidates. 2-bit screen (~5x noisier): rescore
-    // `hs_top16_rescore2()` (default: the whole 240-candidate pool, so no sort is needed -- the finish kernel
-    // ranks the exact values anyway). Grid shapes are launch-time constants (HipGraph-capture invariant).
-    const uint32_t num_cands = kHsTop16PoolMax;
-    const uint32_t n_resc    = two_bit ? hs_top16_rescore2() : kHsTop16Rescore;
-    if (n_resc < num_cands) {
-        hipLaunchKernelGGL(k_exl3_hs_top16_sort, dim3(M), dim3(256), 0, s, ws, num_cands, n_resc);
-    }
+    // `hs_top16_rescore2()` ([P29-W5] default 64, was 96 -> sorted; 240 = the whole pool, no sort is needed -- the finish kernel
+    // ranks the exact values anyway). [P29-W4] `hs_top16_select`: legacy pick / sort, or the P29W4 pick + fused sort /
+    // dedup compaction. Grid shapes are launch-time constants (HipGraph-capture invariant).
+    const uint32_t n_resc   = two_bit ? hs_top16_rescore2() : kHsTop16Rescore;
+    const bool     dd       = hs_top16_dd_applies(M, V, n_resc);
+    const bool     dd_built = hs_top16_select(s, ws, M, V, Vp, n_resc, dd, hs_top16_fuse_p29w4_enabled());
 
     const __half*   xr  = static_cast<const __half*>(x_rot_f16_scratch);
     const uint32_t* tr  = static_cast<const uint32_t*>(w.trellis_i16);
     const __half*   svh = static_cast<const __half*>(w.svh_f16);
     (void)hs_dispatch_cb(w, [&](auto cb) {
         (void)cb;
-        hs_launch_top16_rescore<decltype(cb)::kb, decltype(cb)::mul24>(s, M, xr, tr, svh, ws, K, V, n_resc);
+        hs_launch_top16_rescore<decltype(cb)::kb, decltype(cb)::mul24>(s, M, xr, tr, svh, ws, K, V, n_resc, dd, dd_built);
     });
-    if (n_resc <= 64u) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<2u>), dim3(M), dim3(32), 0, s, ws,
-                           static_cast<int32_t*>(out_ids_i32), static_cast<float*>(out_vals_f32), n_resc);
-    } else {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_hs_top16_finish<8u>), dim3(M), dim3(32), 0, s, ws,
-                           static_cast<int32_t*>(out_ids_i32), static_cast<float*>(out_vals_f32), n_resc);
-    }
+    (void)hs_launch_top16_finish(s, ws, M, n_resc, 0u, static_cast<int32_t*>(out_ids_i32), static_cast<float*>(out_vals_f32));
 }
 
 } // namespace magneto::kernels

@@ -1,0 +1,1525 @@
+// models/nemochonk/kernels/nemochonk_dsa_moe.hip -- NemoChonk DSA sparse MQA, lightning indexer, Clamped ReLU^2,
+// sigmoid top-K router and OCP MXFP4 Shortcut Latent MoE (IEEE-strict TU: NOT named `*_wmma*`, so cmake/HipR9700.cmake
+// compiles it with `-fno-fast-math -ffp-contract=off`; every FMA below is an explicit fmaf).
+//
+// Contract: nemochonk_dsa_moe.hpp. gfx1201 wave32 discipline:
+//   * __launch_bounds__ on every kernel, LDS-only barriers (nc_lds_barrier, never __syncthreads()), no float atomics.
+//   * Register arrays are only indexed with compile-time indices after full unrolling (PRIV = 0 / no scratch).
+//   * Cross-lane reductions use ds_bpermute xor-butterflies (commutative adds => every lane holds the identical sum).
+
+#include "nemochonk_dsa_moe.hpp"
+#include "nemochonk_moe_internal.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+
+namespace magneto::nemochonk {
+namespace {
+
+constexpr uint32_t kWave   = 32u;
+constexpr uint32_t kNoIdx  = 0xFFFFFFFFu;
+
+// =====================================================================================================================
+// Device helpers
+// =====================================================================================================================
+__device__ __forceinline__ void nc_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ uint32_t nc_lane() { return threadIdx.x & (kWave - 1u); }
+
+__device__ __forceinline__ uint32_t nc_bperm(uint32_t src_lane, uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(src_lane << 2), static_cast<int>(v)));
+#else
+    (void)src_lane;
+    return v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t nc_xor_u(uint32_t v, uint32_t m) { return nc_bperm(nc_lane() ^ m, v); }
+
+__device__ __forceinline__ float nc_xor_f(float v, uint32_t m) {
+    return __builtin_bit_cast(float, nc_xor_u(__builtin_bit_cast(uint32_t, v), m));
+}
+
+__device__ __forceinline__ float nc_wave_sum(float v) {
+#pragma unroll
+    for (uint32_t m = 16u; m >= 1u; m >>= 1u) v += nc_xor_f(v, m);
+    return v;
+}
+
+__device__ __forceinline__ uint32_t nc_wave_incl_scan(uint32_t v) {
+    const uint32_t lane = nc_lane();
+#pragma unroll
+    for (uint32_t d = 1u; d < kWave; d <<= 1u) {
+        const uint32_t o = nc_bperm(lane >= d ? lane - d : lane, v);
+        if (lane >= d) v += o;
+    }
+    return v;
+}
+
+// BF16 <-> F32 (BF16 stored as raw uint16 bits).
+__device__ __forceinline__ float nc_bf16_lo(uint32_t u) { return __builtin_bit_cast(float, u << 16); }
+__device__ __forceinline__ float nc_bf16_hi(uint32_t u) { return __builtin_bit_cast(float, u & 0xFFFF0000u); }
+__device__ __forceinline__ float nc_bf16(uint16_t b) { return __builtin_bit_cast(float, uint32_t(b) << 16); }
+
+__device__ __forceinline__ uint16_t nc_f2bf16(float f) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);  // quiet NaN
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);                    // RNE
+}
+
+template <uint32_t kN>
+__device__ __forceinline__ void nc_load_bf16(const uint16_t* p, float (&f)[kN]) {
+    if constexpr (kN == 8u) {
+        const uint4 u = *reinterpret_cast<const uint4*>(p);
+        f[0] = nc_bf16_lo(u.x); f[1] = nc_bf16_hi(u.x);
+        f[2] = nc_bf16_lo(u.y); f[3] = nc_bf16_hi(u.y);
+        f[4] = nc_bf16_lo(u.z); f[5] = nc_bf16_hi(u.z);
+        f[6] = nc_bf16_lo(u.w); f[7] = nc_bf16_hi(u.w);
+    } else {
+        static_assert(kN == 4u, "nc_load_bf16: 4 or 8 elements");
+        const uint2 u = *reinterpret_cast<const uint2*>(p);
+        f[0] = nc_bf16_lo(u.x); f[1] = nc_bf16_hi(u.x);
+        f[2] = nc_bf16_lo(u.y); f[3] = nc_bf16_hi(u.y);
+    }
+}
+
+// OCP E2M1 nibble -> F32 without a LUT. mag = (e1 e0 m): mag >= 2 -> exponent 126 + e, mantissa bit m;
+// mag == 1 -> 0.5; mag == 0 -> 0. Sign = bit 3 (nibble 8 -> -0.0f).
+__device__ __forceinline__ float nc_e2m1(uint32_t nib) {
+    const uint32_t mag  = nib & 7u;
+    const uint32_t bits = mag >= 2u ? ((mag + 252u) << 22) : (mag == 1u ? 0x3F000000u : 0u);
+    return __builtin_bit_cast(float, bits | ((nib & 8u) << 28));
+}
+
+// UE8M0 scale exactly as specified: bit_cast<float>(u8 << 23).
+__device__ __forceinline__ float nc_ue8m0(uint32_t u8) { return __builtin_bit_cast(float, u8 << 23); }
+
+// ---- FP8 E4M3FN (OCP) KV storage helpers: storage ONLY. Attention math stays FP32 on dequantized values. -------------
+// 4 E4M3FN bytes (one uint32) -> 4 exact F32 (v_cvt_pk_f32_fp8 on gfx12; exact software decode elsewhere).
+[[maybe_unused]] __device__ __forceinline__ float nc_fp8_sw(uint32_t b) {
+    const uint32_t s = (b & 0x80u) << 24, e = (b >> 3) & 0xFu, m = b & 7u;
+    if (e == 0xFu && m == 7u) return __builtin_bit_cast(float, 0x7FC00000u);
+    if (e == 0u) {
+        const float v = static_cast<float>(m) * (1.0f / 512.0f);
+        return s != 0u ? -v : v;
+    }
+    return __builtin_bit_cast(float, s | ((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ void nc_fp8x4(uint32_t w, float* f) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    const v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    f[0] = lo[0], f[1] = lo[1], f[2] = hi[0], f[3] = hi[1];
+#else
+    f[0] = nc_fp8_sw(w & 0xFFu), f[1] = nc_fp8_sw((w >> 8) & 0xFFu), f[2] = nc_fp8_sw((w >> 16) & 0xFFu);
+    f[3] = nc_fp8_sw(w >> 24);
+#endif
+}
+
+// 4 F32 (pre-scaled into +-448) -> 4 E4M3FN bytes, RNE, saturating clamp.
+__device__ __forceinline__ uint32_t nc_pack_fp8x4(float a, float b, float c, float d) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    int pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(a, -448.0f), 448.0f), fminf(fmaxf(b, -448.0f), 448.0f), 0, false);
+    pk     = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(c, -448.0f), 448.0f), fminf(fmaxf(d, -448.0f), 448.0f), pk, true);
+    return static_cast<uint32_t>(pk);
+#else
+    (void)a, (void)b, (void)c, (void)d;
+    return 0u;  // host pass only
+#endif
+}
+
+// kN (4 or 8) consecutive K / V / IK elements of row `row` (element offset `e0` inside the row of `dim`): BF16 slab, or
+// FP8 slab * per-row F32 scale (dequantized to F32 on load).
+template <uint32_t kN, bool kFp8>
+__device__ __forceinline__ void nc_load_kv(const void* slab, const float* scale, uint64_t row, uint32_t dim, uint32_t e0,
+                                           float (&f)[kN]) {
+    if constexpr (kFp8) {
+        const uint8_t* p = static_cast<const uint8_t*>(slab) + row * dim + e0;
+        const float    s = scale[row];
+        if constexpr (kN == 8u) {
+            const uint2 u = *reinterpret_cast<const uint2*>(p);
+            nc_fp8x4(u.x, f);
+            nc_fp8x4(u.y, f + 4);
+        } else {
+            static_assert(kN == 4u, "nc_load_kv: 4 or 8 elements");
+            nc_fp8x4(*reinterpret_cast<const uint32_t*>(p), f);
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < kN; ++i) f[i] = f[i] * s;
+    } else {
+        (void)scale;
+        nc_load_bf16<kN>(static_cast<const uint16_t*>(slab) + row * dim + e0, f);
+    }
+}
+
+__device__ __forceinline__ float nc_clamped_relu2(float v, float c) {
+    const float y = fmaxf(0.0f, c * tanhf(v / c));
+    return y * y;
+}
+
+__device__ __forceinline__ float nc_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// =====================================================================================================================
+// 1. Clamped ReLU^2 (elementwise, grid-stride)
+// =====================================================================================================================
+constexpr uint32_t kEwThreads = 256u;
+
+__global__ __launch_bounds__(kEwThreads) void k_nc_clamped_relu2(const uint16_t* __restrict__ in,
+                                                                  uint16_t* __restrict__ out, uint64_t n, float c) {
+    const uint64_t step = uint64_t(gridDim.x) * kEwThreads;
+    for (uint64_t i = uint64_t(blockIdx.x) * kEwThreads + threadIdx.x; i < n; i += step) {
+        out[i] = nc_f2bf16(nc_clamped_relu2(nc_bf16(in[i]), c));
+    }
+}
+
+// =====================================================================================================================
+// 2. Router top-K: one wave per token, E/32 keys per lane in registers, topk rounds of a wave argmax. No barriers.
+// =====================================================================================================================
+constexpr uint32_t kRtThreads = 256u;
+constexpr uint32_t kRtPerLane = kNcRouterMaxExperts / kWave;  // 16
+
+// Strict total order on (key, id): key desc, id asc; kNoIdx never wins.
+__device__ __forceinline__ bool nc_better(float ka, uint32_t ia, float kb, uint32_t ib) {
+    if (ia == kNoIdx) return false;
+    if (ib == kNoIdx) return true;
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+__global__ __launch_bounds__(kRtThreads) void k_nc_router_topk(const float* __restrict__ logits,
+                                                                const float* __restrict__ bias,
+                                                                int32_t* __restrict__ ids, float* __restrict__ wts,
+                                                                uint32_t T, uint32_t E, uint32_t topk, float scale,
+                                                                uint32_t bias_on_logits) {
+    const uint32_t t = blockIdx.x * (kRtThreads / kWave) + (threadIdx.x >> 5);
+    if (t >= T) return;  // wave-uniform; this kernel has no barrier
+    const uint32_t lane = nc_lane();
+    const float*   lg   = logits + uint64_t(t) * E;
+
+    float    key[kRtPerLane];
+    uint32_t avail = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kRtPerLane; ++i) {
+        const uint32_t e = lane + i * kWave;
+        key[i]           = 0.0f;
+        if (e < E) {
+            const float x = lg[e];
+            const float b = bias[e];
+            float       k = bias_on_logits != 0u ? x + b : nc_sigmoid(x) + b;
+            if (k != k) k = __builtin_inff();
+            key[i] = k;
+            avail |= 1u << i;
+        }
+    }
+
+    uint32_t my_id = kNoIdx;  // lane k holds the k-th winner
+    for (uint32_t k = 0u; k < topk; ++k) {
+        float    bk = 0.0f;
+        uint32_t bi = kNoIdx;
+#pragma unroll
+        for (uint32_t i = 0u; i < kRtPerLane; ++i) {
+            const uint32_t e = lane + i * kWave;
+            if (((avail >> i) & 1u) != 0u && nc_better(key[i], e, bk, bi)) {
+                bk = key[i];
+                bi = e;
+            }
+        }
+#pragma unroll
+        for (uint32_t m = 16u; m >= 1u; m >>= 1u) {
+            const float    ok = nc_xor_f(bk, m);
+            const uint32_t oi = nc_xor_u(bi, m);
+            if (nc_better(ok, oi, bk, bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        // Total order => every lane converged on the same winner (topk <= E => bi != kNoIdx).
+        if (bi != kNoIdx && (bi & (kWave - 1u)) == lane) avail &= ~(1u << (bi >> 5));
+        if (lane == k) my_id = bi;
+    }
+
+    const bool  mine  = lane < topk && my_id < E;
+    const float score = mine ? nc_sigmoid(lg[my_id]) : 0.0f;
+    float       sum   = 0.0f;
+    for (uint32_t k = 0u; k < topk; ++k) {  // sequential k-order sum, identical on every lane
+        sum = sum + __builtin_bit_cast(float, nc_bperm(k, __builtin_bit_cast(uint32_t, score)));
+    }
+    if (lane < topk) {
+        const uint64_t o = uint64_t(t) * topk + lane;
+        ids[o]           = mine ? static_cast<int32_t>(my_id) : -1;
+        wts[o]           = (mine && sum > 0.0f) ? score / sum * scale : 0.0f;
+    }
+}
+
+// =====================================================================================================================
+// 3. MXFP4 dequant -> F32: one thread per uint32 (8 outputs inside one 32-element scale block).
+// =====================================================================================================================
+__global__ __launch_bounds__(kEwThreads) void k_nc_mxfp4_dequant(const uint32_t* __restrict__ packed,
+                                                                  const uint8_t* __restrict__ scales,
+                                                                  float* __restrict__ out, uint64_t rows,
+                                                                  uint64_t words_per_row) {
+    const uint64_t total = rows * words_per_row;
+    const uint64_t bpr   = words_per_row / 4u;  // scale blocks per row
+    const uint64_t step  = uint64_t(gridDim.x) * kEwThreads;
+    for (uint64_t g = uint64_t(blockIdx.x) * kEwThreads + threadIdx.x; g < total; g += step) {
+        const uint64_t r = g / words_per_row;
+        const uint64_t w = g - r * words_per_row;
+        const uint32_t u = packed[g];
+        const float    s = nc_ue8m0(scales[r * bpr + (w >> 2)]);
+        float4         a, b;
+        a.x            = nc_e2m1(u & 15u) * s;
+        a.y            = nc_e2m1((u >> 4) & 15u) * s;
+        a.z            = nc_e2m1((u >> 8) & 15u) * s;
+        a.w            = nc_e2m1((u >> 12) & 15u) * s;
+        b.x            = nc_e2m1((u >> 16) & 15u) * s;
+        b.y            = nc_e2m1((u >> 20) & 15u) * s;
+        b.z            = nc_e2m1((u >> 24) & 15u) * s;
+        b.w            = nc_e2m1(u >> 28) * s;
+        float4* o      = reinterpret_cast<float4*>(out + g * 8u);
+        o[0]           = a;
+        o[1]           = b;
+    }
+}
+
+// =====================================================================================================================
+// 4. MXFP4 Shortcut Latent MoE, SIMT path (three launches, deterministic, no atomics).
+//    Every weight load is one uint4 = 16 B = 32 E2M1 nibbles = exactly ONE MXFP4 block sharing ONE UE8M0 scale byte.
+//    A row of C = cols / 32 chunks is owned by kLPR lanes of a wave (kLPR in {8, 16, 32}, the largest dividing C, so
+//    K = 768 -> 24 chunks -> 8 lanes x 3 chunks, every lane busy; 32 / kLPR rows per wave). Lane g of a row accumulates
+//    chunks c = g, g + kLPR, ... as acc = fmaf(dot32(chunk, x[32 c, +32)), scale_c, acc) (dot32 = fixed fmaf chain),
+//    then a fixed xor butterfly over the kLPR lanes. kLPR depends only on the row length, never on T, so every tiling
+//    of one launch is bit-identical (the T <= 16 vs T > 16 contract).
+//    Stage 1: inter[p, n]  = clamped_relu2(W1[e_p][n] . x[t_p])                     grid P x (N / rows_per_block)
+//    Stage 2: part[p, j]   = W2[e_p][j] . inter[p]   (unweighted, F32)              grid P x (K / rows_per_block)
+//    Reduce : out[t, j]    = bf16(acc), acc = acc + w[t,k] * part[t*topk+k, j], k = 0..topk-1 ascending (valid ids)
+//    Stage 2 runs T * topk * row_tiles workgroups (T = 1: 10 x 96 = 960 for K = 768) with ONE barrier each.
+// =====================================================================================================================
+constexpr uint32_t kMoeThreads = 256u;
+constexpr uint32_t kMoeWaves   = kMoeThreads / kWave;  // 8
+// LDS activation layout: 32-element chunk c (8 float4) lives at float4 [9 c, 9 c + 8) -- one pad float4 per chunk, so
+// the lanes of a row group (reading chunks c, c + 1, ... in the same instruction) are 144 B apart instead of 128 B and
+// spread over the LDS banks (was an 8-way bank conflict at kLPR = 8).
+constexpr uint32_t kMoeXsChunk = 9u;
+constexpr uint32_t kMoeXsF4    = kNcMoeMaxDim / 32u * kMoeXsChunk;  // 1152 float4 = 18 KiB
+__device__ __forceinline__ uint32_t nc_xs4(uint32_t i4) { return i4 + (i4 >> 3); }
+
+// 8 packed E2M1 nibbles -> 8 exact F32 (nibble i = bits [4i, 4i + 4), element 2b = low nibble of byte b).
+// gfx12: v_perm_b32 maps each 3-bit magnitude to its exact E4M3FN byte {0, .5, 1, 1.5, 2, 3, 4, 6}, OR the sign, and
+// v_cvt_pk_f32_fp8 widens (0-bit-diff vs nc_e2m1 on all 16 codes incl. -0).
+__device__ __forceinline__ void nc_unpack8_e2m1(uint32_t w, float4& a, float4& b) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    const uint32_t fe  = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, w & 0x07070707u) | ((w & 0x08080808u) << 4);
+    const uint32_t wo  = w >> 4;
+    const uint32_t fo  = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, wo & 0x07070707u) | ((wo & 0x08080808u) << 4);
+    const v2f      e02 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(fe), false);
+    const v2f      e46 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(fe), true);
+    const v2f      o13 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(fo), false);
+    const v2f      o57 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(fo), true);
+    a = make_float4(e02[0], o13[0], e02[1], o13[1]);
+    b = make_float4(e46[0], o57[0], e46[1], o57[1]);
+#else
+    a = make_float4(nc_e2m1(w & 15u), nc_e2m1((w >> 4) & 15u), nc_e2m1((w >> 8) & 15u), nc_e2m1((w >> 12) & 15u));
+    b = make_float4(nc_e2m1((w >> 16) & 15u), nc_e2m1((w >> 20) & 15u), nc_e2m1((w >> 24) & 15u), nc_e2m1(w >> 28));
+#endif
+}
+
+__device__ __forceinline__ float nc_fma8(const float4& wa, const float4& wb, const float4& xa, const float4& xb,
+                                         float s) {
+    s = fmaf(wa.x, xa.x, s);
+    s = fmaf(wa.y, xa.y, s);
+    s = fmaf(wa.z, xa.z, s);
+    s = fmaf(wa.w, xa.w, s);
+    s = fmaf(wb.x, xb.x, s);
+    s = fmaf(wb.y, xb.y, s);
+    s = fmaf(wb.z, xb.z, s);
+    s = fmaf(wb.w, xb.w, s);
+    return s;
+}
+
+// dot of one 32-element MXFP4 block (uint4) with 32 F32 activations xs[0..7] (float4) -- unscaled, fixed fmaf chain.
+__device__ __forceinline__ float nc_dot32_e2m1(const uint4& w, const float4* xs) {
+    float4 a, b;
+    float  s = 0.0f;
+    nc_unpack8_e2m1(w.x, a, b);
+    s = nc_fma8(a, b, xs[0], xs[1], s);
+    nc_unpack8_e2m1(w.y, a, b);
+    s = nc_fma8(a, b, xs[2], xs[3], s);
+    nc_unpack8_e2m1(w.z, a, b);
+    s = nc_fma8(a, b, xs[4], xs[5], s);
+    nc_unpack8_e2m1(w.w, a, b);
+    s = nc_fma8(a, b, xs[6], xs[7], s);
+    return s;
+}
+
+// One MXFP4 row dot over C chunks by the kLPR-lane group of `g` (lane index inside the group); the group-reduced sum is
+// returned on every lane of the group. `wr` / `sr` = row base (uint4 / scale bytes); `xs` = LDS F32 row (float4).
+template <uint32_t kLPR>
+__device__ __forceinline__ float nc_mx_row_dot(const uint4* __restrict__ wr, const uint8_t* __restrict__ sr,
+                                               const float4* xs, uint32_t C, uint32_t g, bool live) {
+    float acc = 0.0f;
+    if (live) {
+        for (uint32_t c = g; c < C; c += kLPR) {
+            const uint4 u  = wr[c];
+            const float sc = nc_ue8m0(sr[c]);
+            acc            = fmaf(nc_dot32_e2m1(u, xs + kMoeXsChunk * c), sc, acc);
+        }
+    }
+#pragma unroll
+    for (uint32_t m = kLPR >> 1; m >= 1u; m >>= 1u) acc += nc_xor_f(acc, m);
+    return acc;
+}
+
+// Stage 1: block = (pair p, tile of 8 * (32 / kLPR) rows of W1[eid]); x[t] staged to LDS as F32.
+template <uint32_t kLPR>
+__global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s1(const uint16_t* __restrict__ x,
+                                                           const uint4* __restrict__ w1,
+                                                           const uint8_t* __restrict__ s1,
+                                                           const int32_t* __restrict__ ids,
+                                                           float* __restrict__ inter, uint32_t P, uint32_t E,
+                                                           uint32_t topk, uint32_t k_in, uint32_t n_inter,
+                                                           uint32_t row_tiles, float clamp_scale) {
+    constexpr uint32_t kRP = kWave / kLPR;  // rows per wave
+    __shared__ float4  s_x[kMoeXsF4];
+
+    const uint32_t p = blockIdx.x / row_tiles;
+    if (p >= P) return;  // padded grid (2048-wave stall avoidance); block-uniform, before any barrier
+    const int32_t eid = ids[p];
+    if (eid < 0 || static_cast<uint32_t>(eid) >= E) return;  // block-uniform: invalid pairs are skipped by the reduce
+    const uint32_t tile = blockIdx.x - p * row_tiles;
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t lane = nc_lane();
+    const uint32_t q    = lane / kLPR;
+    const uint32_t g    = lane - q * kLPR;
+    const uint32_t row  = tile * (kMoeWaves * kRP) + wid * kRP + q;
+
+    const uint32_t  t  = p / topk;
+    const uint32_t* xw = reinterpret_cast<const uint32_t*>(x + uint64_t(t) * k_in);
+    for (uint32_t i4 = threadIdx.x; i4 < k_in / 4u; i4 += kMoeThreads) {
+        const uint32_t a = xw[2u * i4], b = xw[2u * i4 + 1u];
+        s_x[nc_xs4(i4)]  = make_float4(nc_bf16_lo(a), nc_bf16_hi(a), nc_bf16_lo(b), nc_bf16_hi(b));
+    }
+    nc_lds_barrier();
+
+    const uint32_t C     = k_in / 32u;  // uint4 chunks (= scale bytes) per W1 row
+    const bool     live  = row < n_inter;
+    const uint64_t rbase = uint64_t(static_cast<uint32_t>(eid)) * n_inter + (live ? row : 0u);
+    const float    v     = nc_mx_row_dot<kLPR>(w1 + rbase * C, s1 + rbase * C, s_x, C, g, live);
+    if (live && g == 0u) inter[uint64_t(p) * n_inter + row] = nc_clamped_relu2(v, clamp_scale);
+}
+
+// Stage 2: block = (pair p, tile of 8 * (32 / kLPR) rows of W2[eid]); inter[p] staged to LDS once (ONE barrier).
+template <uint32_t kLPR>
+__global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s2(const float* __restrict__ inter,
+                                                           const uint4* __restrict__ w2,
+                                                           const uint8_t* __restrict__ s2,
+                                                           const int32_t* __restrict__ ids,
+                                                           float* __restrict__ part, uint32_t P, uint32_t E,
+                                                           uint32_t k_in, uint32_t n_inter, uint32_t row_tiles) {
+    constexpr uint32_t kRP = kWave / kLPR;
+    __shared__ float4  s_x[kMoeXsF4];
+
+    const uint32_t p = blockIdx.x / row_tiles;
+    if (p >= P) return;  // padded grid; block-uniform
+    const int32_t eid = ids[p];
+    if (eid < 0 || static_cast<uint32_t>(eid) >= E) return;  // block-uniform
+    const uint32_t tile = blockIdx.x - p * row_tiles;
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t lane = nc_lane();
+    const uint32_t q    = lane / kLPR;
+    const uint32_t g    = lane - q * kLPR;
+    const uint32_t row  = tile * (kMoeWaves * kRP) + wid * kRP + q;
+
+    const float4* src = reinterpret_cast<const float4*>(inter + uint64_t(p) * n_inter);
+    for (uint32_t i = threadIdx.x; i < n_inter / 4u; i += kMoeThreads) s_x[nc_xs4(i)] = src[i];
+    nc_lds_barrier();
+
+    const uint32_t C     = n_inter / 32u;
+    const bool     live  = row < k_in;
+    const uint64_t rbase = uint64_t(static_cast<uint32_t>(eid)) * k_in + (live ? row : 0u);
+    const float    v     = nc_mx_row_dot<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live);
+    if (live && g == 0u) part[uint64_t(p) * k_in + row] = v;
+}
+
+// Reduce: thread per (t, j); k ascending, `acc = acc + w * part` (the pre-split stage-2 expression, IEEE-strict TU).
+__global__ __launch_bounds__(kEwThreads) void k_nc_moe_reduce(const float* __restrict__ part,
+                                                              const int32_t* __restrict__ ids,
+                                                              const float* __restrict__ wts,
+                                                              uint16_t* __restrict__ out, uint32_t T, uint32_t E,
+                                                              uint32_t topk, uint32_t k_in) {
+    const uint64_t i = uint64_t(blockIdx.x) * kEwThreads + threadIdx.x;
+    if (i >= uint64_t(T) * k_in) return;
+    const uint32_t t   = static_cast<uint32_t>(i / k_in);
+    const uint32_t j   = static_cast<uint32_t>(i - uint64_t(t) * k_in);
+    float          acc = 0.0f;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const uint32_t p   = t * topk + k;
+        const int32_t  eid = ids[p];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= E) continue;
+        acc = acc + wts[p] * part[uint64_t(p) * k_in + j];
+    }
+    out[i] = nc_f2bf16(acc);
+}
+
+// Grouped-path bucketing (ONE 512-thread block, thread e owns expert e; E <= 512): count pairs per expert (integer LDS
+// atomics), exclusive scans of counts and of 32-pair tile counts (wave scans + 16 wave totals), scatter pair ids into
+// expert order, emit the (expert, m0) tile table and scal = {valid pairs, num_tiles}. Zero host sync. The order of
+// pairs INSIDE one expert segment follows the atomics, which never changes a result: every WMMA output element is one
+// (pair, column) dot product and the partials are reduced per token in ascending k.
+constexpr uint32_t kBkThreads = 512u;
+constexpr uint32_t kBkWaves   = kBkThreads / kWave;
+
+__global__ __launch_bounds__(kBkThreads) void k_nc_moe_bucket(const int32_t* __restrict__ ids, uint32_t P, uint32_t E,
+                                                              uint32_t* __restrict__ cnt, uint32_t* __restrict__ offs,
+                                                              uint32_t* __restrict__ scal, uint2* __restrict__ tiles,
+                                                              uint32_t* __restrict__ pair_pos,
+                                                              uint32_t* __restrict__ sorted) {
+    __shared__ uint32_t s_cnt[kBkThreads];
+    __shared__ uint32_t s_off[kBkThreads];
+    __shared__ uint32_t s_wt[2][kBkWaves];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = tid >> 5;
+
+    s_cnt[tid] = 0u;
+    nc_lds_barrier();
+    for (uint32_t p = tid; p < P; p += kBkThreads) {
+        const uint32_t e = static_cast<uint32_t>(ids[p]);  // negative ids wrap to >= E
+        pair_pos[p]      = e < E ? atomicAdd(&s_cnt[e], 1u) : kNoIdx;
+    }
+    nc_lds_barrier();
+
+    const uint32_t c  = tid < E ? s_cnt[tid] : 0u;
+    const uint32_t tc = (c + kNcMoeTileM - 1u) / kNcMoeTileM;
+    const uint32_t ic = nc_wave_incl_scan(c);
+    const uint32_t it = nc_wave_incl_scan(tc);
+    if (lane == kWave - 1u) {
+        s_wt[0][wid] = ic;
+        s_wt[1][wid] = it;
+    }
+    nc_lds_barrier();
+    uint32_t bc = 0u, bt = 0u, tot_c = 0u, tot_t = 0u;
+#pragma unroll
+    for (uint32_t w = 0u; w < kBkWaves; ++w) {
+        if (w < wid) {
+            bc += s_wt[0][w];
+            bt += s_wt[1][w];
+        }
+        tot_c += s_wt[0][w];
+        tot_t += s_wt[1][w];
+    }
+    const uint32_t ex_c = bc + ic - c;
+    const uint32_t ex_t = bt + it - tc;
+    s_off[tid] = ex_c;
+    if (tid < E) {
+        cnt[tid]  = c;
+        offs[tid] = ex_c;
+    }
+    for (uint32_t j = 0u; j < tc; ++j) tiles[ex_t + j] = make_uint2(tid, j * kNcMoeTileM);
+    if (tid == 0u) {
+        offs[E] = tot_c;
+        scal[0] = tot_c;
+        scal[1] = tot_t;
+        scal[2] = 0u;
+        scal[3] = 0u;
+    }
+    nc_lds_barrier();
+
+    for (uint32_t p = tid; p < P; p += kBkThreads) {
+        const uint32_t pos = pair_pos[p];  // written above by this same thread
+        if (pos != kNoIdx) sorted[s_off[static_cast<uint32_t>(ids[p])] + pos] = p;
+    }
+}
+
+// Lanes per MXFP4 row: the largest of {32, 16, 8} dividing the chunk count (else 8: short test rows).
+uint32_t nc_moe_lpr(uint32_t chunks) {
+    for (uint32_t l : {32u, 16u, 8u}) {
+        if (chunks % l == 0u) return l;
+    }
+    return 8u;
+}
+
+// =====================================================================================================================
+// 5. Paged DSA KV + indexer-K write: one block per token.
+// =====================================================================================================================
+constexpr uint32_t kKvThreads = 64u;
+
+__device__ __forceinline__ void nc_copy_row(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, uint32_t n,
+                                            uint32_t vec) {
+    if (vec != 0u) {
+        uint4*       d = reinterpret_cast<uint4*>(dst);
+        const uint4* s = reinterpret_cast<const uint4*>(src);
+        for (uint32_t i = threadIdx.x; i < n / 8u; i += kKvThreads) d[i] = s[i];
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += kKvThreads) dst[i] = src[i];
+    }
+}
+
+__global__ __launch_bounds__(kKvThreads) void k_nc_kv_write(const uint16_t* __restrict__ k,
+                                                            const uint16_t* __restrict__ v,
+                                                            const uint16_t* __restrict__ ik,
+                                                            uint16_t* __restrict__ k_slab,
+                                                            uint16_t* __restrict__ v_slab,
+                                                            uint16_t* __restrict__ ik_slab,
+                                                            const int32_t* __restrict__ page_table,
+                                                            const int32_t* __restrict__ tok_slot,
+                                                            const int32_t* __restrict__ tok_pos, uint32_t maxp,
+                                                            uint32_t ptok, uint32_t kvd, uint32_t idd,
+                                                            uint32_t num_pages, uint32_t num_slots, uint32_t vec) {
+    const uint32_t t  = blockIdx.x;
+    const int32_t  sl = tok_slot[t];
+    const int32_t  ps = tok_pos[t];
+    if (sl < 0 || static_cast<uint32_t>(sl) >= num_slots || ps < 0) return;
+    const uint32_t pos = static_cast<uint32_t>(ps);
+    const uint32_t lp  = pos / ptok;
+    if (lp >= maxp) return;
+    const int32_t pg = page_table[uint64_t(static_cast<uint32_t>(sl)) * maxp + lp];
+    if (pg < 0 || static_cast<uint32_t>(pg) >= num_pages) return;
+    const uint64_t row = uint64_t(static_cast<uint32_t>(pg)) * ptok + (pos - lp * ptok);
+    nc_copy_row(k_slab + row * kvd, k + uint64_t(t) * kvd, kvd, vec);
+    nc_copy_row(v_slab + row * kvd, v + uint64_t(t) * kvd, kvd, vec);
+    nc_copy_row(ik_slab + row * idd, ik + uint64_t(t) * idd, idd, vec);
+}
+
+// FP8 E4M3FN KV write: block = 3 waves per token (wave 0: K row, wave 1: V row, wave 2: indexer-K row). Per row:
+// scale = amax / 448 (0 for an all-zero row), q = e4m3(clamp(x * 448 / amax)) (RNE), stored with its F32 scale.
+constexpr uint32_t kKv8Threads = 96u;
+
+__device__ __forceinline__ void nc_quant_row_fp8(const uint16_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                                 float* __restrict__ scale, uint32_t n) {
+    const uint32_t lane = nc_lane();
+    const uint4*   s4   = reinterpret_cast<const uint4*>(src);
+    float          amax = 0.0f;
+    for (uint32_t i = lane; i < n / 8u; i += kWave) {
+        float f[8];
+        nc_load_bf16<8u>(src + 8u * i, f);
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) amax = fmaxf(amax, fabsf(f[e]));
+    }
+#pragma unroll
+    for (uint32_t m = 16u; m >= 1u; m >>= 1u) amax = fmaxf(amax, nc_xor_f(amax, m));
+    const bool  ok  = amax > 0.0f && amax <= 3.4028234663852886e38f;
+    const float inv = ok ? 448.0f / amax : 0.0f;
+    for (uint32_t i = lane; i < n / 8u; i += kWave) {
+        const uint4 u = s4[i];
+        uint2       o;
+        o.x = nc_pack_fp8x4(nc_bf16_lo(u.x) * inv, nc_bf16_hi(u.x) * inv, nc_bf16_lo(u.y) * inv, nc_bf16_hi(u.y) * inv);
+        o.y = nc_pack_fp8x4(nc_bf16_lo(u.z) * inv, nc_bf16_hi(u.z) * inv, nc_bf16_lo(u.w) * inv, nc_bf16_hi(u.w) * inv);
+        *reinterpret_cast<uint2*>(dst + 8u * i) = o;
+    }
+    if (lane == 0u) *scale = ok ? amax / 448.0f : 0.0f;
+}
+
+__global__ __launch_bounds__(kKv8Threads) void k_nc_kv_write_fp8(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v, const uint16_t* __restrict__ ik,
+    uint8_t* __restrict__ k_slab, uint8_t* __restrict__ v_slab, uint8_t* __restrict__ ik_slab, float* __restrict__ ks,
+    float* __restrict__ vs, float* __restrict__ iks, const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ tok_pos, uint32_t maxp, uint32_t ptok,
+    uint32_t kvd, uint32_t idd, uint32_t num_pages, uint32_t num_slots) {
+    const uint32_t t  = blockIdx.x;
+    const int32_t  sl = tok_slot[t];
+    const int32_t  ps = tok_pos[t];
+    if (sl < 0 || static_cast<uint32_t>(sl) >= num_slots || ps < 0) return;
+    const uint32_t pos = static_cast<uint32_t>(ps);
+    const uint32_t lp  = pos / ptok;
+    if (lp >= maxp) return;
+    const int32_t pg = page_table[uint64_t(static_cast<uint32_t>(sl)) * maxp + lp];
+    if (pg < 0 || static_cast<uint32_t>(pg) >= num_pages) return;
+    const uint64_t row = uint64_t(static_cast<uint32_t>(pg)) * ptok + (pos - lp * ptok);
+    const uint32_t wid = threadIdx.x >> 5;  // wave-uniform, no barrier in this kernel
+    if (wid == 0u) {
+        nc_quant_row_fp8(k + uint64_t(t) * kvd, k_slab + row * kvd, ks + row, kvd);
+    } else if (wid == 1u) {
+        nc_quant_row_fp8(v + uint64_t(t) * kvd, v_slab + row * kvd, vs + row, kvd);
+    } else {
+        nc_quant_row_fp8(ik + uint64_t(t) * idd, ik_slab + row * idd, iks + row, idd);
+    }
+}
+
+// =====================================================================================================================
+// 6. Lightning indexer. Pass A: scores -> scratch (thread per position). Pass B: radix top-k select per token.
+// =====================================================================================================================
+constexpr uint32_t kIdxThreads = 256u;
+
+// L = min(tok_pos + 1, stride) for a live token, 0 for padding.
+__device__ __forceinline__ uint32_t nc_idx_len(int32_t ps, int32_t sl, uint32_t num_slots, uint32_t stride) {
+    if (ps < 0 || sl < 0 || static_cast<uint32_t>(sl) >= num_slots) return 0u;
+    const uint32_t l = static_cast<uint32_t>(ps) + 1u;
+    return l < stride ? l : stride;
+}
+
+template <bool kFp8>
+__global__ __launch_bounds__(kIdxThreads) void k_nc_idx_scores(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ wq, const void* __restrict__ ik_slab,
+    const float* __restrict__ ik_scale, const int32_t* __restrict__ page_table, const int32_t* __restrict__ tok_slot,
+    const int32_t* __restrict__ tok_pos, float* __restrict__ scratch, uint32_t stride, uint32_t maxp, uint32_t ptok,
+    uint32_t H, uint32_t D, uint32_t topk, float ws, uint32_t num_pages, uint32_t num_slots) {
+    __shared__ float4 s_q[kNcIdxMaxHeads * kNcIdxMaxHeadDim / 4u];  // 8 KiB
+    __shared__ float  s_w[kNcIdxMaxHeads];
+
+    const uint32_t t  = blockIdx.x;
+    const int32_t  sl = tok_slot[t];
+    const uint32_t L  = nc_idx_len(tok_pos[t], sl, num_slots, stride);
+    if (L <= topk) return;  // pass B writes the trivial list
+    const uint32_t j0 = blockIdx.y * kIdxThreads;
+    if (j0 >= L) return;  // block-uniform, before the barrier
+
+    float*          sqf = reinterpret_cast<float*>(s_q);
+    const uint16_t* qt  = q + uint64_t(t) * H * D;
+    for (uint32_t i = threadIdx.x; i < H * D; i += kIdxThreads) sqf[i] = nc_bf16(qt[i]);
+    if (threadIdx.x < H) s_w[threadIdx.x] = nc_bf16(wq[uint64_t(t) * H + threadIdx.x]) * ws;
+    nc_lds_barrier();
+
+    const uint32_t j = j0 + threadIdx.x;
+    if (j >= L) return;  // no barrier below
+
+    float          score = -__builtin_inff();
+    const uint32_t lp    = j / ptok;
+    if (lp < maxp) {
+        const int32_t pg = page_table[uint64_t(static_cast<uint32_t>(sl)) * maxp + lp];
+        if (pg >= 0 && static_cast<uint32_t>(pg) < num_pages) {
+            const uint64_t krow = uint64_t(static_cast<uint32_t>(pg)) * ptok + (j - lp * ptok);
+            float acc[kNcIdxMaxHeads];
+#pragma unroll
+            for (uint32_t h = 0u; h < kNcIdxMaxHeads; ++h) acc[h] = 0.0f;
+            for (uint32_t c = 0u; c < D / 8u; ++c) {
+                float kf[8];
+                nc_load_kv<8u, kFp8>(ik_slab, ik_scale, krow, D, 8u * c, kf);
+#pragma unroll
+                for (uint32_t h = 0u; h < kNcIdxMaxHeads; ++h) {
+                    if (h < H) {
+                        const uint32_t qo = (h * D + 8u * c) / 4u;
+                        const float4   qa = s_q[qo];
+                        const float4   qb = s_q[qo + 1u];
+                        float          s  = acc[h];
+                        s                 = fmaf(qa.x, kf[0], s);
+                        s                 = fmaf(qa.y, kf[1], s);
+                        s                 = fmaf(qa.z, kf[2], s);
+                        s                 = fmaf(qa.w, kf[3], s);
+                        s                 = fmaf(qb.x, kf[4], s);
+                        s                 = fmaf(qb.y, kf[5], s);
+                        s                 = fmaf(qb.z, kf[6], s);
+                        s                 = fmaf(qb.w, kf[7], s);
+                        acc[h]            = s;
+                    }
+                }
+            }
+            score = 0.0f;
+#pragma unroll
+            for (uint32_t h = 0u; h < kNcIdxMaxHeads; ++h) {
+                if (h < H) score = score + s_w[h] * fmaxf(0.0f, acc[h]);
+            }
+        }
+    }
+    scratch[uint64_t(t) * stride + j] = score;
+}
+
+// Order-preserving key: larger score -> larger key. NaN -> 0 (below -inf), -0 -> +0.
+__device__ __forceinline__ uint32_t nc_okey(float f) {
+    if (f != f) return 0u;
+    uint32_t u = __builtin_bit_cast(uint32_t, f);
+    if (f == 0.0f) u = 0u;
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+constexpr uint32_t kSelThreads = 512u;
+constexpr uint32_t kSelWaves   = kSelThreads / kWave;  // 16
+
+__global__ __launch_bounds__(kSelThreads) void k_nc_idx_select(const float* __restrict__ scratch,
+                                                               const int32_t* __restrict__ tok_slot,
+                                                               const int32_t* __restrict__ tok_pos,
+                                                               int32_t* __restrict__ out, uint32_t stride,
+                                                               uint32_t topk, uint32_t num_slots) {
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_sel[2];  // {digit, remaining}
+    __shared__ uint32_t s_wsum[2][kSelWaves];
+
+    const uint32_t t    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = tid >> 5;
+    int32_t*       o    = out + uint64_t(t) * topk;
+    const uint32_t L    = nc_idx_len(tok_pos[t], tok_slot[t], num_slots, stride);
+
+    if (L <= topk) {  // block-uniform
+        for (uint32_t i = tid; i < topk; i += kSelThreads) o[i] = i < L ? static_cast<int32_t>(i) : -1;
+        return;
+    }
+
+    const float* sc = scratch + uint64_t(t) * stride;
+
+    // ---- 4 x 8-bit MSB-first radix select of the topk-th largest key (deterministic integer LDS histograms) ----
+    uint32_t prefix = 0u, mask = 0u, rem = topk;
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = 24u - 8u * pass;
+        if (tid < 256u) s_hist[tid] = 0u;
+        nc_lds_barrier();
+        for (uint32_t j = tid; j < L; j += kSelThreads) {
+            const uint32_t key = nc_okey(sc[j]);
+            if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
+        }
+        nc_lds_barrier();
+        if (wid == 0u) {
+            // lane l owns digits 255 - 8l - i (i = 0..7), i.e. lanes scan from the highest digit down.
+            uint32_t c[8];
+            uint32_t tot = 0u;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                c[i] = s_hist[255u - (lane * 8u + i)];
+                tot += c[i];
+            }
+            const uint32_t incl = nc_wave_incl_scan(tot);
+            const uint32_t excl = incl - tot;
+            if (excl < rem && rem <= incl) {  // exactly one lane
+                uint32_t cum   = excl;
+                bool     found = false;
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (!found) {
+                        if (cum + c[i] >= rem) {
+                            s_sel[0] = 255u - (lane * 8u + i);
+                            s_sel[1] = rem - cum;
+                            found    = true;
+                        } else {
+                            cum += c[i];
+                        }
+                    }
+                }
+            }
+        }
+        nc_lds_barrier();
+        prefix |= s_sel[0] << shift;
+        mask |= 255u << shift;
+        rem = s_sel[1];
+    }
+    const uint32_t thr    = prefix;  // exact key of the topk-th largest score
+    const uint32_t rem_eq = rem;     // how many threshold-equal keys to take (lowest positions first)
+
+    // ---- Stable compaction in ascending position order: out index = #gt before j + min(#eq before j, rem_eq) ----
+    uint32_t G = 0u, Q = 0u, tile = 0u;
+    for (uint32_t base = 0u; base < L; base += kSelThreads, ++tile) {
+        const uint32_t j      = base + tid;
+        const bool     in     = j < L;
+        const uint32_t key    = in ? nc_okey(sc[j]) : 0u;
+        const uint32_t gt     = (in && key > thr) ? 1u : 0u;
+        const uint32_t eq     = (in && key == thr) ? 1u : 0u;
+        const uint32_t packed = gt | (eq << 16);  // per-tile counts <= 512: no carry between the 16-bit fields
+        const uint32_t incl   = nc_wave_incl_scan(packed);
+        uint32_t*      wsum   = s_wsum[tile & 1u];  // double-buffered: one barrier per tile
+        if (lane == kWave - 1u) wsum[wid] = incl;
+        nc_lds_barrier();
+        uint32_t before = 0u, total = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < kSelWaves; ++w) {
+            const uint32_t v = wsum[w];
+            if (w < wid) before += v;
+            total += v;
+        }
+        const uint32_t excl     = before + incl - packed;
+        const uint32_t g_before = G + (excl & 0xFFFFu);
+        const uint32_t e_before = Q + (excl >> 16);
+        if (gt != 0u) {
+            o[g_before + (e_before < rem_eq ? e_before : rem_eq)] = static_cast<int32_t>(j);
+        } else if (eq != 0u && e_before < rem_eq) {
+            o[g_before + e_before] = static_cast<int32_t>(j);
+        }
+        G += total & 0xFFFFu;
+        Q += total >> 16;
+        if (G + (Q < rem_eq ? Q : rem_eq) >= topk) break;  // uniform: all topk slots written
+    }
+}
+
+// =====================================================================================================================
+// 7. Sparse / dense BF16 MQA (NoPE): block = (token t, kHG query heads), 16 waves split the position list
+//    (idx = wave + 16 i); lane owns kDPL of the D = 32 kDPL dims; exact FP32 online softmax per wave; fixed-order merge.
+// =====================================================================================================================
+constexpr uint32_t kMqaThreads = 512u;
+constexpr uint32_t kMqaWaves   = kMqaThreads / kWave;  // 16
+constexpr uint32_t kMqaSlots   = kMqaWaves / 2u;       // 8 LDS merge slots
+
+template <uint32_t kHG, uint32_t kDPL, bool kFp8>
+__global__ __launch_bounds__(kMqaThreads) void k_nc_mqa(
+    const uint16_t* __restrict__ q, const void* __restrict__ k_slab, const void* __restrict__ v_slab,
+    const float* __restrict__ k_scale, const float* __restrict__ v_scale, const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ tok_pos, const int32_t* __restrict__ topk_pos,
+    uint16_t* __restrict__ out, uint32_t maxp, uint32_t ptok, uint32_t Hq, uint32_t topk, float attn_scale,
+    uint32_t num_pages, uint32_t num_slots) {
+    constexpr uint32_t kD = kDPL * kWave;
+    __shared__ float   s_m[kMqaWaves][kHG];
+    __shared__ float   s_l[kMqaWaves][kHG];
+    __shared__ float   s_acc[kMqaSlots][kHG * kD];  // <= 32 KiB
+
+    const uint32_t t    = blockIdx.x;
+    const uint32_t h0   = blockIdx.y * kHG;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = tid >> 5;
+
+    const int32_t  ps     = tok_pos[t];
+    const int32_t  sl     = tok_slot[t];
+    const bool     live   = ps >= 0 && sl >= 0 && static_cast<uint32_t>(sl) < num_slots;
+    const uint32_t L      = live ? static_cast<uint32_t>(ps) + 1u : 0u;
+    const bool     sparse = topk_pos != nullptr && L > topk;
+    const uint32_t n_item = sparse ? topk : L;
+    const uint32_t pmax   = live ? static_cast<uint32_t>(ps) : 0u;
+
+    const uint64_t q_row = uint64_t(t) * Hq * kD;
+    float          qf[kHG][kDPL];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) nc_load_bf16<kDPL>(q + q_row + uint64_t(h0 + g) * kD + lane * kDPL, qf[g]);
+
+    float m[kHG], l[kHG], acc[kHG][kDPL];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) {
+        m[g] = -__builtin_inff();
+        l[g] = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < kDPL; ++e) acc[g][e] = 0.0f;
+    }
+
+    const int32_t* tk  = sparse ? topk_pos + uint64_t(t) * topk : nullptr;
+    const int32_t* ptr = page_table + uint64_t(live ? static_cast<uint32_t>(sl) : 0u) * maxp;
+
+    for (uint32_t idx = wid; idx < n_item; idx += kMqaWaves) {  // wave-uniform control flow
+        uint32_t j = idx;
+        if (sparse) {
+            const int32_t jj = tk[idx];
+            if (jj < 0 || static_cast<uint32_t>(jj) > pmax) continue;
+            j = static_cast<uint32_t>(jj);
+        }
+        const uint32_t lp = j / ptok;
+        if (lp >= maxp) continue;
+        const int32_t pg = ptr[lp];
+        if (pg < 0 || static_cast<uint32_t>(pg) >= num_pages) continue;
+        const uint64_t krow = uint64_t(static_cast<uint32_t>(pg)) * ptok + (j - lp * ptok);
+        float          kf[kDPL], vf[kDPL];
+        nc_load_kv<kDPL, kFp8>(k_slab, k_scale, krow, kD, lane * kDPL, kf);
+        nc_load_kv<kDPL, kFp8>(v_slab, v_scale, krow, kD, lane * kDPL, vf);
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            float part = qf[g][0] * kf[0];
+#pragma unroll
+            for (uint32_t e = 1u; e < kDPL; ++e) part = fmaf(qf[g][e], kf[e], part);
+            const float s  = nc_wave_sum(part) * attn_scale;
+            const float mn = fmaxf(m[g], s);
+            if (mn != -__builtin_inff()) {
+                const float a = expf(m[g] - mn);  // m = -inf -> 0
+                const float p = expf(s - mn);
+                l[g]          = fmaf(l[g], a, p);
+#pragma unroll
+                for (uint32_t e = 0u; e < kDPL; ++e) acc[g][e] = fmaf(p, vf[e], acc[g][e] * a);
+                m[g] = mn;
+            }
+        }
+    }
+
+    // ---- Merge the 16 wave partials in fixed order ----
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            s_m[wid][g] = m[g];
+            s_l[wid][g] = l[g];
+        }
+    }
+    nc_lds_barrier();
+
+    float f_self[kHG], l_tot[kHG];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) {
+        float mx = -__builtin_inff();
+#pragma unroll
+        for (uint32_t w = 0u; w < kMqaWaves; ++w) mx = fmaxf(mx, s_m[w][g]);
+        f_self[g] = 0.0f;
+        l_tot[g]  = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < kMqaWaves; ++w) {
+            const float mw = s_m[w][g];
+            const float f  = (mw == -__builtin_inff()) ? 0.0f : expf(mw - mx);
+            l_tot[g]       = l_tot[g] + s_l[w][g] * f;
+            if (w == wid) f_self[g] = f;
+        }
+    }
+
+    const uint32_t slot = wid & (kMqaSlots - 1u);
+    if (wid < kMqaSlots) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+#pragma unroll
+            for (uint32_t e = 0u; e < kDPL; ++e) s_acc[slot][g * kD + lane * kDPL + e] = acc[g][e] * f_self[g];
+        }
+    }
+    nc_lds_barrier();
+    if (wid >= kMqaSlots) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+#pragma unroll
+            for (uint32_t e = 0u; e < kDPL; ++e) {
+                const uint32_t o = g * kD + lane * kDPL + e;
+                s_acc[slot][o]   = s_acc[slot][o] + acc[g][e] * f_self[g];
+            }
+        }
+    }
+    nc_lds_barrier();
+
+    if (tid < kD) {
+        uint16_t* dst = out + q_row + uint64_t(h0) * kD;
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            const uint32_t o   = g * kD + tid;
+            float          sum = s_acc[0][o];
+#pragma unroll
+            for (uint32_t s = 1u; s < kMqaSlots; ++s) sum = sum + s_acc[s][o];
+            dst[o] = nc_f2bf16(l_tot[g] > 0.0f ? sum / l_tot[g] : 0.0f);
+        }
+    }
+}
+
+// =====================================================================================================================
+// Host helpers
+// =====================================================================================================================
+Status nc_hip(hipError_t err, const char* op) {
+    if (err == hipSuccess) return Status::Ok();
+    const char* name = hipGetErrorName(err);
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+                       std::string(op) + " failed: " + (name ? name : "unknown"));
+}
+
+Status nc_bad(const char* fn, const char* msg) {
+    return Status::Err(ErrorCode::InvalidArgument, std::string(fn) + ": " + msg);
+}
+
+bool nc_aligned(const DeviceView& v, uintptr_t a) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & (a - 1u)) == 0u; }
+
+bool nc_holds(const DeviceView& v, uint64_t bytes) { return v.valid() && v.size >= bytes; }
+
+hipStream_t nc_stream(HipStream& stream) { return static_cast<hipStream_t>(stream.native_handle()); }
+
+// gfx1201 2048-wave dispatch stall (ROCm/TheRock#8634): bump a 1-D grid out of `2048 k +- 64` total waves. Only for
+// kernels whose surplus blocks early-exit (or grid-stride).
+uint32_t nc_avoid_2048(uint32_t gx, uint32_t waves_per_block) {
+    if (gx == 0u || waves_per_block == 0u) return gx;
+    for (uint32_t attempt = 0u; attempt < 16u; ++attempt) {
+        const uint64_t total = uint64_t(gx) * waves_per_block;
+        if (total < 1984u) return gx;
+        const uint64_t rem = total & 2047u;
+        if (rem > 64u && rem < 1984u) return gx;
+        const uint64_t need = rem <= 64u ? (65u - rem) : (2048u - rem + 65u);
+        gx += static_cast<uint32_t>((need + waves_per_block - 1u) / waves_per_block);
+    }
+    return gx;
+}
+
+constexpr uint64_t kMaxGridX = 0x7FFFFFFFull;
+constexpr uint64_t kMaxGridY = 65535u;
+
+// out[t, j] = bf16(sum_k w[t,k] * part[t*topk+k, j]) (k ascending, valid ids only); shared by the SIMT and grouped paths.
+Status nc_launch_moe_reduce(hipStream_t st, const float* part, const DeviceView& ids, const DeviceView& wts,
+                            const DeviceView& out, uint32_t T, uint32_t E, uint32_t topk, uint32_t k_in, const char* fn) {
+    const uint64_t n      = uint64_t(T) * k_in;
+    const uint64_t blocks = (n + kEwThreads - 1u) / kEwThreads;
+    if (blocks > kMaxGridX - 4096u) return nc_bad(fn, "reduce grid too large");
+    hipLaunchKernelGGL(k_nc_moe_reduce, dim3(static_cast<uint32_t>(blocks)), dim3(kEwThreads), 0, st, part,
+                       static_cast<const int32_t*>(ids.dev_ptr), static_cast<const float*>(wts.dev_ptr),
+                       static_cast<uint16_t*>(out.dev_ptr), T, E, topk, k_in);
+    return nc_hip(hipGetLastError(), "launch_mxfp4_moe(reduce)");
+}
+
+// num_slots = page_table.size / (4 * max_pages_per_slot); 0 if unusable.
+uint32_t nc_num_slots(const DeviceView& pt, uint32_t maxp) {
+    if (!pt.valid() || maxp == 0u) return 0u;
+    const uint64_t n = pt.size / (uint64_t(maxp) * 4u);
+    return n > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+}
+
+// num_pages = slab.size / (page_tokens * dim * 2); 0 if unusable.
+uint32_t nc_num_pages(const DeviceView& slab, uint32_t ptok, uint32_t dim) {
+    if (!slab.valid() || ptok == 0u || dim == 0u) return 0u;
+    const uint64_t n = slab.size / (uint64_t(ptok) * dim * 2u);
+    return n > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+}
+
+// K / V slabs + optional per-row F32 scales (valid => FP8 E4M3FN storage).
+struct NcKvArgs {
+    const void*  k;
+    const void*  v;
+    const float* ks;
+    const float* vs;
+};
+
+template <uint32_t kHG, uint32_t kDPL, bool kFp8>
+Status nc_launch_mqa(hipStream_t st, uint32_t T, uint32_t Hq, const DeviceView& q, const NcKvArgs& kv,
+                     const DeviceView& pt, const DeviceView& slot, const DeviceView& pos, const int32_t* tk,
+                     const DeviceView& out, uint32_t maxp, uint32_t ptok, uint32_t topk, float scale,
+                     uint32_t num_pages, uint32_t num_slots) {
+    hipLaunchKernelGGL((k_nc_mqa<kHG, kDPL, kFp8>), dim3(T, Hq / kHG), dim3(kMqaThreads), 0, st,
+                       static_cast<const uint16_t*>(q.dev_ptr), kv.k, kv.v, kv.ks, kv.vs,
+                       static_cast<const int32_t*>(pt.dev_ptr), static_cast<const int32_t*>(slot.dev_ptr),
+                       static_cast<const int32_t*>(pos.dev_ptr), tk, static_cast<uint16_t*>(out.dev_ptr), maxp, ptok, Hq,
+                       topk, scale, num_pages, num_slots);
+    return nc_hip(hipGetLastError(), "launch_dsa_sparse_mqa");
+}
+
+template <uint32_t kDPL, bool kFp8>
+Status nc_launch_mqa_hg(uint32_t hg, hipStream_t st, uint32_t T, uint32_t Hq, const DeviceView& q, const NcKvArgs& kv,
+                        const DeviceView& pt, const DeviceView& slot, const DeviceView& pos, const int32_t* tk,
+                        const DeviceView& out, uint32_t maxp, uint32_t ptok, uint32_t topk, float scale,
+                        uint32_t num_pages, uint32_t num_slots) {
+    if (hg == 4u) {
+        return nc_launch_mqa<4u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, out, maxp, ptok, topk, scale,
+                                             num_pages, num_slots);
+    }
+    if (hg == 2u) {
+        return nc_launch_mqa<2u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, out, maxp, ptok, topk, scale,
+                                             num_pages, num_slots);
+    }
+    return nc_launch_mqa<1u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, out, maxp, ptok, topk, scale, num_pages,
+                                         num_slots);
+}
+
+// num_pages of an FP8 slab (1 B / element) whose per-row scale view must cover every row too.
+uint32_t nc_num_pages_fp8(const DeviceView& slab, const DeviceView& scale, uint32_t ptok, uint32_t dim) {
+    if (!slab.valid() || !scale.valid() || ptok == 0u || dim == 0u) return 0u;
+    const uint64_t n = std::min<uint64_t>(slab.size / (uint64_t(ptok) * dim), scale.size / (uint64_t(ptok) * 4u));
+    return n > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+}
+
+} // namespace
+
+// =====================================================================================================================
+// Public launchers
+// =====================================================================================================================
+Status launch_clamped_relu2_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out_bf16, uint64_t num_elems,
+                                 float clamp_scale) {
+    constexpr const char* fn = "launch_clamped_relu2_bf16";
+    if (num_elems == 0u) return Status::Ok();
+    if (!(clamp_scale > 0.0f) || clamp_scale == __builtin_inff()) return nc_bad(fn, "clamp_scale must be finite > 0");
+    if (num_elems > (~uint64_t(0) >> 2)) return nc_bad(fn, "num_elems too large");
+    if (!nc_holds(in_bf16, num_elems * 2u) || !nc_holds(out_bf16, num_elems * 2u)) return nc_bad(fn, "views too small");
+    if (!nc_aligned(in_bf16, 2u) || !nc_aligned(out_bf16, 2u)) return nc_bad(fn, "2 B alignment required");
+    const uint64_t blocks = std::min<uint64_t>((num_elems + kEwThreads - 1u) / kEwThreads, 8192u);
+    const uint32_t gx     = nc_avoid_2048(static_cast<uint32_t>(blocks), kEwThreads / kWave);
+    hipLaunchKernelGGL(k_nc_clamped_relu2, dim3(gx), dim3(kEwThreads), 0, nc_stream(stream),
+                       static_cast<const uint16_t*>(in_bf16.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
+                       num_elems, clamp_scale);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+Status launch_moe_router_topk(HipStream& stream, DeviceView logits_f32, DeviceView biases_f32, DeviceView topk_ids_i32,
+                              DeviceView topk_weights_f32, uint32_t num_tokens, uint32_t num_experts, uint32_t topk,
+                              float routed_scale, bool bias_on_logits) {
+    constexpr const char* fn = "launch_moe_router_topk";
+    if (num_tokens == 0u) return Status::Ok();
+    if (num_experts == 0u || num_experts > kNcRouterMaxExperts) {
+        return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": num_experts must be in [1, 512]");
+    }
+    if (topk == 0u || topk > kNcRouterMaxTopk || topk > num_experts) return nc_bad(fn, "topk must be in [1, min(32, E)]");
+    const uint64_t T = num_tokens;
+    if (!nc_holds(logits_f32, T * num_experts * 4u) || !nc_holds(biases_f32, uint64_t(num_experts) * 4u) ||
+        !nc_holds(topk_ids_i32, T * topk * 4u) || !nc_holds(topk_weights_f32, T * topk * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(logits_f32, 4u) || !nc_aligned(biases_f32, 4u) || !nc_aligned(topk_ids_i32, 4u) ||
+        !nc_aligned(topk_weights_f32, 4u)) {
+        return nc_bad(fn, "4 B alignment required");
+    }
+    constexpr uint32_t kTokPerBlock = kRtThreads / kWave;
+    const uint64_t     blocks       = (T + kTokPerBlock - 1u) / kTokPerBlock;
+    if (blocks > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    const uint32_t gx = nc_avoid_2048(static_cast<uint32_t>(blocks), kTokPerBlock);
+    hipLaunchKernelGGL(k_nc_router_topk, dim3(gx), dim3(kRtThreads), 0, nc_stream(stream),
+                       static_cast<const float*>(logits_f32.dev_ptr), static_cast<const float*>(biases_f32.dev_ptr),
+                       static_cast<int32_t*>(topk_ids_i32.dev_ptr), static_cast<float*>(topk_weights_f32.dev_ptr),
+                       num_tokens, num_experts, topk, routed_scale, bias_on_logits ? 1u : 0u);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+Status launch_mxfp4_dequant_to_f32(HipStream& stream, DeviceView packed_u8, DeviceView scales_ue8m0_u8, DeviceView out_f32,
+                                   uint64_t rows, uint64_t packed_cols) {
+    constexpr const char* fn = "launch_mxfp4_dequant_to_f32";
+    if (rows == 0u || packed_cols == 0u) return Status::Ok();
+    if (packed_cols % 16u != 0u) return nc_bad(fn, "packed_cols must be a multiple of 16 (whole 32-element blocks)");
+    if (packed_cols > (uint64_t(1) << 32) || rows > (uint64_t(1) << 32) || rows * packed_cols > (uint64_t(1) << 56)) {
+        return nc_bad(fn, "shape too large");
+    }
+    const uint64_t nbytes = rows * packed_cols;
+    if (!nc_holds(packed_u8, nbytes) || !nc_holds(scales_ue8m0_u8, nbytes / 16u) || !nc_holds(out_f32, nbytes * 8u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(packed_u8, 4u) || !nc_aligned(out_f32, 16u)) return nc_bad(fn, "packed 4 B / out 16 B alignment");
+    const uint64_t words  = nbytes / 4u;
+    const uint64_t blocks = std::min<uint64_t>((words + kEwThreads - 1u) / kEwThreads, 16384u);
+    const uint32_t gx     = nc_avoid_2048(static_cast<uint32_t>(blocks), kEwThreads / kWave);
+    hipLaunchKernelGGL(k_nc_mxfp4_dequant, dim3(gx), dim3(kEwThreads), 0, nc_stream(stream),
+                       static_cast<const uint32_t*>(packed_u8.dev_ptr), static_cast<const uint8_t*>(scales_ue8m0_u8.dev_ptr),
+                       static_cast<float*>(out_f32.dev_ptr), rows, packed_cols / 4u);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+Status launch_mxfp4_moe_forward(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8, DeviceView w1_scale_u8,
+                                DeviceView w2_packed_u8, DeviceView w2_scale_u8, DeviceView topk_ids_i32,
+                                DeviceView topk_weights_f32, DeviceView workspace_f32, DeviceView out_bf16,
+                                uint32_t num_tokens, uint32_t num_experts, uint32_t topk, uint32_t k_in,
+                                uint32_t n_inter_local, float clamp_scale) {
+    constexpr const char* fn = "launch_mxfp4_moe_forward";
+    if (num_tokens == 0u) return Status::Ok();
+    if (num_experts == 0u || topk == 0u) return nc_bad(fn, "num_experts and topk must be > 0");
+    if (k_in == 0u || k_in % 32u != 0u || k_in > kNcMoeMaxDim) return nc_bad(fn, "k_in must be a multiple of 32 <= 4096");
+    if (n_inter_local == 0u || n_inter_local % 32u != 0u || n_inter_local > kNcMoeMaxDim) {
+        return nc_bad(fn, "n_inter_local must be a multiple of 32 <= 4096");
+    }
+    if (!(clamp_scale > 0.0f) || clamp_scale == __builtin_inff()) return nc_bad(fn, "clamp_scale must be finite > 0");
+    const uint64_t T = num_tokens;
+    const uint64_t P = T * topk;
+    if (P > 0xFFFFFFFFull) return nc_bad(fn, "num_tokens * topk overflows");
+    const uint64_t E = num_experts, K = k_in, N = n_inter_local;
+    if (!nc_holds(x_bf16, T * K * 2u) || !nc_holds(w1_packed_u8, E * N * (K / 2u)) ||
+        !nc_holds(w1_scale_u8, E * N * (K / 32u)) || !nc_holds(w2_packed_u8, E * K * (N / 2u)) ||
+        !nc_holds(w2_scale_u8, E * K * (N / 32u)) || !nc_holds(topk_ids_i32, P * 4u) ||
+        !nc_holds(topk_weights_f32, P * 4u) ||
+        !nc_holds(workspace_f32, mxfp4_moe_workspace_bytes(num_tokens, topk, n_inter_local, k_in)) ||
+        !nc_holds(out_bf16, T * K * 2u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(x_bf16, 4u) || !nc_aligned(w1_packed_u8, 16u) || !nc_aligned(w2_packed_u8, 16u) ||
+        !nc_aligned(topk_ids_i32, 4u) || !nc_aligned(topk_weights_f32, 4u) || !nc_aligned(workspace_f32, 16u) ||
+        !nc_aligned(out_bf16, 2u)) {
+        return nc_bad(fn, "alignment (x/ids 4 B, packed weights + workspace 16 B) required");
+    }
+    const hipStream_t st    = nc_stream(stream);
+    float*            inter = static_cast<float*>(workspace_f32.dev_ptr);
+    float*            part  = inter + P * N;  // 16 B aligned: P * N * 4 % 16 == 0 (N % 32 == 0)
+
+    // Stage 1 / 2: the tiling depends only on the row lengths (never on T) -> every T is bit-identical per row.
+    for (uint32_t stage = 1u; stage <= 2u; ++stage) {
+        const uint32_t rows  = stage == 1u ? n_inter_local : k_in;          // output rows per pair
+        const uint32_t lpr   = nc_moe_lpr((stage == 1u ? k_in : n_inter_local) / 32u);
+        const uint32_t tiles = rows / (kMoeWaves * (kWave / lpr));          // rows % 32 == 0, rows/block in {8,16,32}
+        const uint64_t g     = P * tiles;
+        if (g > kMaxGridX - 4096u) return nc_bad(fn, "MoE grid too large");
+        const uint32_t gx = nc_avoid_2048(static_cast<uint32_t>(g), kMoeWaves);
+        const auto*    w1 = static_cast<const uint4*>(w1_packed_u8.dev_ptr);
+        const auto*    w2 = static_cast<const uint4*>(w2_packed_u8.dev_ptr);
+        const auto*    s1 = static_cast<const uint8_t*>(w1_scale_u8.dev_ptr);
+        const auto*    s2 = static_cast<const uint8_t*>(w2_scale_u8.dev_ptr);
+        const auto*    id = static_cast<const int32_t*>(topk_ids_i32.dev_ptr);
+        const auto*    xb = static_cast<const uint16_t*>(x_bf16.dev_ptr);
+        const uint32_t pp = static_cast<uint32_t>(P);
+        if (stage == 1u) {
+            if (lpr == 32u) {
+                hipLaunchKernelGGL((k_nc_moe_s1<32u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, id, inter, pp,
+                                   num_experts, topk, k_in, n_inter_local, tiles, clamp_scale);
+            } else if (lpr == 16u) {
+                hipLaunchKernelGGL((k_nc_moe_s1<16u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, id, inter, pp,
+                                   num_experts, topk, k_in, n_inter_local, tiles, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((k_nc_moe_s1<8u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, id, inter, pp,
+                                   num_experts, topk, k_in, n_inter_local, tiles, clamp_scale);
+            }
+        } else {
+            if (lpr == 32u) {
+                hipLaunchKernelGGL((k_nc_moe_s2<32u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
+                                   num_experts, k_in, n_inter_local, tiles);
+            } else if (lpr == 16u) {
+                hipLaunchKernelGGL((k_nc_moe_s2<16u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
+                                   num_experts, k_in, n_inter_local, tiles);
+            } else {
+                hipLaunchKernelGGL((k_nc_moe_s2<8u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
+                                   num_experts, k_in, n_inter_local, tiles);
+            }
+        }
+        const Status s = nc_hip(hipGetLastError(), stage == 1u ? "launch_mxfp4_moe_forward(stage1)"
+                                                               : "launch_mxfp4_moe_forward(stage2)");
+        if (!s.ok()) return s;
+    }
+    return nc_launch_moe_reduce(st, part, topk_ids_i32, topk_weights_f32, out_bf16, num_tokens, num_experts, topk, k_in,
+                                fn);
+}
+
+Status launch_mxfp4_moe_forward_grouped(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8,
+                                        DeviceView w1_scale_u8, DeviceView w2_packed_u8, DeviceView w2_scale_u8,
+                                        DeviceView topk_ids_i32, DeviceView topk_weights_f32, DeviceView workspace_u8,
+                                        DeviceView out_bf16, uint32_t num_tokens, uint32_t num_experts, uint32_t topk,
+                                        uint32_t k_in, uint32_t n_inter_local, float clamp_scale) {
+    constexpr const char* fn = "launch_mxfp4_moe_forward_grouped";
+    if (num_tokens == 0u) return Status::Ok();
+    if (topk == 0u) return nc_bad(fn, "topk must be > 0");
+    if (!mxfp4_moe_grouped_supported(num_experts, k_in, n_inter_local)) {
+        return Status::Err(ErrorCode::Unsupported,
+                           std::string(fn) + ": needs 1 <= E <= 512 and k_in, n_inter_local multiples of 128 <= 4096");
+    }
+    if (!(clamp_scale > 0.0f) || clamp_scale == __builtin_inff()) return nc_bad(fn, "clamp_scale must be finite > 0");
+    const uint64_t T = num_tokens, P = T * topk;
+    if (P > 0x7FFFFFFFull) return nc_bad(fn, "num_tokens * topk overflows");
+    const uint64_t max_tiles = mxfp4_moe_grouped_max_tiles(P, num_experts);
+    if (max_tiles > kMaxGridY) return nc_bad(fn, "too many tiles for grid.y (num_tokens * topk too large)");
+    const uint64_t E = num_experts, K = k_in, N = n_inter_local;
+    if (!nc_holds(x_bf16, T * K * 2u) || !nc_holds(w1_packed_u8, E * N * (K / 2u)) ||
+        !nc_holds(w1_scale_u8, E * N * (K / 32u)) || !nc_holds(w2_packed_u8, E * K * (N / 2u)) ||
+        !nc_holds(w2_scale_u8, E * K * (N / 32u)) || !nc_holds(topk_ids_i32, P * 4u) ||
+        !nc_holds(topk_weights_f32, P * 4u) ||
+        !nc_holds(workspace_u8, mxfp4_moe_grouped_workspace_bytes(num_tokens, topk, n_inter_local, k_in, num_experts)) ||
+        !nc_holds(out_bf16, T * K * 2u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(x_bf16, 16u) || !nc_aligned(w1_packed_u8, 16u) || !nc_aligned(w2_packed_u8, 16u) ||
+        !nc_aligned(w1_scale_u8, 4u) || !nc_aligned(w2_scale_u8, 4u) || !nc_aligned(topk_ids_i32, 4u) ||
+        !nc_aligned(topk_weights_f32, 4u) || !nc_aligned(workspace_u8, 256u) || !nc_aligned(out_bf16, 2u)) {
+        return nc_bad(fn, "alignment (x / packed weights 16 B, scales / ids 4 B, workspace 256 B) required");
+    }
+    // Carve: inter | part | sorted | pair_pos | cnt | offs | scal | tiles (every region 256 B aligned).
+    uint8_t* base = static_cast<uint8_t*>(workspace_u8.dev_ptr);
+    auto     take = [&](uint64_t bytes) {
+        uint8_t* p = base;
+        base += nc_moe_align256(bytes);
+        return p;
+    };
+    float*    inter    = reinterpret_cast<float*>(take(P * N * 4u));
+    float*    part     = reinterpret_cast<float*>(take(P * K * 4u));
+    uint32_t* sorted   = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* pair_pos = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* cnt      = reinterpret_cast<uint32_t*>(take(E * 4u));
+    uint32_t* offs     = reinterpret_cast<uint32_t*>(take((E + 1u) * 4u));
+    uint32_t* scal     = reinterpret_cast<uint32_t*>(take(16u));
+    uint2*    tiles    = reinterpret_cast<uint2*>(take(max_tiles * 8u));
+
+    const hipStream_t st = nc_stream(stream);
+    hipLaunchKernelGGL(k_nc_moe_bucket, dim3(1), dim3(kBkThreads), 0, st,
+                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr), static_cast<uint32_t>(P), num_experts, cnt,
+                       offs, scal, tiles, pair_pos, sorted);
+    Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped(bucket)");
+    if (!s.ok()) return s;
+
+    detail::NcMoeGroupedArgs a;
+    a.stream      = st;
+    a.x           = static_cast<const uint16_t*>(x_bf16.dev_ptr);
+    a.w1          = static_cast<const uint8_t*>(w1_packed_u8.dev_ptr);
+    a.s1          = static_cast<const uint8_t*>(w1_scale_u8.dev_ptr);
+    a.w2          = static_cast<const uint8_t*>(w2_packed_u8.dev_ptr);
+    a.s2          = static_cast<const uint8_t*>(w2_scale_u8.dev_ptr);
+    a.cnt         = cnt;
+    a.offs        = offs;
+    a.sorted      = sorted;
+    a.tiles       = tiles;
+    a.scal        = scal;
+    a.inter       = inter;
+    a.part        = part;
+    a.topk        = topk;
+    a.k_in        = k_in;
+    a.n_inter     = n_inter_local;
+    a.max_tiles   = static_cast<uint32_t>(max_tiles);
+    a.clamp_scale = clamp_scale;
+    s             = detail::nc_moe_grouped_wmma_run(a);
+    if (!s.ok()) return s;
+    return nc_launch_moe_reduce(st, part, topk_ids_i32, topk_weights_f32, out_bf16, num_tokens, num_experts, topk, k_in,
+                                fn);
+}
+
+Status launch_dsa_kv_cache_write(HipStream& stream, DeviceView k_bf16, DeviceView v_bf16, DeviceView idx_k_bf16,
+                                 DeviceView k_slab, DeviceView v_slab, DeviceView idx_k_slab, DeviceView page_table_i32,
+                                 DeviceView tok_slot_i32, DeviceView tok_pos_i32, uint32_t num_tokens,
+                                 uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t kv_head_dim,
+                                 uint32_t idx_head_dim, DeviceView k_scale_f32, DeviceView v_scale_f32,
+                                 DeviceView idx_k_scale_f32) {
+    constexpr const char* fn = "launch_dsa_kv_cache_write";
+    if (num_tokens == 0u) return Status::Ok();
+    if (max_pages_per_slot == 0u || page_tokens == 0u || kv_head_dim == 0u || idx_head_dim == 0u) {
+        return nc_bad(fn, "max_pages_per_slot, page_tokens, kv_head_dim, idx_head_dim must be > 0");
+    }
+    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    const uint64_t T = num_tokens;
+    if (!nc_holds(k_bf16, T * kv_head_dim * 2u) || !nc_holds(v_bf16, T * kv_head_dim * 2u) ||
+        !nc_holds(idx_k_bf16, T * idx_head_dim * 2u) || !nc_holds(tok_slot_i32, T * 4u) ||
+        !nc_holds(tok_pos_i32, T * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    const bool fp8 = k_scale_f32.valid() || v_scale_f32.valid() || idx_k_scale_f32.valid();
+    if (fp8) {
+        if (!k_scale_f32.valid() || !v_scale_f32.valid() || !idx_k_scale_f32.valid()) {
+            return nc_bad(fn, "FP8 KV needs all three scale views (K, V, indexer K)");
+        }
+        if (kv_head_dim % 8u != 0u || idx_head_dim % 8u != 0u) return nc_bad(fn, "FP8 KV needs dims % 8 == 0");
+        const uint32_t num_slots = nc_num_slots(page_table_i32, max_pages_per_slot);
+        const uint32_t num_pages = std::min(nc_num_pages_fp8(k_slab, k_scale_f32, page_tokens, kv_head_dim),
+                                            std::min(nc_num_pages_fp8(v_slab, v_scale_f32, page_tokens, kv_head_dim),
+                                                     nc_num_pages_fp8(idx_k_slab, idx_k_scale_f32, page_tokens,
+                                                                      idx_head_dim)));
+        if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / slabs smaller than one slot / page");
+        if (!nc_aligned(k_bf16, 16u) || !nc_aligned(v_bf16, 16u) || !nc_aligned(idx_k_bf16, 16u) ||
+            !nc_aligned(k_slab, 8u) || !nc_aligned(v_slab, 8u) || !nc_aligned(idx_k_slab, 8u) ||
+            !nc_aligned(k_scale_f32, 4u) || !nc_aligned(v_scale_f32, 4u) || !nc_aligned(idx_k_scale_f32, 4u) ||
+            !nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) || !nc_aligned(tok_pos_i32, 4u)) {
+            return nc_bad(fn, "alignment (k / v / ik 16 B, FP8 slabs 8 B, scales / I32 4 B) required");
+        }
+        hipLaunchKernelGGL(k_nc_kv_write_fp8, dim3(num_tokens), dim3(kKv8Threads), 0, nc_stream(stream),
+                           static_cast<const uint16_t*>(k_bf16.dev_ptr), static_cast<const uint16_t*>(v_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(idx_k_bf16.dev_ptr), static_cast<uint8_t*>(k_slab.dev_ptr),
+                           static_cast<uint8_t*>(v_slab.dev_ptr), static_cast<uint8_t*>(idx_k_slab.dev_ptr),
+                           static_cast<float*>(k_scale_f32.dev_ptr), static_cast<float*>(v_scale_f32.dev_ptr),
+                           static_cast<float*>(idx_k_scale_f32.dev_ptr), static_cast<const int32_t*>(page_table_i32.dev_ptr),
+                           static_cast<const int32_t*>(tok_slot_i32.dev_ptr), static_cast<const int32_t*>(tok_pos_i32.dev_ptr),
+                           max_pages_per_slot, page_tokens, kv_head_dim, idx_head_dim, num_pages, num_slots);
+        return nc_hip(hipGetLastError(), fn);
+    }
+    const uint32_t num_slots = nc_num_slots(page_table_i32, max_pages_per_slot);
+    const uint32_t np_k      = nc_num_pages(k_slab, page_tokens, kv_head_dim);
+    const uint32_t np_v      = nc_num_pages(v_slab, page_tokens, kv_head_dim);
+    const uint32_t np_i      = nc_num_pages(idx_k_slab, page_tokens, idx_head_dim);
+    const uint32_t num_pages = std::min(np_k, std::min(np_v, np_i));
+    if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / slabs smaller than one slot / page");
+    if (!nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) || !nc_aligned(tok_pos_i32, 4u)) {
+        return nc_bad(fn, "4 B alignment required for I32 views");
+    }
+    const bool vec = kv_head_dim % 8u == 0u && idx_head_dim % 8u == 0u && nc_aligned(k_bf16, 16u) &&
+                     nc_aligned(v_bf16, 16u) && nc_aligned(idx_k_bf16, 16u) && nc_aligned(k_slab, 16u) &&
+                     nc_aligned(v_slab, 16u) && nc_aligned(idx_k_slab, 16u);
+    hipLaunchKernelGGL(k_nc_kv_write, dim3(num_tokens), dim3(kKvThreads), 0, nc_stream(stream),
+                       static_cast<const uint16_t*>(k_bf16.dev_ptr), static_cast<const uint16_t*>(v_bf16.dev_ptr),
+                       static_cast<const uint16_t*>(idx_k_bf16.dev_ptr), static_cast<uint16_t*>(k_slab.dev_ptr),
+                       static_cast<uint16_t*>(v_slab.dev_ptr), static_cast<uint16_t*>(idx_k_slab.dev_ptr),
+                       static_cast<const int32_t*>(page_table_i32.dev_ptr), static_cast<const int32_t*>(tok_slot_i32.dev_ptr),
+                       static_cast<const int32_t*>(tok_pos_i32.dev_ptr), max_pages_per_slot, page_tokens, kv_head_dim,
+                       idx_head_dim, num_pages, num_slots, vec ? 1u : 0u);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+Status launch_dsa_indexer_topk(HipStream& stream, DeviceView q_idx_bf16, DeviceView w_idx_bf16, DeviceView idx_k_slab,
+                               DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
+                               DeviceView scores_scratch_f32, uint32_t scores_stride, DeviceView out_topk_pos_i32,
+                               uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                               uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk, float weights_scale,
+                               DeviceView idx_k_scale_f32) {
+    constexpr const char* fn = "launch_dsa_indexer_topk";
+    const bool            fp8 = idx_k_scale_f32.valid();
+    if (num_tokens == 0u) return Status::Ok();
+    if (idx_n_heads == 0u || idx_n_heads > kNcIdxMaxHeads) return nc_bad(fn, "idx_n_heads must be in [1, 8]");
+    if (idx_head_dim == 0u || idx_head_dim % 8u != 0u || idx_head_dim > kNcIdxMaxHeadDim) {
+        return nc_bad(fn, "idx_head_dim must be a multiple of 8 <= 256");
+    }
+    if (topk == 0u || scores_stride == 0u || max_pages_per_slot == 0u || page_tokens == 0u) {
+        return nc_bad(fn, "topk, scores_stride, max_pages_per_slot, page_tokens must be > 0");
+    }
+    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    const uint64_t jtiles = (uint64_t(scores_stride) + kIdxThreads - 1u) / kIdxThreads;
+    if (jtiles > kMaxGridY) return nc_bad(fn, "scores_stride too large (> 65535 * 256)");
+    const uint64_t T = num_tokens;
+    if (!nc_holds(q_idx_bf16, T * idx_n_heads * idx_head_dim * 2u) || !nc_holds(w_idx_bf16, T * idx_n_heads * 2u) ||
+        !nc_holds(tok_slot_i32, T * 4u) || !nc_holds(tok_pos_i32, T * 4u) ||
+        !nc_holds(scores_scratch_f32, T * scores_stride * 4u) || !nc_holds(out_topk_pos_i32, T * topk * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    const uint32_t num_slots = nc_num_slots(page_table_i32, max_pages_per_slot);
+    const uint32_t num_pages = fp8 ? nc_num_pages_fp8(idx_k_slab, idx_k_scale_f32, page_tokens, idx_head_dim)
+                                   : nc_num_pages(idx_k_slab, page_tokens, idx_head_dim);
+    if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / idx_k_slab smaller than one slot / page");
+    if (!nc_aligned(q_idx_bf16, 2u) || !nc_aligned(w_idx_bf16, 2u) || !nc_aligned(idx_k_slab, fp8 ? 8u : 16u) ||
+        !nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) || !nc_aligned(tok_pos_i32, 4u) ||
+        !nc_aligned(scores_scratch_f32, 4u) || !nc_aligned(out_topk_pos_i32, 4u) ||
+        (fp8 && !nc_aligned(idx_k_scale_f32, 4u))) {
+        return nc_bad(fn, "alignment (idx_k_slab 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
+    }
+    const hipStream_t st = nc_stream(stream);
+    const dim3        grid(num_tokens, static_cast<uint32_t>(jtiles));
+    const auto*       qp = static_cast<const uint16_t*>(q_idx_bf16.dev_ptr);
+    const auto*       wp = static_cast<const uint16_t*>(w_idx_bf16.dev_ptr);
+    const auto*       sc = fp8 ? static_cast<const float*>(idx_k_scale_f32.dev_ptr) : nullptr;
+    const auto*       pt = static_cast<const int32_t*>(page_table_i32.dev_ptr);
+    const auto*       ts = static_cast<const int32_t*>(tok_slot_i32.dev_ptr);
+    const auto*       tp = static_cast<const int32_t*>(tok_pos_i32.dev_ptr);
+    auto*             so = static_cast<float*>(scores_scratch_f32.dev_ptr);
+    if (fp8) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_idx_scores<true>), grid, dim3(kIdxThreads), 0, st, qp, wp,
+                           idx_k_slab.dev_ptr, sc, pt, ts, tp, so, scores_stride, max_pages_per_slot, page_tokens,
+                           idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_idx_scores<false>), grid, dim3(kIdxThreads), 0, st, qp, wp,
+                           idx_k_slab.dev_ptr, sc, pt, ts, tp, so, scores_stride, max_pages_per_slot, page_tokens,
+                           idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+    }
+    const Status s = nc_hip(hipGetLastError(), "launch_dsa_indexer_topk(scores)");
+    if (!s.ok()) return s;
+    hipLaunchKernelGGL(k_nc_idx_select, dim3(num_tokens), dim3(kSelThreads), 0, st,
+                       static_cast<const float*>(scores_scratch_f32.dev_ptr), static_cast<const int32_t*>(tok_slot_i32.dev_ptr),
+                       static_cast<const int32_t*>(tok_pos_i32.dev_ptr), static_cast<int32_t*>(out_topk_pos_i32.dev_ptr),
+                       scores_stride, topk, num_slots);
+    return nc_hip(hipGetLastError(), "launch_dsa_indexer_topk(select)");
+}
+
+Status launch_dsa_sparse_mqa(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
+                             DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
+                             DeviceView topk_pos_i32, DeviceView out_bf16, uint32_t num_tokens,
+                             uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t num_q_heads_local,
+                             uint32_t kv_head_dim, uint32_t topk, float attn_scale, DeviceView k_scale_f32,
+                             DeviceView v_scale_f32) {
+    constexpr const char* fn = "launch_dsa_sparse_mqa";
+    const bool            fp8 = k_scale_f32.valid() || v_scale_f32.valid();
+    if (fp8 && (!k_scale_f32.valid() || !v_scale_f32.valid())) return nc_bad(fn, "FP8 KV needs both K and V scales");
+    if (num_tokens == 0u) return Status::Ok();
+    if (kv_head_dim != 128u && kv_head_dim != 256u) {
+        return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": kv_head_dim must be 128 or 256");
+    }
+    if (num_q_heads_local == 0u || num_q_heads_local > kMaxGridY) return nc_bad(fn, "num_q_heads_local out of range");
+    if (max_pages_per_slot == 0u || page_tokens == 0u) return nc_bad(fn, "max_pages_per_slot, page_tokens must be > 0");
+    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    const uint64_t T      = num_tokens;
+    const uint64_t qbytes = T * num_q_heads_local * kv_head_dim * 2u;
+    if (!nc_holds(q_bf16, qbytes) || !nc_holds(out_bf16, qbytes) || !nc_holds(tok_slot_i32, T * 4u) ||
+        !nc_holds(tok_pos_i32, T * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    const bool sparse = topk_pos_i32.valid();
+    if (sparse) {
+        if (topk == 0u) return nc_bad(fn, "topk must be > 0 when topk_pos_i32 is given");
+        if (topk_pos_i32.size < T * topk * 4u || !nc_aligned(topk_pos_i32, 4u)) return nc_bad(fn, "topk_pos_i32 too small");
+    }
+    const uint32_t num_slots = nc_num_slots(page_table_i32, max_pages_per_slot);
+    const uint32_t num_pages =
+        fp8 ? std::min(nc_num_pages_fp8(k_slab, k_scale_f32, page_tokens, kv_head_dim),
+                       nc_num_pages_fp8(v_slab, v_scale_f32, page_tokens, kv_head_dim))
+            : std::min(nc_num_pages(k_slab, page_tokens, kv_head_dim), nc_num_pages(v_slab, page_tokens, kv_head_dim));
+    if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / slabs smaller than one slot / page");
+    const uintptr_t kv_al = fp8 ? 8u : 16u;
+    if (!nc_aligned(q_bf16, 16u) || !nc_aligned(k_slab, kv_al) || !nc_aligned(v_slab, kv_al) ||
+        !nc_aligned(out_bf16, 2u) || !nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) ||
+        !nc_aligned(tok_pos_i32, 4u) || (fp8 && (!nc_aligned(k_scale_f32, 4u) || !nc_aligned(v_scale_f32, 4u)))) {
+        return nc_bad(fn, "alignment (q 16 B, k/v 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
+    }
+    // Heads per block: amortize K/V reads over up to 4 heads once there are enough blocks to fill the GPU.
+    uint32_t hg = 1u;
+    for (uint32_t cand : {4u, 2u}) {
+        if (num_q_heads_local % cand == 0u && T * (num_q_heads_local / cand) >= 128u) {
+            hg = cand;
+            break;
+        }
+    }
+    const hipStream_t st = nc_stream(stream);
+    const int32_t*    tk = sparse ? static_cast<const int32_t*>(topk_pos_i32.dev_ptr) : nullptr;
+    const NcKvArgs    kv{k_slab.dev_ptr, v_slab.dev_ptr, fp8 ? static_cast<const float*>(k_scale_f32.dev_ptr) : nullptr,
+                      fp8 ? static_cast<const float*>(v_scale_f32.dev_ptr) : nullptr};
+#define NC_MQA(DPL, F8)                                                                                                  \
+    return nc_launch_mqa_hg<DPL, F8>(hg, st, num_tokens, num_q_heads_local, q_bf16, kv, page_table_i32, tok_slot_i32,   \
+                                     tok_pos_i32, tk, out_bf16, max_pages_per_slot, page_tokens, topk, attn_scale,       \
+                                     num_pages, num_slots)
+    if (kv_head_dim == 256u) {
+        if (fp8) NC_MQA(8u, true);
+        NC_MQA(8u, false);
+    }
+    if (fp8) NC_MQA(4u, true);
+    NC_MQA(4u, false);
+#undef NC_MQA
+}
+
+} // namespace magneto::nemochonk

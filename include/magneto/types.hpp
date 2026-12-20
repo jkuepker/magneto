@@ -176,6 +176,7 @@ struct EngineConfig {
     uint32_t    kv_page_tokens         = 256;    // 1:1 with SSD Global Pages (.ips)
     uint32_t    ssd_io_threads         = 4;      // O_DIRECT pread/pwrite workers
     KVDtype     kv_dtype               = KVDtype::BF16;
+    bool        kv_fp8                 = false;  // `--kv-dtype fp8`: OCP E4M3FN KV + per-row F32 scales (nemochonk DSA cache)
     SpecConfig  spec                   = {};
     bool        use_hip_graphs         = true;   // Capture/replay decode, verify & draft HIP Graphs
     bool        skip_unused_mtp        = true;   // inkling2: skip uploading mtp.* tensors when DSpark is inactive (~620 MB VRAM saved)

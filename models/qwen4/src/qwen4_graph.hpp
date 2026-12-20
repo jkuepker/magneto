@@ -38,6 +38,7 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_qwen4.hpp"
 
+#include "exl3_head_screen.hpp"
 #include "fitq_head_screen.hpp"
 #include "fitq_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
@@ -726,12 +727,18 @@ public:
     // launched on rank r's compute stream only. No host sync, no P2P copy: HipGraph-capturable.
     Status project_lm_head_top16_exl3_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
                                            const DeviceView& out_ids, const DeviceView& out_vals);
+    // [P29-W2] Rank-local exact EXL3 argmax (`1 <= k <= 16`): writes `[k]` local I32 ids and `[k]` raw F32 logits.
+    Status project_lm_head_argmax_exl3_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                            const DeviceView& out_ids, const DeviceView& out_vals);
 
     // [P17-W1] Rank-local twin of `project_lm_head_top16_fitq`: rank `r`'s vocab shard only, `hidden_bf16_r` ([k, H] BF16)
     // already resident on rank `r`, rank-local ids + raw logits into `out_ids` / `out_vals` ([k, 16], >= k * 64 B each),
     // launched on rank r's compute stream only. No host sync, no P2P copy: HipGraph-capturable.
     Status project_lm_head_top16_fitq_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
                                            const DeviceView& out_ids, const DeviceView& out_vals);
+    // [P30] Rank-local exact FITQ Plain8 argmax (`1 <= k <= 16`): writes `[k]` local I32 ids and `[k]` raw F32 logits.
+    Status project_lm_head_argmax_fitq_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                            const DeviceView& out_ids, const DeviceView& out_vals);
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
@@ -835,7 +842,8 @@ private:
         DeviceView tree_desc;                              // [P25] I32 [kQ4TreeDescInts] view into `blob` (tree descriptor)
         DeviceView tree_ik;                                // [P25] BF16 [num_kv_layers][16][128] per-node indexer keys (QSA)
         // persistent
-        DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, router_w15_ws, y_part, y, hc_states, h_gather, x_final, logits;
+        DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, router_w15_ws, hc_router_p28_ws, hc_quant_p30w2_ws, gdn_p28_ticket, y_part, y,
+                   hc_states, h_gather, x_final, logits;
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
@@ -847,6 +855,9 @@ private:
         // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
         //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
         DeviceView fitq_a_i8, fitq_amax, fitq_suma, fitq_splitk;
+        // [P31W3] Optional hipBLASLt I8xI8->I32 prefill workspace + signed weight cache (startup-only, zero runtime alloc).
+        DeviceBuffer                                  fitq_p31_ws;
+        std::unordered_map<const void*, DeviceBuffer> fitq_p31_w_s8;
         // FITQ routed-MoE scratch (MoE union; carved only when cfg.is_fitq; P = max_tokens * topk pairs):
         //   mid_bf16 BF16 [P, I] | mid_i8 I8 [P, I] | mid_amax F32 [P] | mid_suma I32 [P]
         //   a_sorted I8 [P, H] | amax_sorted F32 [P] | suma_sorted I32 [P] | wts_sorted F32 [P]
@@ -912,6 +923,7 @@ private:
     Status init_devices(std::span<HipDevice* const> devices);
     Status init_weights();
     Status init_weights_fitq();
+    void   init_fitq_p31_blaslt();
     Status init_weights_exl3();
     Status resolve_views(uint32_t r);
     // BF16 view of an EXL3 `exacts` tensor (always BF16 on device; used in place).
@@ -1005,6 +1017,19 @@ private:
     std::vector<k_p2p::P2PAllReduceState>   ar_;
     std::vector<k_p2p::P2PAllReduceState>   ar_tiny_;
     std::vector<k_p2p::P2PAllReduceState>   ar_large_;
+    struct HsP2PSeedBufs {
+        DeviceBuffer seed_buf;  // [2 * kExl3HsMaxRows] u32 (fine-grained VRAM)
+        DeviceBuffer flag;      // [2] u64 (fine-grained VRAM)
+        DeviceBuffer seq;       // [1] u64 (device VRAM, monotonic per-call epoch)
+        bool         ready = false;
+    };
+    std::array<HsP2PSeedBufs, kQ4MaxTpRanks> hs_seed_tgt_bufs_{};
+    std::array<HsP2PSeedBufs, kQ4MaxTpRanks> hs_seed_df_bufs_{};
+    Status init_hs_p2p_seed_pair(std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs);
+    const kernels::Exl3HsP2PSeed* hs_p2p_seed(const std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs, uint32_t r,
+                                               kernels::Exl3HsP2PSeed* out) const noexcept;
+    const kernels::FitqHsP2PSeed* hs_p2p_seed_fitq(const std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs, uint32_t r,
+                                                    kernels::FitqHsP2PSeed* out) const noexcept;
     std::vector<RankWs>                     ws_;
     // DFlash2 taps (rank 0): [max_tokens, num_taps * H] BF16 + [max_tokens, H] BF16 scratch (FinalHc / last-layer tail)
     std::unique_ptr<DeviceArena>            dflash_arena_;

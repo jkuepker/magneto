@@ -104,6 +104,36 @@
 //     targets in groups of <= 4, and single-target `launch_exl3_w4a8_dense` (M = 2..16, `mul24`) as ONE `dense_bm16_multi_fused` launch.
 //   - `MAGNETO_EXL3_W4A8_DENSE_OCC_P21`: BM = 64 / LDS-B / 1-deep `dense_i8_gemm_p21` (2 workgroups / WGP) instead of `dense_i8_gemm_p19`.
 //   - `MAGNETO_EXL3_W4A8_ROTQ_TOK_P21`: inverse-map scatter + token-major `moe_rot_quant_2048_tok_p21` (x read once per token).
+//
+// Phase 27 [P27-B] (both default ON, every route 0-bit-diff vs the route it replaces, atomic test hooks in the launcher header):
+//   - `MAGNETO_EXL3_W4A8_DENSE_PF_P27` (0 / 1 / 2): BN = 256 `dense_i8_gemm_bn256_p27` on the U4 reconstruct-once route + stall-padded U4 grids.
+//   - `MAGNETO_EXL3_W4A8_MOE_PF_P27` (bitmask: odd = all, 2 = w13 / w2 `kP27` epilogue, 4 = `rot_quant_2048_p27`, 8 = `combine_bf16_p27`).
+//
+// Phase 29 [P29] (both default ON, 0-bit-diff vs `0`, atomic test hooks in the launcher header):
+//   - `MAGNETO_EXL3_W4A8_DEDUP_W13_P29` (0 / 1 / 2): LDS-staged, 4-deep trellis-pipelined `dedup_w13_preq_p29` (`mul24`, KB 3 / 4, 4-pair
+//     tiles; standalone + P22 co-dispatch); 2 = both column blocks of an `I == 256` layer per workgroup.
+//   - `MAGNETO_EXL3_W4A8_DEDUP_TILE4_M16_P29` (0 / 1): 4-pair SIMT dedup tiles for M = 9..16 on every non-WMMA dedup route.
+//
+// Phase 29 Wave 2 [P29-W2] (default 2, 0-bit-diff vs `0`, atomic test hook in the launcher header):
+//   - `MAGNETO_EXL3_W4A8_W10_P29W2` (0 / 1 / 2): 4-deep trellis-pipelined `dedup_w13_w10_p29w2` on the `PREQ = 0` W10 route (`mul24`, KB 3 / 4,
+//     4-pair tiles; standalone + P23 co-dispatch), k-half-split LDS rows, both column blocks off the same activation registers; 2 = both
+//     column blocks of an `I == 256` layer per workgroup (quantizer + WHT-128 once per unique expert tile).
+//
+// Phase 29 Wave 3 [P29-W3] (both default 1, 0-bit-diff vs `0`, atomic test hooks in the launcher header; `fq_p19` ordered-ticket protocol):
+//   - `MAGNETO_EXL3_W4A8_GDN_OUT_FUSE_P29W3`: `launch_exl3_w4a8_gdn_out_fused_p29w3` = gated RMSNorm + suh + WHT-128 + i8 quant (the verbatim
+//     `k_gated_rmsnorm_had_quant_w14` row body as producer) + `dense_bm16` o_proj in ONE `dense_bm16_gdn_out_fq_p29w3` launch.
+//   - `MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3`: `launch_exl3_w4a8_dense_multi` (2..4 `mul24` targets, M = 2..16, K <= 4096) as ONE
+//     `dense_bm16_multi_fq_p29w3[_mixed]` launch: `suh`-deduplicated slots quantized once by ordered-ticket producers.
+//
+// Phase 29 Wave 5 [P29-W5] (host routing only, existing instantiations; 0-bit-diff vs `0`, atomic test hooks in the launcher header):
+//   - `MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5` (default 1): single-target `launch_exl3_w4a8_dense` (M = 2..16, `mul24`, e.g. GQA `o_proj` KB 6)
+//     as ONE `dense_bm16_multi_fq_p29w3` (count 1) launch instead of the P21 `dense_bm16_multi_fused` (count 1).
+//   - `MAGNETO_EXL3_W4A8_W13_T16_P29W5` (0 / 1 / 2, default 1): `dedup_w13_w10_p29w2` column blocks per routed workgroup (1 = always one,
+//     2 = two whenever I / 128 >= 2, 0 = the P29W2 rule).
+//
+// Phase 29 Wave 6 [P29-W6] (both default 1, `kNoInv` template instances; 0-bit-diff vs `0`, atomic test hooks in the launcher header):
+//   - `MAGNETO_EXL3_W4A8_W13_NOINV_P29W6`: `p23_dedup_w13_w10_shared_p29w2<.., kNoInv = true>` (shared slice = the P28 `global_inv = 0` bodies).
+//   - `MAGNETO_EXL3_W4A8_W2_NOINV_P29W6`: `dedup_w2_p24<.., kFin = true, kNoInv = true>` (fold operands through agent-scope loads).
 
 #include "exl3_device.cuh"
 #include "exl3_w4a8_launchers.hpp"
@@ -578,6 +608,108 @@ __device__ __forceinline__ void w4_st_out4(void* dst, uint64_t idx, float4 v, bo
     else     st_bf16x4(static_cast<uint16_t*>(dst) + idx, v);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// [P27-B] VALU cross-lane XOR exchanges for the prefill epilogues / quantizers (`MAGNETO_EXL3_W4A8_DENSE_PF_P27`,
+// `MAGNETO_EXL3_W4A8_MOE_PF_P27`). `__shfl_xor` lowers to `ds_bpermute_b32` (an LDS-pipe round trip per butterfly stage); the
+// 5-stage `had128_sg` / amax / sum butterflies of every epilogue row are serially dependent, so each row paid ~5 LDS latencies per
+// Hadamard. Here masks 1 / 2 are DPP `quad_perm` ([1,0,3,2] = 0xB1, [2,3,0,1] = 0x4E), masks 4 / 8 DPP16 `row_xmask` (0x160 + mask,
+// lane i <- lane i ^ mask inside its 16-lane row), mask 16 `v_permlanex16_b32` with the identity selects (lane i <- lane i of the other
+// row = lane i ^ 16). Pure data movement: every lane receives EXACTLY the value `__shfl_xor(v, mask, 32)` returns, so every caller below
+// is bit-identical to its `had128_sg` / `__shfl_xor` twin. Callers keep EXEC full (wave-uniform branches only), like the legacy ones.
+// Non-gfx12 / host passes fall back to `__shfl_xor` (same values).
+template <uint32_t kMask>
+__device__ __forceinline__ int32_t w4_xor_lanes_p27(int32_t v) {
+    static_assert(kMask == 1u || kMask == 2u || kMask == 4u || kMask == 8u || kMask == 16u, "wave32 xor-butterfly masks only");
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    if constexpr (kMask == 16u) {
+        return static_cast<int32_t>(__builtin_amdgcn_permlanex16(static_cast<uint32_t>(v), static_cast<uint32_t>(v), 0x76543210u,
+                                                                 0xFEDCBA98u, false, false));
+    } else if constexpr (kMask == 1u) {
+        return __builtin_amdgcn_update_dpp(v, v, 0xB1, 0xF, 0xF, false);
+    } else if constexpr (kMask == 2u) {
+        return __builtin_amdgcn_update_dpp(v, v, 0x4E, 0xF, 0xF, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(v, v, static_cast<int>(0x160u + kMask), 0xF, 0xF, false);
+    }
+#else
+    return __shfl_xor(v, static_cast<int>(kMask), 32);
+#endif
+}
+
+template <uint32_t kMask>
+__device__ __forceinline__ float w4_xor_lanes_f32_p27(float v) {
+    return __int_as_float(w4_xor_lanes_p27<kMask>(__float_as_int(v)));
+}
+
+// One `had128_sg` butterfly stage (`hi = (lane & kI) != 0`), textually the legacy update.
+template <uint32_t kI>
+__device__ __forceinline__ void w4_had_stage_p27(float& h0, float& h1, float& h2, float& h3, uint32_t lane) {
+    const bool  hi = (lane & kI) != 0u;
+    const float p0 = w4_xor_lanes_f32_p27<kI>(h0);
+    const float p1 = w4_xor_lanes_f32_p27<kI>(h1);
+    const float p2 = w4_xor_lanes_f32_p27<kI>(h2);
+    const float p3 = w4_xor_lanes_f32_p27<kI>(h3);
+    h0             = hi ? (p0 - h0) : (h0 + p0);
+    h1             = hi ? (p1 - h1) : (h1 + p1);
+    h2             = hi ? (p2 - h2) : (h2 + p2);
+    h3             = hi ? (p3 - h3) : (h3 + p3);
+}
+
+// Bit-identical twin of `had128_sg` (same in-lane 4-point transform, same stage order 1, 2, 4, 8, 16, same final scale).
+__device__ __forceinline__ float4 w4_had128_p27(float4 v, uint32_t lane) {
+    const float s0 = v.x + v.y, d0 = v.x - v.y;
+    const float s1 = v.z + v.w, d1 = v.z - v.w;
+    float       h0 = s0 + s1;
+    float       h1 = d0 + d1;
+    float       h2 = s0 - s1;
+    float       h3 = d0 - d1;
+    w4_had_stage_p27<1u>(h0, h1, h2, h3, lane);
+    w4_had_stage_p27<2u>(h0, h1, h2, h3, lane);
+    w4_had_stage_p27<4u>(h0, h1, h2, h3, lane);
+    w4_had_stage_p27<8u>(h0, h1, h2, h3, lane);
+    w4_had_stage_p27<16u>(h0, h1, h2, h3, lane);
+    return make_float4(h0 * kInvSqrt128, h1 * kInvSqrt128, h2 * kInvSqrt128, h3 * kInvSqrt128);
+}
+
+// `for (off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off))`, same partner order.
+__device__ __forceinline__ float w4_wave_max_p27(float v) {
+    v = fmaxf(v, w4_xor_lanes_f32_p27<16u>(v));
+    v = fmaxf(v, w4_xor_lanes_f32_p27<8u>(v));
+    v = fmaxf(v, w4_xor_lanes_f32_p27<4u>(v));
+    v = fmaxf(v, w4_xor_lanes_f32_p27<2u>(v));
+    v = fmaxf(v, w4_xor_lanes_f32_p27<1u>(v));
+    return v;
+}
+
+// `for (off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off)`, same partner order (exact int32).
+__device__ __forceinline__ int32_t w4_wave_sum_p27(int32_t v) {
+    v += w4_xor_lanes_p27<16u>(v);
+    v += w4_xor_lanes_p27<8u>(v);
+    v += w4_xor_lanes_p27<4u>(v);
+    v += w4_xor_lanes_p27<2u>(v);
+    v += w4_xor_lanes_p27<1u>(v);
+    return v;
+}
+
+// Wave-uniform broadcast of lane `src_lane` (`v_readlane_b32`; `src_lane` must be wave-uniform).
+__device__ __forceinline__ uint32_t w4_bcast_u32_p27(uint32_t v, uint32_t src_lane) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(v), static_cast<int>(src_lane)));
+#else
+    return static_cast<uint32_t>(__shfl(static_cast<int>(v), static_cast<int>(src_lane), 32));
+#endif
+}
+__device__ __forceinline__ float w4_bcast_f32_p27(float v, uint32_t src_lane) {
+    return __uint_as_float(w4_bcast_u32_p27(__float_as_uint(v), src_lane));
+}
+
+// Read-once 16 B streaming load (`global_load_b128 ... nt`): keeps the MALL / L2 for the data that is re-read. `p` 16 B aligned.
+typedef uint32_t w4_v4u32_p27 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 w4_ld_nt_u4_p27(const void* p) {
+    const w4_v4u32_p27 v = __builtin_nontemporal_load(reinterpret_cast<const w4_v4u32_p27*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+
 // [P14-W1] Atomic Split-K arrival (workgroup-uniform: EVERY thread of the workgroup must call it, after its own `part`
 // stores). Release: each thread fences its partial stores (`__threadfence`), one LDS-only barrier makes sure every wave
 // of the workgroup has stored + fenced, then thread 0 bumps `done[gnb]`. The workgroup that draws ticket `SK - 1` is the
@@ -609,6 +741,39 @@ __device__ __forceinline__ bool w4_sk_arrive_last(uint32_t* done, uint32_t gnb, 
 __device__ __forceinline__ void w4_done_sanitize(uint32_t* c, uint32_t lim) {
     const uint32_t v = __hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if (v >= lim) (void)atomicCAS(c, v, 0u);
+}
+
+// [P28-W1] `global_inv = 0` cross-workgroup hand-off primitives. Data written by OTHER workgroups of the same launch (behind their agent-scope
+// RELEASE fence + a relaxed counter bump) is read through relaxed agent-scope atomic loads: served by L2 (the agent coherence point), never
+// by a stale per-WGP L0 line, and -- unlike an `__ATOMIC_ACQUIRE` load or `__threadfence()` -- no `global_inv` is emitted. Constant element
+// offsets only (no private arrays).
+__device__ __forceinline__ uint32_t w4_ld_agent_u32(const void* p) {
+    return __hip_atomic_load(const_cast<uint32_t*>(static_cast<const uint32_t*>(p)), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ int4 w4_ld_agent_i4(const int32_t* p) {
+    return make_int4(static_cast<int32_t>(w4_ld_agent_u32(p + 0)), static_cast<int32_t>(w4_ld_agent_u32(p + 1)),
+                     static_cast<int32_t>(w4_ld_agent_u32(p + 2)), static_cast<int32_t>(w4_ld_agent_u32(p + 3)));
+}
+__device__ __forceinline__ float w4_ld_agent_f32(const float* p) { return __uint_as_float(w4_ld_agent_u32(p)); }
+__device__ __forceinline__ float4 w4_ld_agent_f4(const float* p) {
+    return make_float4(w4_ld_agent_f32(p + 0), w4_ld_agent_f32(p + 1), w4_ld_agent_f32(p + 2), w4_ld_agent_f32(p + 3));
+}
+
+// [P28-W1] `w4_sk_arrive_last` without `__threadfence()` (same contract: workgroup-uniform, every thread calls it after its own `part`
+// stores; true on the LAST of `SK` arrivals only, which resets the counter): agent RELEASE fence, LDS-only barrier, sanitized relaxed
+// agent-scope bump by thread 0, LDS broadcast. NO acquire: the last arriver must read the other slices' partials through
+// `w4_ld_agent_*`. Textually `w4_moe_fin_ticket` (defined further down, kept separate so the shared-MLP bodies above it can use this).
+__device__ __forceinline__ bool w4_sk_arrive_last_rel(uint32_t* done, uint32_t gnb, uint32_t SK, uint32_t* s_last) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    if (threadIdx.x == 0u) {
+        w4_done_sanitize(done + gnb, SK);
+        const bool last = __hip_atomic_fetch_add(done + gnb, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (SK - 1u);
+        if (last) __hip_atomic_store(done + gnb, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        *s_last = last ? 1u : 0u;
+    }
+    lds_barrier();
+    return *s_last != 0u;
 }
 
 // [P14-W1] Exact `int32` sum of the `SK` Split-K partials `part[s * sks + base .. + 3]`, `s` ascending (the
@@ -2503,6 +2668,356 @@ void k_exl3_w4a8_dense_bm16_fq_p19(const uint16_t* __restrict__ x_bf16,
                                                       (SK > 1u) ? done : nullptr, ep, &s_last);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// [P29-W3] Ordered-ticket producer / consumer kernels on the `fq_p19` handshake (see the protocol comment above `kW4FqTicket`).
+// ---------------------------------------------------------------------------------------------------------------
+// Entry + exit halves of the handshake, factored out of `k_exl3_w4a8_dense_bm16_fq_p19` TEXTUALLY (same atomics, scopes, sanitize limits,
+// spin guard, poison / depart logic); `fq_p19` itself is left untouched. Both are workgroup-uniform and end with an LDS-only barrier.
+//   `w4_fq_ticket`: thread 0 sanitizes ticket / ready / depart and draws the ticket; returns it (LDS broadcast).
+//   `w4_fq_publish`: producer epilogue -- ticket 0 zeroes the header except the three handshake words (256 threads = 256 words), agent
+//     RELEASE fence (write-back only), LDS-only barrier, one relaxed agent-scope arrival on `ready`.
+//   `w4_fq_wait`: every workgroup spins until `ready == P` (bounded, poison bit 31), departs; returns false when timed out / poisoned.
+__device__ __forceinline__ uint32_t w4_fq_ticket(uint32_t* done, uint32_t G, uint32_t P, uint32_t* s_role) {
+    if (threadIdx.x == 0u) {
+        w4_done_sanitize(done + kW4FqTicket, G);
+        w4_done_sanitize(done + kW4FqReady, P + 1u);
+        w4_done_sanitize(done + kW4FqDepart, G);
+        *s_role = atomicInc(done + kW4FqTicket, G - 1u);
+    }
+    lds_barrier();
+    return *s_role;
+}
+
+__device__ __forceinline__ void w4_fq_publish(uint32_t* done, uint32_t role) {
+    const uint32_t tid = threadIdx.x;
+    if (role == 0u && tid != kW4FqTicket && tid != kW4FqReady && tid != kW4FqDepart) {
+        __hip_atomic_store(done + tid, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); // 256 threads = the whole header
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    if (tid == 0u) (void)__hip_atomic_fetch_add(done + kW4FqReady, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+__device__ __forceinline__ bool w4_fq_wait(uint32_t* done, uint32_t G, uint32_t P, uint32_t* s_ok) {
+    if (threadIdx.x == 0u) {
+        uint32_t it = 0u;
+        uint32_t v  = 0u;
+        while ((((v = __hip_atomic_load(done + kW4FqReady, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) & ~kW4FqPoison) < P) &&
+               ((v & kW4FqPoison) == 0u) && (++it < kW4FqSpinMax)) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+        const bool ok = (v == P);
+        if (!ok) (void)atomicOr(done + kW4FqReady, kW4FqPoison);
+        *s_ok = ok ? 1u : 0u;
+        if (__hip_atomic_fetch_add(done + kW4FqDepart, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == G - 1u) {
+            __hip_atomic_store(done + kW4FqDepart, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (ok) __hip_atomic_store(done + kW4FqReady, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            else    (void)atomicOr(done + kW4FqReady, kW4FqPoison);
+        }
+    }
+    lds_barrier();
+    return *s_ok != 0u;
+}
+
+// [P29-W3] 1A producer row: `k_gated_rmsnorm_had_quant_w14<kHpw, false>`'s body (qwen4_rmsnorm.hip; == `gdn_p28_preq_row`, kDual false,
+// `T >= 2`) VERBATIM for row `m` of `x` (= the GDN `o`, written by an EARLIER launch: plain loads) -- same thread map (wave w owns heads
+// w + 8 c), the exact `k_rmsnorm` reduction order, every FP32 expression and its order, BF16 RNE, the wave transpose, `suh`, `had128_sg`,
+// the amax chain, `w4_quant_scales` / `w4_quant_elem` (textually `q4_w4_quant_scales` / `q4_w4_quant_elem`: same `1e20` cap) and the plain
+// row-major word store. Same TU flags (IEEE-strict, contraction off) -> bit-identical `a_i8` row / `a_scale[m]`. ONE LDS-only barrier.
+template <uint32_t kHpw>
+__device__ __forceinline__ void w4_p29w3_gated_quant_row(const uint16_t* __restrict__ x, const uint16_t* __restrict__ z,
+                                                         const uint16_t* __restrict__ w, const __half* __restrict__ suh_f16,
+                                                         int8_t* a_i8, float* a_scale, float* s_wmax, uint32_t m, float eps) {
+    static_assert(kHpw == 2u || kHpw == 4u, "nv must be 16 or 32");
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    constexpr uint32_t kNv = kHpw * 8u;
+    constexpr uint32_t kK  = kNv * 128u;
+
+    float4 hr[kHpw];
+    float  am = 0.0f;
+#pragma unroll
+    for (uint32_t c = 0u; c < kHpw; ++c) {
+        const uint32_t h    = wave + c * 8u;
+        const uint64_t base = (static_cast<uint64_t>(m) * kNv + h) * 128u;
+
+        // Exact `k_rmsnorm<uint16_t, uint16_t, 32u, true>` reduction order (`c = lane + k * 32`).
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const float v = bf2f(x[base + lane + k * 32u]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss            = wave32_sum(ss);
+        const float r = 1.0f / sqrtf(ss / 128.0f + eps);
+
+        uint16_t yb[4];
+#pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t col = lane + k * 32u;
+            const float    v   = bf2f(x[base + col]);
+            const float    zz  = bf2f(z[base + col]);
+            const float    sg  = 1.0f / (1.0f + expf(-zz));
+            const float    o   = ((v * r) * bf2f(w[col])) * sg;
+            yb[k]              = f2bf_rne(o);
+        }
+
+        // Transpose wave32 layout from {lane, lane+32, lane+64, lane+96} to {4*lane + 0..3} for WHT-128.
+        const uint32_t p01  = static_cast<uint32_t>(yb[0]) | (static_cast<uint32_t>(yb[1]) << 16);
+        const uint32_t p23  = static_cast<uint32_t>(yb[2]) | (static_cast<uint32_t>(yb[3]) << 16);
+        const int      sb   = static_cast<int>((lane & 7u) * 4u);
+        const uint32_t a0   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 0, 32));
+        const uint32_t a1   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 1, 32));
+        const uint32_t a2   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 2, 32));
+        const uint32_t a3   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 3, 32));
+        const uint32_t b0   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 0, 32));
+        const uint32_t b1   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 1, 32));
+        const uint32_t b2   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 2, 32));
+        const uint32_t b3   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 3, 32));
+        const bool     hi_q = (lane & 16u) != 0u;
+        const uint32_t sh   = (lane & 8u) ? 16u : 0u;
+        const float4   xv   = make_float4(
+            bf2f(static_cast<uint16_t>(((hi_q ? b0 : a0) >> sh) & 0xFFFFu)),
+            bf2f(static_cast<uint16_t>(((hi_q ? b1 : a1) >> sh) & 0xFFFFu)),
+            bf2f(static_cast<uint16_t>(((hi_q ? b2 : a2) >> sh) & 0xFFFFu)),
+            bf2f(static_cast<uint16_t>(((hi_q ? b3 : a3) >> sh) & 0xFFFFu)));
+
+        const uint32_t c4 = h * 128u + lane * 4u;
+        const float4   sv = ld_f16x4(suh_f16 + c4);
+        hr[c]             = had128_sg(make_float4(xv.x * sv.x, xv.y * sv.y, xv.z * sv.z, xv.w * sv.w), lane);
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(hr[c].x), fabsf(hr[c].y)), fmaxf(fabsf(hr[c].z), fabsf(hr[c].w))));
+    }
+
+    if (!ink_isfinite(am)) am = __builtin_inff();
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off));
+    if (lane == 0u) s_wmax[wave] = am;
+    lds_barrier();
+
+    float ram = s_wmax[0];
+#pragma unroll
+    for (uint32_t ww = 1u; ww < 8u; ++ww) ram = fmaxf(ram, s_wmax[ww]);
+    float inv_s = 0.0f;
+    float sc    = 0.0f;
+    w4_quant_scales(ram, inv_s, sc);
+
+    uint32_t* const dst_u32 = reinterpret_cast<uint32_t*>(a_i8 + static_cast<uint64_t>(m) * kK);
+#pragma unroll
+    for (uint32_t c = 0u; c < kHpw; ++c) {
+        const uint32_t h  = wave + c * 8u;
+        const int8_t   q0 = w4_quant_elem(hr[c].x, inv_s);
+        const int8_t   q1 = w4_quant_elem(hr[c].y, inv_s);
+        const int8_t   q2 = w4_quant_elem(hr[c].z, inv_s);
+        const int8_t   q3 = w4_quant_elem(hr[c].w, inv_s);
+        const uint32_t pk = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        dst_u32[h * 32u + lane] = pk; // `kPack == false` (M >= 2): plain row-major words
+    }
+    if (tid == 0u) a_scale[m] = sc;
+}
+
+// [P29-W3] 1A: `launch_gated_rmsnorm_had_quant_w14` + `launch_exl3_w4a8_dense_preq` (`mul24`, 2 <= M <= 16, K = kNv * 128) in ONE launch.
+// Producers (`t < P = min(G, M)`) quantize rows `t, t + G, ..` with `w4_p29w3_gated_quant_row`; consumers = `fq_p19`'s.
+template <uint32_t KB, uint32_t kNv, bool kRoll>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_dense_bm16_gdn_out_fq_p29w3(const uint16_t* __restrict__ o_bf16,
+                                             const uint16_t* __restrict__ z_bf16,
+                                             const uint16_t* __restrict__ norm_w,
+                                             const __half* __restrict__ suh_f16,
+                                             const uint32_t* __restrict__ trellis,
+                                             const __half* __restrict__ svh,
+                                             void* __restrict__ y,
+                                             int8_t* a_i8,
+                                             float* a_scale,
+                                             int32_t* part,
+                                             uint32_t M,
+                                             uint32_t N,
+                                             uint32_t SK,
+                                             uint32_t out_is_f32,
+                                             float eps,
+                                             uint32_t* done) {
+    static_assert(kNv == 16u || kNv == 32u, "GDN o_proj: nv in {16, 32}");
+    constexpr uint32_t K = kNv * 128u;
+    __shared__ __attribute__((aligned(16))) float ep[16][132];
+    __shared__ float                              s_wmax[8];
+    __shared__ uint32_t                           s_last;
+    __shared__ uint32_t                           s_role;
+    __shared__ uint32_t                           s_ok;
+
+    const uint32_t G    = gridDim.x * gridDim.y;
+    const uint32_t P    = (G < M) ? G : M;
+    const uint32_t role = w4_fq_ticket(done, G, P, &s_role);
+
+    if (role < P) { // workgroup-uniform
+        for (uint32_t r = role; r < M; r += G) {
+            if (r != role) lds_barrier(); // `s_wmax` reuse: the previous row's readers are done
+            w4_p29w3_gated_quant_row<kNv / 8u>(o_bf16, z_bf16, norm_w, suh_f16, a_i8, a_scale, s_wmax, r, eps);
+        }
+        w4_fq_publish(done, role);
+    }
+    if (!w4_fq_wait(done, G, P, &s_ok)) return; // timed out / poisoned: workgroup-uniform (LDS broadcast)
+
+    const uint32_t nb = blockIdx.x;
+    const uint32_t sk = blockIdx.y;
+    if (nb >= (N >> 7) || sk >= SK) return; // grid padding (`avoid_2048_wave_stall`): drew a ticket, departed, no output
+
+    w4_dense_bm16_body<KB, true, 1u, 4u, kRoll, true>(a_i8, a_scale, static_cast<const int32_t*>(nullptr), trellis, svh, y, part,
+                                                      M, K, N, SK, out_is_f32 != 0u, nb, sk, nb, N,
+                                                      (SK > 1u) ? done : nullptr, ep, &s_last);
+}
+
+// [P29-W3] 1B slot descriptor (kernel argument, by value; only constant-indexed): `suh[u]` of the `U` deduplicated activation slots,
+// `slot_pack` = 2 bits per target (its slot), `kb_pack` = byte `t` = target `t`'s `k_bits` (mixed instance only).
+struct W4P29w3Slots {
+    const __half* suh[4];
+    uint32_t      slot_pack;
+    uint32_t      U;
+    uint32_t      kb_pack;
+};
+
+__device__ __forceinline__ const __half* w4_p29w3_slot_suh(const W4P29w3Slots& sl, uint32_t u) {
+    const __half* p = sl.suh[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 4u; ++i) {
+        if (u == i) p = sl.suh[i];
+    }
+    return p;
+}
+
+// [P29-W3] 1B producer half: items `idx = role, role + G, .. < U * M` -> (slot `u = idx / M`, row `r = idx % M`), each quantized ONCE
+// by the `had_quant_nosum_reg` body (`w4_had128_quant_reg_packed_256<kMaxIt, false, false>`: bit-identical `a_i8` row / `a_scale`) into
+// slot `u` of the `w4_multi_layout(U, ..)` workspace, then the `fq_p19` publish.
+template <uint32_t kMaxIt>
+__device__ __forceinline__ void w4_p29w3_multi_produce(const uint16_t* __restrict__ x_bf16, const W4P29w3Slots& sl, int8_t* a_i8,
+                                                       float* a_scale, uint64_t a_stride, uint32_t sc_stride, uint32_t M, uint32_t K,
+                                                       uint32_t G, uint32_t role, float* s_wmax) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t n   = sl.U * M;
+    for (uint32_t idx = role; idx < n; idx += G) {
+        if (idx != role) lds_barrier(); // `s_wmax` reuse: the previous item's readers are done
+        const uint32_t u  = idx / M;
+        const uint32_t r  = idx - u * M;
+        float          sc = 0.0f;
+        int32_t        su = 0;
+        w4_had128_quant_reg_packed_256<kMaxIt, false, false>(
+            x_bf16 + static_cast<uint64_t>(r) * K, w4_p29w3_slot_suh(sl, u),
+            reinterpret_cast<uint32_t*>(a_i8 + static_cast<uint64_t>(u) * a_stride + static_cast<uint64_t>(r) * K), s_wmax, nullptr, tid,
+            K, sc, su);
+        if (tid == 0u) a_scale[static_cast<uint64_t>(u) * sc_stride + r] = sc;
+    }
+}
+
+// [P29-W3] 1B uniform-`k_bits` kernel: grid `(nb_total [+ stall padding], SK)`; column block `gnb` resolves its target (`w4_multi_sel`)
+// and runs the `dense_bm16_multi` body over the target's slot (`a_i8 + slot * a_stride`, `a_scale + slot * sc_stride`).
+template <uint32_t KB, uint32_t kMaxIt, bool kRoll>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_dense_bm16_multi_fq_p29w3(const uint16_t* __restrict__ x_bf16,
+                                           W4MultiArgs args,
+                                           W4P29w3Slots sl,
+                                           int8_t* a_i8,
+                                           float* a_scale,
+                                           uint64_t a_stride,
+                                           uint32_t sc_stride,
+                                           int32_t* part,
+                                           uint32_t M,
+                                           uint32_t K,
+                                           uint32_t SK,
+                                           uint32_t nb_total,
+                                           uint32_t* done) {
+    static_assert(kMaxIt == 2u || kMaxIt == 4u, "register-only quantizer: K <= 2048 (2 chunks / lane) or K <= 4096 (4)");
+    __shared__ __attribute__((aligned(16))) float ep[16][132];
+    __shared__ float                              s_wmax[8];
+    __shared__ uint32_t                           s_last;
+    __shared__ uint32_t                           s_role;
+    __shared__ uint32_t                           s_ok;
+
+    const uint32_t G    = gridDim.x * gridDim.y;
+    const uint32_t n    = sl.U * M;
+    const uint32_t P    = (G < n) ? G : n;
+    const uint32_t role = w4_fq_ticket(done, G, P, &s_role);
+
+    if (role < P) { // workgroup-uniform
+        w4_p29w3_multi_produce<kMaxIt>(x_bf16, sl, a_i8, a_scale, a_stride, sc_stride, M, K, G, role, s_wmax);
+        w4_fq_publish(done, role);
+    }
+    if (!w4_fq_wait(done, G, P, &s_ok)) return;
+
+    const uint32_t gnb = blockIdx.x;
+    const uint32_t sk  = blockIdx.y;
+    if (gnb >= nb_total || sk >= SK) return; // grid padding
+
+    const W4MultiSel ts   = w4_multi_sel(args, gnb);
+    const uint32_t   slot = (sl.slot_pack >> (2u * ts.t)) & 3u;
+    w4_dense_bm16_body<KB, true, 1u, 4u, kRoll, true>(a_i8 + static_cast<uint64_t>(slot) * a_stride,
+                                                      a_scale + static_cast<uint64_t>(slot) * sc_stride,
+                                                      static_cast<const int32_t*>(nullptr), ts.trellis, ts.svh, ts.y, part, M, K, ts.N,
+                                                      SK, ts.f32, ts.nb_l, sk, gnb, static_cast<uint64_t>(nb_total) * 128u,
+                                                      (SK > 1u) ? done : nullptr, ep, &s_last);
+}
+
+// [P29-W3] 1B mixed-`k_bits` twin: identical producer half / handshake; the consumer dispatches on its target's `k_bits` (byte `ts.t` of
+// `sl.kb_pack`, workgroup-uniform) to the SAME `w4_dense_bm16_body<KB, true, 1, 4, kRoll, true>` instances as the uniform kernel.
+template <uint32_t kMaxIt, bool kRoll>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_dense_bm16_multi_fq_p29w3_mixed(const uint16_t* __restrict__ x_bf16,
+                                                 W4MultiArgs args,
+                                                 W4P29w3Slots sl,
+                                                 int8_t* a_i8,
+                                                 float* a_scale,
+                                                 uint64_t a_stride,
+                                                 uint32_t sc_stride,
+                                                 int32_t* part,
+                                                 uint32_t M,
+                                                 uint32_t K,
+                                                 uint32_t SK,
+                                                 uint32_t nb_total,
+                                                 uint32_t* done) {
+    static_assert(kMaxIt == 2u || kMaxIt == 4u, "register-only quantizer: K <= 2048 (2 chunks / lane) or K <= 4096 (4)");
+    __shared__ __attribute__((aligned(16))) float ep[16][132];
+    __shared__ float                              s_wmax[8];
+    __shared__ uint32_t                           s_last;
+    __shared__ uint32_t                           s_role;
+    __shared__ uint32_t                           s_ok;
+
+    const uint32_t G    = gridDim.x * gridDim.y;
+    const uint32_t n    = sl.U * M;
+    const uint32_t P    = (G < n) ? G : n;
+    const uint32_t role = w4_fq_ticket(done, G, P, &s_role);
+
+    if (role < P) { // workgroup-uniform
+        w4_p29w3_multi_produce<kMaxIt>(x_bf16, sl, a_i8, a_scale, a_stride, sc_stride, M, K, G, role, s_wmax);
+        w4_fq_publish(done, role);
+    }
+    if (!w4_fq_wait(done, G, P, &s_ok)) return;
+
+    const uint32_t gnb = blockIdx.x;
+    const uint32_t sk  = blockIdx.y;
+    if (gnb >= nb_total || sk >= SK) return; // grid padding
+
+    const W4MultiSel ts   = w4_multi_sel(args, gnb);
+    const uint32_t   slot = (sl.slot_pack >> (2u * ts.t)) & 3u;
+    const uint32_t   kb   = (sl.kb_pack >> (8u * ts.t)) & 0xFFu;
+    const int8_t*    ap   = a_i8 + static_cast<uint64_t>(slot) * a_stride;
+    const float*     asc  = a_scale + static_cast<uint64_t>(slot) * sc_stride;
+    uint32_t* const  dn   = (SK > 1u) ? done : nullptr;
+    const uint64_t   PN   = static_cast<uint64_t>(nb_total) * 128u;
+    auto body = [&]<uint32_t KB>() __attribute__((always_inline)) {
+        w4_dense_bm16_body<KB, true, 1u, 4u, kRoll, true>(ap, asc, static_cast<const int32_t*>(nullptr), ts.trellis, ts.svh, ts.y, part, M,
+                                                          K, ts.N, SK, ts.f32, ts.nb_l, sk, gnb, PN, dn, ep, &s_last);
+    };
+    switch (kb) { // host-validated: every target's k_bits is in {3, 4, 5, 6, 8}
+        case 3u: body.template operator()<3u>(); break;
+        case 4u: body.template operator()<4u>(); break;
+        case 5u: body.template operator()<5u>(); break;
+        case 6u: body.template operator()<6u>(); break;
+        default: body.template operator()<8u>(); break;
+    }
+}
+
 // [P14-W1] ONE `bm16` launch over 2..4 projections sharing `x` (`launch_exl3_w4a8_dense_multi`, M = 2..63): the grid
 // spans the concatenated column blocks of every target; block `gnb` resolves its target (`w4_multi_sel`) and runs the
 // `dense_bm16` body over that target's quantized slot (`had_quant_multi`): `a_i8 + t * a_stride`, `a_scale / sum_a +
@@ -3430,6 +3945,224 @@ void k_exl3_w4a8_dense_i8_gemm_u4_p24(const int8_t* __restrict__ a_i8,
                                       uint32_t swizzle_gm) {
     __shared__ W4I8GemmP19Smem sh;
     w4_dense_i8_gemm_p19_body<true>(a_i8, a_scale, w_i8, svh, y_out, M, N, K, n_base, cur_nb, out_is_f32, swizzle_gm, sh);
+}
+
+// [P27-B] `MAGNETO_EXL3_W4A8_DENSE_PF_P27` (mode 1): BM = 128 x BN = 256 x BK = 64 twin of `k_exl3_w4a8_dense_i8_gemm_u4_p24` over the SAME
+// interleaved `uint4` B layout of `reconstruct_i8_u4_p24` (the reconstruct launch is unchanged).
+// Root cause addressed (code-derived, unmeasured): the P19 / P24 tile (128 x 128, 8 waves of 64 x 32) moves 8 KiB of A + 8 KiB of B per
+// 1 M int8 MACs through L2 and issues one A `ds_read_b64` per 2 WMMAs with ONE barrier per 32 WMMAs per wave; at M = 8192 every
+// 1x8K prefill dense GEMM is ~40 % of the 383 TOPS INT8 roofline (`452 us` / call). Here the 256-thread workgroup keeps the P19 2 M-waves
+// x 4 N-waves grid but every wave owns 64 rows x 64 columns (`acc[4][4]`, 128 accumulator VGPRs): per 64-wide K chunk 8 KiB A + 16 KiB B
+// feed 2 M MACs (-25 % unique L2 bytes per MAC), each A fragment feeds 4 WMMAs (half the A LDS reads per MAC) and each barrier covers 64
+// WMMAs per wave (half the barriers per MAC). The B fragments stream global -> registers with a ROLLING one-chunk-ahead refill: k-tile `kt`
+// of chunk `ck + 1` (2 x `global_load_b128` per lane: the u4 units `2 (n_wave & 1)` and `+ 1` of 128-column block `2 n_blk + (n_wave >> 1)`)
+// is requested right after k-tile `kt` of chunk `ck` was consumed (32 VGPRs of B instead of P19's 3 x 16), activations exactly as P19
+// (`x[2][128][72]` staging, 2-chunk-deep register prefetch, ONE `lds_barrier()` per chunk).
+// Epilogue: `ep[2][16][256]` int32 ping-pong strips (32,768 B, the LDS union = 2 workgroups / WGP), UNPADDED with a `(row & 8) << 1` column
+// XOR swizzle (rows `kh * 8 + j` of a WMMA write and the two 128-column halves stay bank-conflict free and 16 B aligned); per (row, 128-column
+// half) the textually P19 sequence (`a_scale` dequant, `H128_N` = `w4_had128_p27` (bit-identical to `had128_sg`), `* svh`, store).
+// Exact int32 dots (summation order is irrelevant) + the identical epilogue -> 0-bit-diff vs P24 / P19. `cur_nb2` = 256-column blocks of
+// the chunk (host: chunk `N / 128` even). Grid `(cur_nb2 [+ stall padding], ceil(M / 128))`; padding blocks exit like P20's.
+// VGPRs (hand count): 128 acc + 32 B + 16 activation prefetch + 8 A + ~20 addressing / loop = ~205 (< 256, `__launch_bounds__(256, 2)`).
+union W4I8GemmBn256P27Smem {
+    alignas(16) int8_t  x[2][128][72];  // 18,432 B (the P19 activation staging)
+    alignas(16) int32_t ep[2][16][256]; // 32,768 B (ping-pong epilogue strips, `(row & 8) << 1` column swizzle)
+};
+static_assert(sizeof(W4I8GemmBn256P27Smem) <= 32768u, "dense_i8_gemm_bn256_p27 SharedMem must fit in 32 KiB (2 workgroups / WGP)");
+
+__global__ __launch_bounds__(256, 2)
+void k_exl3_w4a8_dense_i8_gemm_bn256_p27(const int8_t* __restrict__ a_i8,
+                                         const float* __restrict__ a_scale,
+                                         const uint2* __restrict__ w_i8,
+                                         const __half* __restrict__ svh,
+                                         void* __restrict__ y_out,
+                                         uint32_t M,
+                                         uint32_t N,
+                                         uint32_t K,
+                                         uint32_t n_base,
+                                         uint32_t cur_nb2,
+                                         uint32_t out_is_f32,
+                                         uint32_t swizzle_gm) {
+    constexpr uint32_t BM      = 128u;
+    constexpr uint32_t BN      = 256u;
+    constexpr uint32_t BK      = 64u;
+    constexpr uint32_t kMS     = 4u; // 16-row strips per M-wave (64 rows)
+    constexpr uint32_t kNS     = 4u; // 16-column n-tiles per N-wave (64 columns)
+    constexpr uint32_t kMRows  = kMS * 16u;
+    constexpr uint32_t kMWaves = BM / kMRows; // 2
+    constexpr bool     kZs     = kW4ZeroSum<true>;
+    static_assert(kZs, "the reconstruct GEMM is the zero-`sum_a` `mul24` consumer");
+    __shared__ W4I8GemmBn256P27Smem sh;
+
+    uint32_t n_blk = blockIdx.x;
+    uint32_t m_blk = blockIdx.y;
+    if (swizzle_gm != 0u) { // grouped L2 tile order (the P19 formulas over the chunk's `cur_nb2` 256-column blocks)
+        const uint32_t mbk    = (M + BM - 1u) / BM;
+        const uint32_t pid    = blockIdx.y * gridDim.x + blockIdx.x;
+        if (pid >= cur_nb2 * mbk) return;
+        const uint32_t in_grp = swizzle_gm * cur_nb2;
+        const uint32_t grp    = pid / in_grp;
+        const uint32_t first  = grp * swizzle_gm;
+        const uint32_t gsz    = min(mbk - first, swizzle_gm);
+        const uint32_t loc    = pid - grp * in_grp;
+        m_blk                 = first + loc % gsz;
+        n_blk                 = loc / gsz;
+    }
+    const uint32_t n0 = n_blk * BN; // column offset inside the chunk
+    const uint32_t m0 = m_blk * BM;
+    if (n_blk >= cur_nb2 || m0 >= M) return;
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t wave     = tid >> 5;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t m_wave   = wave >> 2;
+    const uint32_t n_wave   = wave & 3u;
+    const uint32_t fr       = lane & 15u;
+    const uint32_t kh       = lane >> 4;
+    const uint32_t rows     = min(BM, M - m0);
+    const uint32_t KT       = K >> 4;
+    const uint32_t n_chunks = K / BK; // K % 128 == 0 -> even, >= 2
+
+    // B: u4 unit `((nb * KT + t) * 4 + nw) * 32 + lane` = {B(t, n-tile 2 nw) | B(t, 2 nw + 1)} of 128-column block nb. This wave's 64 columns
+    // `n_wave * 64 .. + 63` of the 256-column block = block `2 n_blk + (n_wave >> 1)`, units nw = 2 (n_wave & 1) (n-tiles 0, 1) and + 1 (2, 3).
+    const uint4* const wp4 = reinterpret_cast<const uint4*>(w_i8) +
+                             ((static_cast<uint64_t>(2u * n_blk + (n_wave >> 1)) * KT) * 4u + 2u * (n_wave & 1u)) * 32u + lane;
+    auto rd_w_kt = [&](uint32_t t, uint2 (&b)[kNS]) __attribute__((always_inline)) {
+        const uint4 u0 = wp4[static_cast<uint64_t>(t) * 128u];
+        const uint4 u1 = wp4[static_cast<uint64_t>(t) * 128u + 32u];
+        b[0]           = make_uint2(u0.x, u0.y);
+        b[1]           = make_uint2(u0.z, u0.w);
+        b[2]           = make_uint2(u1.x, u1.y);
+        b[3]           = make_uint2(u1.z, u1.w);
+    };
+
+    // Activations: the P19 thread map (2 x uint4 per thread per chunk, rows `act_r` and `act_r + 64`; rows >= `rows` zero-filled).
+    const uint32_t act_r = tid >> 2;         // 0 .. 63
+    const uint32_t act_c = (tid & 3u) * 16u; // 0, 16, 32, 48
+    const int8_t*  act_src[2];
+#pragma unroll
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t r = act_r + p * 64u;
+        act_src[p]       = (r < rows) ? (a_i8 + static_cast<uint64_t>(m0 + r) * K + act_c) : nullptr;
+    }
+    auto rd_act = [&](uint32_t k_off, uint4 (&v)[2]) __attribute__((always_inline)) {
+#pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            v[p] = (act_src[p] != nullptr) ? *reinterpret_cast<const uint4*>(act_src[p] + k_off) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto wr_act = [&](uint32_t buf_idx, const uint4 (&v)[2]) __attribute__((always_inline)) {
+#pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            uint2* const dst = reinterpret_cast<uint2*>(&sh.x[buf_idx][act_r + p * 64u][act_c]);
+            dst[0]           = make_uint2(v[p].x, v[p].y);
+            dst[1]           = make_uint2(v[p].z, v[p].w);
+        }
+    };
+
+    v8i32 acc[kMS][kNS];
+#pragma unroll
+    for (uint32_t ms = 0u; ms < kMS; ++ms) {
+#pragma unroll
+        for (uint32_t ns = 0u; ns < kNS; ++ns) acc[ms][ns] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const bool mma_wave = m_wave * kMRows < rows; // wave-uniform
+    // `bw[kt]` = k-tile kt of the CURRENT chunk; refilled with chunk ck + 1's k-tile kt right after its last WMMA (rolling refill).
+    uint2 bw[4][kNS];
+#pragma unroll
+    for (uint32_t kt = 0u; kt < 4u; ++kt) {
+#pragma unroll
+        for (uint32_t ns = 0u; ns < kNS; ++ns) bw[kt][ns] = make_uint2(0u, 0u);
+    }
+    if (mma_wave) {
+#pragma unroll
+        for (uint32_t kt = 0u; kt < 4u; ++kt) rd_w_kt(kt, bw[kt]);
+    }
+    // Prologue (P19): chunk 0 -> LDS buf 0; chunk 1's activations -> `va1`, in flight across the first barrier.
+    uint4 va1[2];
+    {
+        uint4 vx0[2];
+        rd_act(0u, vx0);
+        wr_act(0u, vx0);
+    }
+    va1[0] = make_uint4(0u, 0u, 0u, 0u);
+    va1[1] = make_uint4(0u, 0u, 0u, 0u);
+    if (n_chunks > 1u) rd_act(BK, va1);
+    lds_barrier();
+
+    for (uint32_t ck = 0u; ck < n_chunks; ++ck) {
+        const uint32_t buf      = ck & 1u;
+        const uint32_t nxt      = buf ^ 1u;
+        const bool     has_next = (ck + 1u) < n_chunks; // workgroup-uniform
+        uint4          va2[2];
+        va2[0] = make_uint4(0u, 0u, 0u, 0u);
+        va2[1] = make_uint4(0u, 0u, 0u, 0u);
+        if ((ck + 2u) < n_chunks) rd_act((ck + 2u) * BK, va2); // chunk ck + 2 in flight across chunks ck and ck + 1
+        if (mma_wave) { // no barrier inside
+#pragma unroll
+            for (uint32_t kt = 0u; kt < 4u; ++kt) {
+                uint2 a[kMS];
+#pragma unroll
+                for (uint32_t ms = 0u; ms < kMS; ++ms) {
+                    a[ms] = *reinterpret_cast<const uint2*>(&sh.x[buf][m_wave * kMRows + ms * 16u + fr][kt * 16u + kh * 8u]);
+                }
+#pragma unroll
+                for (uint32_t ms = 0u; ms < kMS; ++ms) {
+#pragma unroll
+                    for (uint32_t ns = 0u; ns < kNS; ++ns) acc[ms][ns] = w4_wmma<true>(a[ms], bw[kt][ns], acc[ms][ns]);
+                }
+                if (has_next) rd_w_kt((ck + 1u) * 4u + kt, bw[kt]); // k-tile kt of chunk ck + 1 (last use of `bw[kt]` above)
+            }
+        }
+        if (has_next) {
+            wr_act(nxt, va1);
+            lds_barrier(); // reached by every wave (MMA and idle) of the workgroup
+            va1[0] = va2[0];
+            va1[1] = va2[1];
+        }
+    }
+
+    // Epilogue (the P19 ping-pong strips over 256 columns; the first barrier orders the mainloop's last LDS reads before `ep`).
+    const uint32_t c4  = lane * 4u;
+    const float4   sv0 = ld_f16x4(svh + n_base + n0 + c4);
+    const float4   sv1 = ld_f16x4(svh + n_base + n0 + 128u + c4);
+    lds_barrier();
+#pragma unroll
+    for (uint32_t mw = 0u; mw < kMWaves; ++mw) {
+#pragma unroll
+        for (uint32_t ms = 0u; ms < kMS; ++ms) {
+            const uint32_t strip_m = mw * kMRows + ms * 16u;
+            if (strip_m >= rows) break; // workgroup-uniform
+            int32_t (&epb)[16][256] = sh.ep[(mw * kMS + ms) & 1u];
+            if (m_wave == mw) {
+                const uint32_t wsw = kh << 4; // row `kh * 8 + j`: `(row & 8) << 1`
+#pragma unroll
+                for (uint32_t ns = 0u; ns < kNS; ++ns) {
+                    const uint32_t col = (n_wave * 64u + ns * 16u + fr) ^ wsw;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) epb[kh * 8u + j][col] = acc[ms][ns][j];
+                }
+            }
+            lds_barrier();
+            for (uint32_t r = wave; r < 16u; r += 8u) {
+                const uint32_t grow = m0 + strip_m + r;
+                if (grow >= M) break; // wave-uniform
+                const float    sc  = a_scale[grow];
+                const uint32_t rsw = (r & 8u) << 1;
+#pragma unroll
+                for (uint32_t hf = 0u; hf < 2u; ++hf) {
+                    const int4   pi = *reinterpret_cast<const int4*>(&epb[r][(hf * 128u + c4) ^ rsw]);
+                    const float4 vf = make_float4(w4_dequant<true, kZs>(pi.x, 0, sc), w4_dequant<true, kZs>(pi.y, 0, sc),
+                                                  w4_dequant<true, kZs>(pi.z, 0, sc), w4_dequant<true, kZs>(pi.w, 0, sc));
+                    const float4 h  = w4_had128_p27(vf, lane);
+                    const float4 sv = (hf == 0u) ? sv0 : sv1;
+                    w4_st_out4(y_out, static_cast<uint64_t>(grow) * N + n_base + n0 + hf * 128u + c4,
+                               make_float4(h.x * sv.x, h.y * sv.y, h.z * sv.z, h.w * sv.w), out_is_f32 != 0u);
+                }
+            }
+        }
+    }
 }
 
 // [P20-W2] `MAGNETO_EXL3_W4A8_DENSE_PF_LDS_B_P20` twin of `k_exl3_w4a8_dense_i8_gemm_p19`: the B fragments of a 64-wide K chunk
@@ -5614,7 +6347,9 @@ __device__ __forceinline__ void w4_mlp_sigmoid_rows(const uint16_t* __restrict__
 // Last producer of strip `nb` (after its Split-K arrival): `shared_gu_reduce` epilogue -> BF16 `mid` -> down input
 // `H128(mid * dsuh)` (`hr_ws`) + chunk amax (`am_ws`), then the strip-ready bump (`done[kW4MlpPDone]`). `s_sc_*` / `s_su_*`
 // are the gate / up row scales / `sum_a` of the workgroup's own quantizer (`[M]`).
-template <bool kMul24, bool kZs>
+// [P28-W1] `kNoInv` (default false = the pre-P28 code): partials read through `w4_ld_agent_i4`, release-only strip-ready fence (no
+// `__threadfence` -> no `global_inv`); the caller must have arrived through `w4_sk_arrive_last_rel` / a release fence + LDS barrier.
+template <bool kMul24, bool kZs, bool kNoInv = false>
 __device__ __forceinline__ void w4_mlp_producer_epilogue(const int32_t* __restrict__ part,
                                                          float* __restrict__ hr_ws,
                                                          float* __restrict__ am_ws,
@@ -5645,13 +6380,20 @@ __device__ __forceinline__ void w4_mlp_producer_epilogue(const int32_t* __restri
     const float4   sg   = ld_f16x4(gsvh + nb * 128u + c4);
     const float4   sv   = ld_f16x4(usvh + nb * 128u + c4);
     const float4   sd   = ld_f16x4(dsuh + nb * 128u + c4);
+    auto ld_part = [&](uint64_t o) -> int4 {
+        if constexpr (kNoInv) {
+            return w4_ld_agent_i4(part + o);
+        } else {
+            return *reinterpret_cast<const int4*>(part + o);
+        }
+    };
     for (uint32_t m = wave; m < M; m += m_step) {
         const uint64_t base = static_cast<uint64_t>(m) * I + nb * 128u + c4;
-        int4 ga = *reinterpret_cast<const int4*>(part + base);
-        int4 ua = *reinterpret_cast<const int4*>(part + mi + base);
+        int4 ga = ld_part(base);
+        int4 ua = ld_part(mi + base);
         for (uint32_t s = 1u; s < SKp; ++s) {
-            const int4 gv = *reinterpret_cast<const int4*>(part + (static_cast<uint64_t>(s) * 2u) * mi + base);
-            const int4 uv = *reinterpret_cast<const int4*>(part + (static_cast<uint64_t>(s) * 2u + 1u) * mi + base);
+            const int4 gv = ld_part((static_cast<uint64_t>(s) * 2u) * mi + base);
+            const int4 uv = ld_part((static_cast<uint64_t>(s) * 2u + 1u) * mi + base);
             ga.x += gv.x; ga.y += gv.y; ga.z += gv.z; ga.w += gv.w;
             ua.x += uv.x; ua.y += uv.y; ua.z += uv.z; ua.w += uv.w;
         }
@@ -5685,7 +6427,11 @@ __device__ __forceinline__ void w4_mlp_producer_epilogue(const int32_t* __restri
         if (lane == 0u) am_ws[m * n_strips + nb] = am;
     }
     if (!signal) return; // [P16-W13] stream order publishes hr / am to the down kernel
-    __threadfence(); // release: hr / am stores before the strip-ready bump
+    if constexpr (kNoInv) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); // release only: hr / am stores before the strip-ready bump
+    } else {
+        __threadfence(); // release: hr / am stores before the strip-ready bump
+    }
     lds_barrier();
     if (tid == 0u) atomicAdd(done + kW4MlpPDone, 1u);
 }
@@ -5695,12 +6441,16 @@ __device__ __forceinline__ void w4_mlp_producer_epilogue(const int32_t* __restri
 // every other consumer of this launch also bails out (no partial / stale `y`), and the next launch's entry sanitize
 // (limit n_strips + 1) clears it. Returns false (workgroup-uniform, after an LDS barrier) on timeout / poison; true after
 // the acquire fence every thread needs before reading `hr_ws` / `am_ws` / `sg_out`.
+// [P28-W1] `kNoInv` (default false = the pre-P28 code): relaxed spin load and NO trailing `__threadfence` (no `global_inv`); every
+// producer datum the consumer reads afterwards (`hr_ws`, `am_ws`, `sg_out`) must then go through `w4_ld_agent_*` (L2).
+template <bool kNoInv = false>
 __device__ __forceinline__ bool w4_mlp_consumer_wait(uint32_t* __restrict__ done, uint32_t tid, uint32_t n_strips,
                                                      uint32_t C, uint32_t* s_last) {
+    constexpr int kSpinOrder = kNoInv ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE;
     if (tid == 0u) {
         uint32_t it = 0u;
         uint32_t v  = 0u;
-        while ((((v = __hip_atomic_load(done + kW4MlpPDone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) &
+        while ((((v = __hip_atomic_load(done + kW4MlpPDone, kSpinOrder, __HIP_MEMORY_SCOPE_AGENT)) &
                  0x7FFFFFFFu) < n_strips) &&
                ((v & 0x80000000u) == 0u) && (++it < kW4MlpSpinMax)) {
             __builtin_amdgcn_s_sleep(2);
@@ -5717,14 +6467,17 @@ __device__ __forceinline__ bool w4_mlp_consumer_wait(uint32_t* __restrict__ done
     }
     lds_barrier();
     if (*s_last == 0u) return false; // timed out / poisoned: block-uniform (LDS broadcast) -> later barriers stay matched
-    __threadfence(); // acquire for every thread: producers' `hr_ws` / `am_ws` past any stale L0 line
+    if constexpr (!kNoInv) {
+        __threadfence(); // acquire for every thread: producers' `hr_ws` / `am_ws` past any stale L0 line
+    }
     return true;
 }
 
 // Consumer: quantize `mid_q[M][I]` into `s_mid` (row `m` at word `m * mid_stride_w`; `wpr = I / 4` words per row, a
 // multiple of 32 = whole waves, so word `idx` belongs to wave-chunk `idx >> 5` = 128 elements of row `idx / wpr`).
 // `s_sc0[m]` = the row scale, `s_wsum[idx >> 5]` = the per-chunk `sum_a` part (`!kZs`).
-template <bool kZs>
+// [P28-W1] `kNoInv`: `hr_ws` / `am_ws` (other workgroups' producer epilogues) read through `w4_ld_agent_*` (see `w4_mlp_consumer_wait`).
+template <bool kZs, bool kNoInv = false>
 __device__ __forceinline__ void w4_mlp_quant_mid(uint32_t* __restrict__ s_mid, uint32_t mid_stride_w,
                                                  const float* __restrict__ hr_ws, const float* __restrict__ am_ws,
                                                  float* s_sc0, [[maybe_unused]] int32_t* s_wsum, uint32_t M, uint32_t I,
@@ -5736,11 +6489,23 @@ __device__ __forceinline__ void w4_mlp_quant_mid(uint32_t* __restrict__ s_mid, u
         const uint32_t m    = idx / wpr;
         const uint32_t k4_w = idx - m * wpr;
         const uint32_t k4   = k4_w * 4u;
-        float          ram  = am_ws[m * n_strips];
-        for (uint32_t c = 1u; c < n_strips; ++c) ram = fmaxf(ram, am_ws[m * n_strips + c]);
+        auto ld_am = [&](uint32_t i) -> float {
+            if constexpr (kNoInv) {
+                return w4_ld_agent_f32(am_ws + i);
+            } else {
+                return am_ws[i];
+            }
+        };
+        float          ram  = ld_am(m * n_strips);
+        for (uint32_t c = 1u; c < n_strips; ++c) ram = fmaxf(ram, ld_am(m * n_strips + c));
         float inv_s = 0.0f, sc = 0.0f;
         w4_quant_scales(ram, inv_s, sc);
-        const float4   hv = *reinterpret_cast<const float4*>(hr_ws + static_cast<uint64_t>(m) * I + k4);
+        float4 hv;
+        if constexpr (kNoInv) {
+            hv = w4_ld_agent_f4(hr_ws + static_cast<uint64_t>(m) * I + k4);
+        } else {
+            hv = *reinterpret_cast<const float4*>(hr_ws + static_cast<uint64_t>(m) * I + k4);
+        }
         const int8_t   q0 = w4_quant_elem(hv.x, inv_s);
         const int8_t   q1 = w4_quant_elem(hv.y, inv_s);
         const int8_t   q2 = w4_quant_elem(hv.z, inv_s);
@@ -5763,7 +6528,8 @@ __device__ __forceinline__ void w4_mlp_quant_mid(uint32_t* __restrict__ s_mid, u
 
 // Consumer down epilogue of row `m` (lane = 4 columns of block `nbd`): textually `sk_reduce_had[_zs]` / `w4_sk_epi_store`.
 // `y_acc` ([P15-W1b]): the same F32 value, accumulated as `y_acc + (sg * vf)` (`k_shared_scale_add`).
-template <bool kMul24, bool kZs>
+// [P28-W1] `kNoInv`: `sg_out[m]` (producer 0's store, same launch) read through `w4_ld_agent_f32` (see `w4_mlp_consumer_wait`).
+template <bool kMul24, bool kZs, bool kNoInv = false>
 __device__ __forceinline__ void w4_mlp_down_epilogue(int4 acc, int32_t su, float sc, uint32_t m, uint32_t nbd, uint32_t N,
                                                      uint32_t lane, const __half* __restrict__ dsvh, void* __restrict__ y,
                                                      float* __restrict__ y_acc, const float* __restrict__ sg_out,
@@ -5775,7 +6541,12 @@ __device__ __forceinline__ void w4_mlp_down_epilogue(int4 acc, int32_t su, float
         // `sg_out[m]` was published by producer 0 before its Split-K arrival / strip-ready bump (release
         // chain), and the workgroup's acquire fence after the strip-ready spin orders the load.
         const float4 vf  = w4_sk_epi_val<kMul24, kZs>(acc, su, sc, sv, lane);
-        const float  sgm = sg_out[m];
+        float sgm;
+        if constexpr (kNoInv) {
+            sgm = w4_ld_agent_f32(sg_out + m);
+        } else {
+            sgm = sg_out[m];
+        }
         float4       ya  = *reinterpret_cast<const float4*>(y_acc + idx);
         ya.x             = ya.x + sgm * vf.x;
         ya.y             = ya.y + sgm * vf.y;
@@ -5815,7 +6586,10 @@ struct W4SharedMlpBodyLds {
     uint32_t             s_last;
 };
 
-template <uint32_t KB13, uint32_t KBD, bool kMul24, uint32_t kMaxM>
+// [P28-W1] `kNoInv` (default false = the pre-P28 body, byte-for-byte the same code): every cross-workgroup hand-off is release fence +
+// relaxed agent-scope atomics + LDS-only barriers (`w4_sk_arrive_last_rel`, `w4_mlp_*<.., kNoInv>`), so a kernel instantiating it has
+// `global_inv = 0` (the `MOE_GUDN_P28` shared-expert co-dispatch). Same values, same FP32 expressions -> same bytes.
+template <uint32_t KB13, uint32_t KBD, bool kMul24, uint32_t kMaxM, bool kNoInv = false>
 __device__ __forceinline__ void w4_shared_mlp_body(const uint16_t* __restrict__ x_bf16,
                                                    const uint16_t* __restrict__ ginp_bf16,
                                                    const __half* __restrict__ gsuh,
@@ -5969,28 +6743,39 @@ __device__ __forceinline__ void w4_shared_mlp_body(const uint16_t* __restrict__ 
             else               slice.template operator()<4u>(m0, Mp);
         }
 
-        if (SKp > 1u) {
-            if (!w4_sk_arrive_last(done, nb, SKp, &s_last)) return;
+        if constexpr (kNoInv) {
+            // Release-only arrival; SKp == 1: the epilogue reads the other waves' `part` stores through `w4_ld_agent_i4` (L2) after
+            // their release fences + the LDS-only barrier (WGP mode: the two CUs of a WGP have separate L0s).
+            if (SKp > 1u) {
+                if (!w4_sk_arrive_last_rel(done, nb, SKp, &s_last)) return;
+            } else {
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                lds_barrier();
+            }
         } else {
-            __threadfence_block();
-            lds_barrier();
-            __threadfence_block();
+            if (SKp > 1u) {
+                if (!w4_sk_arrive_last(done, nb, SKp, &s_last)) return;
+            } else {
+                __threadfence_block();
+                lds_barrier();
+                __threadfence_block();
+            }
         }
 
         // Last producer of strip nb: `shared_gu_reduce` epilogue -> BF16 `mid` -> down input `H128(mid * dsuh)`.
-        w4_mlp_producer_epilogue<kMul24, kZs>(part, hr_ws, am_ws, done, gsvh, usvh, dsuh, &s_sc[0][0], &s_sc[1][0],
-                                              &s_su[0][0], &s_su[1][0], M, I, n_strips, nb, SKp, tid);
+        w4_mlp_producer_epilogue<kMul24, kZs, kNoInv>(part, hr_ws, am_ws, done, gsvh, usvh, dsuh, &s_sc[0][0], &s_sc[1][0],
+                                                      &s_su[0][0], &s_su[1][0], M, I, n_strips, nb, SKp, tid);
         return;
     }
 
     // =========================== CONSUMER: down column block nbd ===========================
     const uint32_t nbd = role - P;
-    if (!w4_mlp_consumer_wait(done, tid, n_strips, C, &s_last)) return; // timed out / poisoned: block-uniform
+    if (!w4_mlp_consumer_wait<kNoInv>(done, tid, n_strips, C, &s_last)) return; // timed out / poisoned: block-uniform
 
     // Quantize `mid_q[M][I]` (plain row-major bytes, row stride `I / 4` words): one word per thread per step.
     uint32_t* const s_mid = s_raw;
     int32_t (&s_dn)[kDnRows][2][128] = *reinterpret_cast<int32_t (*)[kDnRows][2][128]>(s_raw + kDnWord);
-    w4_mlp_quant_mid<kZs>(s_mid, I >> 2, hr_ws, am_ws, &s_sc[0][0], &s_wsum[0], M, I, n_strips, tid);
+    w4_mlp_quant_mid<kZs, kNoInv>(s_mid, I >> 2, hr_ws, am_ws, &s_sc[0][0], &s_wsum[0], M, I, n_strips, tid);
     lds_barrier(); // publishes `mid_q`, the row scales and the per-wave `sum_a` parts
 
     // Down dots: K = I, waves g = 0 / 1 take the even / odd k-tiles (the `dedup_w2` split), 8 N-tiles per half, rows
@@ -6037,7 +6822,7 @@ __device__ __forceinline__ void w4_shared_mlp_body(const uint16_t* __restrict__ 
             if constexpr (!kZs) {
                 for (uint32_t c = 0u; c < n_strips; ++c) su += s_wsum[m * n_strips + c];
             }
-            w4_mlp_down_epilogue<kMul24, kZs>(acc, su, s_sc[0][m], m, nbd, N, lane, dsvh, y, y_acc, sg_out, out_is_f32);
+            w4_mlp_down_epilogue<kMul24, kZs, kNoInv>(acc, su, s_sc[0][m], m, nbd, N, lane, dsvh, y, y_acc, sg_out, out_is_f32);
         }
     }
 }
@@ -6139,7 +6924,8 @@ struct W4SharedMlp1pLds {
 };
 constexpr uint32_t kW4P22Mlp1pDynOff = (static_cast<uint32_t>(sizeof(W4SharedMlp1pLds)) + 15u) & ~15u;
 
-template <uint32_t KB13, uint32_t KBD, bool kMul24>
+// [P28-W1] `kNoInv`: see `w4_shared_mlp_body` (default false = the pre-P28 body).
+template <uint32_t KB13, uint32_t KBD, bool kMul24, bool kNoInv = false>
 __device__ __forceinline__ void w4_shared_mlp_med_1p_body(W4SharedMlp1pLds* lp,
                                                           uint8_t* s_w4_fused_dyn,
                                                           const uint16_t* __restrict__ x_bf16,
@@ -6256,9 +7042,13 @@ __device__ __forceinline__ void w4_shared_mlp_med_1p_body(W4SharedMlp1pLds* lp,
             }
         }
 
-        if (!w4_sk_arrive_last(done, nb, SKp, &s_last)) return; // SKp >= 2
-        w4_mlp_producer_epilogue<kMul24, kZs>(part, hr_ws, am_ws, done, gsvh, usvh, dsuh, &s_sc[0][0], &s_sc[1][0],
-                                              &s_su[0][0], &s_su[1][0], M, I, n_strips, nb, SKp, tid);
+        if constexpr (kNoInv) {
+            if (!w4_sk_arrive_last_rel(done, nb, SKp, &s_last)) return; // SKp >= 2, release-only
+        } else {
+            if (!w4_sk_arrive_last(done, nb, SKp, &s_last)) return; // SKp >= 2
+        }
+        w4_mlp_producer_epilogue<kMul24, kZs, kNoInv>(part, hr_ws, am_ws, done, gsvh, usvh, dsuh, &s_sc[0][0], &s_sc[1][0],
+                                                      &s_su[0][0], &s_su[1][0], M, I, n_strips, nb, SKp, tid);
         return;
     }
 
@@ -6277,14 +7067,14 @@ __device__ __forceinline__ void w4_shared_mlp_med_1p_body(W4SharedMlp1pLds* lp,
     uint32_t           dt0[kPfD], dt1[kPfD];
     w4_bm16_prime<KBD, kPfD>(dtp, dstr, cnt_d, lane, dt0, dt1);
 
-    if (!w4_mlp_consumer_wait(done, tid, n_strips, C, &s_last)) return; // timed out / poisoned: block-uniform
+    if (!w4_mlp_consumer_wait<kNoInv>(done, tid, n_strips, C, &s_last)) return; // timed out / poisoned: block-uniform
 
     // `mid_q` in padded rows (`s_mid_w` words = `I + 16` B) followed by the `[2 M][132]` int32 down tiles.
     uint32_t* const s_raw   = reinterpret_cast<uint32_t*>(s_w4_fused_dyn);
     const uint32_t  s_mid_w = (I >> 2) + 4u;
     uint32_t* const s_mid   = s_raw;
     int32_t (*s_dn)[kW4Mlp1PDnStride] = reinterpret_cast<int32_t (*)[kW4Mlp1PDnStride]>(s_raw + M * s_mid_w);
-    w4_mlp_quant_mid<kZs>(s_mid, s_mid_w, hr_ws, am_ws, &s_sc[0][0], &s_wsum[0], M, I, n_strips, tid);
+    w4_mlp_quant_mid<kZs, kNoInv>(s_mid, s_mid_w, hr_ws, am_ws, &s_sc[0][0], &s_wsum[0], M, I, n_strips, tid);
     lds_barrier(); // publishes `mid_q`, the row scales and the per-chunk `sum_a` parts
 
     v8i32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -6309,7 +7099,7 @@ __device__ __forceinline__ void w4_shared_mlp_med_1p_body(W4SharedMlp1pLds* lp,
         if constexpr (!kZs) {
             for (uint32_t c = 0u; c < n_strips; ++c) su += s_wsum[m * n_strips + c];
         }
-        w4_mlp_down_epilogue<kMul24, kZs>(res, su, s_sc[0][m], m, nbd, N, lane, dsvh, y, y_acc, sg_out, out_is_f32);
+        w4_mlp_down_epilogue<kMul24, kZs, kNoInv>(res, su, s_sc[0][m], m, nbd, N, lane, dsvh, y, y_acc, sg_out, out_is_f32);
     }
 }
 
@@ -6837,7 +7627,30 @@ constexpr uint32_t kW4MoeFinMaxNb      = kW4MoeDoneWords - 1u; // column-block c
 // `t / 32 + j * (kThreads / 32)`, columns `nb * 128 + (t % 32) * 4 .. + 3`. Workgroup-uniform caller (the last arriver).
 // `acc_i64` is read / re-zeroed through agent-scope atomics (served by L2, where the other workgroups' `int64` atomics landed), so the
 // last arriver needs no acquire fence (`global_inv = 0`). Same values + the textual `finalize_i64` expressions -> 0-bit-diff.
-template <uint32_t kThreads>
+// [P29-W6] `kNoInv` (default false = the P18 / P22 loads `fin.sg[m]` / `*(float4*)(fin.shd + o)`, now through the inline
+// `w4_fin_ld_*_p29w6<false>` wrappers: ISA-identical expected for every pre-P29W6 `w4_moe_fin_arrive` caller): the P22 / P23 fold
+// operands `fin.sg` / `fin.shd` are read through relaxed agent-scope atomic loads (`w4_ld_agent_*`, served by L2; the
+// `w4_gudn_fin_colblock` rule) instead of plain loads, so EVERY global datum the last arriver reads after its release-only ticket is an
+// agent-scope atomic. Same bits (the values were stored before this launch
+// or behind the arrivals' release fences) -> 0-bit-diff.
+template <bool kNoInv>
+__device__ __forceinline__ float w4_fin_ld_f32_p29w6(const float* p) {
+    if constexpr (kNoInv) {
+        return w4_ld_agent_f32(p);
+    } else {
+        return *p;
+    }
+}
+template <bool kNoInv>
+__device__ __forceinline__ float4 w4_fin_ld_f4_p29w6(const float* p) {
+    if constexpr (kNoInv) {
+        return w4_ld_agent_f4(p);
+    } else {
+        return *reinterpret_cast<const float4*>(p);
+    }
+}
+
+template <uint32_t kThreads, bool kNoInv = false>
 __device__ __forceinline__ void w4_moe_fin_colblock(const W4MoeWs& ws, const W4MoeFin& fin, uint32_t nb, uint32_t N) {
     static_assert(kThreads >= 32u && (kThreads & 31u) == 0u, "whole waves only");
     const uint32_t c = nb * 128u + (threadIdx.x & 31u) * 4u;
@@ -6859,8 +7672,8 @@ __device__ __forceinline__ void w4_moe_fin_colblock(const W4MoeWs& ws, const W4M
         } else {
             // [P22-W1] `w4_mlp_down_epilogue`'s `y_acc` branch with `ya` = this routed F32 value (the standalone shared kernel re-reads
             // exactly these bits from `y_acc`) and `vf` = the shared expert's F32 value (stored by its plain `w4_sk_epi_store`).
-            const float  sgm = fin.sg[m];
-            const float4 sv4 = *reinterpret_cast<const float4*>(fin.shd + o);
+            const float  sgm = w4_fin_ld_f32_p29w6<kNoInv>(fin.sg + m);
+            const float4 sv4 = w4_fin_ld_f4_p29w6<kNoInv>(fin.shd + o);
             float4       ya  = vf;
             ya.x             = ya.x + sgm * sv4.x;
             ya.y             = ya.y + sgm * sv4.y;
@@ -6900,11 +7713,12 @@ __device__ __forceinline__ bool w4_moe_fin_ticket(uint32_t* done, uint32_t word,
 
 // Arrival of one FINISHED `w2` workgroup of column block `nb` (workgroup-uniform: every thread calls it after its own `acc_i64`
 // atomics). `limit` (>= 1) = number of workgroups arriving on `done[nb]` in this launch. `s_flag` = one LDS word of the caller.
-template <uint32_t kThreads>
+// [P29-W6] `kNoInv`: see `w4_moe_fin_colblock` (default false = the P18 text).
+template <uint32_t kThreads, bool kNoInv = false>
 __device__ __forceinline__ void w4_moe_fin_arrive(const W4MoeWs& ws, const W4MoeFin& fin, uint32_t nb, uint32_t N, uint32_t limit,
                                                   uint32_t* s_flag) {
     if (!w4_moe_fin_ticket(ws.done, nb, limit, s_flag)) return;
-    w4_moe_fin_colblock<kThreads>(ws, fin, nb, N);
+    w4_moe_fin_colblock<kThreads, kNoInv>(ws, fin, nb, N);
     if (!w4_moe_fin_ticket(ws.done, kW4MoeFinGlobalWord, N >> 7, s_flag)) return;
     if (threadIdx.x < fin.n_counts) __hip_atomic_store(ws.counts + threadIdx.x, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
@@ -6929,6 +7743,35 @@ __device__ __forceinline__ void w4_moe_quant_mid128(float4 h_act,
     int32_t      su = static_cast<int32_t>(q0) + static_cast<int32_t>(q1) + static_cast<int32_t>(q2) + static_cast<int32_t>(q3);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) su += __shfl_xor(su, off);
+    const uint32_t pk = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+    reinterpret_cast<uint32_t*>(dst_mid128)[lane] = pk;
+    if (lane == 0u) {
+        *dst_sc  = sc;
+        *dst_sum = su;
+    }
+}
+
+// [P27-B] `w4_moe_quant_mid128` with the amax / sum butterflies on the VALU (`w4_wave_max_p27` / `w4_wave_sum_p27`: the same partner
+// order 16, 8, 4, 2, 1 and the same partner values as the `__shfl_xor` loops) -> identical `mid` / `mid_sc` / `mid_sum` bits.
+__device__ __forceinline__ void w4_moe_quant_mid128_p27(float4 h_act,
+                                                        uint32_t lane,
+                                                        int8_t* dst_mid128,
+                                                        float* dst_sc,
+                                                        int32_t* dst_sum) {
+    float am = fmaxf(fmaxf(fabsf(h_act.x), fabsf(h_act.y)), fmaxf(fabsf(h_act.z), fabsf(h_act.w)));
+    if (!ink_isfinite(am)) am = __builtin_inff();
+    am = w4_wave_max_p27(am);
+    float inv_s = 0.0f, sc = 0.0f;
+    w4_quant_scales(am, inv_s, sc);
+    const int8_t q0 = w4_quant_elem(h_act.x, inv_s);
+    const int8_t q1 = w4_quant_elem(h_act.y, inv_s);
+    const int8_t q2 = w4_quant_elem(h_act.z, inv_s);
+    const int8_t q3 = w4_quant_elem(h_act.w, inv_s);
+    int32_t      su = static_cast<int32_t>(q0) + static_cast<int32_t>(q1) + static_cast<int32_t>(q2) + static_cast<int32_t>(q3);
+    su              = w4_wave_sum_p27(su);
     const uint32_t pk = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
                         (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
                         (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
@@ -9763,7 +10606,12 @@ void k_exl3_w4a8_moe_dedup_w2_w12(const uint32_t* __restrict__ td,
 //     or the explicit barrier at the top of block 1 (`!kFin`), and block 1's `sm` stores come after it.
 // `int64` single pass only (`int32` + replay keeps the legacy kernel), 4-pair tiles, `1 <= I / 128 <= 4`. `DEDUP_CNT1` supported (same
 // text -> same op order). LDS 8 KiB (+ 8 B), `__launch_bounds__(256, 4)` (= `dedup_w2_w12`); constant private-array indices only.
-template <uint32_t KB, bool kMul24, uint32_t kNbCols, bool kFin>
+// [P29-W6] `kNoInv` (`MAGNETO_EXL3_W4A8_W2_NOINV_P29W6`, `kFin` instances only; default false = the P24 kernel, textually unchanged): the
+// finalize runs `w4_moe_fin_arrive<256u, true>`, i.e. besides `acc_i64` (already agent-scope atomics) the P22 / P23 fold operands
+// `fin.sg` / `fin.shd` are read through relaxed agent-scope loads too. Barrier / fence audit of this kernel (both values of `kNoInv`):
+// LDS-only `lds_barrier()` everywhere (no `__syncthreads`), no `__threadfence`, no acquire load / fence; the only cross-workgroup
+// hand-offs are `w4_moe_fin_ticket` (agent RELEASE fence + sanitized relaxed agent-scope counters) and the agent-scope `counts[0]` load.
+template <uint32_t KB, bool kMul24, uint32_t kNbCols, bool kFin, bool kNoInv = false>
 __global__ __launch_bounds__(256, 4)
 void k_exl3_w4a8_moe_dedup_w2_p24(const uint32_t* __restrict__ td,
                                   const __half* __restrict__ svd,
@@ -9775,6 +10623,7 @@ void k_exl3_w4a8_moe_dedup_w2_p24(const uint32_t* __restrict__ td,
                                   uint32_t cnt1,
                                   W4MoeFin fin) {
     static_assert(kNbCols == 1u || kNbCols == 2u, "dedup_w2_p24 owns 1 or 2 column blocks per workgroup");
+    static_assert(kFin || !kNoInv, "[P29-W6] kNoInv only changes the fused finalize");
     constexpr uint32_t kTile  = 4u;
     constexpr uint32_t kKgMax = 4u;
     constexpr uint32_t kPf    = 4u; // 2 steps per `kg` (8 k-tiles)
@@ -9796,7 +10645,7 @@ void k_exl3_w4a8_moe_dedup_w2_p24(const uint32_t* __restrict__ td,
                 __shared__ uint32_t s_fin_empty;
 #pragma unroll
                 for (uint32_t c = 0u; c < kNbCols; ++c) {
-                    if (nb0 + c < num_nb) w4_moe_fin_arrive<256u>(ws, fin, nb0 + c, N, 1u, &s_fin_empty);
+                    if (nb0 + c < num_nb) w4_moe_fin_arrive<256u, kNoInv>(ws, fin, nb0 + c, N, 1u, &s_fin_empty);
                 }
             }
             return;
@@ -9933,7 +10782,7 @@ void k_exl3_w4a8_moe_dedup_w2_p24(const uint32_t* __restrict__ td,
                 w4_moe_add_i64x4(ws.acc_i64 + static_cast<uint64_t>(tok) * N + nb * 128u + c4, zv);
             }
             if constexpr (kFin) { // [P18-W1] every thread, after the owning waves' `acc_i64` atomics
-                w4_moe_fin_arrive<256u>(ws, fin, nb, N, u_fin, &s_fin);
+                w4_moe_fin_arrive<256u, kNoInv>(ws, fin, nb, N, u_fin, &s_fin);
             }
         }
     };
@@ -10517,6 +11366,571 @@ void k_exl3_w4a8_moe_dedup_w13_preq(const uint32_t* __restrict__ tg,
                                     uint32_t I) {
     __shared__ W4DedupW13PreqLds<kTile> s_lds; // kernel-scope static LDS (the body declares none)
     w4_moe_dedup_w13_preq_body<KBG, KBU, kMul24, kTile>(blockIdx.x, blockIdx.y, tg, tu, svg, svu, dsuh, ws, K, I, &s_lds);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 [P29] `MAGNETO_EXL3_W4A8_DEDUP_W13_P29`: trellis-pipelined twin of `w4_moe_dedup_w13_preq_body` for `mul24` gate / up with
+// k_bits 3 or 4 (gate == up) on 4-pair tiles (mode 1 / 2; mode 0 = the legacy body, unchanged).
+//   * LDS-staged activations, read from global ONCE per workgroup: the tile's `cnt` pre-quantized gate / up rows
+//     (`ws.xg / xu + (start + r) * K`, one `uint4` = one full k-tile per thread and row; the legacy body has each of its 16 waves re-read
+//     them per tile from L0) land in the HALF-SPLIT layout
+//         xs[g][r][h][8 kt + j] = row r byte (16 kt + 8 h + j)      (h = k-half, j = 0 .. 7)
+//     Lane `l` owns the `mul24` B-fragment k-half `h = l >> 4` (`tile_lane_k0<true>(l) == 8 h`), i.e. the 8 bytes `16 kt + 8 h .. + 7` of
+//     every k-tile `kt` -- exactly the `uint2` the legacy `w4_sdot_one` loads at `ak + arow[m] + 16 kt`. In the half-split plane its
+//     operands of the 4 k-tiles `s .. s + 3` (s % 4 == 0) are the 32 CONTIGUOUS bytes `8 s .. 8 s + 31`: two 16 B-aligned `ds_read_b128`
+//     (`uint4`) per row per step, register-buffered for the 4 dots (legacy: 4 `global_load_b64` per row, interleaved with the trellis
+//     loads on the same vmem counter). The h-planes are 1040 B apart (1024 + 16 pad -> the two half-waves hit disjoint banks).
+//   * `kPf = 4` deep trellis stream (`w4_tiles_issue` of step `s + 4` before the dots of step `s`); the first step is requested BEFORE
+//     the staging, so its latency overlaps the staging loads and the barrier. `KT = K / 16` is a multiple of 8 -> no step tail.
+//   * Rows per dot `MR` are picked block-uniformly from `cnt` exactly as `w4_dedup_w13_preq_dot` (1 / 2 / 4, rows >= cnt alias row 0);
+//     `cnt == 1` is its own instantiation (1-row staging, 1-row dots: the single-pair fast path).
+//   * `kNbCols = 2` (mode 2, host: only `I == 256`, the Qwen4 TP = 2 shard): ONE workgroup per tile owns both column blocks; every wave
+//     streams n-tiles `wn` and `8 + wn` interleaved off the SAME activation registers (rows staged and read once per expert tile).
+// Per tile EXACTLY the `kMul24` operations of `w4_sdot_one<KB, true, MR, kSgn>` (same decode, same two `v_dot4` per row on the same 8
+// bytes) -> identical int32 sums (exact); the same `w4_sdot_reduce`, the same `sm` stores, then the textually identical
+// `w4_moe_epi128` + `w4_moe_quant_mid128` epilogue -> 0-bit-diff vs `w4_moe_dedup_w13_preq_body`. 2 LDS-only barriers (`lds_barrier`,
+// `global_inv = 0`). LDS 16,640 + 4096 * kNbCols = 20,736 / 24,832 B (2 workgroups / CU). Hand VGPR estimate (kNbCols = 2, MR = 4):
+// trellis 2 x (4 cur + 4 next) = 16, activations 4 tiles x 4 rows x 2 = 32, accumulators 8 (+ 8 after the reduce), decode / lane map /
+// pointers ~30 -> ~95 (kNbCols = 1: ~75); constant private-array indices only (fully unrolled), `__launch_bounds__(512)` as legacy.
+constexpr uint32_t kW4P29MaxK  = 2048u;                 // the body's `K` limit (the legacy body's `K > 2048` exit)
+constexpr uint32_t kW4P29HalfB = kW4P29MaxK / 2u + 16u; // one k-half plane of one row: 1024 B + 16 B bank pad
+
+template <uint32_t kNbCols>
+struct W4DedupW13PreqP29Lds {
+    alignas(16) uint8_t xs[2][4][2][kW4P29HalfB]; // [gate | up][row][k-half][8 kt + j]
+    alignas(16) int32_t sm[kNbCols][2][4][128];   // [column block][gate | up][row][col] (`W4DedupW13PreqLds<4>` per column block)
+};
+static_assert(sizeof(W4DedupW13PreqP29Lds<2u>) <= 32u * 1024u, "dedup_w13_preq_p29 LDS must allow 2 workgroups / CU");
+static_assert((kW4P29HalfB % 16u) == 0u, "the half-split planes must keep `ds_read_b128` 16 B alignment");
+
+// The `kMul24` branch of `w4_sdot_one<KB, true, MR, kSgn>` with the activation pairs already in registers (`ax[m]` = the 8 bytes it
+// would load at `ak + arow[m]`): same decode, same packing, same two `v_dot4` per row in the same order.
+template <uint32_t KB, uint32_t MR, bool kSgn>
+__device__ __forceinline__ void w4_sdot_one_reg_p29(uint32_t m0, uint32_t m1, const Mul1Lane& lm, uint32_t lane,
+                                                    const uint2 (&ax)[MR], int32_t (&a0)[MR]) {
+    uint32_t q[4];
+    w4_tile_decode_i8x2<KB, true, kSgn>(m0, m1, lm, lane, q);
+    const uint32_t w_lo = q[0] | (q[1] << 16); // k0 + 0 .. 3
+    const uint32_t w_hi = q[2] | (q[3] << 16); // k0 + 4 .. 7
+#pragma unroll
+    for (uint32_t m = 0u; m < MR; ++m) {
+        a0[m] = w4_dot4<kSgn>(ax[m].x, w_lo, a0[m]);
+        a0[m] = w4_dot4<kSgn>(ax[m].y, w_hi, a0[m]);
+    }
+}
+
+// Body of the standalone `k_exl3_w4a8_moe_dedup_w13_preq_p29` AND of the P22 co-dispatch routed slice (no `__shared__` here: the caller
+// passes its LDS struct). `bx` = column-block group (`nb0 = bx * kNbCols`), `u` = tile; padding blocks exit in the first predicate.
+template <uint32_t KB, uint32_t kNbCols>
+__device__ __forceinline__ void w4_moe_dedup_w13_preq_p29_body(const uint32_t bx,
+                                                               const uint32_t u,
+                                                               const uint32_t* __restrict__ tg,
+                                                               const uint32_t* __restrict__ tu,
+                                                               const __half* __restrict__ svg,
+                                                               const __half* __restrict__ svu,
+                                                               const __half* __restrict__ dsuh,
+                                                               const W4MoeWs& ws,
+                                                               uint32_t K,
+                                                               uint32_t I,
+                                                               W4DedupW13PreqP29Lds<kNbCols>* lp) { // the calling kernel's LDS
+    static_assert(KB == 3u || KB == 4u, "dedup_w13_preq_p29: `mul24` gate / up k_bits 3 or 4");
+    static_assert(kNbCols == 1u || kNbCols == 2u, "dedup_w13_preq_p29 owns 1 or 2 column blocks per workgroup");
+    constexpr bool     kMul24 = true;
+    constexpr bool     kSgn   = kW4ZeroSum<kMul24>; // as `w4_dedup_w13_preq_dot`
+    constexpr uint32_t kPf    = 4u;
+    constexpr uint32_t NW     = 8u * KB;
+    const uint32_t     num_nb = I >> 7;
+    const uint32_t     nb0    = bx * kNbCols;
+    if (nb0 + kNbCols > num_nb || K > kW4P29MaxK || u >= ws.counts[0]) return; // block-uniform, before any barrier
+
+    const uint32_t e     = ws.off[u];
+    const uint32_t desc  = ws.toff[u];
+    const uint32_t cnt   = desc >> 16; // 1 .. 4
+    const uint32_t start = desc & 0xFFFFu;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wn   = wave & 7u;
+    const uint32_t g    = wave >> 3; // 0 = gate (waves 0..7, threads 0..255), 1 = up (waves 8..15)
+    const uint32_t KT   = K >> 4;    // <= 128, a multiple of 8 (K % 128 == 0)
+    const uint32_t NTc  = I >> 4;
+
+    // k-tile `kt` of this wave's n-tile `nb * 8 + wn` sits at `tp_nb(nb) + kt * tstr` (`w4_dedup_w13_preq_dot`'s `(kt * NTc + nt) * NW`).
+    const uint64_t        tstr = static_cast<uint64_t>(NTc) * NW;
+    const uint32_t* const tpe  = ((g == 0u) ? tg : tu) + static_cast<uint64_t>(e) * KT * tstr + static_cast<uint64_t>(wn) * NW;
+    auto tp_nb = [&](uint32_t nb) __attribute__((always_inline)) { return tpe + static_cast<uint64_t>(nb) * 8u * NW; };
+    const int8_t* const xsrc = ((g == 0u) ? ws.xg : ws.xu) + static_cast<uint64_t>(start) * K;
+
+    auto& xs = lp->xs;
+    auto& sm = lp->sm;
+
+    auto body = [&]<uint32_t MR>() __attribute__((always_inline)) {
+        // ---- 1. first `kPf` trellis tiles of every owned column block: in flight across the staging + barrier ----
+        uint32_t                   ta0[kPf], ta1[kPf];
+        [[maybe_unused]] uint32_t  tb0[kPf], tb1[kPf];
+        w4_tiles_issue<KB, kPf>(tp_nb(nb0), tstr, KT, lane, ta0, ta1);
+        if constexpr (kNbCols == 2u) w4_tiles_issue<KB, kPf>(tp_nb(nb0 + 1u), tstr, KT, lane, tb0, tb1);
+
+        // ---- 2. stage rows 0 .. cnt - 1 ONCE: thread `l < KT` of half `g` moves k-tile `l` of every row (one `uint4` each) ----
+        {
+            const uint32_t l = tid & 255u;
+            if (l < KT) {
+                uint4 v[MR];
+#pragma unroll
+                for (uint32_t r = 0u; r < MR; ++r) {
+                    v[r] = make_uint4(0u, 0u, 0u, 0u);
+                    if (r < cnt) v[r] = *reinterpret_cast<const uint4*>(xsrc + static_cast<uint64_t>(r) * K + l * 16u);
+                }
+#pragma unroll
+                for (uint32_t r = 0u; r < MR; ++r) {
+                    if (r < cnt) {
+                        *reinterpret_cast<uint2*>(&xs[g][r][0][l * 8u]) = make_uint2(v[r].x, v[r].y); // row bytes 16 l + 0 .. 7
+                        *reinterpret_cast<uint2*>(&xs[g][r][1][l * 8u]) = make_uint2(v[r].z, v[r].w); // row bytes 16 l + 8 .. 15
+                    }
+                }
+            }
+        }
+        lds_barrier(); // every staged row is in `xs`
+
+        // ---- 3. `kPf`-deep stream over all `KT` k-tiles (rows >= cnt alias row 0, exactly `w4_dedup_w13_preq_dot`'s `arow`) ----
+        const Mul1Lane lm = make_mul1_lane_map<KB>(lane);
+        const uint32_t h  = lane >> 4; // == tile_lane_k0<true>(lane) / 8
+        const uint8_t* xrow[MR];
+#pragma unroll
+        for (uint32_t m = 0u; m < MR; ++m) xrow[m] = &xs[g][(m < cnt) ? m : 0u][h][0];
+        int32_t                   a0[MR], a1[MR];
+        [[maybe_unused]] int32_t  b0[MR], b1[MR];
+#pragma unroll
+        for (uint32_t m = 0u; m < MR; ++m) {
+            a0[m] = 0;
+            a1[m] = 0;
+            if constexpr (kNbCols == 2u) {
+                b0[m] = 0;
+                b1[m] = 0;
+            }
+        }
+        for (uint32_t s = 0u; s < KT; s += kPf) { // block-uniform, KT % kPf == 0
+            const uint32_t           nx   = s + kPf; // first k-tile of the next step
+            const bool               more = nx < KT;
+            uint32_t                 na0[kPf], na1[kPf];
+            [[maybe_unused]] uint32_t nb0w[kPf], nb1w[kPf];
+            w4_tiles_issue<KB, kPf>(more ? tp_nb(nb0) + static_cast<uint64_t>(nx) * tstr : tp_nb(nb0), tstr, more ? KT - nx : 0u, lane,
+                                    na0, na1);
+            if constexpr (kNbCols == 2u) {
+                w4_tiles_issue<KB, kPf>(more ? tp_nb(nb0 + 1u) + static_cast<uint64_t>(nx) * tstr : tp_nb(nb0 + 1u), tstr,
+                                        more ? KT - nx : 0u, lane, nb0w, nb1w);
+            }
+            // register-buffered activations of k-tiles s .. s + 3: half-split bytes 8 s .. 8 s + 31 (two `ds_read_b128` per row)
+            uint2 ax[kPf][MR];
+#pragma unroll
+            for (uint32_t m = 0u; m < MR; ++m) {
+                const uint4 p0 = *reinterpret_cast<const uint4*>(xrow[m] + s * 8u);       // k-tiles s, s + 1
+                const uint4 p1 = *reinterpret_cast<const uint4*>(xrow[m] + s * 8u + 16u); // k-tiles s + 2, s + 3
+                ax[0][m]       = make_uint2(p0.x, p0.y);
+                ax[1][m]       = make_uint2(p0.z, p0.w);
+                ax[2][m]       = make_uint2(p1.x, p1.y);
+                ax[3][m]       = make_uint2(p1.z, p1.w);
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPf; ++i) {
+                w4_sdot_one_reg_p29<KB, MR, kSgn>(ta0[i], ta1[i], lm, lane, ax[i], a0);
+                if constexpr (kNbCols == 2u) w4_sdot_one_reg_p29<KB, MR, kSgn>(tb0[i], tb1[i], lm, lane, ax[i], b0);
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPf; ++i) {
+                ta0[i] = na0[i];
+                ta1[i] = na1[i];
+                if constexpr (kNbCols == 2u) {
+                    tb0[i] = nb0w[i];
+                    tb1[i] = nb1w[i];
+                }
+            }
+        }
+        w4_sdot_reduce<kMul24, MR>(a0, a1, lane);
+        if constexpr (kNbCols == 2u) w4_sdot_reduce<kMul24, MR>(b0, b1, lane);
+        if ((lane & 3u) == 0u) {
+#pragma unroll
+            for (uint32_t j = 0u; j < MR; ++j) {
+                if (j < cnt) {
+                    sm[0][g][j][wn * 16u + (lane >> 2)]      = a0[j];
+                    sm[0][g][j][wn * 16u + (lane >> 2) + 8u] = a1[j];
+                    if constexpr (kNbCols == 2u) {
+                        sm[1][g][j][wn * 16u + (lane >> 2)]      = b0[j];
+                        sm[1][g][j][wn * 16u + (lane >> 2) + 8u] = b1[j];
+                    }
+                }
+            }
+        }
+        lds_barrier();
+
+        // ---- 4. epilogue: wave `w` -> column block `nb0 + (w >> 3)`, pair `w & 7` (< cnt); textually `w4_moe_dedup_w13_preq_body` ----
+        const uint32_t c = wave >> 3;
+        const uint32_t j = wave & 7u;
+        if (c < kNbCols && j < cnt) {
+            const uint32_t nb   = nb0 + c;
+            const uint32_t c4   = lane * 4u;
+            const uint32_t kg   = I >> 7;
+            const uint64_t eo   = static_cast<uint64_t>(e) * I + nb * 128u + c4;
+            const uint32_t pos  = start + j;
+            const uint32_t pair = ws.sorted[pos];
+            const int4     ga   = *reinterpret_cast<const int4*>(&sm[c][0][j][c4]);
+            const int4     ua   = *reinterpret_cast<const int4*>(&sm[c][1][j][c4]);
+            constexpr bool kZs  = kW4ZeroSum<kMul24>;
+            const float    gsc  = ws.xg_sc[pos];
+            const float    usc  = ws.xu_sc[pos];
+            int32_t        gsu  = 0, usu = 0;
+            if constexpr (!kZs) {
+                gsu = ws.xg_sum[pos];
+                usu = ws.xu_sum[pos];
+            }
+            const float4 hv = w4_moe_epi128<kMul24, kZs>(ga, ua, gsc, gsu, usc, usu, svg, svu, dsuh, eo, lane);
+            w4_moe_quant_mid128(hv, lane, ws.mid + static_cast<uint64_t>(pair) * I + nb * 128u,
+                                ws.mid_sc + static_cast<uint64_t>(pair) * kg + nb,
+                                ws.mid_sum + static_cast<uint64_t>(pair) * kg + nb);
+        }
+    };
+    if (cnt <= 1u)      body.template operator()<1u>(); // block-uniform: single-pair tile fast path
+    else if (cnt == 2u) body.template operator()<2u>();
+    else                body.template operator()<4u>();
+}
+
+template <uint32_t KB, uint32_t kNbCols>
+__global__ __launch_bounds__(512)
+void k_exl3_w4a8_moe_dedup_w13_preq_p29(const uint32_t* __restrict__ tg,
+                                        const uint32_t* __restrict__ tu,
+                                        const __half* __restrict__ svg,
+                                        const __half* __restrict__ svu,
+                                        const __half* __restrict__ dsuh,
+                                        W4MoeWs ws,
+                                        uint32_t K,
+                                        uint32_t I) {
+    __shared__ W4DedupW13PreqP29Lds<kNbCols> s_lds; // kernel-scope static LDS (the body declares none)
+    w4_moe_dedup_w13_preq_p29_body<KB, kNbCols>(blockIdx.x, blockIdx.y, tg, tu, svg, svu, dsuh, ws, K, I, &s_lds);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 2 [P29-W2] `MAGNETO_EXL3_W4A8_W10_P29W2`: trellis-pipelined twin of `w4_moe_dedup_w13_w10_body` (the `PREQ = 0` W10 route)
+// for `mul24` gate / up with k_bits 3 or 4 (gate == up) on 4-pair tiles (mode 1 / 2; mode 0 = the legacy body, unchanged).
+//   * Quantizer: `w4_had128_quant_rows_p29w2` = `w4_had128_quant_rows_full_256_zs<kW4PackAp<true> (= plain words), ..>` with the SAME
+//     per-row expressions (loads, `H128`, `fmaxf` chain, non-finite -> inf, 5-step `__shfl_xor` max, ONE amax barrier for all rows,
+//     `w4_quant_scales`, `w4_quant_elem`, byte pack) -> bit-identical bytes / scales. Only the STORE differs: the legacy plain row word
+//     `s_row[ch * 32 + lane]` (bytes k = ch * 128 + lane * 4 .. + 3) goes to the P29 HALF-SPLIT layout
+//         xs[g][r][h][8 kt + j] = row r byte (16 kt + 8 h + j)      (kt = k >> 4 = 8 ch + (lane >> 2), h = (lane >> 1) & 1,
+//                                                                     j = k & 7 = (lane & 1) * 4: one aligned `uint32_t` store)
+//     i.e. exactly what `w4_moe_dedup_w13_preq_p29_body` stages from `ws.xg / ws.xu` (whose bytes are the same quantizer's).
+//   * Dots: lane `l` owns the `mul24` B-fragment k-half `h = l >> 4`; the legacy `w4_sdot_one<KB, true, MR, kSgn>` reads the 8 plain row
+//     bytes `16 kt + 8 h .. + 7` = `xs[g][r][h][8 kt .. + 7]` here, and `w4_sdot_one_reg_p29` runs the SAME decode + two `v_dot4` per row
+//     on them, k-tiles in the same ascending order per accumulator -> identical int32 sums. Two `ds_read_b128` per row per 4 k-tiles
+//     (k-tiles s, s + 1 | s + 2, s + 3), the second issued after the first pair's dots (bounds the activation live range: 2 x MR x 2
+//     VGPRs), each feeding the column block `nb0` AND (kNbCols == 2) `nb0 + 1` dots off the SAME registers.
+//   * `kPf = 4` deep trellis stream per owned column block; the first 4 tiles of every owned block are requested BEFORE the quantizer
+//     (their HBM latency hides behind the x / suh loads, the WHT-128 and the amax barrier). `KT = K / 16` is a multiple of 8 -> no tail.
+//   * `MR` (1 / 2 / 4) from the block-uniform tile `cnt` (rows >= cnt alias row 0 in the dots, are masked in the quantizer / stores /
+//     epilogue): every row's int32 dot and scale is row independent -> 0-bit-diff for any `cnt` (whatever the legacy `cnt1` flag said).
+//   * `w4_sdot_reduce`, then `lds_barrier` (every wave done reading `xs`), the reduced dots go to `sm[kNbCols][2][4][128]` aliased onto
+//     the first `kNbCols * 4096` bytes of `xs` (legacy `sm` layout), `lds_barrier`, and the textually identical `w4_moe_epi128<true, kZs>`
+//     + `w4_moe_quant_mid128` epilogue (wave -> (column block, pair) exactly as the legacy body) -> 0-bit-diff vs `dedup_w13_w10`.
+//   * 3 LDS-only barriers (`lds_barrier`, `global_inv = 0`: amax, publish `xs` / `s_sc`, `sm` alias) + 1 (`sm` publish); every early exit
+//     is block-uniform and precedes the first barrier.
+//   * LDS: `xs` 16,640 B + `s_sc` 32 B = 16,672 B <= `W4DedupW13W10Lds` 16,768 B. The per-(g, row, wave) amax slots `s_wmax[2][4][8]` live in
+//     the 16 B bank pads at bytes 1024 .. 1039 of each `[g][row][h]` plane (16 pads x 4 floats = 2 x 4 x 8): quantizer stores reach byte
+//     K / 2 - 1 <= 1023 of a plane, the dot reads byte 8 (KT - 4) + 31 <= 1023, and the slots are dead before the `sm` alias.
+// Hand VGPR budget (`__launch_bounds__(512, 2)` -> <= 96; kNbCols = 2, MR = 4, the worst instance): dot phase = trellis 2 blocks x (4 cur
+// + 4 next) x 2 = 32, activations 2 tiles x 4 rows x 2 = 16, accumulators 8 (`a1` / `b1` stay 0 until the reduce), decode q / w_lo / w_hi
+// ~6, lane map + row addresses + loop state ~15 -> ~77; quantizer phase = 16 trellis + `hr[4][2]` float4 32 + `sv` 8 + ~12 -> ~68.
+// Constant private-array indices only (every loop over them fully unrolled) -> PRIV = VSP = SSP = 0 by construction.
+struct W4DedupW13W10P29W2Lds {
+    alignas(16) uint8_t xs[2][4][2][kW4P29HalfB]; // [gate | up][row][k-half][8 kt + j] + pad (s_wmax); then `sm[kNbCols][2][4][128]`
+    float               s_sc[2][4];               // per-(g, row) activation scales
+};
+static_assert(sizeof(W4DedupW13W10P29W2Lds) <= sizeof(W4DedupW13W10Lds), "P29W2 W10 LDS must not exceed legacy W10 LDS");
+static_assert(kW4P29HalfB >= kW4P29MaxK / 2u + 16u, "the per-plane pad must hold 4 `s_wmax` floats");
+static_assert(2u * 2u * 4u * 128u * sizeof(int32_t) <= sizeof(uint8_t[2][4][2][kW4P29HalfB]), "the `sm` alias must fit in `xs`");
+
+// `s_wmax[g][j][w]` slot (w = wave in half 0 .. 7) in the pad of plane `[g][j][w >> 2]` (`xs_g` = `xs[g]`).
+__device__ __forceinline__ float* w4_p29w2_wmax_slot(uint8_t (*xs_g)[2][kW4P29HalfB], uint32_t j, uint32_t w) {
+    return reinterpret_cast<float*>(&xs_g[j][w >> 2][kW4P29MaxK / 2u + (w & 3u) * 4u]);
+}
+
+// The `w4_had128_quant_rows_full_256_zs<false, kRows>` twin storing into the half-split plane `xs_g = xs[g]` (see above). Rows >= cnt are
+// untouched (`out_scale[j]` = 0). ONE barrier (the amax publish); the caller publishes `xs` (and its `s_sc`).
+template <uint32_t kRows>
+__device__ __forceinline__ void w4_had128_quant_rows_p29w2(const uint16_t* __restrict__ x_bf16,
+                                                           const __half* __restrict__ suh_f16,
+                                                           const uint32_t* __restrict__ pairs,
+                                                           uint32_t topk,
+                                                           uint32_t cnt,
+                                                           uint8_t (*xs_g)[2][kW4P29HalfB],
+                                                           uint32_t l_tid,
+                                                           uint32_t K,
+                                                           float (&out_scale)[kRows]) {
+    const uint32_t l_wav = l_tid >> 5;
+    const uint32_t lane  = l_tid & 31u;
+    const uint32_t nc    = K >> 7;
+    float4         sv[2];
+#pragma unroll
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        const uint32_t ch = l_wav + c * 8u;
+        sv[c]             = (ch < nc) ? ld_f16x4(suh_f16 + ch * 128u + lane * 4u) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float4 hr[kRows][2];
+#pragma unroll
+    for (uint32_t j = 0u; j < kRows; ++j) {
+        out_scale[j] = 0.0f;
+        hr[j][0]     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        hr[j][1]     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (j < cnt) { // block-uniform
+            const uint16_t* const xr = x_bf16 + static_cast<uint64_t>(pairs[j] / topk) * K;
+            float                 am = 0.0f;
+#pragma unroll
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t ch = l_wav + c * 8u;
+                if (ch < nc) {
+                    const float4 xv = ld_bf16x4(xr + ch * 128u + lane * 4u);
+                    hr[j][c]        = had128_sg(make_float4(xv.x * sv[c].x, xv.y * sv[c].y, xv.z * sv[c].z, xv.w * sv[c].w), lane);
+                    am = fmaxf(am, fmaxf(fmaxf(fabsf(hr[j][c].x), fabsf(hr[j][c].y)), fmaxf(fabsf(hr[j][c].z), fabsf(hr[j][c].w))));
+                }
+            }
+            if (!ink_isfinite(am)) am = __builtin_inff();
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off));
+            if (lane == 0u) *w4_p29w2_wmax_slot(xs_g, j, l_wav) = am;
+        }
+    }
+    lds_barrier(); // publishes every row's per-wave amax (block-uniform: all threads reach it)
+#pragma unroll
+    for (uint32_t j = 0u; j < kRows; ++j) {
+        if (j < cnt) {
+            float ram = *w4_p29w2_wmax_slot(xs_g, j, 0u);
+#pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) ram = fmaxf(ram, *w4_p29w2_wmax_slot(xs_g, j, w));
+            float inv_s = 0.0f;
+            w4_quant_scales(ram, inv_s, out_scale[j]);
+#pragma unroll
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t ch = l_wav + c * 8u;
+                if (ch < nc) {
+                    const int8_t   q0 = w4_quant_elem(hr[j][c].x, inv_s);
+                    const int8_t   q1 = w4_quant_elem(hr[j][c].y, inv_s);
+                    const int8_t   q2 = w4_quant_elem(hr[j][c].z, inv_s);
+                    const int8_t   q3 = w4_quant_elem(hr[j][c].w, inv_s);
+                    const uint32_t pk = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                                        (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                                        (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                                        (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+                    // bytes k = ch * 128 + lane * 4 .. + 3: k-tile 8 ch + (lane >> 2), k-half (lane >> 1) & 1, half offset (lane & 1) * 4
+                    *reinterpret_cast<uint32_t*>(&xs_g[j][(lane >> 1) & 1u][(ch * 8u + (lane >> 2)) * 8u + (lane & 1u) * 4u]) = pk;
+                }
+            }
+        }
+    }
+}
+
+// Body of the standalone `k_exl3_w4a8_moe_dedup_w13_w10_p29w2` AND of the P23 co-dispatch routed slice (no `__shared__` here: the caller
+// passes its LDS struct). `bx` = column-block group (`nb0 = bx * kNbCols`), `u` = tile; padding blocks exit in the first predicate.
+template <uint32_t KB, uint32_t kNbCols>
+__device__ __forceinline__ void w4_moe_dedup_w13_w10_p29w2_body(const uint32_t bx,
+                                                                const uint32_t u,
+                                                                const uint16_t* __restrict__ x_bf16,
+                                                                const __half* __restrict__ gsuh,
+                                                                const __half* __restrict__ usuh,
+                                                                const uint32_t* __restrict__ tg,
+                                                                const uint32_t* __restrict__ tu,
+                                                                const __half* __restrict__ svg,
+                                                                const __half* __restrict__ svu,
+                                                                const __half* __restrict__ dsuh,
+                                                                const W4MoeWs& ws,
+                                                                uint32_t K,
+                                                                uint32_t I,
+                                                                uint32_t topk,
+                                                                W4DedupW13W10P29W2Lds* lp) { // the calling kernel's LDS
+    static_assert(KB == 3u || KB == 4u, "dedup_w13_w10_p29w2: `mul24` gate / up k_bits 3 or 4");
+    static_assert(kNbCols == 1u || kNbCols == 2u, "dedup_w13_w10_p29w2 owns 1 or 2 column blocks per workgroup");
+    constexpr bool kMul24 = true;
+    constexpr bool kZs    = kW4ZeroSum<kMul24>;
+    static_assert(kZs, "dedup_w13_w10_p29w2 is the zero-`sum_a` `mul24` route (no `s_su` / `sum_a` path)");
+    constexpr bool     kSgn   = kZs; // as `w4_dedup_w13_dot_acc_pf` (`w4_sdot_rows_pf_acc<.., kZs, ..>`)
+    constexpr uint32_t kTile  = 4u;
+    constexpr uint32_t kPf    = 4u;
+    constexpr uint32_t NW     = 8u * KB;
+    const uint32_t     num_nb = I >> 7;
+    const uint32_t     nb0    = bx * kNbCols;
+    if (nb0 >= num_nb || K > kW4P29MaxK || u >= ws.counts[0]) return; // block-uniform, before any barrier
+    [[maybe_unused]] const bool has_nb1 = (kNbCols == 2u) && (nb0 + 1u < num_nb); // block-uniform
+
+    const uint32_t  e       = ws.off[u];
+    const uint32_t  desc    = ws.toff[u];
+    const uint32_t  cnt_blk = desc >> 16; // block-uniform pair count of this tile (1 .. 4)
+    const uint32_t* pairs   = ws.sorted + (desc & 0xFFFFu);
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wn    = wave & 7u;
+    const uint32_t g     = wave >> 3; // 0 = gate (waves 0..7, gsuh / tg), 1 = up (waves 8..15, usuh / tu)
+    const uint32_t l_tid = tid & 255u;
+    const uint32_t KT    = K >> 4; // <= 128, a multiple of 8 (K % 128 == 0)
+    const uint32_t NTc   = I >> 4;
+
+    // k-tile `kt` of this wave's n-tile `nb * 8 + wn` sits at `tp_nb(nb) + kt * tstr` (the legacy `tp_nb` row `(e KT + kt) NTc + nb 8 + wn`).
+    const uint64_t        tstr = static_cast<uint64_t>(NTc) * NW;
+    const uint32_t* const tpe  = ((g == 0u) ? tg : tu) + static_cast<uint64_t>(e) * KT * tstr + static_cast<uint64_t>(wn) * NW;
+    auto tp_nb = [&](uint32_t nb) __attribute__((always_inline)) { return tpe + static_cast<uint64_t>(nb) * 8u * NW; };
+    // second owned column block (kNbCols == 2): clamped to `nb0` when it does not exist (its loads are then disabled: count 0)
+    [[maybe_unused]] const uint32_t nb1c = has_nb1 ? nb0 + 1u : nb0;
+    const __half* const             sufx = ((g == 0u) ? gsuh : usuh) + static_cast<uint64_t>(e) * K;
+
+    auto& xs   = lp->xs;
+    auto& s_sc = lp->s_sc;
+
+    auto body = [&]<uint32_t MR>() __attribute__((always_inline)) {
+        // ---- 1. first `kPf` trellis tiles of every owned column block: in flight across the quantizer + its barriers ----
+        uint32_t                  ta0[kPf], ta1[kPf];
+        [[maybe_unused]] uint32_t tb0[kPf], tb1[kPf];
+        w4_tiles_issue<KB, kPf>(tp_nb(nb0), tstr, KT, lane, ta0, ta1);
+        if constexpr (kNbCols == 2u) w4_tiles_issue<KB, kPf>(tp_nb(nb1c), tstr, has_nb1 ? KT : 0u, lane, tb0, tb1);
+
+        // ---- 2. quantize rows 0 .. cnt - 1 over the full K into `xs[g][j]` (+ `s_sc[g][j]`) ----
+        {
+            float scq[MR];
+            w4_had128_quant_rows_p29w2<MR>(x_bf16, sufx, pairs, topk, cnt_blk, xs[g], l_tid, K, scq);
+            if (l_tid == 0u) {
+#pragma unroll
+                for (uint32_t t = 0u; t < MR; ++t) {
+                    if (t < cnt_blk) s_sc[g][t] = scq[t];
+                }
+            }
+        }
+        lds_barrier(); // publishes `xs` (every chunk of every row) and `s_sc`
+
+        // ---- 3. `kPf`-deep stream over all `KT` k-tiles (rows >= cnt alias row 0) ----
+        const Mul1Lane lm = make_mul1_lane_map<KB>(lane);
+        const uint32_t h  = lane >> 4; // == tile_lane_k0<true>(lane) / 8
+        const uint8_t* xrow[MR];
+#pragma unroll
+        for (uint32_t m = 0u; m < MR; ++m) xrow[m] = &xs[g][(m < cnt_blk) ? m : 0u][h][0];
+        int32_t                  a0[MR], a1[MR];
+        [[maybe_unused]] int32_t b0[MR], b1[MR];
+#pragma unroll
+        for (uint32_t m = 0u; m < MR; ++m) {
+            a0[m] = 0;
+            a1[m] = 0;
+            if constexpr (kNbCols == 2u) {
+                b0[m] = 0;
+                b1[m] = 0;
+            }
+        }
+        for (uint32_t s = 0u; s < KT; s += kPf) { // block-uniform, KT % kPf == 0
+            const uint32_t            nx   = s + kPf; // first k-tile of the next step
+            const bool                more = nx < KT;
+            uint32_t                  na0[kPf], na1[kPf];
+            [[maybe_unused]] uint32_t nbn0[kPf], nbn1[kPf];
+            w4_tiles_issue<KB, kPf>(more ? tp_nb(nb0) + static_cast<uint64_t>(nx) * tstr : tp_nb(nb0), tstr, more ? KT - nx : 0u, lane,
+                                    na0, na1);
+            if constexpr (kNbCols == 2u) {
+                w4_tiles_issue<KB, kPf>(more ? tp_nb(nb1c) + static_cast<uint64_t>(nx) * tstr : tp_nb(nb1c), tstr,
+                                        (more && has_nb1) ? KT - nx : 0u, lane, nbn0, nbn1);
+            }
+            // k-tile pairs (s, s + 1) and (s + 2, s + 3): one `ds_read_b128` per row each (half-split bytes 8 s + 16 hp .. + 15)
+#pragma unroll
+            for (uint32_t hp = 0u; hp < 2u; ++hp) {
+                uint2 ax[2][MR];
+#pragma unroll
+                for (uint32_t m = 0u; m < MR; ++m) {
+                    const uint4 p = *reinterpret_cast<const uint4*>(xrow[m] + s * 8u + hp * 16u);
+                    ax[0][m]      = make_uint2(p.x, p.y); // k-tile s + 2 hp
+                    ax[1][m]      = make_uint2(p.z, p.w); // k-tile s + 2 hp + 1
+                }
+#pragma unroll
+                for (uint32_t i2 = 0u; i2 < 2u; ++i2) {
+                    const uint32_t i = hp * 2u + i2;
+                    w4_sdot_one_reg_p29<KB, MR, kSgn>(ta0[i], ta1[i], lm, lane, ax[i2], a0);
+                    if constexpr (kNbCols == 2u) w4_sdot_one_reg_p29<KB, MR, kSgn>(tb0[i], tb1[i], lm, lane, ax[i2], b0);
+                }
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPf; ++i) {
+                ta0[i] = na0[i];
+                ta1[i] = na1[i];
+                if constexpr (kNbCols == 2u) {
+                    tb0[i] = nbn0[i];
+                    tb1[i] = nbn1[i];
+                }
+            }
+        }
+        w4_sdot_reduce<kMul24, MR>(a0, a1, lane);
+        if constexpr (kNbCols == 2u) w4_sdot_reduce<kMul24, MR>(b0, b1, lane);
+
+        // ---- 4. dots -> LDS (aliasing the dead `xs`, legacy `sm` layout) + parallel per-column-block epilogue ----
+        lds_barrier(); // every wave is done reading `xs` (and the `s_wmax` pads)
+        int32_t* const sm = reinterpret_cast<int32_t*>(&xs[0][0][0][0]);
+        if ((lane & 3u) == 0u) {
+#pragma unroll
+            for (uint32_t j = 0u; j < MR; ++j) {
+                if (j < cnt_blk) {
+                    int32_t* const smj = sm + (g * kTile + j) * 128u + wn * 16u + (lane >> 2);
+                    smj[0]             = a0[j];
+                    smj[8]             = a1[j];
+                    if constexpr (kNbCols == 2u) {
+                        if (has_nb1) {
+                            int32_t* const smk = smj + 2u * kTile * 128u;
+                            smk[0]             = b0[j];
+                            smk[8]             = b1[j];
+                        }
+                    }
+                }
+            }
+        }
+        lds_barrier();
+
+        // textually the legacy `w4_moe_dedup_w13_w10_body` epilogue (`cnt` = cnt_blk, zero-`sum_a`: gsu = usu = 0)
+        uint32_t c_idx = 0u;
+        uint32_t j     = wave;
+        if constexpr (kNbCols == 2u) {
+            c_idx = wave >> 3;
+            j     = wave & 7u;
+        }
+        if (j < cnt_blk && (c_idx == 0u || has_nb1)) {
+            const int32_t* const smc    = sm + c_idx * (2u * kTile * 128u);
+            const uint32_t       nb_cur = nb0 + c_idx;
+            const uint32_t       c4     = lane * 4u;
+            const uint32_t       kg     = I >> 7;
+            const uint64_t       eo     = static_cast<uint64_t>(e) * I + nb_cur * 128u + c4;
+            const uint32_t       pair   = pairs[j];
+            const int4           ga     = *reinterpret_cast<const int4*>(smc + j * 128u + c4);
+            const int4           ua     = *reinterpret_cast<const int4*>(smc + (kTile + j) * 128u + c4);
+            const float          gsc    = s_sc[0][j];
+            const float          usc    = s_sc[1][j];
+            const int32_t        gsu    = 0, usu = 0;
+            const float4         hv     = w4_moe_epi128<kMul24, kZs>(ga, ua, gsc, gsu, usc, usu, svg, svu, dsuh, eo, lane);
+            w4_moe_quant_mid128(hv, lane, ws.mid + static_cast<uint64_t>(pair) * I + nb_cur * 128u,
+                                ws.mid_sc + static_cast<uint64_t>(pair) * kg + nb_cur,
+                                ws.mid_sum + static_cast<uint64_t>(pair) * kg + nb_cur);
+        }
+    };
+    if (cnt_blk <= 1u)      body.template operator()<1u>(); // block-uniform: single-pair tile fast path
+    else if (cnt_blk == 2u) body.template operator()<2u>();
+    else                    body.template operator()<4u>();
+}
+
+template <uint32_t KB, uint32_t kNbCols>
+__global__ __launch_bounds__(512, 2)
+void k_exl3_w4a8_moe_dedup_w13_w10_p29w2(const uint16_t* __restrict__ x_bf16,
+                                         const __half* __restrict__ gsuh,
+                                         const __half* __restrict__ usuh,
+                                         const uint32_t* __restrict__ tg,
+                                         const uint32_t* __restrict__ tu,
+                                         const __half* __restrict__ svg,
+                                         const __half* __restrict__ svu,
+                                         const __half* __restrict__ dsuh,
+                                         W4MoeWs ws,
+                                         uint32_t K,
+                                         uint32_t I,
+                                         uint32_t topk) {
+    __shared__ W4DedupW13W10P29W2Lds s_lds; // kernel-scope static LDS (the body declares none)
+    w4_moe_dedup_w13_w10_p29w2_body<KB, kNbCols>(blockIdx.x, blockIdx.y, x_bf16, gsuh, usuh, tg, tu, svg, svu, dsuh, ws, K, I, topk,
+                                                 &s_lds);
 }
 
 // One wave-private 16-row `v_wmma_i32_16x16x16_iu8` strip (0 LDS, 0 barriers): lane (fr = lane & 15, kh = lane >> 4)
@@ -11563,6 +12977,103 @@ void k_exl3_w4a8_moe_rot_quant_2048_p23(const uint16_t* __restrict__ x_bf16,
         };
         quant_mat(gsuh + static_cast<uint64_t>(e) * 2048u, ws.xg + static_cast<uint64_t>(s) * 2048u, ws.xg_sc + s);
         quant_mat(usuh + static_cast<uint64_t>(e) * 2048u, ws.xu + static_cast<uint64_t>(s) * 2048u, ws.xu_sc + s);
+    }
+}
+
+// [P27-B] `MAGNETO_EXL3_W4A8_MOE_PF_P27` (rot_quant bit 4): twin of `k_exl3_w4a8_moe_rot_quant_2048_p23` (same wave-per-pair ownership, same
+// lane element map, same per-pair expression sequence). Root causes addressed in P23 (code-derived, unmeasured; `rot_quant_2048_p23` = 31.1 ms /
+// 40 calls at 1x8K): (1) every pair re-read BOTH 4 KiB `gsuh[e]` / `usuh[e]` rows (8 KiB of L2 reads per pair = 512 MiB / layer at P = 65,536,
+// 2x the `x` bytes) although the slice is expert-sorted, and the `usuh` loads were only issued after the whole gate Hadamard / quantize; (2)
+// the 2 x 16 `had128_sg` + 2 amax butterflies per pair are `ds_bpermute` chains (~640 LDS-pipe ops / pair). Here each wave keeps the packed
+// `gsuh` / `usuh` words of its current expert in registers (reloaded only when the wave-uniform expert id changes; both rows requested
+// together with `x`), the Hadamards / amax run on the VALU (`w4_had128_p27` / `w4_wave_max_p27`, bit-identical), and the host launches fewer,
+// longer slices (~8 pairs / wave at P = 65,536) so the expert cache hits ~7 of 8 pairs. Identical `xg` / `xu` / `xg_sc` / `xu_sc` bits.
+// VGPRs (hand count): x 32 + gsuh 32 + usuh 32 + H128 values 64 + ~15 = ~175. No LDS, no barrier.
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_moe_rot_quant_2048_p27(const uint16_t* __restrict__ x_bf16,
+                                        const int32_t* __restrict__ ids,
+                                        const __half* __restrict__ gsuh,
+                                        const __half* __restrict__ usuh,
+                                        W4MoeWs ws,
+                                        uint32_t E,
+                                        uint32_t topk) {
+    constexpr uint32_t kCh   = 16u; // 2048 / 128 chunks per row
+    const uint32_t     total = ws.off[E];
+    const uint32_t     wave  = threadIdx.x >> 5;
+    const uint32_t     lane  = threadIdx.x & 31u;
+    const uint32_t     l4    = lane * 4u;
+    // Contiguous slice of the expert-sorted pair list owned by this WAVE (the P23 partition formula).
+    const uint64_t n_w     = static_cast<uint64_t>(gridDim.x) * 8u;
+    const uint64_t gw      = static_cast<uint64_t>(blockIdx.x) * 8u + wave;
+    const uint32_t s_begin = static_cast<uint32_t>((gw * total) / n_w);
+    const uint32_t s_end   = static_cast<uint32_t>(((gw + 1u) * total) / n_w);
+
+    uint2 gr[kCh], ur[kCh]; // packed `gsuh[held_e]` / `usuh[held_e]` words of this lane (wave-uniform `held_e`)
+#pragma unroll
+    for (uint32_t c = 0u; c < kCh; ++c) {
+        gr[c] = make_uint2(0u, 0u);
+        ur[c] = make_uint2(0u, 0u);
+    }
+    uint32_t held_e = 0xFFFFFFFFu;
+
+    // One matrix (gate: `gsuh[e]` -> `xg[s]`, up: `usuh[e]` -> `xu[s]`): the P23 / `_opt` per-matrix expression sequence.
+    auto quant_mat = [&](const uint2 (&xr)[kCh], const uint2 (&sr)[kCh], int8_t* dst, float* dst_sc) __attribute__((always_inline)) {
+        float4 hr[kCh];
+#pragma unroll
+        for (uint32_t c = 0u; c < kCh; ++c) {
+            const float4 xv = w4_unpack_bf16x4(xr[c]);
+            const float4 gs = w4_unpack_f16x4(sr[c]);
+            hr[c]           = w4_had128_p27(make_float4(xv.x * gs.x, xv.y * gs.y, xv.z * gs.z, xv.w * gs.w), lane);
+        }
+        float am = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) { // `_opt`'s thread (wave w, lane): chunks w and w + 8, same chain, same clamp
+            const float4 h0 = hr[w];
+            const float4 h1 = hr[w + 8u];
+            float        t  = fmaxf(fmaxf(fmaxf(fabsf(h0.x), fabsf(h0.y)), fmaxf(fabsf(h0.z), fabsf(h0.w))),
+                                    fmaxf(fmaxf(fabsf(h1.x), fabsf(h1.y)), fmaxf(fabsf(h1.z), fabsf(h1.w))));
+            if (!ink_isfinite(t)) t = __builtin_inff();
+            am = (w == 0u) ? t : fmaxf(am, t);
+        }
+        am = w4_wave_max_p27(am);
+        float inv_s = 0.0f, sc = 0.0f;
+        w4_quant_scales(am, inv_s, sc);
+#pragma unroll
+        for (uint32_t c = 0u; c < kCh; ++c) {
+            const int8_t q0 = w4_quant_elem(hr[c].x, inv_s);
+            const int8_t q1 = w4_quant_elem(hr[c].y, inv_s);
+            const int8_t q2 = w4_quant_elem(hr[c].z, inv_s);
+            const int8_t q3 = w4_quant_elem(hr[c].w, inv_s);
+            *reinterpret_cast<uint32_t*>(dst + c * 128u + l4) = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                                                                (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                                                                (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                                                                (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        }
+        if (lane == 0u) *dst_sc = sc;
+    };
+
+    for (uint32_t s = s_begin; s < s_end; ++s) {
+        const uint32_t pair = ws.sorted[s];
+        const int32_t  eid  = ids[pair];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= E) continue; // wave-uniform (same `s` for every lane)
+        const uint32_t  e   = static_cast<uint32_t>(eid);
+        const uint32_t  tok = pair / topk;
+        const uint16_t* xs  = x_bf16 + static_cast<uint64_t>(tok) * 2048u;
+        uint2           xr[kCh];
+#pragma unroll
+        for (uint32_t c = 0u; c < kCh; ++c) xr[c] = w4_ld_u16x4_raw(xs + c * 128u + l4);
+        if (e != held_e) { // wave-uniform: expert change inside the sorted slice -> both `suh` rows, requested together with `x`
+            const uint16_t* gp = reinterpret_cast<const uint16_t*>(gsuh + static_cast<uint64_t>(e) * 2048u);
+            const uint16_t* up = reinterpret_cast<const uint16_t*>(usuh + static_cast<uint64_t>(e) * 2048u);
+#pragma unroll
+            for (uint32_t c = 0u; c < kCh; ++c) {
+                gr[c] = w4_ld_u16x4_raw(gp + c * 128u + l4);
+                ur[c] = w4_ld_u16x4_raw(up + c * 128u + l4);
+            }
+            held_e = e;
+        }
+        quant_mat(xr, gr, ws.xg + static_cast<uint64_t>(s) * 2048u, ws.xg_sc + s);
+        quant_mat(xr, ur, ws.xu + static_cast<uint64_t>(s) * 2048u, ws.xu_sc + s);
     }
 }
 
@@ -13217,7 +14728,15 @@ void k_exl3_w4a8_moe_wmma_w2_bm128(const uint32_t* __restrict__ td,
 //   grid is 1-D `tiles * (I / 128)` (stall-padded) and block `b` = (tile `b / nbk`, column block `b % nbk`): the column blocks of a tile run
 //   back to back and share the activation tile through L2 (~256 MiB / layer); consecutive tiles of one expert are still `nbk` blocks apart,
 //   so the trellis reuse is unchanged. Same body for every (tile, nb) -> 0-bit-diff (only the dispatch order changes).
-template <uint32_t KBG, uint32_t KBU, bool kMul24, bool kW9 = false, bool kP23 = false>
+// [P27-B] `kP27` (`MAGNETO_EXL3_W4A8_MOE_PF_P27` w13 / w2 bit 2; only with `kW9 && kP23`, `mul24` zero-`sum_a`): epilogue latency. The legacy
+//   epilogue row (`8 strips x 2 rows` per wave, each strip behind a barrier) is one long dependent chain: 3 global loads (`sorted`, `xg_sc`,
+//   `xu_sc`) issued only AFTER the strip barrier, then `had128_sg(gf / uf)` -> `had128_sg(act)` -> the amax and sum butterflies of
+//   `w4_moe_quant_mid128` = 4 x 5 `ds_bpermute` stages, ~16 rows per wave serialized behind 8 barriers (~25-30 % of a BM = 128 tile at
+//   K = 2048 by instruction-latency count, code-derived / unmeasured). With `kP27`: (1) lanes 0..15 of every wave load the `(sorted, xg_sc,
+//   xu_sc)` triples of the wave's 16 epilogue rows ONCE, before the first epilogue barrier (in flight across the `ep` writes), and each row
+//   broadcasts its triple with `v_readlane_b32`; (2) every Hadamard / butterfly runs on the VALU (`w4_had128_p27`,
+//   `w4_moe_quant_mid128_p27`: DPP / `permlanex16`, bit-identical partner values and order). Same values, same expressions -> 0-bit-diff.
+template <uint32_t KBG, uint32_t KBU, bool kMul24, bool kW9 = false, bool kP23 = false, bool kP27 = false>
 __global__ __launch_bounds__(256, 2)
 void k_exl3_w4a8_moe_wmma_w13_bm128_8w(const uint32_t* __restrict__ tg,
                                        const uint32_t* __restrict__ tu,
@@ -13392,6 +14911,22 @@ void k_exl3_w4a8_moe_wmma_w13_bm128_8w(const uint32_t* __restrict__ tg,
     // after passing it). This barrier orders the K loop's last LDS reads before the first `ep` write (the staging union aliases
     // `ep`; legacy: the first strip's leading barrier). The processed strips are a PREFIX (`break` on the block-uniform
     // `row0 >= rows`), so `(mw * 4 + ms) & 1` alternates 0, 1, 0, 1, ... over the executed strips.
+    // [P27-B] `kP27`: lane `t < 16` of each wave prefetches the row scalars of epilogue slot `t` = (strip `t >> 1`, row `wave + 8 (t & 1)`),
+    // i.e. exactly the rows this wave processes below; rows >= `rows` keep 0 and are never broadcast.
+    static_assert(!kP27 || (kW9 && kP23 && kZs), "P27 epilogue builds on the W9 ping-pong + P23 tile-major zero-`sum_a` kernel");
+    [[maybe_unused]] uint32_t pf_pair = 0u;
+    [[maybe_unused]] float    pf_gs   = 0.0f, pf_us = 0.0f;
+    if constexpr (kP27) {
+        if (lane < 16u) {
+            const uint32_t grow_t = (lane >> 1) * 16u + wave + 8u * (lane & 1u);
+            if (grow_t < rows) {
+                const uint32_t sr_t = s0 + grow_t;
+                pf_pair             = ws.sorted[sr_t];
+                pf_gs               = ws.xg_sc[sr_t];
+                pf_us               = ws.xu_sc[sr_t];
+            }
+        }
+    }
     if constexpr (kW9) lds_barrier();
 #pragma unroll
     for (uint32_t mw = 0u; mw < 2u; ++mw) {
@@ -13416,6 +14951,29 @@ void k_exl3_w4a8_moe_wmma_w13_bm128_8w(const uint32_t* __restrict__ tg,
             for (uint32_t rr = wave; rr < 16u; rr += 8u) { // 8 waves x 2 rows of the 16-row strip
                 const uint32_t grow = row0 + rr;
                 if (grow < rows) { // wave-uniform (`w4_moe_quant_mid128` shuffles)
+                    if constexpr (kP27) {
+                        const uint32_t slot = (mw * 4u + ms) * 2u + (rr >> 3); // wave-uniform (rr = wave or wave + 8)
+                        const uint32_t pair = w4_bcast_u32_p27(pf_pair, slot);
+                        const float    gs   = w4_bcast_f32_p27(pf_gs, slot);
+                        const float    us   = w4_bcast_f32_p27(pf_us, slot);
+                        const int4     ga   = *reinterpret_cast<const int4*>(&sh.ep[epi][0][rr][c4]);
+                        const int4     ua   = *reinterpret_cast<const int4*>(&sh.ep[epi][1][rr][c4]);
+                        const float4   gf   = make_float4(w4_dequant<kMul24, kZs>(ga.x, 0, gs), w4_dequant<kMul24, kZs>(ga.y, 0, gs),
+                                                          w4_dequant<kMul24, kZs>(ga.z, 0, gs), w4_dequant<kMul24, kZs>(ga.w, 0, gs));
+                        const float4   uf   = make_float4(w4_dequant<kMul24, kZs>(ua.x, 0, us), w4_dequant<kMul24, kZs>(ua.y, 0, us),
+                                                          w4_dequant<kMul24, kZs>(ua.z, 0, us), w4_dequant<kMul24, kZs>(ua.w, 0, us));
+                        const float4   hg   = w4_had128_p27(gf, lane);
+                        const float4   hu   = w4_had128_p27(uf, lane);
+                        const float4   act  = make_float4(exl3_silu(hg.x * sg.x) * (hu.x * su.x) * sd.x,
+                                                          exl3_silu(hg.y * sg.y) * (hu.y * su.y) * sd.y,
+                                                          exl3_silu(hg.z * sg.z) * (hu.z * su.z) * sd.z,
+                                                          exl3_silu(hg.w * sg.w) * (hu.w * su.w) * sd.w);
+                        w4_moe_quant_mid128_p27(w4_had128_p27(act, lane), lane,
+                                                ws.mid + static_cast<uint64_t>(pair) * I + nb * 128u,
+                                                ws.mid_sc + static_cast<uint64_t>(pair) * kg + nb,
+                                                ws.mid_sum + static_cast<uint64_t>(pair) * kg + nb);
+                        continue;
+                    }
                     const uint32_t sr   = s0 + grow;
                     const uint32_t pair = ws.sorted[sr];
                     const float    gs   = ws.xg_sc[sr], us = ws.xu_sc[sr];
@@ -13464,8 +15022,12 @@ void k_exl3_w4a8_moe_wmma_w13_bm128_8w(const uint32_t* __restrict__ tg,
 // [P23-W1] `kP23`: tile-major 1-D dispatch (block `b` = tile `b / (N / 128)`, column block `b % (N / 128)`), the `w13_bm128_8w<.., kP23>`
 // rationale: the `N / 128` column blocks of an M-tile share its 128 `mid` rows through L2 instead of re-reading them `N / 128` times from
 // MALL / DRAM ~`tiles` workgroups apart. Same body per (tile, nb) -> 0-bit-diff in every accumulation mode.
+// [P27-B] `kP27` (`MAGNETO_EXL3_W4A8_MOE_PF_P27` w13 / w2 bit 2; only with `kPp && kP19 && kP23`, `mul24` zero-`sum_a`): the epilogue row
+//   `H128_N` runs on the VALU (`w4_had128_p27`, bit-identical to `had128_sg`), and in the atomic / `int64` modes the routing weights of the
+//   wave's 16 epilogue rows are loaded ONCE by lanes 0..15 before the first epilogue barrier and broadcast per row (`v_readlane_b32`) instead
+//   of one exposed `wts[pair]` load per row after its strip barrier (the `kYpair` default never reads `wts`). Same values -> 0-bit-diff.
 template <uint32_t KB, bool kMul24, bool kOvfReplay, bool kI64 = false, bool kYpair = false, bool kPp = false, bool kP19 = false,
-          bool kP23 = false>
+          bool kP23 = false, bool kP27 = false>
 __global__ __launch_bounds__(256, 2)
 void k_exl3_w4a8_moe_wmma_w2_bm128_8w(const uint32_t* __restrict__ td,
                                       const __half* __restrict__ svd,
@@ -13707,6 +15269,16 @@ void k_exl3_w4a8_moe_wmma_w2_bm128_8w(const uint32_t* __restrict__ td,
     }
 
     const float4 sv = ld_f16x4(svd + static_cast<uint64_t>(e) * N + nb * 128u + c4);
+    // [P27-B] `kP27` (non-`kYpair` modes): lane `t < 16` prefetches `wts[pair]` of epilogue slot `t` = (strip `t >> 1`, row `wave + 8 (t & 1)`)
+    // = exactly the rows this wave processes below (`s_pair` is a separate `__shared__` array, valid since the kernel's first barrier).
+    static_assert(!kP27 || (kPp && kP19 && kP23 && kZs), "P27 epilogue builds on the kPp + P19 + P23 tile-major zero-`sum_a` kernel");
+    [[maybe_unused]] float pf_wt = 0.0f;
+    if constexpr (kP27 && !kYpair) {
+        if (lane < 16u) {
+            const uint32_t grow_t = (lane >> 1) * 16u + wave + 8u * (lane & 1u);
+            if (grow_t < rows) pf_wt = wts[s_pair[grow_t]];
+        }
+    }
     // [P16-W8] kPp: strip `i` uses `ep[i & 1]` and ONE barrier (after its writes); the buffer strip `i + 1` writes was last read in
     // strip `i - 1`, which every wave finished before arriving at strip `i`'s barrier. This barrier orders the mainloop's
     // last LDS reads before the first `ep` write (the stage aliases `ep`; legacy: the first strip's leading barrier).
@@ -13732,8 +15304,15 @@ void k_exl3_w4a8_moe_wmma_w2_bm128_8w(const uint32_t* __restrict__ td,
                 const uint32_t grow = row0 + rr;
                 if (grow < rows) {
                     const uint32_t pair  = s_pair[grow];
-                    const float    wt    = wts[pair];
-                    const float4   h     = had128_sg(*reinterpret_cast<const float4*>(&sh.ep[epi][rr][c4]), lane);
+                    float          wt    = 0.0f;
+                    float4         h;
+                    if constexpr (kP27) { // [P27-B] prefetched weight (slot = (strip, rr >> 3), wave-uniform) + VALU `H128_N`
+                        if constexpr (!kYpair) wt = w4_bcast_f32_p27(pf_wt, (mw * 4u + ms) * 2u + (rr >> 3));
+                        h = w4_had128_p27(*reinterpret_cast<const float4*>(&sh.ep[epi][rr][c4]), lane);
+                    } else {
+                        wt = wts[pair];
+                        h  = had128_sg(*reinterpret_cast<const float4*>(&sh.ep[epi][rr][c4]), lane);
+                    }
                     [[maybe_unused]] const float    zv[4] = {(h.x * sv.x) * wt, (h.y * sv.y) * wt, (h.z * sv.z) * wt, (h.w * sv.w) * wt};
                     [[maybe_unused]] const uint32_t tok   = pair / topk;
                     if constexpr (kYpair) {
@@ -14995,6 +16574,141 @@ inline void w4_combine_grid(uint32_t N, uint32_t M, uint32_t& gx, uint32_t& gy) 
     }
 }
 
+// [P27-B] `MAGNETO_EXL3_W4A8_MOE_PF_P27` (combine bit 8): twin of `k_exl3_w4a8_moe_combine_bf16_p23` (`topk <= 8`, host-checked). The P23 kernel
+// is at the DRAM floor for TP = 1 (~350 MiB / layer at M = 8192 in 0.59 ms ~ 600 GB/s), so this twin only removes two second-order losses:
+// (1) TP = 2 (`N = 1024`) and `N = 512` shards: P23's 2048-column blocks left 128 / 192 of 256 threads idle; here a block covers `kRows` =
+// 2048 / (columns per row, rounded up to 512 / 1024 / 2048) rows with `256 / kRows` threads x 8 columns each, so every thread streams; (2) the
+// read-once BF16 `ypair` rows (256 MiB / layer, > the 64 MiB MALL) are loaded non-temporally (`w4_ld_nt_u4_p27`) instead of evicting the
+// MALL-resident `y` / shared operands that the next kernels re-read. Per `(m, 8 columns)` the textually P23 body (ids first, then every kept
+// pair's `wts` + `ypair` loads back to back, the unchanged ascending-`k` FP32 fold, shared fold, stores) -> 0-bit-diff vs P23 / legacy.
+// `counts[]` reset by block (0, 0) as before. Row index `m` is wave-uniform (`256 / kRows >= 64` threads per row); no LDS, no barrier.
+template <bool kFuseShared, bool kSharedBf16, uint32_t kRows>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_moe_combine_bf16_p27(const uint16_t* __restrict__ ypair,
+                                      const int32_t* __restrict__ ids,
+                                      const float* __restrict__ wts,
+                                      void* __restrict__ y_out,
+                                      uint32_t M,
+                                      uint32_t N,
+                                      uint32_t topk,
+                                      uint32_t E,
+                                      uint32_t out_is_f32,
+                                      uint32_t* __restrict__ counts,
+                                      uint32_t n_counts,
+                                      [[maybe_unused]] const void* __restrict__ shared_in,
+                                      [[maybe_unused]] const float* __restrict__ sg_f32) {
+    static_assert(kRows == 1u || kRows == 2u || kRows == 4u, "1, 2 or 4 rows per 256-thread block");
+    constexpr uint32_t kTpr = 256u / kRows; // threads per row
+    if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x < n_counts) counts[threadIdx.x] = 0u;
+    const uint32_t sub = threadIdx.x / kTpr;
+    const uint32_t c8  = (blockIdx.x * kTpr + (threadIdx.x - sub * kTpr)) * 8u;
+    if (c8 >= N) return;
+    const bool yp_al = (reinterpret_cast<uintptr_t>(ypair) & 15ULL) == 0ULL; // block-uniform kernel-argument property
+    for (uint32_t mb = blockIdx.y; mb * kRows < M; mb += gridDim.y) {
+        const uint32_t m = mb * kRows + sub;
+        if (m >= M) break; // `m` grows with `mb`: nothing left for this thread
+        bool  kept[kW4P23CombMaxK];
+        float wk[kW4P23CombMaxK];
+        uint4 raw[kW4P23CombMaxK];
+#pragma unroll
+        for (uint32_t k = 0u; k < kW4P23CombMaxK; ++k) { // (1) the ids of the row (independent loads)
+            kept[k] = false;
+            if (k < topk) {
+                const int32_t eid = ids[m * topk + k];
+                kept[k]           = !(eid < 0 || static_cast<uint32_t>(eid) >= E);
+            }
+        }
+#pragma unroll
+        for (uint32_t k = 0u; k < kW4P23CombMaxK; ++k) { // (2) every kept pair's weight + 8 BF16 `ypair` columns, back to back
+            wk[k]  = 0.0f;
+            raw[k] = make_uint4(0u, 0u, 0u, 0u);
+            if (kept[k]) {
+                const uint32_t        pair = m * topk + k;
+                const uint16_t* const yp   = ypair + static_cast<uint64_t>(pair) * N + c8;
+                wk[k]                      = wts[pair];
+                raw[k]                     = yp_al ? w4_ld_nt_u4_p27(yp) : bf_load8(yp, false);
+            }
+        }
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t k = 0u; k < kW4P23CombMaxK; ++k) { // (3) the legacy ascending-`k` fold, kept pairs only
+            if (!kept[k]) continue;
+            const float wt = wk[k];
+            const uint4 rw = raw[k];
+            acc0.x += bf_lo(rw.x) * wt;
+            acc0.y += bf_hi(rw.x) * wt;
+            acc0.z += bf_lo(rw.y) * wt;
+            acc0.w += bf_hi(rw.y) * wt;
+            acc1.x += bf_lo(rw.z) * wt;
+            acc1.y += bf_hi(rw.z) * wt;
+            acc1.z += bf_lo(rw.w) * wt;
+            acc1.w += bf_hi(rw.w) * wt;
+        }
+        const uint64_t o = static_cast<uint64_t>(m) * N + c8;
+        if constexpr (kFuseShared) {
+            const float sgm = sg_f32[m];
+            float4      sh0, sh1;
+            if constexpr (kSharedBf16) {
+                const uint16_t* const sp = static_cast<const uint16_t*>(shared_in) + o;
+                const uint4           sr = bf_load8(sp, (reinterpret_cast<uintptr_t>(sp) & 15ULL) == 0ULL);
+                sh0 = make_float4(bf_lo(sr.x), bf_hi(sr.x), bf_lo(sr.y), bf_hi(sr.y));
+                sh1 = make_float4(bf_lo(sr.z), bf_hi(sr.z), bf_lo(sr.w), bf_hi(sr.w));
+            } else {
+                const float* const sp = static_cast<const float*>(shared_in) + o;
+                if ((reinterpret_cast<uintptr_t>(sp) & 15ULL) == 0ULL) {
+                    sh0 = *reinterpret_cast<const float4*>(sp);
+                    sh1 = *reinterpret_cast<const float4*>(sp + 4);
+                } else {
+                    sh0 = make_float4(sp[0], sp[1], sp[2], sp[3]);
+                    sh1 = make_float4(sp[4], sp[5], sp[6], sp[7]);
+                }
+            }
+            acc0.x = acc0.x + sgm * sh0.x;
+            acc0.y = acc0.y + sgm * sh0.y;
+            acc0.z = acc0.z + sgm * sh0.z;
+            acc0.w = acc0.w + sgm * sh0.w;
+            acc1.x = acc1.x + sgm * sh1.x;
+            acc1.y = acc1.y + sgm * sh1.y;
+            acc1.z = acc1.z + sgm * sh1.z;
+            acc1.w = acc1.w + sgm * sh1.w;
+        }
+        if (out_is_f32 != 0u) {
+            float* const dst = static_cast<float*>(y_out) + o;
+            st_f32x4(dst, acc0);
+            st_f32x4(dst + 4, acc1);
+        } else {
+            uint16_t* const dst = static_cast<uint16_t*>(y_out) + o;
+            if ((reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL) {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(bf_pack2(acc0.x, acc0.y), bf_pack2(acc0.z, acc0.w),
+                                                            bf_pack2(acc1.x, acc1.y), bf_pack2(acc1.z, acc1.w));
+            } else {
+                st_bf16x4(dst, acc0);
+                st_bf16x4(dst + 4, acc1);
+            }
+        }
+    }
+}
+
+// [P27-B] Rows per `combine_bf16_p27` block: the largest of 4 / 2 / 1 whose `2048 / kRows` columns per row still cover `N` in ONE block-row
+// strip (`N <= 512` -> 4, `<= 1024` -> 2, else 1).
+inline uint32_t w4_combine_rows_p27(uint32_t N) noexcept { return (N <= 512u) ? 4u : ((N <= 1024u) ? 2u : 1u); }
+
+// Grid `(ceil(N / (2048 / rows)), ceil(M / rows) [+ stall padding])` of 8-wave blocks (row groups are a grid-stride loop -> padding row
+// groups are no-ops); `gy` is padded off the `2048 * k +- 64` wave band exactly like `w4_combine_grid`.
+inline void w4_combine_grid_p27(uint32_t N, uint32_t M, uint32_t rows, uint32_t& gx, uint32_t& gy) noexcept {
+    const uint32_t cols = 2048u / rows;
+    const uint32_t mb   = (M + rows - 1u) / rows;
+    gx                  = (N + cols - 1u) / cols;
+    gy                  = mb < 65535u ? mb : 65535u;
+    for (uint32_t attempt = 0u; attempt < 32u && gy < 65535u; ++attempt) {
+        const uint64_t total = static_cast<uint64_t>(gx) * gy * 8ULL;
+        const uint64_t rem   = total & 2047ULL;
+        if (total < 1984ULL || (rem > 64ULL && rem < 1984ULL)) break;
+        ++gy;
+    }
+}
+
 // [P16-W12] `MAGNETO_EXL3_W4A8_COMBINE_W12` (default 1) twin of `k_exl3_w4a8_moe_combine_bf16<kFuseShared, kSharedBf16>`:
 //   * `kRows` (1 | 2 | 4) rows per 256-thread block, `256 / kRows` threads x 8 columns per row (2048 / 1024 / 512 columns): the launcher
 //     picks the largest `kRows` with `N <= 2048 / kRows`, so `N = 1024` (TP = 2) runs 2 rows per block with every thread busy (the
@@ -15289,12 +17003,26 @@ inline bool w4_kb_moe_ok(uint32_t kb) noexcept { return kb == 4u || kb == 5u || 
 //   * routed MoE (`w4_with_cb_kb_moe` / `w4_with_cb_kb2_moe` / the P22 recon / the dedup-fused `KBD`) with the UNIFORM-layer contract
 //     `w4_kb_moe3_ok`: either none or ALL of gate / up / down are k_bits 3, and k_bits 3 projections are `mul24`. Mixed
 //     (3, x) gate / up pairs are rejected (never instantiated, never decoded as another width).
+//   * [P27-C] + the projection-mixed layer (gate, up, down) = (3, 3, 4), ALL `mul24`: the w13 routes run their existing (3, 3) `mul24`
+//     instances and every w2 route its existing KB = 4 `mul24` instance (w13 and w2 dispatch on their own group's `k_bits`), so no new
+//     kernel is instantiated. The ONLY route that couples the three widths in one template, the single-launch `dedup_w13_w2<KBG, KBU,
+//     KBD>` (`MAGNETO_EXL3_W4A8_DEDUP_FUSED`), exists for (3, 3, 3) and {4, 5, 6}^3 only and is excluded for (3, 3, 4) by
+//     `w4_dedup_fused_kb_ok` (the call then takes the unfused `dedup_w13<3, 3>` + `dedup_w2<4>` chains, 0-bit-diff by their contracts).
+//     (3, 4, 3), (4, 4, 3), (3, 4, 4), (4, 3, 4), (3, 3, 5 / 6) and any non-`mul24` (3, 3, 4) stay rejected.
 // Register pressure of any KB = 3 instance is <= its KB = 6 twin (same 3-word map minus `m1`, 2 shuffles instead of 6).
 inline bool w4_kb_dense1_ok(uint32_t kb, uint32_t cb) noexcept { return w4_kb_dense_ok(kb) || (kb == 3u && cb == 3u); }
 inline bool w4_kb_moe3_ok(uint32_t kbg, uint32_t kbu, uint32_t kbd, uint32_t cbg, uint32_t cbd) noexcept {
     const bool any3 = kbg == 3u || kbu == 3u || kbd == 3u;
     if (!any3) return w4_kb_moe_ok(kbg) && w4_kb_moe_ok(kbu) && w4_kb_moe_ok(kbd);
-    return kbg == 3u && kbu == 3u && kbd == 3u && cbg == 3u && cbd == 3u;
+    // gate / up share `cbg` (callers also require `gate.codebook == up.codebook`).
+    return kbg == 3u && kbu == 3u && (kbd == 3u || kbd == 4u) && cbg == 3u && cbd == 3u;
+}
+// [P27-C] k_bits of the single-launch `k_exl3_w4a8_moe_dedup_w13_w2<KBG, KBU, KBD, kMul24>` (instantiated for the uniform 3bpw layer
+// and for {4, 5, 6} gate / up / down): either no projection is k_bits 3, or all three are. Never (3, 3, 4) -> `<3, 3, 3>` decoding a
+// 4-bit down as 3-bit. Mixed {4, 5, 6} layers (e.g. (4, 4, 5)) keep their pre-P27 fused route unchanged.
+inline bool w4_dedup_fused_kb_ok(uint32_t kbg, uint32_t kbu, uint32_t kbd) noexcept {
+    const bool any3 = kbg == 3u || kbu == 3u || kbd == 3u;
+    return !any3 || (kbg == 3u && kbu == 3u && kbd == 3u);
 }
 
 // `w4_with_kb_moe` plus k_bits 3 when `kKb3` (callers pass `kMul24` or a stronger compile-time condition).
@@ -15576,12 +17304,16 @@ inline bool w4_dedup_w13_nb4_pick(uint32_t nb4_mode, uint32_t w10_mode, uint32_t
 }
 
 // Fixed upper-bound grid `(I/128 [+ stall bump], P [+ 1])` (U <= P); blocks with `u >= counts[0]` early-exit (graph-safe).
+// [P29-W2] `p29w2_cols` (default 0 = legacy `dedup_w13_w10`): the caller's resolved `MAGNETO_EXL3_W4A8_W10_P29W2` column-block request
+// (`w4_w10_p29w2_cols`, only non-zero where the W10 branch below is the one taken); the eligible instantiations (`mul24`, 4-pair tiles,
+// gate == up k_bits in {3, 4}) then run `dedup_w13_w10_p29w2<KBG, p29w2_cols>` on the W10 grid `(ceil(I / 128 / kNbCols) [+ bump], P [+ 1])`.
 template <uint32_t KBG, uint32_t KBU, bool kMul24, uint32_t kTile>
 void w4_launch_moe_dedup_w13_t(hipStream_t s, const uint16_t* x, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u,
                                const __half* dsuh, const W4MoeWs& mw, uint32_t P, uint32_t topk, bool opt, bool opt2,
                                bool cnt1_on, uint32_t w10_mode = 0u, uint32_t w12_mode = 0u, bool w15_on = false,
-                               bool p20_on = false, bool nb4_on = false) {
+                               bool p20_on = false, bool nb4_on = false, uint32_t p29w2_cols = 0u) {
     uint32_t gx = 0u, gy = 0u;
+    (void)p29w2_cols;
     const uint32_t cnt1 = cnt1_on ? 1u : 0u; // [P16-W8] `MAGNETO_EXL3_W4A8_DEDUP_CNT1`: single-pair tile fast path
     if constexpr (kTile == 4u && kMul24) {
         // [P20-W2] `MAGNETO_EXL3_W4A8_MOE_W13_256T_P20` (caller passes true only on the W10 route with `w10_mode == 1`, W12 off, the W15
@@ -15630,6 +17362,21 @@ void w4_launch_moe_dedup_w13_t(hipStream_t s, const uint16_t* x, const Exl3MoeGr
             return;
         }
         if (w10_mode >= 1u) { // [P16-W10] `MAGNETO_EXL3_W4A8_DEDUP_W10`: full-K workgroups over 1 | 2 column blocks
+            if constexpr (kMul24 && KBG == KBU && (KBG == 3u || KBG == 4u)) {
+                if (p29w2_cols != 0u && g.K <= kW4P29MaxK) { // [P29-W2] trellis-pipelined W10 twin (same grid rule, 0-bit-diff)
+                    auto launch_p29w2 = [&]<uint32_t kNbCols>() {
+                        w4_dedup_grid(((g.N >> 7) + kNbCols - 1u) / kNbCols, P, 512u, gx, gy);
+                        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_dedup_w13_w10_p29w2<KBG, kNbCols>), dim3(gx, gy, 1), dim3(512), 0,
+                                           s, x, static_cast<const __half*>(g.suh_f16), static_cast<const __half*>(u.suh_f16),
+                                           static_cast<const uint32_t*>(g.trellis_i16), static_cast<const uint32_t*>(u.trellis_i16),
+                                           static_cast<const __half*>(g.svh_f16), static_cast<const __half*>(u.svh_f16), dsuh, mw, g.K,
+                                           g.N, topk);
+                    };
+                    if (p29w2_cols == 2u) launch_p29w2.template operator()<2u>();
+                    else                  launch_p29w2.template operator()<1u>();
+                    return;
+                }
+            }
             const uint32_t nbc = w4_dedup_w10_nbcols(w10_mode, P, g.N);
             auto launch_w10 = [&]<uint32_t kNbCols>() {
                 w4_dedup_grid(((g.N >> 7) + kNbCols - 1u) / kNbCols, P, 512u, gx, gy);
@@ -15695,10 +17442,35 @@ inline void w4_launch_moe_dedup_prep_w14(hipStream_t s, const uint16_t* x, const
     }
 }
 
+// [P29] Column blocks per `dedup_w13_preq_p29` workgroup for a caller-resolved P29 request `p29_cols` (0 = legacy body; 2 is honored
+// only for `I / 128 == 2`, else 1). Shared by the standalone launch and the P22 co-dispatch (same routed grid rule).
+inline uint32_t w4_p29_nbcols(uint32_t p29_cols, uint32_t I) noexcept {
+    if (p29_cols == 0u) return 0u;
+    return (p29_cols >= 2u && (I >> 7) == 2u) ? 2u : 1u;
+}
+
+// [P29] `p29_cols` (default 0 = legacy `dedup_w13_preq`): the caller's `MAGNETO_EXL3_W4A8_DEDUP_W13_P29` request; only the eligible
+// instantiations (`mul24`, 4-pair tiles, gate == up k_bits in {3, 4}) run `dedup_w13_preq_p29<KB, w4_p29_nbcols(..)>` on grid
+// `(I / 128 / kNbCols [+ bump], P [+ 1])`, every other one keeps the legacy launch.
 template <uint32_t KBG, uint32_t KBU, bool kMul24, uint32_t kTile>
 void w4_launch_moe_dedup_w13_preq_t(hipStream_t s, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u,
-                                    const __half* dsuh, const W4MoeWs& mw, uint32_t P) {
+                                    const __half* dsuh, const W4MoeWs& mw, uint32_t P, uint32_t p29_cols = 0u) {
     uint32_t gx = 0u, gy = 0u;
+    (void)p29_cols;
+    if constexpr (kMul24 && kTile == 4u && KBG == KBU && (KBG == 3u || KBG == 4u)) {
+        const uint32_t nbc = w4_p29_nbcols(p29_cols, g.N);
+        if (nbc != 0u) {
+            w4_dedup_grid((g.N >> 7) / nbc, P, 512u, gx, gy);
+            auto go = [&]<uint32_t kNbCols>() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_dedup_w13_preq_p29<KBG, kNbCols>), dim3(gx, gy, 1), dim3(512), 0, s,
+                                   static_cast<const uint32_t*>(g.trellis_i16), static_cast<const uint32_t*>(u.trellis_i16),
+                                   static_cast<const __half*>(g.svh_f16), static_cast<const __half*>(u.svh_f16), dsuh, mw, g.K, g.N);
+            };
+            if (nbc == 2u) go.template operator()<2u>();
+            else           go.template operator()<1u>();
+            return;
+        }
+    }
     w4_dedup_grid(g.N >> 7, P, 512u, gx, gy);
     hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_dedup_w13_preq<KBG, KBU, kMul24, kTile>), dim3(gx, gy, 1),
                        dim3(512), 0, s, static_cast<const uint32_t*>(g.trellis_i16),
@@ -15786,7 +17558,7 @@ void w4_launch_moe_wmma_w13_t(hipStream_t s, uint32_t tiles, const Exl3MoeGroupV
 template <uint32_t KBG, uint32_t KBU, bool kMul24>
 void w4_launch_moe_wmma_w13_bm128_t(hipStream_t s, uint32_t tiles, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u,
                                     const __half* dsuh, const W4MoeWs& mw, bool bk32, bool w8, bool w9 = false,
-                                    bool p23 = false) {
+                                    bool p23 = false, [[maybe_unused]] bool p27 = false) {
     const uint32_t gy = g.N >> 7;
     if (bk32 && w8) { // [P16-W5] 8-wave (256-thread) BK = 32 twin, 0-bit-diff vs the 512-thread kernel
         const uint32_t gx8 = avoid_2048_wave_stall(tiles, gy, 256u);
@@ -15794,16 +17566,23 @@ void w4_launch_moe_wmma_w13_bm128_t(hipStream_t s, uint32_t tiles, const Exl3Moe
         // `tile >= toff[E]` and exit).
         const uint32_t g1d = avoid_2048_wave_stall(tiles * gy, 1u, 256u);
         // [P16-W9] `w9` (`MAGNETO_EXL3_W4A8_W13_W9`): swizzled activation staging + ping-pong epilogue twin.
-        auto go8 = [&]<bool kW9, bool kP23>() {
+        // [P27-B] `p27` (caller: `MOE_PF_P27` w13 / w2 bit on the `w9 && p23` route): the `kP27` epilogue twin, `mul24` only (zero-`sum_a`).
+        auto go8 = [&]<bool kW9, bool kP23, bool kP27>() {
             const dim3 grid = kP23 ? dim3(g1d, 1, 1) : dim3(gx8, gy, 1);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w13_bm128_8w<KBG, KBU, kMul24, kW9, kP23>), grid,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w13_bm128_8w<KBG, KBU, kMul24, kW9, kP23, kP27>), grid,
                                dim3(256), 0, s, static_cast<const uint32_t*>(g.trellis_i16),
                                static_cast<const uint32_t*>(u.trellis_i16), static_cast<const __half*>(g.svh_f16),
                                static_cast<const __half*>(u.svh_f16), dsuh, mw, g.E, g.K, g.N);
         };
-        if (w9 && p23) go8.template operator()<true, true>();
-        else if (w9)   go8.template operator()<true, false>();
-        else           go8.template operator()<false, false>();
+        if constexpr (kMul24 && kW4ZeroSum<kMul24>) {
+            if (w9 && p23 && p27) {
+                go8.template operator()<true, true, true>();
+                return;
+            }
+        }
+        if (w9 && p23) go8.template operator()<true, true, false>();
+        else if (w9)   go8.template operator()<true, false, false>();
+        else           go8.template operator()<false, false, false>();
         return;
     }
     const uint32_t gx = avoid_2048_wave_stall(tiles, gy, 512u);
@@ -15862,42 +17641,50 @@ void w4_launch_moe_wmma_w2_t(hipStream_t s, uint32_t tiles, const Exl3MoeGroupVi
 template <uint32_t KB, bool kMul24>
 void w4_launch_moe_wmma_w2_bm128_t(hipStream_t s, uint32_t tiles, const Exl3MoeGroupView& d, const float* wts,
                                    const W4MoeWs& mw, uint32_t M, uint32_t topk, bool i64, bool w8,
-                                   bool noatomic = false, bool w8pp = false, bool p19 = false, bool p23 = false) {
+                                   bool noatomic = false, bool w8pp = false, bool p19 = false, bool p23 = false,
+                                   [[maybe_unused]] bool p27 = false) {
     const uint32_t gy = d.N >> 7;
     // [P16-W8] `w8pp` (`MAGNETO_EXL3_W4A8_PREFILL_W8`, only with `w8`): the 8-wave twin with cross-`kg` trellis prefetch +
     // ping-pong epilogue strips. [P19-W1] `p19` (`MAGNETO_EXL3_W4A8_MOE_PF_P19`, only with `w8pp`): + next-`kg` mid prefetch.
     // [P23-W1] `p23` (`MAGNETO_EXL3_W4A8_PF_MOE_P23`, only with `w8pp && p19`): tile-major 1-D grid `tiles * (N / 128)` for every pass.
+    // [P27-B] `p27` (`MAGNETO_EXL3_W4A8_MOE_PF_P27` w13 / w2 bit, only with `w8pp && p19 && p23`, `mul24`): the `kP27` epilogue twin, every pass.
     const bool pp = w8 && w8pp;
-    auto go8 = [&]<bool kPp, bool kP19, bool kP23>() { // all 8-wave launches of this call (same grids / arguments for every variant)
+    auto go8 = [&]<bool kPp, bool kP19, bool kP23, bool kP27>() { // all 8-wave launches of this call (same grids / arguments for every variant)
         const uint32_t gx8  = avoid_2048_wave_stall(tiles, gy, 256u);
         const uint32_t g1d  = avoid_2048_wave_stall(tiles * gy, 1u, 256u);
         const dim3     grid = kP23 ? dim3(g1d, 1, 1) : dim3(gx8, gy, 1);
         if (noatomic) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, false, true, kPp, kP19, kP23>),
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, false, true, kPp, kP19, kP23, kP27>),
                                grid, dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
                                static_cast<const __half*>(d.svh_f16), wts, mw, d.E, d.K, d.N, topk);
             return;
         }
         if (i64) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, true, false, kPp, kP19, kP23>),
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, true, false, kPp, kP19, kP23, kP27>),
                                grid, dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
                                static_cast<const __half*>(d.svh_f16), wts, mw, d.E, d.K, d.N, topk);
             return;
         }
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, false, false, kPp, kP19, kP23>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, false, false, false, kPp, kP19, kP23, kP27>),
                            grid, dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
                            static_cast<const __half*>(d.svh_f16), wts, mw, d.E, d.K, d.N, topk);
         const uint32_t gz8 = avoid_2048_wave_stall(((M * d.N) + 255u) >> 8, 1u, 256u);
         hipLaunchKernelGGL(k_exl3_w4a8_moe_ovf_zero_i64, dim3(gz8), dim3(256), 0, s, mw, M, d.N);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, true, false, false, kPp, kP19, kP23>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_wmma_w2_bm128_8w<KB, kMul24, true, false, false, kPp, kP19, kP23, kP27>),
                            grid, dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
                            static_cast<const __half*>(d.svh_f16), wts, mw, d.E, d.K, d.N, topk);
     };
     if (w8) {
-        if (pp && p19 && p23) go8.template operator()<true, true, true>();
-        else if (pp && p19)   go8.template operator()<true, true, false>();
-        else if (pp)          go8.template operator()<true, false, false>();
-        else                  go8.template operator()<false, false, false>();
+        if constexpr (kMul24 && kW4ZeroSum<kMul24>) {
+            if (pp && p19 && p23 && p27) {
+                go8.template operator()<true, true, true, true>();
+                return;
+            }
+        }
+        if (pp && p19 && p23) go8.template operator()<true, true, true, false>();
+        else if (pp && p19)   go8.template operator()<true, true, false, false>();
+        else if (pp)          go8.template operator()<true, false, false, false>();
+        else                  go8.template operator()<false, false, false, false>();
         return;
     }
     const uint32_t gx = avoid_2048_wave_stall(tiles, gy, 512u);
@@ -16038,11 +17825,13 @@ inline bool w4_dedup_w2_w15_geom_ok(uint32_t I, uint32_t N) noexcept { return w4
 // [P18-W1] `fin != nullptr` (caller-checked `w4_moe_fin_p18_ok`): the legacy SIMT `dedup_w2` `int64` launch (OPT2 off) runs its `kFin`
 // instance (finalize fused). Returns true iff it did, i.e. the caller must NOT run `w4_launch_moe_finalize`; every other route (W15 / W12 /
 // W11 / OPT2 / `int32` replay) ignores `fin` and returns false.
+// [P29-W6] `p24_noinv` (default false = the P24 launch): the `dedup_w2_p24` finalize instance (`fin != nullptr`) is `kNoInv = true`
+// (`MAGNETO_EXL3_W4A8_W2_NOINV_P29W6`, resolved by the caller); every other launch ignores it.
 template <uint32_t KB, bool kMul24, uint32_t kTile>
 bool w4_launch_moe_dedup_w2_t(hipStream_t s, const Exl3MoeGroupView& d, const float* wts, const W4MoeWs& mw, uint32_t M,
                               uint32_t P, uint32_t topk, bool i64, bool opt2, bool cnt1_on, uint32_t w11_mode = 0u,
                               uint32_t w12_mode = 0u, uint32_t w15_mode = 0u, const W4MoeFin* fin = nullptr,
-                              uint32_t p24_mode = 0u) {
+                              uint32_t p24_mode = 0u, bool p24_noinv = false) {
     uint32_t gx2 = 0u, gy2 = 0u;
     if constexpr (kTile == 4u) {
         // [P16-W15] `MAGNETO_EXL3_W4A8_DEDUP_W2_W15` (caller passes 0 unless the knob is on, W11 / W12 did not claim the launch and the
@@ -16126,6 +17915,13 @@ bool w4_launch_moe_dedup_w2_t(hipStream_t s, const Exl3MoeGroupView& d, const fl
             auto launch_p24 = [&]<uint32_t kNbCols>() {
                 w4_dedup_grid((nbk + kNbCols - 1u) / kNbCols, P, 256u, gx2, gy2);
                 if (fin != nullptr) { // P18 finalize (+ the P22 / P23 shared fold carried by `*fin`) in the last arrivers
+                    if (p24_noinv) { // [P29-W6] agent-scope fold reads (`W2_NOINV_P29W6`)
+                        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_dedup_w2_p24<KB, kMul24, kNbCols, true, true>),
+                                           dim3(gx2, gy2, 1), dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
+                                           static_cast<const __half*>(d.svh_f16), wts, mw, d.K, d.N, topk, cnt1w, *fin);
+                        fused = true;
+                        return;
+                    }
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_dedup_w2_p24<KB, kMul24, kNbCols, true>), dim3(gx2, gy2, 1),
                                        dim3(256), 0, s, static_cast<const uint32_t*>(d.trellis_i16),
                                        static_cast<const __half*>(d.svh_f16), wts, mw, d.K, d.N, topk, cnt1w, *fin);
@@ -16145,6 +17941,7 @@ bool w4_launch_moe_dedup_w2_t(hipStream_t s, const Exl3MoeGroupView& d, const fl
     (void)w12_mode;
     (void)w15_mode;
     (void)p24_mode;
+    (void)p24_noinv;
     w4_dedup_grid(d.N >> 7, P, 512u, gx2, gy2);
     // [P16-W5] `kOpt2` = DEDUP_OPT2 software-pipelined twin (same grid / args / accumulation protocol).
     const uint32_t cnt1 = cnt1_on ? 1u : 0u; // [P16-W8] `MAGNETO_EXL3_W4A8_DEDUP_CNT1`: single-pair tile fast path
@@ -17002,6 +18799,46 @@ inline uint32_t w4_dense_bm16_p24_mode() noexcept {
     return w4_p20_mode(g_exl3_w4a8_dense_bm16_p24_override, v, 2u);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 27 [P27-B] prefill host knobs (env read ONCE -> `HipGraph`-invariant; `std::atomic<int>` test overrides: `-1` = env / default,
+// `>= 0` = that mode clamped to the knob's maximum). Every P27 route is 0-bit-diff vs the route it replaces and only engages under that
+// route's exact predicate (so every pre-P27 launch counter keeps counting the work it covers).
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int>      g_exl3_w4a8_dense_pf_p27_override{-1};
+std::atomic<int>      g_exl3_w4a8_moe_pf_p27_override{-1};
+std::atomic<uint64_t> g_exl3_w4a8_dense_pf_p27_launches{0u}; // P27 dense GEMM launches (BN = 256 or stall-padded U4), one per chunk
+std::atomic<uint64_t> g_exl3_w4a8_moe_pf_p27_launches{0u};   // P27 MoE kernel launches (rot_quant / w13 / w2 [+ replay] / combine)
+
+// `MAGNETO_EXL3_W4A8_DENSE_PF_P27`: 0 = off (the P24 U4 GEMM, unpadded grid), 1 = default: `dense_i8_gemm_bn256_p27` where the chunk has an even
+// number of 128-column blocks and the BN = 256 grid keeps >= `kW4P27Bn256MinWg` workgroups, else the P24 U4 GEMM on a `2048 * k +- 64`
+// stall-padded grid; 2 = the stall-padded P24 U4 GEMM only (A/B of the padding alone).
+inline uint32_t w4_dense_pf_p27_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_DENSE_PF_P27", 1u, 2u);
+    return w4_p20_mode(g_exl3_w4a8_dense_pf_p27_override, v, 2u);
+}
+
+// `MAGNETO_EXL3_W4A8_MOE_PF_P27` (bitmask, clamped to 15): default 2 = w13 / w2 epilogue (`kP27` instances of `moe_wmma_w13_bm128_8w` /
+// `moe_wmma_w2_bm128_8w`); odd (bit 0) = all, bit 4 = `moe_rot_quant_2048_p27`, bit 8 = `moe_combine_bf16_p27`, 0 = off.
+constexpr uint32_t kW4P27MoeAll   = 1u;
+constexpr uint32_t kW4P27MoeW13W2 = 2u;
+constexpr uint32_t kW4P27MoeRotQ  = 4u;
+constexpr uint32_t kW4P27MoeComb  = 8u;
+inline uint32_t w4_moe_pf_p27_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_MOE_PF_P27", 2u, 15u);
+    return w4_p20_mode(g_exl3_w4a8_moe_pf_p27_override, v, 15u);
+}
+inline bool w4_moe_pf_p27_sub(uint32_t bit) noexcept {
+    const uint32_t m = w4_moe_pf_p27_mode();
+    return (m & kW4P27MoeAll) != 0u || (m & bit) != 0u;
+}
+
+// `dense_i8_gemm_bn256_p27` eligibility of one reconstruct chunk (`cur_nb` 128-column blocks): an even block count and >= 128 BN = 256
+// workgroups (2 per WGP on the 64-CU part; smaller grids keep the P24 tile, which has twice the workgroups).
+constexpr uint32_t kW4P27Bn256MinWg = 128u;
+inline bool w4_dense_bn256_p27_shape_ok(uint32_t M, uint32_t cur_nb) noexcept {
+    return cur_nb >= 2u && (cur_nb & 1u) == 0u && static_cast<uint64_t>(cur_nb >> 1) * ((M + 127u) / 128u) >= kW4P27Bn256MinWg;
+}
+
 // Reconstruct the `[chunk_nb * 128]` columns starting at `n_base` once into `w_i8`, then run the trellis-free GEMM over them.
 template <uint32_t KB>
 void w4_launch_recon_chunk_t(hipStream_t s, const Exl3LinearView& w, void* y, const DenseWs& dw, uint2* w_i8, uint32_t M,
@@ -17022,9 +18859,26 @@ void w4_launch_recon_chunk_t(hipStream_t s, const Exl3LinearView& w, void* y, co
     }
     const uint32_t gy = (M + 127u) / 128u;
     if (u4) { // [P24-W3] P19 body over the interleaved layout (same grid as P19), 0-bit-diff
-        hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_u4_p24, dim3(cur_nb, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
-                           static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, cur_nb, f32 ? 1u : 0u,
-                           w4_dense_swizzle_gm(M, cur_n));
+        // [P27-B] `MAGNETO_EXL3_W4A8_DENSE_PF_P27` (only on this U4 route; the reconstruct launch above is unchanged): mode 1 runs the
+        // BN = 256 twin on eligible chunks; modes 1 / 2 pad every remaining U4 grid off the `2048 * k +- 64` wave band (the unpadded P24
+        // grid `(N / 128) x ceil(M / 128) x 8 waves` is an exact multiple of 2048 waves for every M = 2048 * j, N % 512 == 0 shape, e.g.
+        // M = 8192: 1024 / 2048 / 3072 workgroups). Padding blocks exit on `n_blk >= cur_nb` / `pid >= cur_nb * mbk` (the P20 contract).
+        const uint32_t p27 = w4_dense_pf_p27_mode();
+        if (p27 == 1u && w4_dense_bn256_p27_shape_ok(M, cur_nb)) {
+            const uint32_t nb2 = cur_nb >> 1;
+            const uint32_t gx2 = avoid_2048_wave_stall(nb2, gy, 256u);
+            hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_bn256_p27, dim3(gx2, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
+                               static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, nb2, f32 ? 1u : 0u,
+                               w4_dense_swizzle_gm(M, cur_n));
+            w4_p15_count(Exl3W4A8P15Kernel::kPfDenseBn256P27);
+        } else {
+            const uint32_t gxu = (p27 != 0u) ? avoid_2048_wave_stall(cur_nb, gy, 256u) : cur_nb;
+            hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_u4_p24, dim3(gxu, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
+                               static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, cur_nb, f32 ? 1u : 0u,
+                               w4_dense_swizzle_gm(M, cur_n));
+            if (p27 != 0u) w4_p15_count(Exl3W4A8P15Kernel::kPfDensePadP27);
+        }
+        if (p27 != 0u) g_exl3_w4a8_dense_pf_p27_launches.fetch_add(1u, std::memory_order_relaxed);
         w4_p15_count(Exl3W4A8P15Kernel::kPfDenseU4P24);
         w4_p15_count(Exl3W4A8P15Kernel::kDenseI8GemmP19); // the P19 route still ran (interleaved-B twin): pre-P24 coverage keeps holding
         return;
@@ -17075,6 +18929,247 @@ void w4_launch_recon_chunk_t(hipStream_t s, const Exl3LinearView& w, void* y, co
     hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_w16, dim3(cur_nb, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
                        static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, cur_nb, f32 ? 1u : 0u,
                        w4_dense_swizzle_gm(M, cur_n));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 28 [P28-W2]: `MAGNETO_EXL3_W4A8_WIDE_PF_P28` -- k_bits 3 / 4 / 5 / 6 (`mul24`) dense prefill on the WIDE reconstruct-once route.
+// ---------------------------------------------------------------------------------------------------------------
+// k_bits 4 / 5 / 6 (refinement): `M >= 512` projections take this route BEFORE the P19 / P20 / P21 / P23 / P24 / P27 cascade, i.e. the
+// wide GEMM regardless of those A/B knobs (they keep governing M < 512 and `WIDE_PF_P28 = 0`); same kernels as P27-B mode 1, so the bytes
+// are unchanged (0-bit-diff), and only the P28 counter counts these chunks (the P19 / P24 / P27 counters do not move for them).
+// Epilogue: the BN = 256 kernel already stages through the `(row & 8) << 1` XOR-swizzled int32 `ep[2][16][256]` strips (ds_store from the
+// WMMA lanes, `int4` = `ds_load_b128` reads, one coalesced 16 B (F32) / 8 B (BF16) store per lane per 128-column half). A 64-row pass of
+// exact int32 at BN = 256 is 64 KiB (> the 32 KiB that gives 2 workgroups / WGP), and a BF16 staging would break the exact-int32 0-bit-diff
+// contract, so P28 keeps that epilogue.
+// Pre-P28, a k_bits 3 dense projection never took the reconstruct-once route (`w4_kb_dense_ok` excludes 3): `launch_exl3_w4a8_dense_recon`
+// / `launch_exl3_w4a8_dense_preq` fell back to the BM = 64 / 128 `dense_gemm` (in-register trellis decode per M-tile, i.e. ceil(M / 128)
+// decodes of every weight). Under the knob, `M >= kW4WidePfP28MinM` k_bits 3 projections decode every trellis tile ONCE per call
+// (`k_exl3_w4a8_reconstruct_i8_u4_p24<3>`, the P24 interleaved `uint4` B layout; `load_tile_words<3>` / `make_mul1_lane_map<3>` /
+// `w4_tile_decode_q4_sgn<3, mul24>` are the P25 KB = 3 decoders) and run the trellis-free WIDE GEMM:
+//   * `k_exl3_w4a8_dense_i8_gemm_bn256_p27` (BM = 128 x BN = 256 x BK = 64, 256 threads = 2 M-waves x 4 N-waves of 64 x 64 = `acc[4][4]`
+//     = 128 accumulator VGPRs, ~205 VGPRs hand count, `__launch_bounds__(256, 2)`, 32 KiB LDS union of the activation staging and the
+//     `(row & 8) << 1` XOR-swizzled `ep[2][16][256]` int32 epilogue strips -> 2 workgroups / WGP) on chunks with an even `N / 128` and
+//     >= 128 BN = 256 workgroups (the P27 `w4_dense_bn256_p27_shape_ok` rule),
+//   * else `k_exl3_w4a8_dense_i8_gemm_u4_p24` (BM = BN = 128) on a `2048 k +- 64` stall-padded grid.
+// The B fragments are KB-agnostic `int8` once reconstructed, so these are the exact kernels the k_bits 4..6 route runs. M tails: any
+// M >= 512 (zero-filled / masked tail rows, as P19 / P27). 0-bit-diff vs the fallback `dense_gemm` (exact `int32` dots over the same
+// signed operands, same `had_quant_nosum` activation bytes, the textually identical `a_scale` / `H128_N` / `svh` epilogue).
+// The P28 route counts ONLY `g_exl3_w4a8_wide_pf_p28_launches` (one per GEMM chunk). Scratch / alignment / chunking as the P19 route it
+// mirrors. Grouped routed-MoE prefill is NOT routed here (see the header); the shared expert's prefill projections are dense
+// `linear_exl3` calls, so they take this route.
+constexpr uint32_t    kW4WidePfP28MinM = 512u;
+std::atomic<int>      g_exl3_w4a8_wide_pf_p28_override{-1};
+std::atomic<uint64_t> g_exl3_w4a8_wide_pf_p28_launches{0u};
+inline uint32_t w4_wide_pf_p28_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_WIDE_PF_P28", 0u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_wide_pf_p28_override, v, 1u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 [P29] host knobs (default 1; env read ONCE -> `HipGraph`-invariant; `std::atomic<int>` test overrides: `-1` = env / default,
+// `0` = off, `> 0` = that mode clamped to the knob's maximum). Every P29 route is 0-bit-diff vs its `0` path.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_exl3_w4a8_dedup_w13_p29_override{-1};
+std::atomic<int> g_exl3_w4a8_dedup_tile4_m16_p29_override{-1};
+
+// `MAGNETO_EXL3_W4A8_DEDUP_W13_P29`: 0 = legacy `w4_moe_dedup_w13_preq_body`; 1 = `dedup_w13_preq_p29` (1 column block per workgroup)
+// wherever the preq SIMT `dedup_w13_preq` runs on 4-pair `mul24` tiles with gate == up k_bits in {3, 4} (standalone AND the P22
+// co-dispatch); 2 (default) = additionally both column blocks of an `I == 256` (TP = 2) layer in ONE workgroup (`I != 256`: as 1).
+inline uint32_t w4_dedup_w13_p29_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_DEDUP_W13_P29", 2u, 2u);
+    return w4_p20_mode(g_exl3_w4a8_dedup_w13_p29_override, v, 2u);
+}
+
+// `MAGNETO_EXL3_W4A8_DEDUP_TILE4_M16_P29`: 1 = off the dedup WMMA route, M = 9..16 keep 4-pair tiles (the W10 route's `t4_w10` rule, now on
+// every SIMT dedup route: preq / PREPQ_W16, OPT = 0, OPT2), so `dedup_w2_p24` and `dedup_w13_preq_p29` (both 4-pair only) cover them; an
+// explicitly pinned `MAGNETO_EXL3_MOE_DEDUP_TILE4_MAX_M` (env or test hook) keeps its own rule. 0 = legacy 8-pair tiles there.
+inline uint32_t w4_dedup_tile4_m16_p29_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_DEDUP_TILE4_M16_P29", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_dedup_tile4_m16_p29_override, v, 1u);
+}
+
+// `P29` column-block request for one dedup forward (0 = legacy): eligibility of `dedup_w13_preq_p29` on the host side (the launchers
+// additionally gate on the instantiation: `mul24`, 4-pair tiles, gate == up k_bits in {3, 4}).
+inline uint32_t w4_dedup_w13_p29_cols(uint32_t mode, uint32_t tile, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u) noexcept {
+    if (mode == 0u || tile != 4u || g.codebook != 3u || u.codebook != 3u || g.k_bits != u.k_bits || (g.k_bits != 3u && g.k_bits != 4u) ||
+        g.K > kW4P29MaxK) {
+        return 0u;
+    }
+    return w4_p29_nbcols(mode, g.N);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 2 [P29-W2] host knob (default 2; env read ONCE -> `HipGraph`-invariant; `std::atomic<int>` test override: `-1` = env /
+// default, `0` = off, `> 0` = that mode clamped to 2). 0-bit-diff vs `0`.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_exl3_w4a8_w10_p29w2_override{-1};
+
+// `MAGNETO_EXL3_W4A8_W10_P29W2`: 0 = legacy `w4_moe_dedup_w13_w10_body`; 1 (default: pruned from 2 after P29-W2 A/B) = `dedup_w13_w10_p29w2` with the `w4_dedup_w10_nbcols` rule;
+// 2 = 1 + both column blocks of an `I == 256` (TP = 2) layer per workgroup (unless `DEDUP_W10` test mode 3 pins 1).
+inline uint32_t w4_w10_p29w2_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_W10_P29W2", 1u, 2u);
+    return w4_p20_mode(g_exl3_w4a8_w10_p29w2_override, v, 2u);
+}
+
+// `P29-W2` column-block request for one W10 dedup forward (0 = legacy body). The caller passes non-zero `w10_mode` only where the W10
+// kernel itself would run (4-pair tiles, `PREQ = 0`, W12 / W15 / P20 / NB4_P24 not taken); this adds the instantiation predicates
+// (`mul24` gate / up of equal k_bits 3 or 4, zero-`sum_a`, `K <= 2048`). `DEDUP_W10` test modes 2 / 3 keep forcing 2 / 1 column blocks;
+// production mode 1 fuses `I == 256` (mode 2) or follows the legacy `w4_dedup_w10_nbcols` heuristic.
+// [P29-W5] `MAGNETO_EXL3_W4A8_W13_T16_P29W5` (default 1): column-block policy of the P29W2 `dedup_w13_w10_p29w2` routed workgroups (standalone and
+// the P23 co-dispatch slice; this function is the ONE source of both launch sites and the counters). 0 = the P29W2 rule (`w4_dedup_w10_nbcols`
+// P rule + the `I == 256` fusion of `W10_P29W2 = 2`); 1 = ONE column block per workgroup for every eligible layer (the dedup route only runs
+// M <= 16, P <= 128) -> 2x the routed workgroups and half the per-workgroup trellis stream (shorter critical path / smaller tail at
+// T = 5..16; the WHT-128 quantizer of a tile then runs once per column block instead of once per pair of them); 2 = TWO column blocks
+// whenever `I / 128 >= 2` (A/B arm). Explicit `DEDUP_W10` 2 / 3 test pins keep precedence. Every mode is exact: each (pair, column block)
+// int32 dot, scale and epilogue is independent of the column-block grouping (the P29W2 0-bit-diff argument).
+std::atomic<int> g_exl3_w4a8_w13_t16_p29w5_override{-1};
+
+inline uint32_t w4_w13_t16_p29w5_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_W13_T16_P29W5", 1u, 2u);
+    return w4_p20_mode(g_exl3_w4a8_w13_t16_p29w5_override, v, 2u);
+}
+
+inline uint32_t w4_w10_p29w2_cols(uint32_t p29w2_mode, uint32_t w10_mode, uint32_t tile, uint32_t P, const Exl3MoeGroupView& g,
+                                  const Exl3MoeGroupView& u) noexcept {
+    if (p29w2_mode == 0u || w10_mode < 1u || tile != 4u || !kW4ZeroSum<true> || g.codebook != 3u || u.codebook != 3u ||
+        g.k_bits != u.k_bits || (g.k_bits != 3u && g.k_bits != 4u) || g.K > kW4P29MaxK || (g.N >> 7) < 1u) {
+        return 0u;
+    }
+    if (w10_mode == 2u || w10_mode == 3u) return w4_dedup_w10_nbcols(w10_mode, P, g.N); // explicit `DEDUP_W10` test pin
+    const uint32_t t16 = w4_w13_t16_p29w5_mode();                                        // [P29-W5]
+    if (t16 == 1u) return 1u;
+    if (t16 >= 2u) return ((g.N >> 7) >= 2u) ? 2u : 1u;
+    if (p29w2_mode >= 2u && (g.N >> 7) == 2u) return 2u;                                // [P29-W2] TP = 2 `I == 256` fusion
+    return w4_dedup_w10_nbcols(w10_mode, P, g.N);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 3 [P29-W3] host knobs (default 1; env read ONCE -> `HipGraph`-invariant; unset / empty / non-numeric = 1, exactly "0"
+// disables; `std::atomic<int>` test overrides: `-1` = env / default, `0` = off, `> 0` = on (clamped to 1)). Both 0-bit-diff vs `0`.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_exl3_w4a8_gdn_out_fuse_p29w3_override{-1};
+std::atomic<int> g_exl3_w4a8_multi_fq_p29w3_override{-1};
+
+// `MAGNETO_EXL3_W4A8_GDN_OUT_FUSE_P29W3`: 1 = `launch_exl3_w4a8_gdn_out_fused_p29w3` launches `dense_bm16_gdn_out_fq_p29w3` when eligible,
+// 0 = it always returns false (the caller keeps `gated_rmsnorm_had_quant_w14` + `dense_preq`).
+inline uint32_t w4_gdn_out_fuse_p29w3_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_GDN_OUT_FUSE_P29W3", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_gdn_out_fuse_p29w3_override, v, 1u);
+}
+
+// `MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3`: 1 = `launch_exl3_w4a8_dense_multi` takes `dense_bm16_multi_fq_p29w3[_mixed]` when eligible, 0 = the
+// pre-P29W3 multi routes.
+inline uint32_t w4_multi_fq_p29w3_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_multi_fq_p29w3_override, v, 1u);
+}
+
+// `k_bits` accepted by the P29W3 `bm16` consumers (`mul24` only): the dense single-projection set incl. 3 (`w4_kb_dense1_ok(kb, 3)`).
+inline bool w4_p29w3_kb_ok(uint32_t kb) noexcept { return kb == 3u || w4_kb_dense_ok(kb); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 5 [P29-W5] host knobs (env read ONCE -> `HipGraph`-invariant; unset / empty / non-numeric = default, clamped; the
+// `std::atomic<int>` test override takes precedence: `-1` = env / default, `0` = off, `> 0` = that mode (clamped)). Both 0-bit-diff vs `0`.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_exl3_w4a8_single_fq_p29w5_override{-1};
+
+// `MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5` (default 1; exactly "0" disables): single-target `launch_exl3_w4a8_dense` (`mul24`, M = 2..16, e.g. the
+// GQA `o_proj` KB 6) runs the P29W3 ordered-ticket `dense_bm16_multi_fq_p29w3` with `count == 1` (rows quantized ONCE by `min(G, M)`
+// producers) instead of the P21 `dense_bm16_multi_fused` (count 1), whose every workgroup re-quantizes all M rows.
+inline uint32_t w4_single_fq_p29w5_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_single_fq_p29w5_override, v, 1u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 6 [P29-W6] host knobs (default 1; env read ONCE -> `HipGraph`-invariant; unset / empty / non-numeric = 1, exactly "0"
+// disables; `std::atomic<int>` test overrides: `-1` = env / default, `0` = off, `> 0` = on (clamped to 1)). Both 0-bit-diff vs `0`: they
+// only swap fences / load flavours (`global_inv`-free hand-offs), never a route, a grid or an expression.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_exl3_w4a8_w13_noinv_p29w6_override{-1};
+std::atomic<int> g_exl3_w4a8_w2_noinv_p29w6_override{-1};
+
+// `MAGNETO_EXL3_W4A8_W13_NOINV_P29W6`: 1 = the P23 co-dispatch `p23_dedup_w13_w10_shared_p29w2` launches its `kNoInv = true` instance (shared
+// slice = the P28 `global_inv = 0` bodies); 0 = the P29-W2 instance.
+inline uint32_t w4_w13_noinv_p29w6_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_W13_NOINV_P29W6", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_w13_noinv_p29w6_override, v, 1u);
+}
+
+// `MAGNETO_EXL3_W4A8_W2_NOINV_P29W6`: 1 = the fused-finalize `dedup_w2_p24<.., kFin = true>` launches its `kNoInv = true` instance (fold
+// operands through agent-scope loads); 0 = the P24 instance.
+inline uint32_t w4_w2_noinv_p29w6_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_W2_NOINV_P29W6", 1u, 1u);
+    return w4_p20_mode(g_exl3_w4a8_w2_noinv_p29w6_override, v, 1u);
+}
+
+// The TILE4_M16_P29 term of the dedup tile rule (shared by `w4_p22_dedup_tile_sel` and `w4_launch_moe_forward_impl`).
+inline bool w4_dedup_t4_m16_p29(uint32_t M, bool wmma, bool tile4_knob) noexcept {
+    return !wmma && !tile4_knob && M >= 9u && M <= 16u && w4_dedup_tile4_m16_p29_mode() >= 1u && !w4_dedup_tile4_max_m_explicit();
+}
+
+// Projection-side eligibility (the caller adds its scratch / workspace predicates).
+// [P28-W2] k_bits 3, 4, 5, 6 (`mul24`): every width the P24 interleaved reconstruct is instantiated for (k_bits 8 keeps its route).
+inline bool w4_wide_pf_p28_kb_ok(uint32_t kb) noexcept { return kb == 3u || kb == 4u || kb == 5u || kb == 6u; }
+
+inline bool w4_wide_pf_p28_ok(const Exl3LinearView& w, uint32_t M) noexcept {
+    return w4_wide_pf_p28_mode() != 0u && kW4ZeroSum<true> && w.codebook == 3u && w4_wide_pf_p28_kb_ok(w.k_bits) &&
+           M >= kW4WidePfP28MinM && w.K >= 128u && w.N >= 128u && (w.K & 127u) == 0u && (w.N & 127u) == 0u && w.K <= kW4MaxK;
+}
+
+template <uint32_t KB>
+inline void w4_launch_wide_recon_p28_t(hipStream_t s, const Exl3LinearView& w, uint2* w_i8, uint32_t cur_nb, uint32_t n_base) {
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_reconstruct_i8_u4_p24<KB>), dim3(cur_nb, w.K >> 4, 1), dim3(256), 0, s,
+                       static_cast<const uint32_t*>(w.trellis_i16), w_i8, w.K, w.N, n_base);
+}
+
+// One `cur_n`-column chunk (multiple of 128) at `n_base`: per-`k_bits` reconstruct into the interleaved layout, then the wide GEMM.
+inline void w4_launch_wide_chunk_p28(hipStream_t s, const Exl3LinearView& w, void* y, const DenseWs& dw, uint2* w_i8, uint32_t M,
+                                     uint32_t n_base, uint32_t cur_n, bool f32) {
+    const uint32_t cur_nb = cur_n >> 7;
+    switch (w.k_bits) { // `w4_wide_pf_p28_ok` admitted 3 / 4 / 5 / 6 only
+        case 3u: w4_launch_wide_recon_p28_t<3u>(s, w, w_i8, cur_nb, n_base); break;
+        case 4u: w4_launch_wide_recon_p28_t<4u>(s, w, w_i8, cur_nb, n_base); break;
+        case 5u: w4_launch_wide_recon_p28_t<5u>(s, w, w_i8, cur_nb, n_base); break;
+        default: w4_launch_wide_recon_p28_t<6u>(s, w, w_i8, cur_nb, n_base); break;
+    }
+    const uint32_t gy = (M + 127u) / 128u;
+    if (w4_dense_bn256_p27_shape_ok(M, cur_nb)) {
+        const uint32_t nb2 = cur_nb >> 1;
+        const uint32_t gx2 = avoid_2048_wave_stall(nb2, gy, 256u);
+        hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_bn256_p27, dim3(gx2, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
+                           static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, nb2, f32 ? 1u : 0u,
+                           w4_dense_swizzle_gm(M, cur_n));
+    } else {
+        const uint32_t gxu = avoid_2048_wave_stall(cur_nb, gy, 256u);
+        hipLaunchKernelGGL(k_exl3_w4a8_dense_i8_gemm_u4_p24, dim3(gxu, gy, 1), dim3(256), 0, s, dw.a_i8, dw.a_scale, w_i8,
+                           static_cast<const __half*>(w.svh_f16), y, M, w.N, w.K, n_base, cur_nb, f32 ? 1u : 0u,
+                           w4_dense_swizzle_gm(M, cur_n));
+    }
+    g_exl3_w4a8_wide_pf_p28_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+// Every chunk of one projection over `scratch` (`scratch_bytes >= K * 128`, 16 B aligned: caller-checked).
+inline void w4_launch_wide_p28(hipStream_t s, const Exl3LinearView& w, void* y, const DenseWs& dw, void* scratch, uint64_t scratch_bytes,
+                               uint32_t M, bool f32) {
+    const uint64_t chunk_n = std::min<uint64_t>(w.N, ((scratch_bytes / w.K) / 128ULL) * 128ULL);
+    uint2* const   w_i8    = static_cast<uint2*>(scratch);
+    for (uint64_t n_base = 0u; n_base < w.N; n_base += chunk_n) {
+        const uint32_t cur_n = static_cast<uint32_t>(std::min<uint64_t>(chunk_n, w.N - n_base));
+        w4_launch_wide_chunk_p28(s, w, y, dw, w_i8, M, static_cast<uint32_t>(n_base), cur_n, f32);
+    }
+}
+
+// `launch_exl3_w4a8_dense_preq`'s P28 route over the already-quantized activation, scratch = the `dense_ws` Split-K `part` region (exactly
+// `w4_try_preq_recon_p19`'s carve). Returns false (launches nothing) when any predicate fails.
+bool w4_try_preq_wide_p28(hipStream_t s, const Exl3LinearView& w, void* y_out, void* dense_ws, const DenseWs& dw, uint32_t M, bool f32) {
+    if (!w4_wide_pf_p28_ok(w, M)) return false;
+    const DenseLayout L          = w4_dense_layout(M, w.K, w.N);
+    const uint64_t    part_bytes = L.total - L.part;
+    uint8_t* const    scratch    = static_cast<uint8_t*>(dense_ws) + L.part;
+    if (part_bytes < static_cast<uint64_t>(w.K) * 128u || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0u) return false;
+    w4_launch_wide_p28(s, w, y_out, dw, scratch, part_bytes, M, f32);
+    return true;
 }
 
 // [P19-W1] `MAGNETO_EXL3_W4A8_DENSE_PF_P19` (a): `launch_exl3_w4a8_dense_preq`'s prefill GEMM route over the ALREADY quantized activation
@@ -17772,6 +19867,188 @@ bool w4_try_dense_multi(hipStream_t s, const uint16_t* x, const Exl3W4A8MultiTar
     return w4_try_dense_multi_impl(s, x, tg, count, ws, M, wmma_min_m, force_simt, /*preq=*/false, /*sk_mode=*/0u);
 }
 
+// [P29-W3] 1B `MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3`: ONE ordered-ticket launch for 2..4 `mul24` projections sharing `x` (see the header).
+// Returns false and launches NOTHING when any predicate fails (the caller then runs the pre-P29W3 multi routes / sequential fallback).
+// Workspace: `w4_multi_layout(U, M, K, SK, nb_total)` (the `had_quant_multi` slot layout with U deduplicated slots) inside the caller's
+// `exl3_w4a8_dense_ws_bytes(M, K, max N)` contract; SK (the `w4_try_dense_multi_impl` heuristic) is lowered until it fits.
+// [P29-W5] `count == 1` (single-target `launch_exl3_w4a8_dense`, `MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5`): the SAME predicates / Split-K
+// heuristic / layout / uniform-`k_bits` kernel with U = 1 slot and `nb_total = N / 128`; counts `kSingleFqP29W5` instead of a multi launch
+// (`kMultiFqP29W3` and `exl3_w4a8_multi_launch_count_for_test` keep meaning ">= 2 targets").
+bool w4_try_multi_fq_p29w3(hipStream_t s, const uint16_t* x, const Exl3W4A8MultiTarget* tg, uint32_t count, void* ws, uint32_t M,
+                           uint32_t wmma_min_m, bool force_simt) {
+    if (w4_multi_fq_p29w3_mode() == 0u || w4_multi_mode() == 0u || w4_atomic_sk_mode() < 2u || w4_bm16_pf() < 4u) return false;
+    if (!kW4ZeroSum<true> || tg == nullptr || x == nullptr || ws == nullptr || count == 0u || count > 4u) return false;
+    const bool single = count == 1u;
+    if (single && w4_single_fq_p29w5_mode() == 0u) return false;
+    if (force_simt || M < 2u || M > kW4FqMaxM || M < wmma_min_m) return false;
+    const uint32_t K = tg[0].w.K;
+    if (K < 128u || K > 4096u || (K & 127u) != 0u) return false;
+
+    W4MultiArgs  a{};
+    W4P29w3Slots sl{};
+    uint32_t     nb_total = 0u, max_n = 0u, U = 0u;
+    bool         mixed    = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const Exl3LinearView& w = tg[i].w;
+        if (w.codebook != 3u || !w4_p29w3_kb_ok(w.k_bits) || w.K != K || w.N < 128u || (w.N & 127u) != 0u || tg[i].y_out == nullptr ||
+            w.trellis_i16 == nullptr || w.suh_f16 == nullptr || w.svh_f16 == nullptr) {
+            return false;
+        }
+        if (w.k_bits != tg[0].w.k_bits) mixed = true;
+        // `suh` dedup by device handle (no D2H compare: graph-capturable).
+        const __half* const su   = static_cast<const __half*>(w.suh_f16);
+        uint32_t            slot = U;
+        for (uint32_t u = 0u; u < U; ++u) {
+            if (sl.suh[u] == su) {
+                slot = u;
+                break;
+            }
+        }
+        if (slot == U) sl.suh[U++] = su;
+        sl.slot_pack |= slot << (2u * i);
+        sl.kb_pack |= (w.k_bits & 0xFFu) << (8u * i);
+        nb_total += w.N >> 7;
+        if (w.N > max_n) max_n = w.N;
+        a.trellis[i] = static_cast<const uint32_t*>(w.trellis_i16);
+        a.suh[i]     = su;
+        a.svh[i]     = static_cast<const __half*>(w.svh_f16);
+        a.y[i]       = tg[i].y_out;
+        a.nb_end[i]  = nb_total;
+        if (tg[i].out_is_f32) a.f32_mask |= (1u << i);
+    }
+    for (uint32_t i = count; i < 4u; ++i) {
+        a.trellis[i] = a.trellis[0];
+        a.suh[i]     = a.suh[0];
+        a.svh[i]     = a.svh[0];
+        a.y[i]       = a.y[0];
+        a.nb_end[i]  = nb_total;
+    }
+    for (uint32_t u = U; u < 4u; ++u) sl.suh[u] = sl.suh[0];
+    a.count = count;
+    sl.U    = U;
+    if (nb_total == 0u || nb_total > kW4FqMaxNb) return false;
+
+    // Split-K over the concatenated column blocks: exactly the `w4_try_dense_multi_impl` heuristic (integer partials: any SK is exact).
+    const uint32_t kt  = K >> 4;
+    const bool     w13 = w4_bm16_w13_enabled();
+    uint32_t       sk  = 1u;
+    if (nb_total < 64u) {
+        const uint32_t forced = w4_sk_forced();
+        if (forced != 0u) {
+            sk = forced;
+        } else {
+            const uint32_t target = w13 ? 128u : 64u;
+            sk = (target + nb_total - 1u) / nb_total;
+            if (kt / 4u < sk) sk = kt / 4u;
+        }
+        if (sk > 16u) sk = 16u;
+        if (sk > kt) sk = kt;
+        if (sk < 1u) sk = 1u;
+    }
+    const uint64_t cap = w4_dense_layout(M, K, max_n).total; // == exl3_w4a8_dense_ws_bytes(M, K, max N): the caller's contract
+    while (sk > 1u && w4_multi_layout(U, M, K, sk, nb_total).total > cap) --sk;
+    const W4MultiLayout L = w4_multi_layout(U, M, K, sk, nb_total);
+    if (L.total > cap) return false;
+
+    auto* const     b         = static_cast<uint8_t*>(ws);
+    uint32_t* const done      = reinterpret_cast<uint32_t*>(b);
+    int8_t* const   a_i8      = reinterpret_cast<int8_t*>(b + L.a_i8);
+    float* const    a_sc      = reinterpret_cast<float*>(b + L.a_scale);
+    int32_t* const  part      = reinterpret_cast<int32_t*>(b + L.part);
+    const uint32_t  sc_stride = static_cast<uint32_t>(L.sc_stride_b / 4u);
+    const uint32_t  gx        = avoid_2048_wave_stall(nb_total, sk, 256u);
+
+    if (mixed) {
+        auto go = [&]<uint32_t kMaxIt, bool kRoll>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_dense_bm16_multi_fq_p29w3_mixed<kMaxIt, kRoll>), dim3(gx, sk, 1), dim3(256), 0,
+                               s, x, a, sl, a_i8, a_sc, L.a_stride, sc_stride, part, M, K, sk, nb_total, done);
+        };
+        if (K <= 2048u) {
+            if (w13) go.template operator()<2u, true>();
+            else     go.template operator()<2u, false>();
+        } else {
+            if (w13) go.template operator()<4u, true>();
+            else     go.template operator()<4u, false>();
+        }
+        w4_p15_count(Exl3W4A8P15Kernel::kMultiFqMixedP29W3);
+    } else {
+        auto go = [&]<uint32_t KB, uint32_t kMaxIt, bool kRoll>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_dense_bm16_multi_fq_p29w3<KB, kMaxIt, kRoll>), dim3(gx, sk, 1), dim3(256), 0, s,
+                               x, a, sl, a_i8, a_sc, L.a_stride, sc_stride, part, M, K, sk, nb_total, done);
+        };
+        auto by_kb = [&]<uint32_t KB>() {
+            if (K <= 2048u) {
+                if (w13) go.template operator()<KB, 2u, true>();
+                else     go.template operator()<KB, 2u, false>();
+            } else {
+                if (w13) go.template operator()<KB, 4u, true>();
+                else     go.template operator()<KB, 4u, false>();
+            }
+        };
+        if (tg[0].w.k_bits == 3u) by_kb.template operator()<3u>();
+        else                      w4_with_kb(tg[0].w.k_bits, by_kb);
+    }
+    if (single) {
+        w4_p15_count(Exl3W4A8P15Kernel::kSingleFqP29W5);
+    } else {
+        g_exl3_w4a8_multi_launches.fetch_add(1u, std::memory_order_relaxed);
+        w4_p15_count(Exl3W4A8P15Kernel::kMultiFqP29W3);
+    }
+    if (w13) {
+        g_exl3_w4a8_bm16_w13_last_sk.store(sk, std::memory_order_relaxed);
+        w4_p15_count(Exl3W4A8P15Kernel::kBm16W13);
+    }
+    return true;
+}
+
+// [P29-W3] 1A eligibility + launch (see the header); `false` = nothing launched.
+bool w4_try_gdn_out_fq_p29w3(hipStream_t s, const Exl3LinearView& w, const uint16_t* o, const uint16_t* z, const uint16_t* nw, void* y,
+                             void* ws, uint32_t M, uint32_t nv, float eps, bool out_is_f32, uint32_t wmma_min_m, bool force_simt) {
+    if (w4_gdn_out_fuse_p29w3_mode() == 0u || force_simt || !kW4ZeroSum<true>) return false;
+    if (o == nullptr || z == nullptr || nw == nullptr || y == nullptr || ws == nullptr || w.trellis_i16 == nullptr ||
+        w.suh_f16 == nullptr || w.svh_f16 == nullptr) {
+        return false;
+    }
+    if (M < 2u || M < wmma_min_m || M > kW4FqMaxM || w.codebook != 3u || w.k_bits < 3u || w.k_bits > 6u) return false;
+    if ((nv != 16u && nv != 32u) || w.K != nv * 128u || w.N < 128u || (w.N & 127u) != 0u) return false;
+    const uint32_t nbk = w.N >> 7;
+    if (nbk > kW4FqMaxNb || w4_atomic_sk_mode() != 2u) return false;
+
+    // Split-K: exactly the `fq_p19` / `w4_dense_from_a_i8` bm16 choice (fits `DenseWs::part` of `exl3_w4a8_dense_ws_bytes(M, K, N)`).
+    const DenseWs  dw  = w4_bind_dense(ws, M, w.K, w.N);
+    const uint32_t sk  = w4_gemv_sk(w.K, w.N, false);
+    const bool     w13 = w4_bm16_w13_enabled();
+    const uint32_t skb = w4_bm16_w13_sk(M, w.K, w.N, w4_bm16_sk(w.N, sk));
+    const uint32_t gx  = avoid_2048_wave_stall(nbk, skb, 256u);
+    auto           go  = [&]<uint32_t KB, uint32_t kNv, bool kRoll>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_dense_bm16_gdn_out_fq_p29w3<KB, kNv, kRoll>), dim3(gx, skb, 1), dim3(256), 0, s, o,
+                           z, nw, static_cast<const __half*>(w.suh_f16), static_cast<const uint32_t*>(w.trellis_i16),
+                           static_cast<const __half*>(w.svh_f16), y, dw.a_i8, dw.a_scale, dw.part, M, w.N, skb, out_is_f32 ? 1u : 0u,
+                           eps, dw.done);
+    };
+    auto by_kb = [&]<uint32_t KB>() {
+        if (nv == 16u) {
+            if (w13) go.template operator()<KB, 16u, true>();
+            else     go.template operator()<KB, 16u, false>();
+        } else {
+            if (w13) go.template operator()<KB, 32u, true>();
+            else     go.template operator()<KB, 32u, false>();
+        }
+    };
+    switch (w.k_bits) {
+        case 3u: by_kb.template operator()<3u>(); break;
+        case 4u: by_kb.template operator()<4u>(); break;
+        case 5u: by_kb.template operator()<5u>(); break;
+        default: by_kb.template operator()<6u>(); break;
+    }
+    w4_p15_count(Exl3W4A8P15Kernel::kGdnOutFuseP29W3);
+    if (w13) {
+        g_exl3_w4a8_bm16_w13_last_sk.store(skb, std::memory_order_relaxed);
+        w4_p15_count(Exl3W4A8P15Kernel::kBm16W13);
+    }
+    return true;
+}
+
 // MoE finalize: `int32` (+ overflow replay) or [P14-W1] self-zeroing `int64`.
 // [P14b] `E` sizes the `counts[]` header re-zeroed by block (0, 0) (`max(E, 2)` words: the dedup path keeps U / n_valid
 // in words 0 / 1; `E <= 256` per the API, one word per thread).
@@ -18166,8 +20443,25 @@ void launch_exl3_w4a8_dense(void* stream,
         w4_try_bm16_fq_p19(s, static_cast<const uint16_t*>(x_bf16), w, y_out, dw, M, sk, out_is_f32)) {
         return;
     }
+    // [P29-W5] `MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5` (default 1): the single target as ONE P29W3 ordered-ticket `dense_bm16_multi_fq_p29w3`
+    // launch (count 1: `min(G, M)` producer workgroups quantize each row ONCE, every workgroup then runs the `bm16` body) instead of the P21
+    // `dense_bm16_multi_fused` (count 1) below, whose every workgroup re-quantizes all M rows (`k_exl3_w4a8_dense_bm16_multi_fused<6, true,
+    // 2, false>` = 20.5 us per GQA `o_proj` in the P29-W4 profile). False = nothing launched (predicates of `w4_try_multi_fq_p29w3`: M = 2..16,
+    // `M >= wmma_min_m`, `mul24` k_bits 3 / 4 / 5 / 6 / 8, K <= 4096, ATOMIC_SK = 2, BM16_PF >= 4, MULTI != 0) -> the routes below, unchanged.
+    // 0-bit-diff (exact int32 Split-K partials, the same quantizer / `bm16` body / FP32 epilogue as the had_quant + `dense_bm16` chain).
+    if (!simt && fmode == 0u && w4_single_fq_p29w5_mode() != 0u) {
+        Exl3W4A8MultiTarget t1;
+        t1.w          = w;
+        t1.y_out      = y_out;
+        t1.out_is_f32 = out_is_f32;
+        if (w4_try_multi_fq_p29w3(s, static_cast<const uint16_t*>(x_bf16), &t1, 1u, dense_ws, M, wmma_min_m, force_simt)) return;
+    }
     // [P21-W2] `MAGNETO_EXL3_W4A8_MULTI_MIXED_P21` (c): the same `had_quant_nosum[_reg]` + `dense_bm16` (M = 2..16, `mul24`, any `k_bits`,
     // e.g. `o_proj` kb 6) as ONE spin-free `dense_bm16_multi_fused` (count 1) launch.
+    // [P29-W4] note: this is why a single-target KB 6 `o_proj` (K <= 2048, M = 2..16) profiles as
+    // `k_exl3_w4a8_dense_bm16_multi_fused<6, true, 2, false>` and not `dense_bm16_fused`: `BM16_FUSED` is opt-in (unset -> fmode 0),
+    // `DENSE_FUSE_Q_P19` defaults to 0, `BM16_W13` defaults to 0 (kRoll = false) and the P24 pair grid needs pairs * SK >= 64. Same
+    // body as `dense_bm16_fused` (`gnb == nb`) plus the in-kernel atomic Split-K reduce (no `sk_reduce_had_zs` launch): by design.
     if (!simt && fmode == 0u &&
         w4_try_dense_fused_p21(s, static_cast<const uint16_t*>(x_bf16), w, y_out, dw, M, sk, out_is_f32)) {
         return;
@@ -18202,6 +20496,18 @@ void launch_exl3_w4a8_dense_recon(void* stream,
                           recon_scratch != nullptr && (reinterpret_cast<uintptr_t>(recon_scratch) & 15u) == 0u &&
                           recon_scratch_bytes >= static_cast<uint64_t>(w.K) * 128u && w4_recon_i8_w16_enabled() &&
                           M >= w4_recon_i8_min_m() && M >= wmma_min_m;
+    // [P28-W2] `MAGNETO_EXL3_W4A8_WIDE_PF_P28`: `M >= 512` k_bits 3 (which `shape_ok` above excludes) and 4 / 5 / 6 on the wide
+    // reconstruct-once route; same quantizer launch, same scratch contract (16 B aligned, >= one 128-column chunk), ahead of the recon knobs.
+    if (!force_simt && dense_ws != nullptr && recon_scratch != nullptr && M >= wmma_min_m &&
+        (reinterpret_cast<uintptr_t>(recon_scratch) & 15u) == 0u && recon_scratch_bytes >= static_cast<uint64_t>(w.K) * 128u &&
+        w4_wide_pf_p28_ok(w, M)) {
+        hipStream_t s  = static_cast<hipStream_t>(stream);
+        DenseWs     dw = w4_bind_dense(dense_ws, M, w.K, w.N);
+        w4_launch_had_quant_nosum(s, static_cast<const uint16_t*>(x_bf16), static_cast<const __half*>(w.suh_f16), dw, M, w.K,
+                                  avoid_2048_wave_stall(M, 1u, 256u));
+        w4_launch_wide_p28(s, w, y_out, dw, recon_scratch, recon_scratch_bytes, M, out_is_f32);
+        return;
+    }
     if (!eligible) {
         launch_exl3_w4a8_dense(stream, x_bf16, w, y_out, dense_ws, M, out_is_f32, wmma_min_m, force_simt);
         return;
@@ -18279,6 +20585,8 @@ void launch_exl3_w4a8_dense_preq(void* stream,
         return;
     }
     const bool simt = force_simt || M < wmma_min_m;
+    // [P28-W2] `MAGNETO_EXL3_W4A8_WIDE_PF_P28`: k_bits 3..6 prefill (`M >= 512`) on the wide reconstruct-once route (ahead of P19).
+    if (!simt && w4_try_preq_wide_p28(s, w, y_out, dense_ws, dw, M, out_is_f32)) return;
     // [P19-W1] `MAGNETO_EXL3_W4A8_DENSE_PF_P19`: prefill (`M >= recon min M`) reconstruct-once over the pre-quantized rows.
     if (!simt && w4_try_preq_recon_p19(s, w, y_out, dense_ws, dw, M, out_is_f32)) return;
     w4_dense_from_a_i8(s, w, y_out, dw, M, out_is_f32, sk, simt);
@@ -18957,21 +21265,26 @@ constexpr uint32_t kW4P22SmallLds = static_cast<uint32_t>(sizeof(W4SharedMlpBody
 static_assert(sizeof(W4DedupW13PreqLds<8u>) <= kW4P22CoLdsMax && sizeof(W4SimtW13SkLds) <= kW4P22CoLdsMax &&
                   kW4P22SmallLds <= kW4P22CoLdsMax,
               "co-dispatch LDS structs must fit one workgroup");
+// [P29] routed `dedup_w13_preq_p29` structs: 20,736 / 24,832 B (kNbCols 1 / 2) -> max(routed, shared) stays <= 27,664 B (Qwen4 decode).
+static_assert(sizeof(W4DedupW13PreqP29Lds<1u>) <= kW4P22CoLdsMax && sizeof(W4DedupW13PreqP29Lds<2u>) <= kW4P22CoLdsMax,
+              "[P29] co-dispatch LDS structs must fit one workgroup");
 
 inline uint32_t w4_p22_max_u32(uint32_t a, uint32_t b) noexcept { return (a > b) ? a : b; }
 
-template <uint32_t kKind>
+// [P28-W1] `kNoInv` (default false = the P22 / P23 co-dispatch bodies, unchanged): the `global_inv = 0` body instances used by
+// `k_exl3_w4a8_moe_gudn_p28<.., kSh = true, kKind>`.
+template <uint32_t kKind, bool kNoInv = false>
 __device__ __forceinline__ void w4_p22_shared_part(const W4P22ShArgs& a, uint8_t* dyn) {
     if constexpr (kKind == 2u) {
         // struct at offset 0, the body's own dynamic rows at `kW4P22Mlp1pDynOff` (16 B aligned)
-        w4_shared_mlp_med_1p_body<4u, 4u, true>(reinterpret_cast<W4SharedMlp1pLds*>(dyn), dyn + kW4P22Mlp1pDynOff, a.x, a.gi, a.gsuh,
-                                                a.usuh, a.tg, a.tu, a.gsvh, a.usvh, a.dsuh, a.td, a.dsvh, a.shd, nullptr, a.sg, a.part,
-                                                a.hr, a.am, a.done, a.M, a.K, a.I, a.N, a.SKp, 1u);
+        w4_shared_mlp_med_1p_body<4u, 4u, true, kNoInv>(reinterpret_cast<W4SharedMlp1pLds*>(dyn), dyn + kW4P22Mlp1pDynOff, a.x, a.gi,
+                                                        a.gsuh, a.usuh, a.tg, a.tu, a.gsvh, a.usvh, a.dsuh, a.td, a.dsvh, a.shd, nullptr,
+                                                        a.sg, a.part, a.hr, a.am, a.done, a.M, a.K, a.I, a.N, a.SKp, 1u);
     } else {
         static_assert(kKind == 0u, "co-dispatch shared kinds: 0 = small, 2 = med_1p");
-        w4_shared_mlp_body<4u, 4u, true, kW4MlpMaxM>(a.x, a.gi, a.gsuh, a.usuh, a.tg, a.tu, a.gsvh, a.usvh, a.dsuh, a.td, a.dsvh,
-                                                     a.shd, nullptr, a.sg, a.part, a.hr, a.am, a.done, a.M, a.K, a.I, a.N, a.SKp,
-                                                     1u, reinterpret_cast<W4SharedMlpBodyLds<kW4MlpMaxM>*>(dyn));
+        w4_shared_mlp_body<4u, 4u, true, kW4MlpMaxM, kNoInv>(a.x, a.gi, a.gsuh, a.usuh, a.tg, a.tu, a.gsvh, a.usvh, a.dsuh, a.td, a.dsvh,
+                                                             a.shd, nullptr, a.sg, a.part, a.hr, a.am, a.done, a.M, a.K, a.I, a.N, a.SKp,
+                                                             1u, reinterpret_cast<W4SharedMlpBodyLds<kW4MlpMaxM>*>(dyn));
     }
 }
 
@@ -18979,7 +21292,9 @@ __device__ __forceinline__ void w4_p22_shared_part(const W4P22ShArgs& a, uint8_t
 // `u >= rgy >= P >= counts[0]` padding blocks exit in the body's first predicate) + the shared body on the rest.
 // [P25-W4] `KBR` = routed gate / up `k_bits` (4 = the pre-P25 kernel, textually the same body; 3 = 3bpw routed experts). The shared
 // expert body stays `<4, 4>` (the shared expert keeps 4bpw; `w4_p22_shared_co_prepare` requires shared k_bits 4).
-template <uint32_t KBR, uint32_t kTile, uint32_t kKind>
+// [P29] `kP29` (default 0 = the legacy routed body, textually unchanged): 1 / 2 = the routed slice runs `w4_moe_dedup_w13_preq_p29_body<KBR,
+// kP29>` (block `b` = `(bx, u) = (b % rgx, b / rgx)` of the P29 grid, `bx` = column-block group) on the same aliased dynamic region.
+template <uint32_t KBR, uint32_t kTile, uint32_t kKind, uint32_t kP29 = 0u>
 __global__ __launch_bounds__(512)
 void k_exl3_w4a8_p22_dedup_w13_shared(const uint32_t* __restrict__ tg,
                                       const uint32_t* __restrict__ tu,
@@ -18995,8 +21310,14 @@ void k_exl3_w4a8_p22_dedup_w13_shared(const uint32_t* __restrict__ tg,
     extern __shared__ __attribute__((aligned(16))) uint8_t s_w4_fused_dyn[];
     const uint32_t b = blockIdx.x;
     if (b < n_routed) { // workgroup-uniform
-        w4_moe_dedup_w13_preq_body<KBR, KBR, true, kTile>(b % rgx, b / rgx, tg, tu, svg, svu, dsuh, ws, K, I,
-                                                          reinterpret_cast<W4DedupW13PreqLds<kTile>*>(s_w4_fused_dyn));
+        if constexpr (kP29 != 0u) {
+            static_assert(kTile == 4u && (KBR == 3u || KBR == 4u) && kP29 <= 2u, "[P29] routed body: 4-pair tiles, k_bits 3 / 4");
+            w4_moe_dedup_w13_preq_p29_body<KBR, kP29>(b % rgx, b / rgx, tg, tu, svg, svu, dsuh, ws, K, I,
+                                                     reinterpret_cast<W4DedupW13PreqP29Lds<kP29>*>(s_w4_fused_dyn));
+        } else {
+            w4_moe_dedup_w13_preq_body<KBR, KBR, true, kTile>(b % rgx, b / rgx, tg, tu, svg, svu, dsuh, ws, K, I,
+                                                              reinterpret_cast<W4DedupW13PreqLds<kTile>*>(s_w4_fused_dyn));
+        }
         return;
     }
     w4_p22_shared_part<kKind>(sh, s_w4_fused_dyn);
@@ -19047,27 +21368,48 @@ inline void w4_p22_co_grid(uint32_t n_routed0, uint32_t G, uint32_t& total, uint
 }
 
 // Replaces `w4_launch_moe_dedup_w13_preq_t<KBR, KBR, true, kTile>` (same routed grid, linearized) + the standalone shared launch.
+// [P29] `p29_cols` (default 0 = the legacy routed body): the caller's `MAGNETO_EXL3_W4A8_DEDUP_W13_P29` request; with 4-pair tiles the
+// routed slice runs `dedup_w13_preq_p29<KBR, w4_p29_nbcols(..)>` on its own grid `(I / 128 / kNbCols [+ bump], P [+ 1])` (linearized) and
+// the aliased dynamic region is sized max(P29 struct, shared struct [+ `med_1p` rows]).
 template <uint32_t KBR, uint32_t kTile>
 inline void w4_p22_launch_dedup_w13_shared(hipStream_t s, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u, const __half* dsuh,
-                                           const W4MoeWs& mw, uint32_t P, const W4P22ShCo& co, float* shd) {
+                                           const W4MoeWs& mw, uint32_t P, const W4P22ShCo& co, float* shd, uint32_t p29_cols = 0u) {
+    uint32_t nbc = 0u; // [P29] 0 = legacy routed body, else column blocks per routed workgroup
+    if constexpr (kTile == 4u && (KBR == 3u || KBR == 4u)) nbc = w4_p29_nbcols(p29_cols, g.N);
+    (void)p29_cols;
     uint32_t gx = 0u, gy = 0u;
-    w4_dedup_grid(g.N >> 7, P, 512u, gx, gy);
+    w4_dedup_grid((g.N >> 7) / ((nbc == 0u) ? 1u : nbc), P, 512u, gx, gy);
     uint32_t total = 0u, n_routed = 0u;
     w4_p22_co_grid(gx * gy, co.G, total, n_routed);
     W4P22ShArgs a = co.a;
     a.shd         = shd;
     // ONE aliased dynamic region: max(routed body struct, shared body struct [+ `med_1p` rows]) (caller-checked <= 64 KiB).
-    const uint32_t routed_lds = static_cast<uint32_t>(sizeof(W4DedupW13PreqLds<kTile>));
+    const uint32_t routed_lds = (nbc == 2u)   ? static_cast<uint32_t>(sizeof(W4DedupW13PreqP29Lds<2u>))
+                                : (nbc == 1u) ? static_cast<uint32_t>(sizeof(W4DedupW13PreqP29Lds<1u>))
+                                              : static_cast<uint32_t>(sizeof(W4DedupW13PreqLds<kTile>));
     const uint32_t shared_lds = (co.kind == 2u) ? (kW4P22Mlp1pDynOff + co.dyn_lds) : kW4P22SmallLds;
     const uint32_t dyn        = w4_p22_max_u32(routed_lds, shared_lds);
-    auto go = [&]<uint32_t kKind>() {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_p22_dedup_w13_shared<KBR, kTile, kKind>), dim3(total), dim3(512), dyn, s,
+    auto go = [&]<uint32_t kKind, uint32_t kP29>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_p22_dedup_w13_shared<KBR, kTile, kKind, kP29>), dim3(total), dim3(512), dyn, s,
                            static_cast<const uint32_t*>(g.trellis_i16),
                            static_cast<const uint32_t*>(u.trellis_i16), static_cast<const __half*>(g.svh_f16),
                            static_cast<const __half*>(u.svh_f16), dsuh, mw, g.K, g.N, gx, n_routed, a);
     };
-    if (co.kind == 2u) go.template operator()<2u>();
-    else               go.template operator()<0u>();
+    auto go_kind = [&]<uint32_t kP29>() {
+        if (co.kind == 2u) go.template operator()<2u, kP29>();
+        else               go.template operator()<0u, kP29>();
+    };
+    if constexpr (kTile == 4u && (KBR == 3u || KBR == 4u)) {
+        if (nbc == 2u) {
+            go_kind.template operator()<2u>();
+            return;
+        }
+        if (nbc == 1u) {
+            go_kind.template operator()<1u>();
+            return;
+        }
+    }
+    go_kind.template operator()<0u>();
 }
 
 // Replaces the `sk_simt > 1` branch of `w4_launch_moe_simt_w13_t<KBR, KBR, true>` (same routed grid, linearized; the separate
@@ -19181,6 +21523,84 @@ inline void w4_p23_launch_dedup_w13_w10_shared(hipStream_t s, const uint16_t* x,
     else               go.template operator()<0u>();
 }
 
+// [P29-W2] `MAGNETO_EXL3_W4A8_W10_P29W2`: the P23 co-dispatch with the routed slice running `w4_moe_dedup_w13_w10_p29w2_body<KBR, kNbCols>`
+// (block `b` = `(bx, u) = (b % rgx, b / rgx)` of the P29-W2 grid, `bx` = column-block group; padding blocks exit in its first predicate)
+// on the same aliased dynamic region; the shared slice is the unchanged `w4_p22_shared_part`. Routed LDS 16,672 B <= the legacy W10
+// struct (16,768 B) -> the dynamic size max(routed, shared) never grows (<= 27,664 B at M = 16, I = 512: 2 workgroups / CU).
+static_assert(sizeof(W4DedupW13W10P29W2Lds) <= kW4P22CoLdsMax, "[P29-W2] co-dispatch LDS structs must fit one workgroup");
+
+// [P29-W6] `kNoInv` (`MAGNETO_EXL3_W4A8_W13_NOINV_P29W6`, default false = the P29-W2 kernel, textually unchanged): the shared slice runs
+// `w4_p22_shared_part<kKind, /*kNoInv=*/true>` -- the `MOE_GUDN_P28` `global_inv = 0` bodies: release-only Split-K arrival
+// (`w4_sk_arrive_last_rel`), release-only strip-ready bump, relaxed strip-ready spin, partials / `hr_ws` / `am_ws` / `sg` through
+// `w4_ld_agent_*` -- instead of `w4_sk_arrive_last` (`__threadfence` x 2), the producer epilogue's `__threadfence` and the consumer's
+// acquire spin + `__threadfence`, which were every `global_inv` of this kernel. Routed slice audit (`w4_moe_dedup_w13_w10_p29w2_body`,
+// `w4_had128_quant_rows_p29w2`, `w4_tiles_issue`, `w4_sdot_one_reg_p29`, `w4_sdot_reduce`, `w4_moe_epi128`, `w4_moe_quant_mid128`):
+// LDS-only `lds_barrier()` x 4, no `__syncthreads`, no fence, no atomic; every global it reads (`ws.counts` / `off` / `toff` / `sorted`,
+// `x`, trellis, scales) was written by an EARLIER launch -> unchanged for both values of `kNoInv`. The shared output `shd` (= `acc_i32`) and
+// `sg` are consumed by the NEXT launch (`dedup_w2[_p24]` P18 finalize fold): kernel boundary, no in-kernel acquire needed. Same values,
+// same FP32 expressions -> 0-bit-diff vs `kNoInv = false`.
+template <uint32_t KBR, uint32_t kNbCols, uint32_t kKind, bool kNoInv = false>
+__global__ __launch_bounds__(512)
+void k_exl3_w4a8_p23_dedup_w13_w10_shared_p29w2(const uint16_t* __restrict__ x_bf16,
+                                                const __half* __restrict__ gsuh,
+                                                const __half* __restrict__ usuh,
+                                                const uint32_t* __restrict__ tg,
+                                                const uint32_t* __restrict__ tu,
+                                                const __half* __restrict__ svg,
+                                                const __half* __restrict__ svu,
+                                                const __half* __restrict__ dsuh,
+                                                W4MoeWs ws,
+                                                uint32_t K,
+                                                uint32_t I,
+                                                uint32_t topk,
+                                                uint32_t rgx,
+                                                uint32_t n_routed,
+                                                W4P22ShArgs sh) {
+    extern __shared__ __attribute__((aligned(16))) uint8_t s_w4_fused_dyn[];
+    const uint32_t b = blockIdx.x;
+    if (b < n_routed) { // workgroup-uniform
+        w4_moe_dedup_w13_w10_p29w2_body<KBR, kNbCols>(b % rgx, b / rgx, x_bf16, gsuh, usuh, tg, tu, svg, svu, dsuh, ws, K, I, topk,
+                                                      reinterpret_cast<W4DedupW13W10P29W2Lds*>(s_w4_fused_dyn));
+        return;
+    }
+    w4_p22_shared_part<kKind, kNoInv>(sh, s_w4_fused_dyn);
+}
+
+// Replaces `w4_p23_launch_dedup_w13_w10_shared<KBR, kNbCols>` (same routed grid `(ceil(I / 128 / kNbCols) [+ bump], P [+ 1])`, linearized,
+// same shared tickets) when the caller's `w4_w10_p29w2_cols` request is `kNbCols`.
+// [P29-W6] `no_inv` (default false = the P29-W2 launch): the `kNoInv = true` instance (`MAGNETO_EXL3_W4A8_W13_NOINV_P29W6`, resolved by the
+// caller). Same grid / LDS / arguments.
+template <uint32_t KBR, uint32_t kNbCols>
+inline void w4_p23_launch_dedup_w13_w10_shared_p29w2(hipStream_t s, const uint16_t* x, const Exl3MoeGroupView& g,
+                                                     const Exl3MoeGroupView& u, const __half* dsuh, const W4MoeWs& mw, uint32_t P,
+                                                     uint32_t topk, const W4P22ShCo& co, float* shd, bool no_inv = false) {
+    static_assert((KBR == 3u || KBR == 4u) && (kNbCols == 1u || kNbCols == 2u), "[P29-W2] routed body: k_bits 3 / 4, 1 / 2 column blocks");
+    uint32_t gx = 0u, gy = 0u;
+    w4_dedup_grid(((g.N >> 7) + kNbCols - 1u) / kNbCols, P, 512u, gx, gy); // the W10 launch's grid
+    uint32_t total = 0u, n_routed = 0u;
+    w4_p22_co_grid(gx * gy, co.G, total, n_routed);
+    W4P22ShArgs a = co.a;
+    a.shd         = shd;
+    // ONE aliased dynamic region: max(routed P29-W2 struct, shared body struct [+ `med_1p` rows]) (caller-checked <= 64 KiB).
+    const uint32_t routed_lds = static_cast<uint32_t>(sizeof(W4DedupW13W10P29W2Lds));
+    const uint32_t shared_lds = (co.kind == 2u) ? (kW4P22Mlp1pDynOff + co.dyn_lds) : kW4P22SmallLds;
+    const uint32_t dyn        = w4_p22_max_u32(routed_lds, shared_lds);
+    auto go = [&]<uint32_t kKind, bool kNoInv>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_p23_dedup_w13_w10_shared_p29w2<KBR, kNbCols, kKind, kNoInv>), dim3(total), dim3(512),
+                           dyn, s, x, static_cast<const __half*>(g.suh_f16), static_cast<const __half*>(u.suh_f16),
+                           static_cast<const uint32_t*>(g.trellis_i16), static_cast<const uint32_t*>(u.trellis_i16),
+                           static_cast<const __half*>(g.svh_f16), static_cast<const __half*>(u.svh_f16), dsuh, mw, g.K, g.N, topk, gx,
+                           n_routed, a);
+    };
+    if (no_inv) { // [P29-W6]
+        if (co.kind == 2u) go.template operator()<2u, true>();
+        else               go.template operator()<0u, true>();
+        return;
+    }
+    if (co.kind == 2u) go.template operator()<2u, false>();
+    else               go.template operator()<0u, false>();
+}
+
 // Extra P22 inputs of `w4_launch_moe_forward_impl` (nullptr = the pre-P22 behavior, byte-for-byte the same launches).
 struct W4P22Ext {
     void*            recon_scratch;
@@ -19188,10 +21608,17 @@ struct W4P22Ext {
     bool             dedup_precomputed;
     const W4P22ShCo* sh;      // [P22-W1] SHARED_FUSE_P22 co-dispatch operands (nullptr = none)
     bool*            sh_done; // set to true iff the co-dispatch + fold ran (never nullptr when `sh != nullptr`)
+    // [P28-W1] `MAGNETO_EXL3_W4A8_MOE_GUDN_P28` single-launch decode MoE (see `exl3_w4a8_launchers.hpp`):
+    //   0 = never (`_recon_p22` / `_fused_p22` / every pre-P28 caller), 1 = knob-driven (`launch_exl3_w4a8_moe_p22`),
+    //   2 = forced (`launch_exl3_w4a8_moe_gudn_p28`: nothing else is launched when GUDN declines, `gudn_ran` reports the outcome).
+    uint32_t         gudn;
+    bool*            gudn_ran; // set to true iff the GUDN kernel was launched (may be nullptr)
 };
 
 // Routed-side requirements of the co-dispatch (evaluated where the route is chosen): `mul24` gate / up with `k_bits` 4 or ([P25-W4]) the
 // uniform 3bpw pair (3, 3) (the instantiated co-dispatch kernels: `KBR` in {4, 3}), F32 routed output, no fused prefill combine.
+// [P27-C] The co-dispatch kernels read only gate / up trellis + the down `suh` (k_bits-free), and the following w2 dispatches on the down
+// group's own `k_bits`: the (3, 3, 4) layer co-dispatches through the `KBR = 3` instances unchanged.
 inline bool w4_p22_co_routed_ok(const W4P22Ext* ext, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u, bool out_is_f32,
                                 const void* cfz) noexcept {
     return ext != nullptr && ext->sh != nullptr && ext->sh_done != nullptr && out_is_f32 && cfz == nullptr && kW4ZeroSum<true> &&
@@ -19309,7 +21736,10 @@ inline uint32_t w4_p22_dedup_tile_sel(uint32_t M, uint32_t topk, const Exl3MoeGr
     if (!(M >= 2u && M <= exl3_moe_dedup_max_m() && P <= exl3_moe_dedup_p_max() && K <= 2048u)) return 0u;
     const uint32_t i64m = w4_moe_i64_mode();
     const bool     i64  = (i64m == 1u) || (i64m == 2u) || (i64m >= 3u && M <= kW4MoeAccFixedRows);
-    if (w4_dedup_fused_mode() >= 1u && i64 && I <= kW4DedupFusedMaxI && d.codebook == g.codebook) return kW4DedupFusedTile;
+    if (w4_dedup_fused_mode() >= 1u && i64 && I <= kW4DedupFusedMaxI && d.codebook == g.codebook &&
+        w4_dedup_fused_kb_ok(g.k_bits, u.k_bits, d.k_bits)) { // [P27-C] mirror of the impl's fused-route predicate
+        return kW4DedupFusedTile;
+    }
     if (w4_dedup_wmma_fused_mode() >= 1u && M >= 5u && g.codebook == 3u && kW4ZeroSum<true> && (I >> 7) <= kW4DedupWmmaMaxKg) {
         return kW4DedupWmmaTile;
     }
@@ -19321,9 +21751,10 @@ inline uint32_t w4_p22_dedup_tile_sel(uint32_t M, uint32_t topk, const Exl3MoeGr
     const uint32_t w10_mode   = w4_dedup_w10_mode();
     const bool     w10_ok     = w10_mode >= 1u && !preq && !wmma && w4_dedup_opt_mode() >= 1u && w4_dedup_opt2_mode() < 1u;
     const bool     t4_w10     = w10_ok && !tile4_knob && !w4_dedup_tile4_max_m_explicit();
+    const bool     t4_m16     = w4_dedup_t4_m16_p29(M, wmma, tile4_knob); // [P29] `DEDUP_TILE4_M16_P29`
     return wmma ? kW4DedupWmmaTile
                 : (tile4_knob ? ((w4_dedup_tile4_mode() >= 1u) ? 4u : 8u)
-                              : ((t4_w10 || M <= exl3_moe_dedup_tile4_max_m()) ? 4u : 8u));
+                              : ((t4_w10 || t4_m16 || M <= exl3_moe_dedup_tile4_max_m()) ? 4u : 8u));
 }
 
 // [P16-W10] Shared-expert operands of the fused combine (`launch_exl3_w4a8_moe_forward_fused`).
@@ -19335,6 +21766,536 @@ struct W4CombineFuse {
     bool         out_is_f32;
     void*        fallback;    // F32 routed output when the fused (non-atomic prefill) path does not apply; may be nullptr
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 28 [P28-W1]: `MAGNETO_EXL3_W4A8_MOE_GUDN_P28` -- ONE-launch decode routed MoE (M = 1..8):
+//   gate + up (`sdot4`) -> SiLU * up -> `H128(act * dsuh)` -> per-128 `i8` quant (`mid`) -> down (`sdot4`) -> `int64` atomics ->
+//   in-kernel finalize (P18) [-> `r + sg * s` fold of the co-dispatched shared expert (P22)].
+// ---------------------------------------------------------------------------------------------------------------
+// Replaces, on the routes it covers, the `simt_w13[_sk]` (M = 1, [+ P22 shared co-dispatch]) / dedup (M = 2..8) `w13` launch(es) and the
+// `simt_w2` / `dedup_w2` (+ P18 finalize) launch by ONE launch. Roles come from an ORDERED TICKET drawn at entry (`done[kW4GudnTicket]`,
+// the `shared_mlp_small` / rocPRIM ordered-block pattern):
+//   tickets [0, n_prod)                 PRODUCER (pair, 128-row chunk `nb` of I, Split-K slice `sk`): exactly the `simt_w13_sk` body
+//       (`kOpt` 4-deep trellis stream, register `had128` quantizer of `x * suh_e`, `sdot4` slice dots); SK = 1: dots via LDS, SK = 2: the
+//       `simt_w13_sk` partials + a release-only `w4_moe_fin_ticket` arrival (`done[kW4GudnSkBase + pair * I / 128 + nb]`, sanitized; the
+//       last slice reads the partials through agent-scope atomic loads, no `__threadfence`); the chunk's (last) producer runs the
+//       textual `simt_w13_epi` (`w4_moe_epi128` + `w4_moe_quant_mid128`) into the pair's 128 B `mid` slice + `mid_sc` / `mid_sum` (the MoE
+//       workspace rows, L2 resident: 512 B + 32 B per pair at I = 512), agent-scope RELEASE fence (write-back only, no invalidate), and bumps
+//       the pair's ready counter `done[kW4GudnReadyBase + pair]`.
+//   tickets [n_prod, n_prod + n_cons)   CONSUMER (pair, 128-column block `nbo` of N): thread 0 spins (relaxed agent-scope loads + `s_sleep`,
+//       hang guard `kW4MlpSpinMax`) until the ready counter equals I / 128; the pair's `mid` row + per-chunk scales are staged into LDS through
+//       agent-scope atomic loads (served by L2 -> no acquire fence, `global_inv = 0`), then the textual `simt_w2<KB, mul24, kI64>` body
+//       (ascending-`kg` FP32 fold, `had128_sg`, `* svd * wt`, `w4_moe_add_i64x4`), and the P18 arrival on `done[nbo]`.
+//   tickets >= n_prod + n_cons          `2048 k +- 64` stall padding: exit.
+// A consumer only waits for producers, which hold SMALLER tickets, i.e. are already running -> forward progress without co-residency.
+// Dropped pairs (invalid expert id) produce nothing; their consumers arrive without waiting (exactly `simt_w2<.., kFin>`).
+// `rows_exact` / 0-bit-diff: every per-pair expression is textually the `simt_w13_sk` (+ fused epi) / `simt_w2` one, the dots are exact
+// `int32` sums (Split-K 1 or 2: identical), and the `int64` fixed-point accumulation is order-free -> bitwise == `MOE_GUDN_P28 = 0` (and ==
+// `launch_exl3_w4a8_moe_forward`) for every M, so row m of any M equals the M = 1 call on row m.
+// Shared expert (`W4P22ShCo` kind 0 = `shared_mlp_small`, M <= 4, or kind 2 = `shared_mlp_med_1p`, M = 5..16 single pass: whichever the
+// P22 co-dispatch prepared): its G persistent workgroups are APPENDED to the grid (P22 convention:
+// own ordered tickets / counters in the shared workspace, plain F32 output into the routed `acc_i32` slice); every shared CONSUMER (one per
+// 128-column block of N) additionally arrives on the routed `done[nbd]` after its stores (arrival limit P + 1), so the last arriver of each
+// column block runs the P22 fold `r` / `bf16(r + sg * s)` (TP = 1) / `r + sg * s` (TP = 2) with the shared values read through agent-scope
+// atomic loads -> 0-bit-diff vs `launch_exl3_w4a8_moe_forward` + `launch_exl3_w4a8_shared_mlp_acc`.
+// `done[]` word map of the routed workspace (all zero at entry by the `int64` modes' header contract, all zero again at exit):
+//   [0, N / 128) P18 column blocks | [64, 128) Split-K arrivals (SK = 2) | [128, 128 + P) pair ready counters | 252 ticket | 255 P18 global.
+// The ready counters are re-zeroed by the P18 global last arriver (every consumer has left its spin by then); the ticket self-wraps.
+// Dirty headers: EVERY word above is `w4_done_sanitize`d before its first bump (ticket / column block / global / Split-K / ready: values >=
+// their in-launch limit are foreign and CAS-ed to 0), so a header poisoned with out-of-range garbage (e.g. 0xA5A5A5A5) self-heals in the
+// same launch and is all-zero afterwards. `acc_i64` garbage is NOT detectable (the `int64` decode routes' shared contract: zero at entry via
+// the persistent workspace, or `MAGNETO_EXL3_W4A8_MOE_I64 = 1`'s per-call header + `acc_i64` memset, which runs BEFORE the GUDN launch).
+// `global_inv = 0` on EVERY instance: the routed roles use release fences + relaxed agent-scope atomics only, and the `kSh = true`
+// instances run the shared bodies as `w4_p22_shared_part<kKind, /*kNoInv=*/true>` (release-only Split-K arrival, relaxed strip-ready spin,
+// `hr_ws` / `am_ws` / partials / `sg` through `w4_ld_agent_*`; no `__threadfence`, no acquire). No `__syncthreads` anywhere.
+// Router-dedup tables (`dedup_precomputed`): GUDN indexes `(pair = m * topk + k)` straight from `ids` / `wts` and never reads `sorted` /
+// `off` / `toff` / `counts`; the table writer only touches those slices (no `done[]` word), and the GUDN global last arriver re-zeroes
+// `counts[]`, so an unused precomputed table leaves no state behind.
+constexpr uint32_t kW4GudnMaxM      = 8u;
+constexpr uint32_t kW4GudnMaxTopk   = 8u;
+constexpr uint32_t kW4GudnMaxP      = kW4GudnMaxM * kW4GudnMaxTopk; // 64
+constexpr uint32_t kW4GudnMaxI      = 512u;
+constexpr uint32_t kW4GudnMaxKg     = kW4GudnMaxI / 128u; // 4 (the `simt_w2` `num_kg <= 4` body)
+constexpr uint32_t kW4GudnK         = 2048u;
+constexpr uint32_t kW4GudnMaxNb     = 64u;  // N <= 8192
+constexpr uint32_t kW4GudnSkBase    = 64u;  // done[64 .. 128): Split-K arrivals, SK = 2 only (P * I / 128 <= 64)
+constexpr uint32_t kW4GudnSkWords   = 64u;
+constexpr uint32_t kW4GudnReadyBase = 128u; // done[128 .. 128 + P): per-pair `mid` ready counters
+constexpr uint32_t kW4GudnTicket    = kW4MoeDoneWords - 4u; // done[252]
+static_assert(kW4GudnMaxNb <= kW4GudnSkBase && kW4GudnSkBase + kW4GudnSkWords <= kW4GudnReadyBase &&
+                  kW4GudnReadyBase + kW4GudnMaxP <= kW4GudnTicket && kW4GudnTicket < kW4MoeFinGlobalWord,
+              "[P28-W1] GUDN done[] words must not overlap");
+static_assert(kW4GudnMaxNb <= kW4MoeFinMaxNb, "[P28-W1] GUDN column-block counters below the P18 global word");
+
+// Knob (env read ONCE -> `HipGraph`-invariant; hook `-1` = env / default, `0` / `1` / `2` force, values > 2 clamp to 2).
+//   0 = off; 1 (default) = every supported `launch_exl3_w4a8_moe_p22` call M = 1..8, with a prepared shared co-dispatch (kind 0 or 2)
+//   folded in and a precomputed router-dedup table ignored; 2 = the conservative A/B arm (shared only at M = 1, `dedup_precomputed`
+//   calls and M = 2..8 shared calls stay on the P22 / P23 routes).
+std::atomic<int>      g_exl3_w4a8_moe_gudn_p28_override{-1};
+std::atomic<uint64_t> g_exl3_w4a8_moe_gudn_p28_launches{0u}; // GUDN kernel launches (host-side, monotonically increasing)
+inline uint32_t w4_moe_gudn_p28_mode() noexcept {
+    static const uint32_t v = w4_env_u32("MAGNETO_EXL3_W4A8_MOE_GUDN_P28", 0u, 2u);
+    return w4_p20_mode(g_exl3_w4a8_moe_gudn_p28_override, v, 2u);
+}
+
+struct W4GudnArgs {
+    const uint16_t* x;    // [M][2048] BF16
+    const int32_t*  ids;  // [P]
+    const float*    wts;  // [P]
+    const __half*   gsuh; // [E][2048]
+    const __half*   usuh;
+    const uint32_t* tg;   // gate / up trellis (KB13)
+    const uint32_t* tu;
+    const __half*   svg;  // [E][I]
+    const __half*   svu;
+    const __half*   dsuh; // [E][I]
+    const uint32_t* td;   // down trellis (KBD)
+    const __half*   svd;  // [E][N]
+    uint32_t        E, I, N, P, topk, SK, n_prod, n_cons, n_routed, fin_limit;
+};
+
+// Routed workgroup LDS (one dynamic region; with the shared co-dispatch it aliases the shared body's struct). ~9.9 KiB
+// (4,256 producer struct + 1,024 dots + 512 `mid` + 32 scales + 4,096 down dots + flags).
+struct W4GudnLds {
+    W4SimtW13SkLds       pr;                            // producer: quantized gate / up rows, wave amax / sums, row scales, Split-K flag
+    alignas(16) int32_t  s_dot[2][128];                 // producer (SK = 1): gate / up column dots of the 128-row chunk
+    alignas(16) uint32_t s_mid[kW4GudnMaxI / 4u];       // consumer: the pair's quantized `mid` row (I bytes)
+    float                s_msc[kW4GudnMaxKg];           // consumer: `mid_sc[pair][kg]`
+    int32_t              s_msu[kW4GudnMaxKg];           // consumer: `mid_sum[pair][kg]`
+    alignas(16) int32_t  sm_4[kW4GudnMaxKg][2][128];    // consumer: per-`kg` even / odd k-tile down dots (the `simt_w2` `sm_4`)
+    uint32_t             s_role;                        // ordered ticket
+    uint32_t             s_ok;                          // consumer: ready flag
+    uint32_t             s_fin;                         // P18 arrival flag
+};
+static_assert(sizeof(W4GudnLds) <= kW4P22CoLdsMax, "[P28-W1] GUDN LDS must fit one workgroup");
+
+// The `simt_w13_epi` body of one 128-row chunk (wave 0): textually `w4_moe_simt_w13_sk_body`'s fused epilogue.
+__device__ __forceinline__ void w4_gudn_mid_epi(int4 ga, int4 ua, const W4GudnArgs& a, const W4MoeWs& ws, const W4GudnLds* lp,
+                                                uint32_t e, uint32_t pair, uint32_t nb, uint32_t lane) {
+    const uint32_t c4  = lane * 4u;
+    const uint32_t nkg = a.I >> 7;
+    const uint64_t eo  = static_cast<uint64_t>(e) * a.I + nb * 128u + c4;
+    const float4   h   = w4_moe_epi128<true>(ga, ua, lp->pr.s_scg[0], lp->pr.s_sug[0], lp->pr.s_scg[1], lp->pr.s_sug[1], a.svg, a.svu,
+                                             a.dsuh, eo, lane);
+    w4_moe_quant_mid128(h, lane, ws.mid + static_cast<uint64_t>(pair) * a.I + nb * 128u,
+                        ws.mid_sc + static_cast<uint64_t>(pair) * nkg + nb, ws.mid_sum + static_cast<uint64_t>(pair) * nkg + nb);
+}
+
+// PRODUCER `(pair, nb, sk_id)`. Workgroup-uniform early exit for a dropped pair (before any barrier).
+template <uint32_t KB13>
+__device__ __forceinline__ void w4_gudn_producer(uint32_t pair, uint32_t nb, uint32_t sk_id, const W4GudnArgs& a, const W4MoeWs& ws,
+                                                 W4GudnLds* lp) {
+    const int32_t eid = a.ids[pair];
+    if (eid < 0 || static_cast<uint32_t>(eid) >= a.E) return; // dropped pair: no work, no counter (its consumers never wait)
+
+    auto& s_ap   = lp->pr.s_ap;
+    auto& s_wmax = lp->pr.s_wmax;
+    auto& s_wsum = lp->pr.s_wsum;
+    auto& s_scg  = lp->pr.s_scg;
+    auto& s_sug  = lp->pr.s_sug;
+
+    const uint32_t     tid   = threadIdx.x;
+    const uint32_t     wave  = tid >> 5;
+    const uint32_t     lane  = tid & 31u;
+    const uint32_t     wn    = wave & 7u;
+    const uint32_t     g     = wave >> 3;
+    const uint32_t     e     = static_cast<uint32_t>(eid);
+    const uint32_t     tok   = pair / a.topk;
+    constexpr uint32_t KT    = kW4GudnK >> 4;
+    const uint32_t     NTc   = a.I >> 4;
+    const uint32_t     nkg   = a.I >> 7;
+    const uint32_t     SK    = a.SK;
+    const uint32_t     l_tid = tid & 255u;
+    const __half*      su    = ((g == 0u) ? a.gsuh : a.usuh) + static_cast<uint64_t>(e) * kW4GudnK;
+
+    // `simt_w13_sk<.., kOpt>`: this wave's first trellis tiles are requested before the quantizer (gate waves 0..7, up waves 8..15).
+    constexpr uint32_t kPf     = 4u;
+    constexpr uint32_t NW      = 8u * KB13;
+    uint32_t           t0[kPf] = {}, t1[kPf] = {};
+    const uint32_t     cnt     = (KT > sk_id) ? ((KT - sk_id + SK - 1u) / SK) : 0u;
+    const uint32_t*    tpw     = ((g == 0u) ? a.tg : a.tu) + static_cast<uint64_t>(e) * KT * NTc * NW +
+                          (static_cast<uint64_t>(sk_id) * NTc + nb * 8u + wn) * NW;
+    const uint64_t     tsw     = static_cast<uint64_t>(SK) * NTc * NW;
+    w4_tiles_issue<KB13, kPf>(tpw, tsw, cnt, lane, t0, t1);
+
+    float   sc     = 0.0f;
+    int32_t su_tot = 0;
+    w4_had128_quant_reg_packed_256<2u, true, kW4PackAp<true>>(a.x + static_cast<uint64_t>(tok) * kW4GudnK, su, s_ap[g], s_wmax[g],
+                                                              s_wsum[g], l_tid, kW4GudnK, sc, su_tot);
+    if (l_tid == 0u) { // published by the next LDS barrier (SK = 1) / the ones inside `w4_moe_fin_ticket` (SK = 2)
+        s_scg[g] = sc;
+        s_sug[g] = su_tot;
+    }
+
+    int32_t b0[1] = {0}, b1[1] = {0};
+    w4_sdot_rows_pf_acc<KB13, true, 1u, false, kPf>(tpw, tsw, cnt, t0, t1, s_ap[g], 0u, sk_id, SK, lane, b0, b1);
+    w4_sdot_reduce<true, 1u>(b0, b1, lane);
+
+    const uint32_t c4 = lane * 4u;
+    if (SK == 1u) {
+        if ((lane & 3u) == 0u) {
+            lp->s_dot[g][wn * 16u + (lane >> 2)]      = b0[0];
+            lp->s_dot[g][wn * 16u + (lane >> 2) + 8u] = b1[0];
+        }
+        lds_barrier();
+        if (wave == 0u) {
+            const int4 ga = *reinterpret_cast<const int4*>(&lp->s_dot[0][c4]);
+            const int4 ua = *reinterpret_cast<const int4*>(&lp->s_dot[1][c4]);
+            w4_gudn_mid_epi(ga, ua, a, ws, lp, e, pair, nb, lane);
+        }
+    } else {
+        int32_t* const part = reinterpret_cast<int32_t*>(ws.xg);
+        if ((lane & 3u) == 0u) {
+            int32_t* p = part + ((static_cast<uint64_t>(sk_id) * 2u + g) * a.P + pair) * a.I + nb * 128u + wn * 16u + (lane >> 2);
+            p[0]       = b0[0];
+            p[8]       = b1[0];
+        }
+        // Release-only arrival (`w4_sk_arrive_last_rel`: agent release fence, LDS-only barrier, sanitized relaxed agent-scope bump, reset by the
+        // last arriver, LDS broadcast) instead of `w4_sk_arrive_last` (whose `__threadfence` acquire emits `global_inv`); the last arriver
+        // reads the slices' partials through agent-scope atomic loads (`w4_ld_agent_i4`: served by L2, never a stale L0 line).
+        if (!w4_sk_arrive_last_rel(ws.done, kW4GudnSkBase + pair * nkg + nb, SK, &lp->pr.s_last)) return; // workgroup-uniform
+        if (wave == 0u) {
+            const uint64_t pi   = static_cast<uint64_t>(a.P) * a.I;
+            const uint64_t base = static_cast<uint64_t>(pair) * a.I + nb * 128u + c4;
+            int4           ga   = w4_ld_agent_i4(part + base);
+            int4           ua   = w4_ld_agent_i4(part + pi + base);
+            for (uint32_t s = 1u; s < SK; ++s) {
+                const int4 gv = w4_ld_agent_i4(part + (static_cast<uint64_t>(s) * 2u) * pi + base);
+                const int4 uv = w4_ld_agent_i4(part + (static_cast<uint64_t>(s) * 2u + 1u) * pi + base);
+                ga.x += gv.x; ga.y += gv.y; ga.z += gv.z; ga.w += gv.w;
+                ua.x += uv.x; ua.y += uv.y; ua.z += uv.z; ua.w += uv.w;
+            }
+            w4_gudn_mid_epi(ga, ua, a, ws, lp, e, pair, nb, lane);
+        }
+    }
+
+    // Publish the chunk: release fence (write-back of wave 0's `mid` stores, no invalidate), LDS-only barrier, one relaxed agent bump.
+    // Sanitize first: before THIS producer's bump a well-formed counter holds 0 .. nkg - 1, so any value >= nkg is foreign (a poisoned /
+    // aliased workspace header) and is CAS-ed back to 0 (`w4_done_sanitize`; a consumer spinning on the foreign value keeps spinning until
+    // the bumps reach nkg). The P18 global last arriver re-zeroes every ready word, so the header is all-zero again after the launch.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    if (tid == 0u) {
+        uint32_t* const rdy = ws.done + kW4GudnReadyBase + pair;
+        w4_done_sanitize(rdy, nkg);
+        (void)__hip_atomic_fetch_add(rdy, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+// `w4_moe_fin_colblock` with the co-dispatched shared values (`fin.shd`, `fin.sg`, written by OTHER workgroups of this launch) read
+// through agent-scope atomic loads (L2) instead of plain loads; every FP32 expression is textually the P18 / P22 one.
+template <uint32_t kThreads>
+__device__ __forceinline__ void w4_gudn_fin_colblock(const W4MoeWs& ws, const W4MoeFin& fin, uint32_t nb, uint32_t N) {
+    static_assert(kThreads >= 32u && (kThreads & 31u) == 0u, "whole waves only");
+    const uint32_t c = nb * 128u + (threadIdx.x & 31u) * 4u;
+    for (uint32_t m = threadIdx.x >> 5; m < fin.M; m += kThreads >> 5) {
+        const uint64_t   o  = static_cast<uint64_t>(m) * N + c;
+        long long* const p  = ws.acc_i64 + o;
+        const long long  v0 = __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const long long  v1 = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const long long  v2 = __hip_atomic_load(p + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const long long  v3 = __hip_atomic_load(p + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(p + 0, 0LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(p + 1, 0LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(p + 2, 0LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(p + 3, 0LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float4 vf = make_float4(static_cast<float>(v0) * kW4InvFx, static_cast<float>(v1) * kW4InvFx,
+                                      static_cast<float>(v2) * kW4InvFx, static_cast<float>(v3) * kW4InvFx);
+        if (fin.shd == nullptr) { // workgroup-uniform kernel argument
+            w4_st_out4(fin.y, o, vf, fin.f32 != 0u);
+        } else {
+            uint32_t* const sgw = const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(fin.sg + m));
+            uint32_t* const shw = const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(fin.shd + o));
+            const float     sgm = __uint_as_float(__hip_atomic_load(sgw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            const float4    sv4 = make_float4(__uint_as_float(__hip_atomic_load(shw + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+                                              __uint_as_float(__hip_atomic_load(shw + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+                                              __uint_as_float(__hip_atomic_load(shw + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)),
+                                              __uint_as_float(__hip_atomic_load(shw + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)));
+            float4 ya = vf;
+            ya.x      = ya.x + sgm * sv4.x;
+            ya.y      = ya.y + sgm * sv4.y;
+            ya.z      = ya.z + sgm * sv4.z;
+            ya.w      = ya.w + sgm * sv4.w;
+            float* const yf = static_cast<float*>(fin.y);
+            if (fin.y_bf16 == nullptr) {
+                st_f32x4(yf + o, ya);
+            } else {
+                st_f32x4(yf + o, vf);
+                uint16_t* const yb = static_cast<uint16_t*>(fin.y_bf16) + o;
+                yb[0]              = f2bf_rne(ya.x);
+                yb[1]              = f2bf_rne(ya.y);
+                yb[2]              = f2bf_rne(ya.z);
+                yb[3]              = f2bf_rne(ya.w);
+            }
+        }
+    }
+}
+
+// P18 arrival (workgroup-uniform; every thread calls it after its own `acc_i64` atomics / `shd` stores) + the GUDN resets: the global last
+// arriver re-zeroes `counts[]` (as `w4_moe_fin_arrive`) and the `n_ready` pair ready counters.
+template <uint32_t kThreads>
+__device__ __forceinline__ void w4_gudn_fin_arrive(const W4MoeWs& ws, const W4MoeFin& fin, uint32_t nb, uint32_t N, uint32_t limit,
+                                                   uint32_t n_ready, uint32_t* s_flag) {
+    if (!w4_moe_fin_ticket(ws.done, nb, limit, s_flag)) return;
+    w4_gudn_fin_colblock<kThreads>(ws, fin, nb, N);
+    if (!w4_moe_fin_ticket(ws.done, kW4MoeFinGlobalWord, N >> 7, s_flag)) return;
+    if (threadIdx.x < fin.n_counts) __hip_atomic_store(ws.counts + threadIdx.x, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (threadIdx.x < n_ready) {
+        __hip_atomic_store(ws.done + kW4GudnReadyBase + threadIdx.x, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+// CONSUMER `(pair, nbo)`: wait for the pair's `mid`, stage it into LDS, the `simt_w2<KBD, mul24, false, true, true>` body, P18 arrival.
+template <uint32_t KBD>
+__device__ __forceinline__ void w4_gudn_consumer(uint32_t pair, uint32_t nbo, const W4GudnArgs& a, const W4MoeWs& ws, const W4MoeFin& fin,
+                                                 W4GudnLds* lp) {
+    const int32_t  eid  = a.ids[pair];
+    const bool     live = eid >= 0 && static_cast<uint32_t>(eid) < a.E; // workgroup-uniform
+    const uint32_t tid  = threadIdx.x;
+    if (live) {
+        const uint32_t nkg = a.I >> 7;
+        if (tid == 0u) {
+            uint32_t* const rdy = ws.done + kW4GudnReadyBase + pair;
+            uint32_t        it  = 0u;
+            uint32_t        v   = __hip_atomic_load(rdy, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            while (v != nkg && ++it < kW4MlpSpinMax) {
+                __builtin_amdgcn_s_sleep(2);
+                v = __hip_atomic_load(rdy, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            lp->s_ok = (v == nkg) ? 1u : 0u; // hang guard: a timed-out consumer skips its work but still arrives (never deadlocks)
+        }
+        lds_barrier();
+        if (lp->s_ok != 0u) { // workgroup-uniform (LDS broadcast)
+            uint32_t* const mid_w = reinterpret_cast<uint32_t*>(ws.mid + static_cast<uint64_t>(pair) * a.I);
+            for (uint32_t w = tid; w < (a.I >> 2); w += 512u) {
+                lp->s_mid[w] = __hip_atomic_load(mid_w + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            if (tid < nkg) {
+                uint32_t* const scw = reinterpret_cast<uint32_t*>(ws.mid_sc + static_cast<uint64_t>(pair) * nkg + tid);
+                uint32_t* const suw = reinterpret_cast<uint32_t*>(ws.mid_sum + static_cast<uint64_t>(pair) * nkg + tid);
+                lp->s_msc[tid]      = __uint_as_float(__hip_atomic_load(scw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+                lp->s_msu[tid]      = static_cast<int32_t>(__hip_atomic_load(suw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            }
+            lds_barrier();
+
+            const uint32_t     wave      = tid >> 5;
+            const uint32_t     lane      = tid & 31u;
+            const uint32_t     wn        = wave & 7u;
+            const uint32_t     g         = wave >> 3;
+            const uint32_t     e         = static_cast<uint32_t>(eid);
+            const uint32_t     NTc       = a.N >> 4;
+            constexpr uint32_t KT_per_kg = 8u; // 128 / 16
+            const uint64_t     et_base   = static_cast<uint64_t>(e) * (a.I >> 4) * NTc * (8u * KBD);
+            const int8_t* const s_mid8   = reinterpret_cast<const int8_t*>(lp->s_mid);
+            for (uint32_t kg = 0u; kg < nkg; ++kg) {
+                const uint32_t kt0     = kg * KT_per_kg;
+                uint32_t       arow[1] = {0u};
+                int32_t        a0[1], a1[1];
+                w4_sdot_tiles<KBD, true, 1u>(a.td + et_base + static_cast<uint64_t>(kt0) * NTc * (8u * KBD), NTc, nbo * 8u + wn,
+                                             KT_per_kg, g, 2u, s_mid8 + kg * 128u, arow, lane, a0, a1);
+                if ((lane & 3u) == 0u) {
+                    lp->sm_4[kg][g][wn * 16u + (lane >> 2)]      = a0[0];
+                    lp->sm_4[kg][g][wn * 16u + (lane >> 2) + 8u] = a1[0];
+                }
+            }
+            lds_barrier();
+            if (wave == 0u) {
+                const uint32_t c4      = lane * 4u;
+                float          h_in[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint32_t kg = 0u; kg < nkg; ++kg) {
+                    const int4    p0 = *reinterpret_cast<const int4*>(&lp->sm_4[kg][0][c4]);
+                    const int4    p1 = *reinterpret_cast<const int4*>(&lp->sm_4[kg][1][c4]);
+                    const float   sc = lp->s_msc[kg];
+                    const int32_t su = lp->s_msu[kg];
+                    h_in[0] += w4_dequant_dot<true>(p0.x + p1.x, su, sc);
+                    h_in[1] += w4_dequant_dot<true>(p0.y + p1.y, su, sc);
+                    h_in[2] += w4_dequant_dot<true>(p0.z + p1.z, su, sc);
+                    h_in[3] += w4_dequant_dot<true>(p0.w + p1.w, su, sc);
+                }
+                const float4   h     = had128_sg(make_float4(h_in[0], h_in[1], h_in[2], h_in[3]), lane);
+                const float4   sv    = ld_f16x4(a.svd + static_cast<uint64_t>(e) * a.N + nbo * 128u + c4);
+                const float    wt    = a.wts[pair];
+                const float    zv[4] = {(h.x * sv.x) * wt, (h.y * sv.y) * wt, (h.z * sv.z) * wt, (h.w * sv.w) * wt};
+                const uint32_t tok   = pair / a.topk;
+                w4_moe_add_i64x4(ws.acc_i64 + static_cast<uint64_t>(tok) * a.N + nbo * 128u + c4, zv);
+            }
+        }
+    }
+    w4_gudn_fin_arrive<512u>(ws, fin, nbo, a.N, a.fin_limit, a.P, &lp->s_fin);
+}
+
+// `KB13` = gate / up `k_bits` (3 or 4), `KBD` = down `k_bits` (3 or 4); instances (3, 3), (3, 4), (4, 4) x {no shared, `kSh` with
+// `kKind` 0 (`shared_mlp_small`, M <= 4) / 2 (`shared_mlp_med_1p`, M = 5..8)}. ZERO static LDS: the routed struct / the shared body's
+// struct (+ `med_1p` rows) alias one dynamic region (P22 convention). `__launch_bounds__(512)` (the P22 co-dispatch kernels' bound: the
+// shared bodies are compiled at it); every private array is indexed with compile-time constants only.
+template <uint32_t KB13, uint32_t KBD, bool kSh, uint32_t kKind = 0u>
+__global__ __launch_bounds__(512)
+void k_exl3_w4a8_moe_gudn_p28(W4GudnArgs a, W4MoeWs ws, W4MoeFin fin, W4P22ShArgs sh) {
+    extern __shared__ __attribute__((aligned(16))) uint8_t s_w4_fused_dyn[];
+    if constexpr (kSh) {
+        if (blockIdx.x >= a.n_routed) { // workgroup-uniform: the persistent shared MLP body (its own ordered tickets / counters)
+            w4_p22_shared_part<kKind, /*kNoInv=*/true>(sh, s_w4_fused_dyn);
+            // `s_role` is written by the body's thread 0 before its first LDS barrier and never rewritten; `s_last` is free again.
+            uint32_t  role   = 0u;
+            uint32_t* s_flag = nullptr;
+            if constexpr (kKind == 2u) {
+                auto* const sl = reinterpret_cast<W4SharedMlp1pLds*>(s_w4_fused_dyn);
+                role           = sl->s_role;
+                s_flag         = &sl->s_last;
+            } else {
+                auto* const sl = reinterpret_cast<W4SharedMlpBodyLds<kW4MlpMaxM>*>(s_w4_fused_dyn);
+                role           = sl->s_role;
+                s_flag         = &sl->s_last;
+            }
+            const uint32_t psh = (sh.I >> 7) * sh.SKp;
+            if (role >= psh && role < psh + (sh.N >> 7)) { // shared CONSUMER of column block `role - psh`: its `shd` stores are done
+                w4_gudn_fin_arrive<512u>(ws, fin, role - psh, a.N, a.fin_limit, a.P, s_flag);
+            }
+            return;
+        }
+    } else {
+        static_assert(kKind == 0u, "[P28-W1] kKind only selects the co-dispatched shared body");
+        (void)sh;
+    }
+    W4GudnLds* const lp = reinterpret_cast<W4GudnLds*>(s_w4_fused_dyn);
+    if (threadIdx.x == 0u) {
+        w4_done_sanitize(ws.done + kW4GudnTicket, a.n_routed);
+        lp->s_role = atomicInc(ws.done + kW4GudnTicket, a.n_routed - 1u); // wraps to 0 on the last ticket (self-zeroing)
+    }
+    lds_barrier();
+    const uint32_t t = lp->s_role;
+    if (t < a.n_prod) {
+        const uint32_t nkg      = a.I >> 7;
+        const uint32_t per_pair = nkg * a.SK;
+        const uint32_t pair     = t / per_pair;
+        const uint32_t r        = t - pair * per_pair;
+        w4_gudn_producer<KB13>(pair, r % nkg, r / nkg, a, ws, lp);
+        return;
+    }
+    const uint32_t c = t - a.n_prod;
+    if (c >= a.n_cons) return; // stall padding
+    const uint32_t nbk = a.N >> 7;
+    w4_gudn_consumer<KBD>(c / nbk, c % nbk, a, ws, fin, lp);
+}
+
+// Host plan (decided before anything is launched).
+struct W4GudnPlan {
+    bool     on     = false;
+    bool     shared = false; // co-dispatch the shared expert (`ext->sh->kind` 0 or 2)
+    uint32_t SK     = 1u;
+};
+
+// Shape / codebook / k_bits predicate of the GUDN kernel: M = 1..8, topk = 1..8, K = 2048, I in {128, .., 512} (I % 128 == 0),
+// N % 128 == 0 with N / 128 <= 64, E <= 256, gate / up / down `mul24`, (kb_gate, kb_up, kb_down) in {(3, 3, 3), (3, 3, 4), (4, 4, 4)}.
+inline bool w4_gudn_shape_ok(uint32_t M, uint32_t topk, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u,
+                             const Exl3MoeGroupView& d) noexcept {
+    const uint32_t P = M * topk;
+    if (M == 0u || M > kW4GudnMaxM || topk == 0u || topk > kW4GudnMaxTopk || P > kW4GudnMaxP) return false;
+    if (!w4_moe_shapes_ok(g, u, d, P)) return false;
+    if (g.K != kW4GudnK || g.N < 128u || g.N > kW4GudnMaxI || (d.N >> 7) == 0u || (d.N >> 7) > kW4GudnMaxNb || g.E > 256u) return false;
+    if (g.codebook != 3u || u.codebook != 3u || d.codebook != 3u) return false;
+    const bool k333 = g.k_bits == 3u && u.k_bits == 3u && d.k_bits == 3u;
+    const bool k334 = g.k_bits == 3u && u.k_bits == 3u && d.k_bits == 4u;
+    const bool k444 = g.k_bits == 4u && u.k_bits == 4u && d.k_bits == 4u;
+    return k333 || k334 || k444;
+}
+
+inline W4GudnPlan w4_gudn_plan(const W4P22Ext* ext, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u, const Exl3MoeGroupView& d,
+                               const void* x, const void* ids, const void* wts, const void* y, uint32_t M, uint32_t topk, bool i64,
+                               const W4CombineFuse* cfz) noexcept {
+    W4GudnPlan p{};
+    if (ext == nullptr || ext->gudn == 0u || cfz != nullptr || !i64) return p;
+    if (x == nullptr || ids == nullptr || wts == nullptr || y == nullptr || !w4_gudn_shape_ok(M, topk, g, u, d)) return p;
+    const bool     forced = ext->gudn >= 2u;
+    const uint32_t mode   = forced ? 1u : w4_moe_gudn_p28_mode();
+    if (mode == 0u) return p;
+    const bool conservative = mode >= 2u; // A/B arm: the pre-refinement routing
+    // A precomputed router-dedup table is irrelevant to GUDN (pairs come straight from `ids` / `wts`; nothing to clean up, see above).
+    if (conservative && ext->dedup_precomputed) return p;
+    if (ext->sh != nullptr) {
+        // A prepared P22 shared co-dispatch (`shared_mlp_small` kind 0, M <= 4, or `shared_mlp_med_1p` kind 2, M = 5..8): folded into the
+        // GUDN launch (mode 1 / forced: every M; mode 2: M == 1 only, else the P22 / P23 co-dispatch routes keep the call).
+        const bool co_able = (ext->sh->kind == 0u || ext->sh->kind == 2u) && ext->sh_done != nullptr;
+        if (co_able && (!conservative || M == 1u)) {
+            p.shared = true;
+        } else if (!forced) {
+            return p;
+        }
+    }
+    const uint32_t P = M * topk;
+    p.SK             = (P * (g.N >> 7) <= kW4GudnSkWords) ? 2u : 1u; // partials 2 * 2 * P * I * 4 B <= 128 KiB < the `xg` floor
+    p.on             = true;
+    return p;
+}
+
+template <uint32_t KB13, uint32_t KBD>
+inline void w4_launch_gudn_p28_t(hipStream_t s, W4GudnArgs a, const W4MoeWs& mw, const W4MoeFin& fin, const W4P22ShCo* co) {
+    const uint32_t     n0         = a.n_prod + a.n_cons;
+    constexpr uint32_t kRoutedLds = static_cast<uint32_t>(sizeof(W4GudnLds));
+    if (co != nullptr) {
+        uint32_t total = 0u, n_routed = 0u;
+        w4_p22_co_grid(n0, co->G, total, n_routed); // routed padding only: the shared slice stays exactly G blocks
+        a.n_routed     = n_routed;
+        W4P22ShArgs sh = co->a;
+        sh.shd         = reinterpret_cast<float*>(mw.acc_i32);
+        if (co->kind == 2u) { // `med_1p`: struct + its dynamic rows (<= 64 KiB: checked by `w4_p22_shared_co_prepare`)
+            const uint32_t dyn = w4_p22_max_u32(kRoutedLds, kW4P22Mlp1pDynOff + co->dyn_lds);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_gudn_p28<KB13, KBD, true, 2u>), dim3(total), dim3(512), dyn, s, a, mw, fin,
+                               sh);
+        } else {
+            const uint32_t dyn = w4_p22_max_u32(kRoutedLds, kW4P22SmallLds);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_gudn_p28<KB13, KBD, true, 0u>), dim3(total), dim3(512), dyn, s, a, mw, fin,
+                               sh);
+        }
+        return;
+    }
+    const uint32_t total = avoid_2048_wave_stall(n0, 1u, 512u);
+    a.n_routed           = total;
+    const W4P22ShArgs nosh{};
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_gudn_p28<KB13, KBD, false>), dim3(total), dim3(512), kRoutedLds, s, a, mw, fin,
+                       nosh);
+}
+
+inline void w4_launch_gudn_p28(hipStream_t s, const W4GudnPlan& gp, const W4P22Ext* ext, const uint16_t* x, const int32_t* ids,
+                               const float* wts, const Exl3MoeGroupView& g, const Exl3MoeGroupView& u, const Exl3MoeGroupView& d,
+                               const W4MoeWs& mw, void* y, bool out_is_f32, uint32_t M, uint32_t topk) {
+    const uint32_t P   = M * topk;
+    const uint32_t nkg = g.N >> 7;
+    W4GudnArgs     a{};
+    a.x      = x;
+    a.ids    = ids;
+    a.wts    = wts;
+    a.gsuh   = static_cast<const __half*>(g.suh_f16);
+    a.usuh   = static_cast<const __half*>(u.suh_f16);
+    a.tg     = static_cast<const uint32_t*>(g.trellis_i16);
+    a.tu     = static_cast<const uint32_t*>(u.trellis_i16);
+    a.svg    = static_cast<const __half*>(g.svh_f16);
+    a.svu    = static_cast<const __half*>(u.svh_f16);
+    a.dsuh   = static_cast<const __half*>(d.suh_f16);
+    a.td     = static_cast<const uint32_t*>(d.trellis_i16);
+    a.svd    = static_cast<const __half*>(d.svh_f16);
+    a.E      = g.E;
+    a.I      = g.N;
+    a.N      = d.N;
+    a.P      = P;
+    a.topk   = topk;
+    a.SK     = gp.SK;
+    a.n_prod = P * nkg * gp.SK;
+    a.n_cons = P * (d.N >> 7);
+    W4MoeFin         fin{y, M, out_is_f32 ? 1u : 0u, w4_moe_n_counts(g.E), nullptr, nullptr, nullptr};
+    const W4P22ShCo* co = nullptr;
+    if (gp.shared) {
+        co         = ext->sh;
+        fin.shd    = reinterpret_cast<const float*>(mw.acc_i32);
+        fin.sg     = co->a.sg;
+        fin.y_bf16 = co->y_bf16;
+    }
+    a.fin_limit = P + ((co != nullptr) ? 1u : 0u);
+    if (g.k_bits == 4u)      w4_launch_gudn_p28_t<4u, 4u>(s, a, mw, fin, co);
+    else if (d.k_bits == 4u) w4_launch_gudn_p28_t<3u, 4u>(s, a, mw, fin, co);
+    else                     w4_launch_gudn_p28_t<3u, 3u>(s, a, mw, fin, co);
+    g_exl3_w4a8_moe_gudn_p28_launches.fetch_add(1u, std::memory_order_relaxed);
+}
 
 // Shared implementation of `launch_exl3_w4a8_moe_forward` (`fuse == nullptr`) and `launch_exl3_w4a8_moe_forward_fused`. With `fuse` set,
 // `y_out_in` / `out_is_f32_in` are ignored: the output goes to `fuse->y_out` (shared expert folded in) iff the non-atomic prefill
@@ -19361,7 +22322,8 @@ static bool w4_launch_moe_forward_impl(void* stream,
     const uint32_t N = down_w.N;
     if (P == 0u || E == 0u || ws == nullptr || up_w.E != E || down_w.E != E || up_w.K != K || up_w.N != I ||
         down_w.K != I || (K & 127u) != 0u || (I & 127u) != 0u || (N & 127u) != 0u ||
-        // [P25-W4] k_bits {4, 5, 6} per projection, or the uniform `mul24` 3bpw layer (gate = up = down = 3).
+        // [P25-W4] k_bits {4, 5, 6} per projection, or the uniform `mul24` 3bpw layer (gate = up = down = 3); [P27-C] or the
+        // projection-mixed `mul24` layer (3, 3, 4) (w13 = the (3, 3) instances, w2 = the KB = 4 instances).
         !w4_kb_moe3_ok(gate_w.k_bits, up_w.k_bits, down_w.k_bits, gate_w.codebook, down_w.codebook) ||
         // gate / up share ONE codebook (w13 kernels); `down` carries its own (w2 kernels).
         !w4_codebook_ok(gate_w.codebook) || gate_w.codebook != up_w.codebook || !w4_codebook_ok(down_w.codebook)) {
@@ -19383,6 +22345,10 @@ static bool w4_launch_moe_forward_impl(void* stream,
     const uint32_t i64m     = w4_moe_i64_mode();
     const bool     i64      = (i64m == 1u) || (i64m == 2u) || (i64m >= 3u && M <= kW4MoeAccFixedRows);
     const bool     hdr_zero = (i64m == 1u) || (i64m == 2u && M > kW4MoeAccFixedRows);
+    // [P28-W1] `MAGNETO_EXL3_W4A8_MOE_GUDN_P28`: decided BEFORE anything is launched, so the explicit launcher (`ext->gudn == 2`) launches
+    // NOTHING when GUDN declines. Needs an `int64` single-pass mode (the header-zero contract its counters rely on).
+    const W4GudnPlan gudn = w4_gudn_plan(ext, gate_w, up_w, down_w, x_bf16, expert_ids_i32, expert_wts_f32, y_out_in, M, topk, i64, cfz);
+    if (ext != nullptr && ext->gudn >= 2u && !gudn.on) return false;
     // [P16-W7] `MAGNETO_EXL3_W4A8_MOE_NOATOMIC` (default 1): grouped prefill (`i64m >= 3` / default `M > 64`, past the
     // dedup / `M < wmma_min_m` SIMT paths, `kBM` = 64 / 128; explicit `MOE_I64=0` keeps legacy `int32` atomic+replay):
     // `w2` stores BF16 `ypair[P][N]` rows into the dead `xg` / `xu` region (`xg .. xg_sc` is ONE contiguous span of
@@ -19403,6 +22369,15 @@ static bool w4_launch_moe_forward_impl(void* stream,
         }
     } else if (hdr_zero) {
         (void)hipMemsetAsync(ws, 0, static_cast<size_t>(w4_moe_acc_i64_off(E) + 8ULL * M * N), s);
+    }
+    // [P28-W1] GUDN: ONE launch (gate + up + SiLU + WHT + i8 quant + down + finalize [+ the shared expert fold]).
+    if (gudn.on) {
+        w4_launch_gudn_p28(s, gudn, ext, static_cast<const uint16_t*>(x_bf16), ids, wts, gate_w, up_w, down_w, mw, y_out_in, out_is_f32_in,
+                           M, topk);
+        if (gudn.shared) *ext->sh_done = true;
+        if (ext->gudn_ran != nullptr) *ext->gudn_ran = true;
+        w4_p15_count(Exl3W4A8P15Kernel::kMoeFinP18); // the finalize ran in-kernel (P18 protocol)
+        return false;
     }
     // `done[]` is zero at entry in both `int64` modes (memset above, or reset by the previous call's last workgroups).
     // Mode 0 never zeroes it, so the fused `simt_w13_sk` epilogue is `int64`-mode only.
@@ -19429,7 +22404,10 @@ static bool w4_launch_moe_forward_impl(void* stream,
         const uint16_t* xb   = static_cast<const uint16_t*>(x_bf16);
         // [P15-W1] `MAGNETO_EXL3_W4A8_DEDUP_FUSED` ([P15-W1b] default 0, opt-in): dedup_small (4-pair tiles) -> ONE `dedup_w13_w2` launch
         // -> finalize_i64 (`int64` modes, I <= 512, one codebook for gate / up / down). 0-bit-diff vs every chain below.
-        if (w4_dedup_fused_mode() >= 1u && i64 && I <= kW4DedupFusedMaxI && down_w.codebook == gate_w.codebook) {
+        // [P27-C] `w4_dedup_fused_kb_ok`: the (3, 3, 4) layer has no `dedup_w13_w2` instance -> it takes the unfused chains below
+        // (mirrored by `w4_p22_dedup_tile_sel`, so a caller-precomputed dedup table always matches the route taken).
+        if (w4_dedup_fused_mode() >= 1u && i64 && I <= kW4DedupFusedMaxI && down_w.codebook == gate_w.codebook &&
+            w4_dedup_fused_kb_ok(gate_w.k_bits, up_w.k_bits, down_w.k_bits)) {
             if (p22_pre_tile == kW4DedupFusedTile) { // [P22-W1] table precomputed by the caller
                 w4_p15_count(Exl3W4A8P15Kernel::kDedupPrecompP22);
             } else {
@@ -19438,8 +22416,11 @@ static bool w4_launch_moe_forward_impl(void* stream,
             }
             w4_with_cb_kb2_moe(gate_w.codebook, gate_w.k_bits, up_w.k_bits, [&]<uint32_t KBG, uint32_t KBU, bool kMul24>() {
                 if constexpr (KBG == 3u) {
-                    // [P25-W4] uniform 3bpw layer (`w4_kb_moe3_ok`: gate = up = down = 3, `mul24`): exactly one instance.
-                    w4_launch_moe_dedup_w13_w2_t<3u, 3u, 3u, kMul24>(s, xb, gate_w, up_w, down_w, wts, mw, P, topk);
+                    // [P25-W4] uniform 3bpw layer (`w4_kb_moe3_ok` + [P27-C] `w4_dedup_fused_kb_ok`: gate = up = down = 3, `mul24`):
+                    // exactly one instance. (3, 3, 4) never reaches here (route predicate above); the down check is defense in depth.
+                    if (down_w.k_bits == 3u) {
+                        w4_launch_moe_dedup_w13_w2_t<3u, 3u, 3u, kMul24>(s, xb, gate_w, up_w, down_w, wts, mw, P, topk);
+                    }
                 } else {
                     w4_with_kb_moe(down_w.k_bits, [&]<uint32_t KBD>() {
                         w4_launch_moe_dedup_w13_w2_t<KBG, KBU, KBD, kMul24>(s, xb, gate_w, up_w, down_w, wts, mw, P, topk);
@@ -19495,9 +22476,13 @@ static bool w4_launch_moe_forward_impl(void* stream,
         const bool      t4_w10   = w10_ok && !tile4_knob && !w4_dedup_tile4_max_m_explicit();
         // [P16-W12] `MAGNETO_EXL3_W4A8_DEDUP_W12`: the 4-pair `dedup_w13_w10` route runs the 256-thread `dedup_w13_w12` instead.
         const uint32_t  w12_mode = w10_ok ? w4_dedup_w12_mode() : 0u;
+        // [P29] `MAGNETO_EXL3_W4A8_DEDUP_TILE4_M16_P29`: M = 9..16 off the WMMA route keep 4-pair tiles on every SIMT dedup route (textually
+        // the `w4_p22_dedup_tile_sel` expression, so a caller-precomputed table always matches). Per-pair math is tile independent.
+        const bool      t4_m16   = w4_dedup_t4_m16_p29(M, wmma, tile4_knob);
         const uint32_t  tile = wmma ? kW4DedupWmmaTile
                                     : (tile4_knob ? ((w4_dedup_tile4_mode() >= 1u) ? 4u : 8u)
-                                                  : ((t4_w10 || M <= exl3_moe_dedup_tile4_max_m()) ? 4u : 8u));
+                                                  : ((t4_w10 || t4_m16 || M <= exl3_moe_dedup_tile4_max_m()) ? 4u : 8u));
+        if (t4_m16 && !t4_w10 && M > exl3_moe_dedup_tile4_max_m()) w4_p15_count(Exl3W4A8P15Kernel::kDedupTile4M16P29);
         // [P16-W14] `MAGNETO_EXL3_W4A8_DEDUP_PREP_W14`: `dedup_small` + `dedup_preq` as ONE launch (every preq route; 0-bit-diff).
         const bool      prep_w14 = preq && (prepq_w16 || w4_dedup_prep_w14_enabled());
         if (prepq_w16) g_exl3_w4a8_moe_prepq_w16_launches.fetch_add(1u, std::memory_order_relaxed);
@@ -19593,13 +22578,29 @@ static bool w4_launch_moe_forward_impl(void* stream,
                     fin_fold.y_bf16 = ext->sh->y_bf16;
                 }
                 const W4MoeFin* fin_w2 = co_any ? &fin_fold : fin_p;
+                // [P29] `MAGNETO_EXL3_W4A8_DEDUP_W13_P29`: the preq `dedup_w13_preq` (standalone or the P22 co-dispatch's routed slice) on
+                // 4-pair `mul24` tiles with gate == up k_bits in {3, 4} runs `dedup_w13_preq_p29` (mode 2 + `I == 256`: 2 column blocks per
+                // workgroup). 0 = the legacy body. Only the preq branch below consults it.
+                const uint32_t p29_cols = preq ? w4_dedup_w13_p29_cols(w4_dedup_w13_p29_mode(), kTile, gate_w, up_w) : 0u;
+                // [P29-W2] `MAGNETO_EXL3_W4A8_W10_P29W2`: exactly where `dedup_w13_w10` itself runs (standalone W10 branch or the P23
+                // co-dispatch's routed slice: 4-pair tiles, PREQ = 0, W10 route, W12 / W15 / P20 / NB4_P24 not taken) on `mul24` gate / up of
+                // equal k_bits 3 / 4: `dedup_w13_w10_p29w2` with `p29w2_cols` column blocks per workgroup (0 = the legacy body). ONE value
+                // drives both launch sites and the counters below.
+                const uint32_t p29w2_cols =
+                    (!preq && kTile == 4u && w10_ok && w12_mode == 0u && !w13w15_on && !w13p20_on && !w13nb4_on)
+                        ? w4_w10_p29w2_cols(w4_w10_p29w2_mode(), w10_mode, kTile, P, gate_w, up_w)
+                        : 0u;
+                // [P29-W6] `MAGNETO_EXL3_W4A8_W13_NOINV_P29W6` / `MAGNETO_EXL3_W4A8_W2_NOINV_P29W6`: `global_inv`-free instances of the P23
+                // P29-W2 co-dispatch and of the fused-finalize `dedup_w2_p24` (same routes, same grids; 0-bit-diff).
+                const bool w13_noinv = w4_w13_noinv_p29w6_mode() != 0u;
+                const bool w2_noinv  = w4_w2_noinv_p29w6_mode() != 0u;
                 w4_with_cb_kb2_moe(gate_w.codebook, gate_w.k_bits, up_w.k_bits,
                                    [&]<uint32_t KBG, uint32_t KBU, bool kMul24>() {
                     // [P25-W4] the co-dispatch kernels exist for the uniform routed pairs (4, 4) and (3, 3) (`w4_p22_co_routed_ok`).
                     if constexpr (KBG == KBU && (KBG == 4u || KBG == 3u) && kMul24) {
                         if (p22_co) { // [P22-W1] routed w13 + shared MLP in ONE launch (shared output -> `acc_i32`)
                             w4_p22_launch_dedup_w13_shared<KBG, kTile>(s, gate_w, up_w, dsuh, mw, P, *ext->sh,
-                                                                       reinterpret_cast<float*>(mw.acc_i32));
+                                                                       reinterpret_cast<float*>(mw.acc_i32), p29_cols);
                             *ext->sh_done = true;
                             return;
                         }
@@ -19609,6 +22610,14 @@ static bool w4_launch_moe_forward_impl(void* stream,
                             if (w13nb4_on) { // [P24-W3] 4 column blocks per routed workgroup
                                 w4_p23_launch_dedup_w13_w10_shared<KBG, 4u>(s, xb, gate_w, up_w, dsuh, mw, P, topk, cnt1w, *ext->sh,
                                                                             shd);
+                            } else if (p29w2_cols == 2u) { // [P29-W2] trellis-pipelined routed slice, 2 column blocks
+                                w4_p23_launch_dedup_w13_w10_shared_p29w2<KBG, 2u>(s, xb, gate_w, up_w, dsuh, mw, P, topk, *ext->sh, shd,
+                                                                                  w13_noinv);
+                                if (w13_noinv) w4_p15_count(Exl3W4A8P15Kernel::kW13NoInvP29W6); // [P29-W6]
+                            } else if (p29w2_cols == 1u) { // [P29-W2] trellis-pipelined routed slice, 1 column block
+                                w4_p23_launch_dedup_w13_w10_shared_p29w2<KBG, 1u>(s, xb, gate_w, up_w, dsuh, mw, P, topk, *ext->sh, shd,
+                                                                                  w13_noinv);
+                                if (w13_noinv) w4_p15_count(Exl3W4A8P15Kernel::kW13NoInvP29W6); // [P29-W6]
                             } else if (w4_dedup_w10_nbcols(w10_mode, P, gate_w.N) == 2u) {
                                 w4_p23_launch_dedup_w13_w10_shared<KBG, 2u>(s, xb, gate_w, up_w, dsuh, mw, P, topk, cnt1w, *ext->sh,
                                                                             shd);
@@ -19621,7 +22630,7 @@ static bool w4_launch_moe_forward_impl(void* stream,
                         }
                     }
                     if (preq) {
-                        w4_launch_moe_dedup_w13_preq_t<KBG, KBU, kMul24, kTile>(s, gate_w, up_w, dsuh, mw, P);
+                        w4_launch_moe_dedup_w13_preq_t<KBG, KBU, kMul24, kTile>(s, gate_w, up_w, dsuh, mw, P, p29_cols);
                     } else {
                         // `DEDUP_OPT = 0` keeps meaning "the pre-[P14b] w13" (OPT2 builds on the [P14b] prefetch).
                         const bool opt = w4_dedup_opt_mode() >= 1u;
@@ -19629,9 +22638,17 @@ static bool w4_launch_moe_forward_impl(void* stream,
                                                                            opt2 && opt, cnt1_on,
                                                                            (kTile == 4u && w10_ok) ? w10_mode : 0u,
                                                                            (kTile == 4u && w10_ok) ? w12_mode : 0u, w13w15_on,
-                                                                           w13p20_on, w13nb4_on);
+                                                                           w13p20_on, w13nb4_on, p29w2_cols);
                     }
                 });
+                if (p29_cols != 0u) { // [P29] (standalone or P22 co-dispatch routed slice; + kSharedFuseP22 as usual)
+                    w4_p15_count(Exl3W4A8P15Kernel::kDedupW13PreqP29);
+                    if (p29_cols == 2u) w4_p15_count(Exl3W4A8P15Kernel::kDedupW13PreqNb2P29);
+                }
+                if (p29w2_cols != 0u) { // [P29-W2] (standalone or P23 co-dispatch routed slice; + kDedupW10 / kSharedFuseDedupP23 as usual)
+                    w4_p15_count(Exl3W4A8P15Kernel::kDedupW13W10P29W2);
+                    if (p29w2_cols == 2u) w4_p15_count(Exl3W4A8P15Kernel::kDedupW13W10Nb2P29W2);
+                }
                 if (w13nb4_on) w4_p15_count(Exl3W4A8P15Kernel::kDedupW13Nb4P24); // [P24-W3] (also counts kDedupW10 below)
                 if (w13p20_on) w4_p15_count(Exl3W4A8P15Kernel::kMoeW13_256tP20); // [P20-W2] (also counts kDedupW10 below)
                 if (p23_co) w4_p15_count(Exl3W4A8P15Kernel::kSharedFuseDedupP23); // [P23-W1] (+ kSharedFuseP22 / kDedupW10 as usual)
@@ -19639,9 +22656,11 @@ static bool w4_launch_moe_forward_impl(void* stream,
                     fin_fused = w4_launch_moe_dedup_w2_t<KB, kMul24, kTile>(s, down_w, wts, mw, M, P, topk, i64, opt2, cnt1_on,
                                                                             w2w11_on ? w2w11_mode : 0u, w2w12_on ? w2w12_mode : 0u,
                                                                             w2w15_on ? w2w15_mode : 0u, fin_w2,
-                                                                            w2p24_on ? w2p24_mode : 0u);
+                                                                            w2p24_on ? w2p24_mode : 0u, w2_noinv);
                 });
                 if (w2p24_on) w4_p15_count(Exl3W4A8P15Kernel::kDedupW2P24); // [P24-W3]
+                // [P29-W6] `w2p24_on` + a fused finalize == the `dedup_w2_p24<.., kFin = true>` launch (the P24 branch claims it whole)
+                if (w2p24_on && fin_fused && w2_noinv) w4_p15_count(Exl3W4A8P15Kernel::kW2NoInvP29W6);
                 if (w2w11_on) w4_p15_count(Exl3W4A8P15Kernel::kDedupW2W11); // [P16-W11]
                 if (w2w12_on) w4_p15_count(Exl3W4A8P15Kernel::kDedupW2W12); // [P16-W12]
                 if (w2w15_on) w4_p15_count(Exl3W4A8P15Kernel::kDedupW2W15); // [P16-W15]
@@ -19789,6 +22808,19 @@ static bool w4_launch_moe_forward_impl(void* stream,
         if (!pf23_ran) w4_p15_count(Exl3W4A8P15Kernel::kPfMoeP23);
         pf23_ran = true;
     };
+    // [P27-B] `MAGNETO_EXL3_W4A8_MOE_PF_P27`: each sub-route replaces exactly one P23 sub-route under that sub-route's predicate (so P23's
+    // counters keep counting) -- rot_quant (bit 4) where `rot_quant_2048_p23` would run, the `kP27` epilogue (bit 2) on the tile-major
+    // `w13 <.., kW9, kP23>` / `w2 <.., kPp, kP19, kP23>` launches (`mul24`), combine (bit 8) where `combine_bf16_p23` would run.
+    // `kPfMoeP27` counts once per forward that ran >= 1 of them; `g_exl3_w4a8_moe_pf_p27_launches` counts P27 kernel launches.
+    const bool p27_rq  = w4_moe_pf_p27_sub(kW4P27MoeRotQ);
+    const bool p27_epi = w4_moe_pf_p27_sub(kW4P27MoeW13W2) && gate_w.codebook == 3u && down_w.codebook == 3u && kW4ZeroSum<true>;
+    const bool p27_cmb = w4_moe_pf_p27_sub(kW4P27MoeComb);
+    bool       p27_ran = false;
+    auto       p27_mark = [&](uint32_t n_launches) {
+        if (!p27_ran) w4_p15_count(Exl3W4A8P15Kernel::kPfMoeP27);
+        p27_ran = true;
+        g_exl3_w4a8_moe_pf_p27_launches.fetch_add(n_launches, std::memory_order_relaxed);
+    };
     if (K == 2048u) {
         const uint32_t grq = avoid_2048_wave_stall(P < 2048u ? P : 2048u, 1u, 256u);
         if (w4_rotq_opt_mode() >= 1u) { // [P16-W1] pipelined single-barrier twin (0-bit-diff vs the legacy kernel)
@@ -19852,10 +22884,24 @@ static bool w4_launch_moe_forward_impl(void* stream,
                 // [P23-W1] wave-per-pair, barrier-free: ONE pair per wave up to 2048 blocks (16,384 waves; there is no cross-pair prefetch, so
                 // latency hiding comes from the wave count), contiguous expert-sorted slices of ~P / (8 g) pairs beyond that (4 at M = 8192).
                 // (`kRotQOpt` / `kRotQCache` keep counting below: pre-P23 coverage assertions keep holding.)
-                const uint32_t gr23 = avoid_2048_wave_stall(std::min<uint32_t>((P + 7u) / 8u, 2048u), 1u, 256u);
-                hipLaunchKernelGGL(k_exl3_w4a8_moe_rot_quant_2048_p23, dim3(gr23), dim3(256), 0, s,
-                                   static_cast<const uint16_t*>(x_bf16), ids, static_cast<const __half*>(gate_w.suh_f16),
-                                   static_cast<const __half*>(up_w.suh_f16), mw, E, topk);
+                if (p27_rq) {
+                    // [P27-B] the P23 body with a per-wave expert `suh` register cache + VALU butterflies: longer expert-sorted slices
+                    // (~P / 32 blocks, <= 1024 -> ~8 pairs / wave at P = 65,536; never fewer than min(ceil(P / 8), 256) blocks so small P
+                    // keeps >= 2048 waves), stall-padded. 0-bit-diff vs P23; P23's counters keep counting (it replaces that launch).
+                    uint32_t g27 = std::min<uint32_t>((P + 31u) / 32u, 1024u);
+                    g27          = std::max<uint32_t>(g27, std::min<uint32_t>((P + 7u) / 8u, 256u));
+                    g27          = avoid_2048_wave_stall(std::max<uint32_t>(g27, 1u), 1u, 256u);
+                    hipLaunchKernelGGL(k_exl3_w4a8_moe_rot_quant_2048_p27, dim3(g27), dim3(256), 0, s,
+                                       static_cast<const uint16_t*>(x_bf16), ids, static_cast<const __half*>(gate_w.suh_f16),
+                                       static_cast<const __half*>(up_w.suh_f16), mw, E, topk);
+                    w4_p15_count(Exl3W4A8P15Kernel::kRotQP27);
+                    p27_mark(1u);
+                } else {
+                    const uint32_t gr23 = avoid_2048_wave_stall(std::min<uint32_t>((P + 7u) / 8u, 2048u), 1u, 256u);
+                    hipLaunchKernelGGL(k_exl3_w4a8_moe_rot_quant_2048_p23, dim3(gr23), dim3(256), 0, s,
+                                       static_cast<const uint16_t*>(x_bf16), ids, static_cast<const __half*>(gate_w.suh_f16),
+                                       static_cast<const __half*>(up_w.suh_f16), mw, E, topk);
+                }
                 w4_p15_count(Exl3W4A8P15Kernel::kRotQP23);
                 pf23_mark();
             } else if (rq_zs) {
@@ -19920,13 +22966,24 @@ static bool w4_launch_moe_forward_impl(void* stream,
         w4_p15_count(Exl3W4A8P15Kernel::kMoeOrderP23);
         pf23_mark();
     }
+    // [P27-B] `kP27` epilogue twins exactly on the tile-major P23 launches (`mul24` gate / up / down; `p27_epi`).
+    const bool p27_13 = ord23_13 && p27_epi;
+    const bool p27_2  = ord23_2 && p27_epi;
+    if (p27_13) {
+        w4_p15_count(Exl3W4A8P15Kernel::kMoeEpiP27);
+        p27_mark(1u);
+    }
+    if (p27_2) {
+        w4_p15_count(Exl3W4A8P15Kernel::kMoeEpiP27);
+        p27_mark((noatomic || i64) ? 1u : 2u); // the `int32` mode runs the w2 kernel twice (+ the overflow replay pass)
+    }
     uint32_t p20_launches = 0u; // [P20-W2] `bm256_p20` kernel launches of this forward (`kMoePfMultiMP20`)
     auto go_w13 = [&]<uint32_t BM>() {
         w4_with_cb_kb2_moe(gate_w.codebook, gate_w.k_bits, up_w.k_bits, [&]<uint32_t KBG, uint32_t KBU, bool kMul24>() {
             if constexpr (BM == 128u) {
                 if (p20_mm) p20_launches += w4_launch_moe_wmma_w13_bm256_p20_t<KBG, KBU, kMul24>(s, tiles, gate_w, up_w, dsuh, mw_t);
                 else        w4_launch_moe_wmma_w13_bm128_t<KBG, KBU, kMul24>(s, tiles, gate_w, up_w, dsuh, mw_t, bk32, w13_8w, w13_w9,
-                                                                               ord23_13);
+                                                                               ord23_13, p27_13);
             }
             else if (bm64_w14)        w4_launch_moe_wmma_w13_bm64_8w_t<KBG, KBU, kMul24>(s, tiles, gate_w, up_w, dsuh, mw_t); // [P16-W14] BM == 64
             else                      w4_launch_moe_wmma_w13_t<KBG, KBU, kMul24, BM>(s, tiles, gate_w, up_w, dsuh, mw_t);
@@ -19944,7 +23001,7 @@ static bool w4_launch_moe_forward_impl(void* stream,
             if constexpr (BM == 128u) {
                 if (p20_mm) p20_launches += w4_launch_moe_wmma_w2_bm256_p20_t<KB, kMul24>(s, tiles, down_w, wts, mw_t, M, topk, i64, noatomic, w2_p19);
                 else        w4_launch_moe_wmma_w2_bm128_t<KB, kMul24>(s, tiles, down_w, wts, mw_t, M, topk, i64, moe8w, noatomic, w2_pp, w2_p19,
-                                                                        ord23_2);
+                                                                        ord23_2, p27_2);
             }
             else if (bm64_w14)      w4_launch_moe_wmma_w2_bm64_8w_t<KB, kMul24>(s, tiles, down_w, wts, mw_t, M, topk, i64, noatomic); // [P16-W14] BM == 64
             else                      w4_launch_moe_wmma_w2_t<KB, kMul24, BM>(s, tiles, down_w, wts, mw_t, M, topk, i64, noatomic);
@@ -20012,10 +23069,29 @@ static bool w4_launch_moe_forward_impl(void* stream,
             // [P23-W1] hoisted-load twin (same grid / arguments / counters as the legacy launches below, + `kCombineP23`).
             const void*  shp = do_fuse ? cfz->shared_in : static_cast<const void*>(nullptr);
             const float* sgp = do_fuse ? cfz->sg : static_cast<const float*>(nullptr);
+            // [P27-B] `MOE_PF_P27` combine bit: the `kRows`-row / non-temporal `ypair` twin on its own grid (0-bit-diff; same counters + kCombineP27).
+            uint32_t       gx27 = 0u, gy27 = 0u;
+            const uint32_t r27  = w4_combine_rows_p27(N);
+            if (p27_cmb) w4_combine_grid_p27(N, M, r27, gx27, gy27);
             auto go_c23 = [&]<bool kFuse, bool kSbf>() {
+                if (p27_cmb) {
+                    auto go27 = [&]<uint32_t kRows>() {
+                        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_combine_bf16_p27<kFuse, kSbf, kRows>), dim3(gx27, gy27, 1),
+                                           dim3(256), 0, s, yp, ids, wts, y_out, M, N, topk, E, out_is_f32 ? 1u : 0u, mw.counts, nc, shp,
+                                           sgp);
+                    };
+                    if (r27 == 4u)      go27.template operator()<4u>();
+                    else if (r27 == 2u) go27.template operator()<2u>();
+                    else                go27.template operator()<1u>();
+                    return;
+                }
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_combine_bf16_p23<kFuse, kSbf>), dim3(gxc, gyc, 1), dim3(256), 0, s,
                                    yp, ids, wts, y_out, M, N, topk, E, out_is_f32 ? 1u : 0u, mw.counts, nc, shp, sgp);
             };
+            if (p27_cmb) {
+                w4_p15_count(Exl3W4A8P15Kernel::kCombineP27);
+                p27_mark(1u);
+            }
             if (do_fuse) {
                 if (cfz->shared_bf16) go_c23.template operator()<true, true>();
                 else                  go_c23.template operator()<true, false>();
@@ -20129,13 +23205,22 @@ void launch_exl3_w4a8_dense_multi(void* stream,
                                   bool force_simt) {
     if (targets == nullptr || count == 0u) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    // [P29-W3] `MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3`: ONE ordered-ticket dedup-`suh` launch ahead of every older multi route (false = nothing
+    // launched -> the routes below, unchanged).
+    if (count >= 2u && count <= 4u &&
+        w4_try_multi_fq_p29w3(s, static_cast<const uint16_t*>(x_bf16), targets, count, dense_ws, M, wmma_min_m, force_simt)) {
+        return;
+    }
     if (count > 4u && w4_multi_mixed_p21_enabled()) {
         // [P21-W2] (b): groups of <= 4 targets, each one multi launch when eligible (a group's widest N <= the caller's widest N, so the
         // `exl3_w4a8_dense_ws_bytes(M, K, max N)` workspace contract holds per group); single / ineligible groups run sequentially.
+        // [P29-W4] Each >= 2-target group first tries the [P29-W3] ordered-ticket `dense_bm16_multi_fq_p29w3[_mixed]` launch (the
+        // same predicate set as the count <= 4 path above; false = nothing launched), then the P21 multi route.
         for (uint32_t i0 = 0u; i0 < count; i0 += 4u) {
             const uint32_t c = (count - i0 < 4u) ? (count - i0) : 4u;
-            if (c >= 2u && w4_try_dense_multi(s, static_cast<const uint16_t*>(x_bf16), targets + i0, c, dense_ws, M, wmma_min_m,
-                                              force_simt)) {
+            if (c >= 2u &&
+                (w4_try_multi_fq_p29w3(s, static_cast<const uint16_t*>(x_bf16), targets + i0, c, dense_ws, M, wmma_min_m, force_simt) ||
+                 w4_try_dense_multi(s, static_cast<const uint16_t*>(x_bf16), targets + i0, c, dense_ws, M, wmma_min_m, force_simt))) {
                 continue;
             }
             for (uint32_t i = i0; i < i0 + c; ++i) {
@@ -20559,7 +23644,7 @@ void launch_exl3_w4a8_moe_p22(void* stream,
     W4P22ShCo      co{};
     const bool     co_ok   = w4_p22_shared_co_prepare(shared, x_bf16, gate_w, up_w, down_w, y_out, out_is_f32, ws, M, topk, co);
     bool           sh_done = false;
-    const W4P22Ext ext{recon_scratch, recon_bytes, dedup_precomputed, co_ok ? &co : nullptr, &sh_done};
+    const W4P22Ext ext{recon_scratch, recon_bytes, dedup_precomputed, co_ok ? &co : nullptr, &sh_done, 1u, nullptr};
     (void)w4_launch_moe_forward_impl(stream, x_bf16, expert_ids_i32, expert_wts_f32, gate_w, up_w, down_w, y_out, ws, M, topk,
                                      out_is_f32, wmma_min_m, nullptr, &ext);
     if (sh_done) {
@@ -20583,7 +23668,7 @@ void launch_exl3_w4a8_moe_recon_p22(void* stream,
                                     uint32_t topk,
                                     bool out_is_f32,
                                     uint32_t wmma_min_m) {
-    const W4P22Ext ext{recon_scratch, recon_bytes, false, nullptr, nullptr};
+    const W4P22Ext ext{recon_scratch, recon_bytes, false, nullptr, nullptr, 0u, nullptr};
     (void)w4_launch_moe_forward_impl(stream, x_bf16, expert_ids_i32, expert_wts_f32, gate_w, up_w, down_w, y_out, ws, M, topk,
                                      out_is_f32, wmma_min_m, nullptr, &ext);
 }
@@ -20608,7 +23693,7 @@ bool launch_exl3_w4a8_moe_fused_p22(void* stream,
                                     void* recon_scratch,
                                     uint64_t recon_bytes) {
     // Textually `launch_exl3_w4a8_moe_forward_fused` + the reconstruct-once hook.
-    const W4P22Ext ext{recon_scratch, recon_bytes, false, nullptr, nullptr};
+    const W4P22Ext ext{recon_scratch, recon_bytes, false, nullptr, nullptr, 0u, nullptr};
     const bool fuse_req = w4_moe_combine_fused_mode() >= 1u && shared_in != nullptr && sg_f32 != nullptr && y_out != nullptr;
     if (!fuse_req) {
         if (routed_fallback_f32 == nullptr) return false;
@@ -20722,6 +23807,215 @@ void     exl3_w4a8_reset_p24_launch_counts_for_test() noexcept {
 void     exl3_w4a8_reset_p22_launch_counts_for_test() noexcept {
     for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kMoeReconP22, Exl3W4A8P15Kernel::kMoeReconW13P22, Exl3W4A8P15Kernel::kMoeReconW2P22,
                                 Exl3W4A8P15Kernel::kSharedFuseP22, Exl3W4A8P15Kernel::kDedupPrecompP22}) {
+        g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
+    }
+}
+// [P27-B]
+void exl3_w4a8_set_dense_pf_p27_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_dense_pf_p27_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_get_dense_pf_p27_override_for_test() noexcept { return g_exl3_w4a8_dense_pf_p27_override.load(std::memory_order_relaxed); }
+void exl3_w4a8_reset_dense_pf_p27_launches_for_test() noexcept { g_exl3_w4a8_dense_pf_p27_launches.store(0u, std::memory_order_relaxed); }
+uint64_t exl3_w4a8_get_dense_pf_p27_launches_for_test() noexcept {
+    return g_exl3_w4a8_dense_pf_p27_launches.load(std::memory_order_relaxed);
+}
+uint32_t exl3_w4a8_dense_pf_p27_mode() noexcept { return w4_dense_pf_p27_mode(); }
+void exl3_w4a8_moe_set_moe_pf_p27_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_moe_pf_p27_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_moe_get_moe_pf_p27_override_for_test() noexcept { return g_exl3_w4a8_moe_pf_p27_override.load(std::memory_order_relaxed); }
+void exl3_w4a8_moe_reset_moe_pf_p27_launches_for_test() noexcept { g_exl3_w4a8_moe_pf_p27_launches.store(0u, std::memory_order_relaxed); }
+uint64_t exl3_w4a8_moe_get_moe_pf_p27_launches_for_test() noexcept {
+    return g_exl3_w4a8_moe_pf_p27_launches.load(std::memory_order_relaxed);
+}
+uint32_t exl3_w4a8_moe_pf_p27_mode() noexcept { return w4_moe_pf_p27_mode(); }
+bool exl3_w4a8_moe_pf_p27_sub_active(uint32_t bit) noexcept { return w4_moe_pf_p27_sub(bit); }
+void exl3_w4a8_reset_p27_launch_counts_for_test() noexcept {
+    for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kPfDenseBn256P27, Exl3W4A8P15Kernel::kPfDensePadP27, Exl3W4A8P15Kernel::kPfMoeP27,
+                                Exl3W4A8P15Kernel::kMoeEpiP27, Exl3W4A8P15Kernel::kRotQP27, Exl3W4A8P15Kernel::kCombineP27}) {
+        g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
+    }
+    g_exl3_w4a8_dense_pf_p27_launches.store(0u, std::memory_order_relaxed);
+    g_exl3_w4a8_moe_pf_p27_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 28 [P28-W1] / [P28-W2] public entry points + test hooks (see `exl3_w4a8_launchers.hpp`)
+// ---------------------------------------------------------------------------------------------------------------
+bool launch_exl3_w4a8_moe_gudn_p28(void* stream,
+                                   const void* x_bf16,
+                                   const void* expert_ids_i32,
+                                   const void* expert_wts_f32,
+                                   const Exl3MoeGroupView& gate_w,
+                                   const Exl3MoeGroupView& up_w,
+                                   const Exl3MoeGroupView& down_w,
+                                   void* y_out,
+                                   void* ws,
+                                   uint32_t M,
+                                   uint32_t topk,
+                                   bool out_is_f32,
+                                   const W4SharedFusedArgs* shared,
+                                   bool* out_shared_done) {
+    if (out_shared_done != nullptr) *out_shared_done = false;
+    W4P22ShCo      co{};
+    const bool     co_ok   = w4_p22_shared_co_prepare(shared, x_bf16, gate_w, up_w, down_w, y_out, out_is_f32, ws, M, topk, co);
+    bool           sh_done = false;
+    bool           ran     = false;
+    const W4P22Ext ext{nullptr, 0u, false, co_ok ? &co : nullptr, &sh_done, 2u, &ran};
+    (void)w4_launch_moe_forward_impl(stream, x_bf16, expert_ids_i32, expert_wts_f32, gate_w, up_w, down_w, y_out, ws, M, topk,
+                                     out_is_f32, 4u, nullptr, &ext);
+    if (sh_done && out_shared_done != nullptr) *out_shared_done = true;
+    return ran;
+}
+
+bool exl3_w4a8_moe_gudn_p28_supported(uint32_t M, uint32_t topk, const Exl3MoeGroupView& gate_w, const Exl3MoeGroupView& up_w,
+                                      const Exl3MoeGroupView& down_w) noexcept {
+    return w4_gudn_shape_ok(M, topk, gate_w, up_w, down_w);
+}
+uint32_t exl3_w4a8_moe_gudn_p28_mode() noexcept { return w4_moe_gudn_p28_mode(); }
+bool     exl3_w4a8_moe_gudn_p28_enabled() noexcept { return w4_moe_gudn_p28_mode() != 0u; }
+void     exl3_w4a8_moe_set_gudn_p28_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_moe_gudn_p28_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_moe_get_gudn_p28_override_for_test() noexcept {
+    return g_exl3_w4a8_moe_gudn_p28_override.load(std::memory_order_relaxed);
+}
+uint64_t exl3_w4a8_moe_get_gudn_p28_launches_for_test() noexcept {
+    return g_exl3_w4a8_moe_gudn_p28_launches.load(std::memory_order_relaxed);
+}
+void exl3_w4a8_moe_reset_gudn_p28_launches_for_test() noexcept {
+    g_exl3_w4a8_moe_gudn_p28_launches.store(0u, std::memory_order_relaxed);
+}
+
+uint32_t exl3_w4a8_wide_pf_p28_mode() noexcept { return w4_wide_pf_p28_mode(); }
+bool     exl3_w4a8_wide_pf_p28_enabled() noexcept { return w4_wide_pf_p28_mode() != 0u; }
+uint32_t exl3_w4a8_wide_pf_p28_min_m() noexcept { return kW4WidePfP28MinM; }
+void     exl3_w4a8_set_wide_pf_p28_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_wide_pf_p28_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_get_wide_pf_p28_override_for_test() noexcept {
+    return g_exl3_w4a8_wide_pf_p28_override.load(std::memory_order_relaxed);
+}
+uint64_t exl3_w4a8_get_wide_pf_p28_launches_for_test() noexcept {
+    return g_exl3_w4a8_wide_pf_p28_launches.load(std::memory_order_relaxed);
+}
+void exl3_w4a8_reset_wide_pf_p28_launches_for_test() noexcept {
+    g_exl3_w4a8_wide_pf_p28_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 [P29] test hooks (see `exl3_w4a8_launchers.hpp`)
+// ---------------------------------------------------------------------------------------------------------------
+void exl3_w4a8_moe_set_dedup_w13_p29_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_dedup_w13_p29_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+void exl3_w4a8_moe_set_dedup_tile4_m16_p29_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_dedup_tile4_m16_p29_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_moe_get_dedup_w13_p29_override_for_test() noexcept {
+    return g_exl3_w4a8_dedup_w13_p29_override.load(std::memory_order_relaxed);
+}
+int exl3_w4a8_moe_get_dedup_tile4_m16_p29_override_for_test() noexcept {
+    return g_exl3_w4a8_dedup_tile4_m16_p29_override.load(std::memory_order_relaxed);
+}
+uint32_t exl3_w4a8_moe_dedup_w13_p29_mode() noexcept { return w4_dedup_w13_p29_mode(); }
+uint32_t exl3_w4a8_moe_dedup_tile4_m16_p29_mode() noexcept { return w4_dedup_tile4_m16_p29_mode(); }
+bool     exl3_w4a8_moe_dedup_w13_p29_active() noexcept { return w4_dedup_w13_p29_mode() != 0u; }
+bool     exl3_w4a8_moe_dedup_tile4_m16_p29_active() noexcept { return w4_dedup_tile4_m16_p29_mode() != 0u; }
+void     exl3_w4a8_reset_p29_launch_counts_for_test() noexcept {
+    for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kDedupW13PreqP29, Exl3W4A8P15Kernel::kDedupW13PreqNb2P29,
+                                Exl3W4A8P15Kernel::kDedupTile4M16P29}) {
+        g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 2 [P29-W2] test hooks (see `exl3_w4a8_launchers.hpp`)
+// ---------------------------------------------------------------------------------------------------------------
+void exl3_w4a8_moe_set_w10_p29w2_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_w10_p29w2_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_moe_get_w10_p29w2_override_for_test() noexcept { return g_exl3_w4a8_w10_p29w2_override.load(std::memory_order_relaxed); }
+uint32_t exl3_w4a8_moe_w10_p29w2_mode() noexcept { return w4_w10_p29w2_mode(); }
+bool     exl3_w4a8_moe_w10_p29w2_active() noexcept { return w4_w10_p29w2_mode() != 0u; }
+void     exl3_w4a8_reset_p29w2_launch_counts_for_test() noexcept {
+    for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kDedupW13W10P29W2, Exl3W4A8P15Kernel::kDedupW13W10Nb2P29W2}) {
+        g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 3 [P29-W3] public entry point + test hooks (see `exl3_w4a8_launchers.hpp`)
+// ---------------------------------------------------------------------------------------------------------------
+bool launch_exl3_w4a8_gdn_out_fused_p29w3(void* hip_stream,
+                                          const Exl3TensorView& w,
+                                          const void* o_bf16,
+                                          const void* z_bf16,
+                                          const void* norm_w_bf16,
+                                          void* y,
+                                          void* ws,
+                                          uint32_t M,
+                                          uint32_t nv,
+                                          float eps,
+                                          bool out_is_f32,
+                                          uint32_t wmma_min_m,
+                                          bool force_simt) {
+    return w4_try_gdn_out_fq_p29w3(static_cast<hipStream_t>(hip_stream), w, static_cast<const uint16_t*>(o_bf16),
+                                   static_cast<const uint16_t*>(z_bf16), static_cast<const uint16_t*>(norm_w_bf16), y, ws, M, nv, eps,
+                                   out_is_f32, wmma_min_m, force_simt);
+}
+
+void exl3_w4a8_set_gdn_out_fuse_p29w3_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_gdn_out_fuse_p29w3_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int exl3_w4a8_get_gdn_out_fuse_p29w3_override_for_test() noexcept {
+    return g_exl3_w4a8_gdn_out_fuse_p29w3_override.load(std::memory_order_relaxed);
+}
+bool exl3_w4a8_gdn_out_fuse_p29w3_active() noexcept { return w4_gdn_out_fuse_p29w3_mode() != 0u; }
+void exl3_w4a8_set_multi_fq_p29w3_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_multi_fq_p29w3_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int  exl3_w4a8_get_multi_fq_p29w3_override_for_test() noexcept { return g_exl3_w4a8_multi_fq_p29w3_override.load(std::memory_order_relaxed); }
+bool exl3_w4a8_multi_fq_p29w3_active() noexcept { return w4_multi_fq_p29w3_mode() != 0u; }
+void exl3_w4a8_reset_p29w3_launch_counts_for_test() noexcept {
+    for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kGdnOutFuseP29W3, Exl3W4A8P15Kernel::kMultiFqP29W3,
+                                Exl3W4A8P15Kernel::kMultiFqMixedP29W3}) {
+        g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
+    }
+}
+
+// [P29-W5] knob hooks (see `exl3_w4a8_launchers.hpp`).
+void exl3_w4a8_set_single_fq_p29w5_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_single_fq_p29w5_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int  exl3_w4a8_get_single_fq_p29w5_override_for_test() noexcept {
+    return g_exl3_w4a8_single_fq_p29w5_override.load(std::memory_order_relaxed);
+}
+bool exl3_w4a8_single_fq_p29w5_enabled() noexcept { return w4_single_fq_p29w5_mode() != 0u; }
+void exl3_w4a8_set_w13_t16_p29w5_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_w13_t16_p29w5_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int      exl3_w4a8_get_w13_t16_p29w5_override_for_test() noexcept { return g_exl3_w4a8_w13_t16_p29w5_override.load(std::memory_order_relaxed); }
+uint32_t exl3_w4a8_w13_t16_p29w5_mode() noexcept { return w4_w13_t16_p29w5_mode(); }
+void     exl3_w4a8_reset_p29w5_launch_counts_for_test() noexcept {
+    g_exl3_w4a8_p15_launches[static_cast<uint32_t>(Exl3W4A8P15Kernel::kSingleFqP29W5)].store(0u, std::memory_order_relaxed);
+}
+
+// [P29-W6] knob hooks (see `exl3_w4a8_launchers.hpp`).
+void exl3_w4a8_set_w13_noinv_p29w6_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_w13_noinv_p29w6_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int  exl3_w4a8_get_w13_noinv_p29w6_override_for_test() noexcept {
+    return g_exl3_w4a8_w13_noinv_p29w6_override.load(std::memory_order_relaxed);
+}
+bool exl3_w4a8_w13_noinv_p29w6_enabled() noexcept { return w4_w13_noinv_p29w6_mode() != 0u; }
+void exl3_w4a8_set_w2_noinv_p29w6_override_for_test(int mode) noexcept {
+    g_exl3_w4a8_w2_noinv_p29w6_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+int  exl3_w4a8_get_w2_noinv_p29w6_override_for_test() noexcept { return g_exl3_w4a8_w2_noinv_p29w6_override.load(std::memory_order_relaxed); }
+bool exl3_w4a8_w2_noinv_p29w6_enabled() noexcept { return w4_w2_noinv_p29w6_mode() != 0u; }
+void exl3_w4a8_reset_p29w6_launch_counts_for_test() noexcept {
+    for (Exl3W4A8P15Kernel k : {Exl3W4A8P15Kernel::kW13NoInvP29W6, Exl3W4A8P15Kernel::kW2NoInvP29W6}) {
         g_exl3_w4a8_p15_launches[static_cast<uint32_t>(k)].store(0u, std::memory_order_relaxed);
     }
 }

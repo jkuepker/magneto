@@ -269,6 +269,7 @@
 
             // -------- 5. DFlash2 2-bit top-16 vs the 4-bit top-16 and vs the true top-16 --------
             exl3_hs_set_mode_override_for_test(1, -1);
+            exl3_hs_set_top16_rescore2_override_for_test(240);
             for (uint32_t M : {1u, 4u, 16u}) {
                 std::vector<int32_t> id2, id4;
                 for (bool two_bit : {true, false}) {
@@ -340,6 +341,7 @@
                 t16_miss4, t16_bad_exact,
                 (t16_agree_den != 0u) ? 100.0 * static_cast<double>(t16_agree) / static_cast<double>(t16_agree_den) : 0.0);
 
+    exl3_hs_set_top16_rescore2_override_for_test(0);
     exl3_hs_set_mode_override_for_test(-1, -1);
     exl3_hs_set_w2_override_for_test(-1, -1);
     exl3_hs_set_dedup_override_for_test(-1, 0);

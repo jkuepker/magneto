@@ -479,8 +479,25 @@ enum class Exl3W4A8P15Kernel : uint32_t {
     kDedupW13Nb4P24     = 64u, // [P24-W3] dedup w13 W10 body run with 4 column blocks per workgroup (standalone or P23 co-dispatch; also kDedupW10)
     kPfDenseU4P24       = 65u, // [P24-W3] `dense_i8_gemm_u4_p24` launch (interleaved `uint4` B layout; also counts kDenseI8GemmP19; one per chunk)
     kDenseBm16P24       = 66u, // [P24-W3] paired-column-block `dense_bm16_multi_fused[_mixed]_p24` launch (also counts the P21 / P15 counters)
+    kPfDenseBn256P27    = 67u, // [P27-B] `dense_i8_gemm_bn256_p27` launch (BN = 256 U4 GEMM; also counts kPfDenseU4P24 + kDenseI8GemmP19; per chunk)
+    kPfDensePadP27      = 68u, // [P27-B] stall-padded `dense_i8_gemm_u4_p24` launch under DENSE_PF_P27 (also kPfDenseU4P24 + kDenseI8GemmP19)
+    kPfMoeP27           = 69u, // [P27-B] grouped prefill MoE forward that ran >= 1 `MOE_PF_P27` sub-route (once per forward)
+    kMoeEpiP27          = 70u, // [P27-B] `moe_wmma_w13_bm128_8w<.., kP27>` / `moe_wmma_w2_bm128_8w<.., kP27>` call (+1 for w13, +1 for w2)
+    kRotQP27            = 71u, // [P27-B] `moe_rot_quant_2048_p27` launch (also counts kRotQP23 + kRotQOpt [+ kRotQCache])
+    kCombineP27         = 72u, // [P27-B] `moe_combine_bf16_p27` launch (also counts kCombineP23 + kMoeNoAtomic [+ kMoeCombineFused])
+    kDedupW13PreqP29    = 73u, // [P29] `dedup_w13_preq_p29` routed w13 (standalone or P22 co-dispatch slice; once per dedup forward)
+    kDedupW13PreqNb2P29 = 74u, // [P29] ... in the 2-column-block form (mode 2, I == 256; also counts kDedupW13PreqP29)
+    kDedupTile4M16P29   = 75u, // [P29] dedup forward (M = 9..16) that ran 4-pair tiles because of DEDUP_TILE4_M16_P29 (legacy rule: 8)
+    kDedupW13W10P29W2    = 76u, // [P29-W2] `dedup_w13_w10_p29w2` routed w13 (standalone or P23 co-dispatch slice; once per dedup forward)
+    kDedupW13W10Nb2P29W2 = 77u, // [P29-W2] ... in the 2-column-block form (kNbCols == 2; also counts kDedupW13W10P29W2)
+    kGdnOutFuseP29W3     = 78u, // [P29-W3] `dense_bm16_gdn_out_fq_p29w3` launch (gated RMSNorm + suh + WHT-128 + i8 quant + bm16 o_proj)
+    kMultiFqP29W3        = 79u, // [P29-W3] `dense_bm16_multi_fq_p29w3[_mixed]` launch (ordered-ticket dedup-suh multi; once per call)
+    kMultiFqMixedP29W3   = 80u, // [P29-W3] ... the mixed-`k_bits` instance (also counts kMultiFqP29W3)
+    kSingleFqP29W5       = 81u, // [P29-W5] single-target `launch_exl3_w4a8_dense` as ONE `dense_bm16_multi_fq_p29w3` (count 1) launch
+    kW13NoInvP29W6       = 82u, // [P29-W6] P23 co-dispatch `p23_dedup_w13_w10_shared_p29w2<.., kNoInv = true>` launch (also counts kDedupW13W10P29W2)
+    kW2NoInvP29W6        = 83u, // [P29-W6] fused-finalize `dedup_w2_p24<.., kFin = true, kNoInv = true>` launch (also counts kDedupW2P24)
 };
-constexpr uint32_t kExl3W4A8P15KernelCount = 67u;
+constexpr uint32_t kExl3W4A8P15KernelCount = 84u;
 
 uint64_t exl3_w4a8_shared_mlp_ws_bytes(uint32_t max_m, uint32_t K, uint32_t I, uint32_t N) noexcept;
 
@@ -1349,5 +1366,347 @@ bool     exl3_w4a8_pf_dense_u4_p24_active() noexcept;
 bool     exl3_w4a8_dense_bm16_p24_active() noexcept;
 // Zeroes the four P24 counters (`kDedupW2P24` .. `kDenseBm16P24`).
 void     exl3_w4a8_reset_p24_launch_counts_for_test() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 27 [P27-B]: EXL3 W4A8 prefill squeeze (dense reconstruct-once GEMM + grouped prefill MoE). No signature / workspace change to anything
+// above; no call-site wiring needed. Knob convention (as P19 .. P24): env read ONCE (`static const`, `HipGraph`-invariant), unset / empty /
+// non-numeric = default, `std::atomic<int>` test overrides (`-1` = env / default, `>= 0` = that mode clamped to the knob's maximum). Every
+// route is 0-bit-diff vs the route it replaces (exact `int32` dots, identical FP32 expressions in the same order; the cross-lane exchanges
+// only change HOW values move between lanes) and engages ONLY under that route's exact predicate, so every pre-P27 launch counter keeps
+// counting the work it covers and every explicit older opt-in (P20 / P21 / P23-dense / multi-M / BM64 / P22 hot batches / W12) keeps
+// precedence. Setting both P27 knobs to `0` restores the P24 launches exactly (incl. grids).
+// ---------------------------------------------------------------------------------------------------------------
+// * Profile ground truth (`EXL3-INT8-3.4bpw-moe`, 1x 8K prefill, rocprofv3): EXL3 W4A8 dense + MoE = 352.96 ms / 41.62 % of 848.10 ms busy.
+// * `MAGNETO_EXL3_W4A8_DENSE_PF_P27` (modes: 0 = off, 1 = default, 2 = padding only): every reconstruct-once GEMM chunk on the P24 U4 route
+//   (`dense_i8_gemm_u4_p24`: `launch_exl3_w4a8_dense_recon` and the `launch_exl3_w4a8_dense_preq` P19 (a) route; 113.56 ms / 251 calls =
+//   452 us at 1x8K, ~40 % of the INT8 WMMA roofline by MAC count):
+//     - mode 1, chunks with an EVEN `N / 128` and >= 128 BN = 256 workgroups (`(N / 256) * ceil(M / 128) >= 128`, e.g. M = 8192 any N,
+//       M = 2048 N >= 2048, M = 1024 N >= 4096): `k_exl3_w4a8_dense_i8_gemm_bn256_p27` -- BM = 128 x BN = 256 x BK = 64, 256 threads (2 M-waves
+//       x 4 N-waves of 64 x 64 = `acc[4][4]`), the SAME u4 B layout (reconstruct launch unchanged): -25 % unique L2 bytes per MAC, half the A
+//       LDS reads and half the barriers per MAC, rolling one-chunk-ahead B refill (2 x `global_load_b128` per k-tile per lane), P19 activation
+//       staging / 2-deep prefetch, `ep[2][16][256]` XOR-swizzled ping-pong epilogue (32 KiB LDS = 2 workgroups / WGP), VALU `H128_N`.
+//     - every other U4 chunk (mode 1) and every U4 chunk (mode 2): the P24 kernel on a grid padded off the `2048 * k +- 64` wave band (the
+//       P24 grid `(N / 128) x ceil(M / 128)` x 8 waves is an exact multiple of 2048 waves for M = 2048 j and N % 512 == 0).
+//   Counts `kPfDenseBn256P27` / `kPfDensePadP27` AND (unchanged) `kPfDenseU4P24` + `kDenseI8GemmP19` per chunk; the launch counter below counts
+//   every P27 GEMM launch. `k_bits` 3 dense projections never take the reconstruct-once route (unchanged `w4_kb_dense_ok`), so P27 does not
+//   touch them.
+// * `MAGNETO_EXL3_W4A8_MOE_PF_P27` (bitmask, clamped to 15; default 1): odd = every sub-route, otherwise bit 2 = w13 / w2, bit 4 = rot_quant,
+//   bit 8 = combine, 0 = off (so a regressing sub-route can be A/B'd / pruned alone, e.g. `=12` = rot_quant + combine only). Grouped prefill
+//   MoE only (`launch_exl3_w4a8_moe_forward[_fused]`, `_p22`, `_recon_p22`, `_fused_p22`; the M > 16 route, BOTH `k_bits` 3 and 4..6, TP = 1 / 2):
+//     - bit 4: where `moe_rot_quant_2048_p23` runs (K == 2048, `mul24`, `PF_MOE_P23` rot_quant on, no W10 / W12 / TOK_P21 pin):
+//       `k_exl3_w4a8_moe_rot_quant_2048_p27` -- per-wave expert `gsuh` / `usuh` register cache across the expert-sorted slice (P23 re-read
+//       8 KiB of `suh` per pair = 512 MiB / layer at P = 65,536), both rows requested together with `x`, VALU Hadamards / amax, ~8 pairs per
+//       wave (<= 1024 blocks, >= min(ceil(P / 8), 256), stall-padded). Counts `kRotQP27` (+ the unchanged `kRotQP23` / `kRotQOpt` / `kRotQCache`).
+//     - bit 2: the P23 tile-major `moe_wmma_w13_bm128_8w<.., kW9, kP23>` / `moe_wmma_w2_bm128_8w<.., kPp, kP19, kP23>` launches with a `mul24`
+//       gate / up / down run their `kP27` twins: epilogue row scalars (`sorted`, `xg_sc`, `xu_sc` / `wts`) prefetched by lanes 0..15 before
+//       the first epilogue barrier + `v_readlane` broadcast, VALU `H128` / amax / sum butterflies (the legacy epilogue is a 4 x 5-stage
+//       `ds_bpermute` chain per row behind 8 strip barriers). Mainloops untouched. Counts `kMoeEpiP27` (+1 per w13 / w2 call).
+//     - bit 8: where `moe_combine_bf16_p23` runs (`MOE_NOATOMIC`, `topk <= 8`, `COMBINE_W12` off): `k_exl3_w4a8_moe_combine_bf16_p27<.., kRows>`
+//       -- 4 / 2 / 1 rows per block for N <= 512 / <= 1024 / else (TP = 2 `N = 1024` keeps every thread busy) + non-temporal `ypair` loads.
+//       The TP = 1 combine is at the DRAM floor (~600 GB/s), so expect gains only for TP = 2. Counts `kCombineP27` (+ `kCombineP23`, ...).
+//   `kPfMoeP27` once per forward that ran >= 1 sub-route. `MAGNETO_EXL3_W4A8_MOE_RECON_P22` stays pruned: its hot-expert reconstruct writes and
+//   re-reads ~3 MiB of int8 B fragments per expert and matrix (2.35x the trellis bytes) for only ~2 BM = 128 M-tiles per expert at 1x8K, so
+//   it trades decode VALU for DRAM traffic; P27 keeps the in-register trellis decode.
+// * Test hooks: `exl3_w4a8_set_dense_pf_p27_override_for_test` / `exl3_w4a8_moe_set_moe_pf_p27_override_for_test` (`-1` = env), the matching
+//   `get_*_override_for_test` (raw override value, `-1` when unset), `*_mode()` (effective mode), `get_*_launches_for_test` / `reset_*` (P27 kernel
+//   launches, host-side, monotonically increasing) and `exl3_w4a8_reset_p27_launch_counts_for_test` (the six P27 enum counters + both launch
+//   counters). `exl3_w4a8_moe_pf_p27_sub_active(bit)` = the effective state of sub-route `bit` (2 / 4 / 8).
+void     exl3_w4a8_set_dense_pf_p27_override_for_test(int mode) noexcept;
+int      exl3_w4a8_get_dense_pf_p27_override_for_test() noexcept;
+void     exl3_w4a8_reset_dense_pf_p27_launches_for_test() noexcept;
+uint64_t exl3_w4a8_get_dense_pf_p27_launches_for_test() noexcept;
+uint32_t exl3_w4a8_dense_pf_p27_mode() noexcept;                // effective mode 0 / 1 / 2
+void     exl3_w4a8_moe_set_moe_pf_p27_override_for_test(int mode) noexcept;
+int      exl3_w4a8_moe_get_moe_pf_p27_override_for_test() noexcept;
+void     exl3_w4a8_moe_reset_moe_pf_p27_launches_for_test() noexcept;
+uint64_t exl3_w4a8_moe_get_moe_pf_p27_launches_for_test() noexcept;
+uint32_t exl3_w4a8_moe_pf_p27_mode() noexcept;                  // effective bitmask 0 .. 15
+bool     exl3_w4a8_moe_pf_p27_sub_active(uint32_t bit) noexcept; // bit 2 / 4 / 8
+void     exl3_w4a8_reset_p27_launch_counts_for_test() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 28 [P28-W1]: `MAGNETO_EXL3_W4A8_MOE_GUDN_P28` -- single-launch decode routed MoE ("GUDN": gate + up + SiLU + WHT + i8 quant + down).
+// ---------------------------------------------------------------------------------------------------------------
+// Knob convention (as P19 .. P27): env read ONCE (`static const`, `HipGraph`-invariant), unset / empty / non-numeric = default 1, `"0"`
+// disables; `std::atomic<int>` test override (`-1` = env / default, `0` / `1` / `2` force, larger values clamp to 2). Modes:
+//   0 = off (the P22 / P23 / P24 / P27-C routes exactly);
+//   1 = default: `launch_exl3_w4a8_moe_p22` runs GUDN for EVERY supported call M = 1..8: a prepared shared co-dispatch is folded into the
+//       GUDN launch (`shared_mlp_small` for M <= 4, `shared_mlp_med_1p` for M = 5..8 -- whichever `W4SharedFusedArgs` prepares;
+//       `*out_shared_done = true`, `kSharedFuseP22` + 1), and `dedup_precomputed == true` is accepted (GUDN indexes the pairs straight
+//       from `ids` / `wts`; the router-dedup table slices are simply not read, and `counts[]` is re-zeroed by the GUDN finalize);
+//   2 = conservative A/B arm: shared folded at M == 1 only, `dedup_precomputed` calls and M = 2..8 shared calls keep the P22 / P23
+//       dedup / co-dispatch routes (and their `kSharedFuseP22` / `kSharedFuseDedupP23` / `kDedupPrecompP22` contracts).
+// Kernel `k_exl3_w4a8_moe_gudn_p28<KB13, KBD, kShared>`: ONE 512-thread launch with ordered-ticket roles (no co-residency assumption):
+//   * PRODUCER (pair, 128-row chunk of I, Split-K slice; Split-K 2 iff P * I / 128 <= 64, e.g. M = 1 / 2 at I = 512, else 1): the
+//     `simt_w13_sk` body (register `had128(x * suh_e)` int8 quantizer per row, 4-deep trellis stream, exact `sdot4`), then the textual
+//     `simt_w13_epi`: `silu(H128(g) * svg) * (H128(u) * svu) * dsuh -> H128 -> per-128 i8 quant` into the pair's 128 B `mid` slice +
+//     `mid_sc` / `mid_sum` of the MoE workspace (the SAME per-128-group scale granularity as every other W4A8 MoE route; L2 resident,
+//     <= 34 KiB for P = 64, never re-read through DRAM in practice), release fence, per-pair ready counter bump;
+//   * CONSUMER (pair, 128-column block of N): spins on the pair's ready counter, stages `mid` (I bytes + I / 128 scales) into LDS through
+//     agent-scope atomic loads (no acquire fence / `global_inv`), runs the textual `simt_w2` body (ascending-`kg` FP32 fold, `H128_N`,
+//     `* svd * wt`) and adds `llrintf(v * 8192)` as `int64` atomics into `acc_i64[m][N]`; the LAST arriver of each 128-column block runs
+//     the P18 finalize (F32 / BF16 `y_out`, `acc_i64` re-zeroed) [+ the P22 shared fold], the global last arriver re-zeroes `counts[]`
+//     and the ready counters.
+//   Deterministic: exact `int32` dots and an order-free `int64` fixed-point sum -> BITWISE == mode 0 (== `launch_exl3_w4a8_moe_forward`)
+//   for every M, and `rows_exact` (row m of any M == the M = 1 call on row m). Single launch: no `mid` launch boundary, no separate w2 /
+//   finalize launch (M = 1: 2 -> 1 launch, M = 2..8 dedup: 3 -> 1).
+//   Shared expert (kind 0 = `shared_mlp_small`, M <= 4; kind 2 = `shared_mlp_med_1p`, M = 5..8): its persistent workgroups are appended to
+//   the grid, run as `global_inv = 0` body instances (release fences + relaxed agent-scope atomics, no `__threadfence` / acquire; the P22 /
+//   P23 co-dispatch kernels keep their unchanged bodies) (P22 convention, own tickets /
+//   counters in `shared->ws`, plain F32 output into the routed `acc_i32` slice); each shared consumer arrives on the routed column-block
+//   counter (limit P + 1), so the finalize folds `y = r`, `y_bf16 = bf16(r + sg * s)` (TP = 1) / `y = r + sg * s` (TP = 2) in-kernel ->
+//   bitwise == `launch_exl3_w4a8_moe_forward` + `launch_exl3_w4a8_shared_mlp_acc`; `*out_shared_done = true` (and, through
+//   `launch_exl3_w4a8_moe_p22`, `kSharedFuseP22` + 1). Every GUDN forward also counts `kMoeFinP18` (its finalize runs in-kernel).
+// Supported (`exl3_w4a8_moe_gudn_p28_supported`): M = 1..8, topk = 1..8 (P <= 64), K == 2048, I in {128, 256, 384, 512} (Qwen4: 512 at
+//   TP = 1, 256 per rank at TP = 2 / EP shards), N % 128 == 0 with N / 128 <= 64, E <= 256, gate / up / down `mul24` with
+//   (kb_gate, kb_up, kb_down) in {(3, 3, 3), (3, 3, 4), (4, 4, 4)}; plus (call side) F32 or BF16 output, an `int64` single-pass
+//   `MAGNETO_EXL3_W4A8_MOE_I64` mode (1, 2, or 3 with M <= 64: the default) and no fused prefill combine (`dedup_precomputed` is accepted
+//   in mode 1, declined in mode 2). Anything else: the pre-P28 route, unchanged.
+// Workspace: `ws` as for `launch_exl3_w4a8_moe_p22` (>= `exl3_w4a8_moe_ws_bytes(M, topk, E, K, I, N)`, no extra bytes). Counters live in
+//   the fixed `done[256]` header (`[0, N / 128)` finalize, `[64, 128)` Split-K, `[128, 128 + P)` pair ready, 252 ticket, 255 global) and
+//   are all zero again when the launch completes, i.e. the SAME header contract as the `int64` decode routes: zero at entry (the persistent
+//   `Qwen4Graph::exl3_w4a8_moe_ws`, or the per-call header memset of `MOE_I64 = 1`). Every counter is sanitized before its first bump, so
+//   out-of-range garbage in the `done[]` header (e.g. 0xA5A5A5A5) self-heals in-launch and the header is all-zero afterwards; garbage in
+//   `acc_i64` needs `MOE_I64 = 1` (as every other `int64` route). The Split-K / ready / finalize hand-offs use release fences + agent-scope
+//   atomic loads only (no `__threadfence` / `__syncthreads`, `global_inv = 0` on the routed instances). No allocation, no host sync, fixed
+//   grids: HipGraph-capturable and replay-invariant.
+// Grid: `P * (I / 128) * SK + P * (N / 128)` (+ shared G) workgroups of 512 threads, padded off the `2048 k +- 64` wave band (M = 1, I =
+//   N = 512 / 2048: 64 + 128 = 192 workgroups; M = 8: 256 + 1024 = 1280 -> padded). LDS: ZERO static, one dynamic region: ~9.9 KiB routed
+//   (`max` with the 16.8 KiB `shared_mlp_small` struct when shared). `__launch_bounds__(512)`; the producer / consumer bodies are the
+//   `simt_w13_sk` / `simt_w2` live sets (+ 4 prefetched trellis tile pairs), constant private-array indices only.
+//
+// `launch_exl3_w4a8_moe_gudn_p28`: the explicit entry point (ignores the knob; shared co-dispatch for any M = 1..8 when `shared` passes the
+//   P22 co-dispatch contract -- `MAGNETO_EXL3_W4A8_SHARED_FUSE_P22` on, see `W4SharedFusedArgs`). Returns true iff the GUDN kernel was
+//   launched; returns false having launched NOTHING when the call is not supported (callers then run `launch_exl3_w4a8_moe_p22`).
+//   `*out_shared_done` (may be nullptr) is false at entry and true ONLY when the shared expert was folded in (else the caller runs its
+//   standalone `launch_exl3_w4a8_shared_mlp_acc`, exactly as after `launch_exl3_w4a8_moe_p22`).
+bool launch_exl3_w4a8_moe_gudn_p28(void* stream,
+                                   const void* x_bf16,
+                                   const void* expert_ids_i32,
+                                   const void* expert_wts_f32,
+                                   const Exl3MoeGroupView& gate_w,
+                                   const Exl3MoeGroupView& up_w,
+                                   const Exl3MoeGroupView& down_w,
+                                   void* y_out,
+                                   void* ws,
+                                   uint32_t M,
+                                   uint32_t topk,
+                                   bool out_is_f32,
+                                   const W4SharedFusedArgs* shared = nullptr,
+                                   bool* out_shared_done = nullptr);
+
+// Shape / k_bits / codebook predicate of the GUDN kernel (host-only, no device access; the call-side predicates above are not included).
+bool     exl3_w4a8_moe_gudn_p28_supported(uint32_t M, uint32_t topk, const Exl3MoeGroupView& gate_w, const Exl3MoeGroupView& up_w,
+                                          const Exl3MoeGroupView& down_w) noexcept;
+uint32_t exl3_w4a8_moe_gudn_p28_mode() noexcept;    // effective mode 0 / 1 / 2
+bool     exl3_w4a8_moe_gudn_p28_enabled() noexcept; // mode != 0
+void     exl3_w4a8_moe_set_gudn_p28_override_for_test(int mode) noexcept;
+int      exl3_w4a8_moe_get_gudn_p28_override_for_test() noexcept; // raw override (-1 when unset)
+uint64_t exl3_w4a8_moe_get_gudn_p28_launches_for_test() noexcept; // GUDN kernel launches (host-side, monotonically increasing)
+void     exl3_w4a8_moe_reset_gudn_p28_launches_for_test() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 28 [P28-W2]: `MAGNETO_EXL3_W4A8_WIDE_PF_P28` -- k_bits 3 / 4 / 5 / 6 dense prefill on the WIDE (BM = 128 x BN = 256)
+// reconstruct-once GEMM.
+// ---------------------------------------------------------------------------------------------------------------
+// Knob: default 1, `"0"` disables (env read once; hook `-1` = env, `0` / `1` force). No signature change: `launch_exl3_w4a8_dense_recon`
+// and `launch_exl3_w4a8_dense_preq` route a `mul24` k_bits 3 / 4 / 5 / 6 projection with `M >= exl3_w4a8_wide_pf_p28_min_m()` (512; any M
+// tail, e.g. 533) through it (k_bits 3 pre-P28 fell back to the BM = 64 / 128 `dense_gemm`, which re-decodes every trellis tile once per
+// 128-row tile; k_bits 4..6 took the P19 / P20 / P21 / P23 / P24 / P27 cascade, which now governs only M < 512 and `WIDE_PF_P28 = 0`):
+//   * every trellis tile is decoded ONCE per call into the P24 interleaved `uint4` int8 B layout (`k_exl3_w4a8_reconstruct_i8_u4_p24<KB>`),
+//     in chunks of whole 128-column blocks that fit the scratch (`launch_exl3_w4a8_dense_recon`: `recon_scratch`, 16 B aligned,
+//     >= K * 128 bytes; `launch_exl3_w4a8_dense_preq`: the `dense_ws` Split-K region, exactly the P19 carve);
+//   * then `k_exl3_w4a8_dense_i8_gemm_bn256_p27` -- BM = 128 x BN = 256 x BK = 64, 256 threads (2 M-waves x 4 N-waves, 64 x 64 per wave =
+//     16 `v_wmma_i32_16x16x16_iu8` C tiles = 128 accumulator VGPRs, ~205 VGPRs, `__launch_bounds__(256, 2)`), 32 KiB LDS (activation
+//     staging aliased with the `(row & 8) << 1` XOR-swizzled `ep[2][16][256]` int32 epilogue strips, 16 B `uint4` reads / stores) ->
+//     2 workgroups / WGP -- on chunks with an even `N / 128` and >= 128 BN = 256 workgroups, else the BM = BN = 128
+//     `k_exl3_w4a8_dense_i8_gemm_u4_p24` on a `2048 k +- 64` stall-padded grid.
+//   0-bit-diff vs the fallback (exact int32 dots, same activation bytes, textually identical `a_scale` / `H128_N` / `svh` epilogue).
+//   For k_bits 4 / 5 / 6 these are the P27-B mode-1 kernels, taken under the P28 knob ahead of the older A/B knobs; P28 chunks count ONLY
+//   the P28 launch counter (one per GEMM chunk; the P19 / P24 / P27 counters do not move for them).
+//   Epilogue: the existing BN = 256 XOR-swizzled `int4` LDS staging is kept (a 64-row exact-int32 pass at BN = 256 needs 64 KiB > 32 KiB).
+//   The shared expert's prefill projections are `linear_exl3` -> `launch_exl3_w4a8_dense_recon` calls, so they take this route. The grouped
+//   routed-MoE prefill (M > 16) is NOT changed by P28: its w13 / w2 run the BM = 128 8-wave in-register-decode kernels for k_bits 3 and 4
+//   (P25 / P27-B / P27-C); a reconstruct-once MoE variant (`MAGNETO_EXL3_W4A8_MOE_RECON_P22`) stays pruned (P27-B: ~2 BM = 128 M-tiles
+//   per expert at 1x8K, so reconstructing ~3 MiB of int8 fragments per expert costs more DRAM than the in-register decode saves).
+uint32_t exl3_w4a8_wide_pf_p28_mode() noexcept;    // effective mode 0 / 1
+bool     exl3_w4a8_wide_pf_p28_enabled() noexcept; // mode != 0
+uint32_t exl3_w4a8_wide_pf_p28_min_m() noexcept;   // 512
+void     exl3_w4a8_set_wide_pf_p28_override_for_test(int mode) noexcept;
+int      exl3_w4a8_get_wide_pf_p28_override_for_test() noexcept;  // raw override (-1 when unset)
+uint64_t exl3_w4a8_get_wide_pf_p28_launches_for_test() noexcept; // P28 GEMM launches (one per chunk; host-side, monotonic)
+void     exl3_w4a8_reset_wide_pf_p28_launches_for_test() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 [P29]: pipelined pre-quantized SIMT dedup w13 + 4-pair tiles for M = 9..16. No signature / workspace change anywhere above;
+// every P29 route is 0-bit-diff vs its `0` path. Knob convention (as P24 .. P28): env read ONCE (`static const`, `HipGraph`-invariant),
+// unset / empty / non-numeric = default, values clamped to the knob's maximum; test hooks are atomic overrides (`-1` = env / default,
+// `0` = off, `> 0` = that mode, clamped) that take precedence.
+// * `MAGNETO_EXL3_W4A8_DEDUP_W13_P29` (modes: 0 = legacy `w4_moe_dedup_w13_preq_body`, 1 = default, 2): wherever the pre-quantized SIMT
+//   dedup w13 runs (`PREQ >= 1` below the dedup WMMA min M, or `MOE_PREPQ_W16 = 1`; standalone `dedup_w13_preq` AND the P22
+//   `SHARED_FUSE_P22` co-dispatch's routed slice) on 4-pair tiles with `mul24` gate / up of EQUAL k_bits 3 or 4 and `K <= 2048`, the
+//   routed workgroups run `k_exl3_w4a8_moe_dedup_w13_preq_p29<KB, kNbCols>` / the co-dispatch's `w4_moe_dedup_w13_preq_p29_body`:
+//   the tile's `cnt` gate / up rows staged ONCE per workgroup into LDS (`uint4` global loads) in a k-half-split layout read back as two
+//   `ds_read_b128` per row per 4 k-tiles (register-buffered `sdot4` operands), a 4-deep trellis stream, a block-uniform `cnt == 1`
+//   instantiation, and the textually identical `w4_moe_epi128` + `w4_moe_quant_mid128` epilogue. Mode 2 additionally fuses both column
+//   blocks of an `I == 256` (TP = 2) layer into ONE workgroup per tile (rows staged + read once per expert tile; grid `(1 [+ bump], P [+
+//   1])`); `I != 256` runs mode 1. LDS 20,736 B (1 column block) / 24,832 B (2) -- the co-dispatch's aliased dynamic region becomes
+//   max(that, shared body) <= 27,664 B. 8-pair tiles, `mul1`, mixed / other k_bits and the `PREQ = 0` W10 route are unchanged.
+//   Counts `kDedupW13PreqP29` once per forward that ran it (+ `kDedupW13PreqNb2P29` in the fused-column-block form; the P22 co-dispatch
+//   still counts `kSharedFuseP22` as before).
+// * `MAGNETO_EXL3_W4A8_DEDUP_TILE4_M16_P29` (0 = legacy, 1 = default): off the dedup WMMA route, M = 9..16 keep 4-pair tiles on every
+//   SIMT dedup route (the P16-W10 `t4_w10` rule extended to preq / `MOE_PREPQ_W16` / OPT = 0 / OPT2), so `dedup_w2_p24` and
+//   `dedup_w13_preq_p29` (both 4-pair only) cover M = 9..16; applied identically by `exl3_w4a8_moe_dedup_tile_p22` (precomputed tables
+//   stay consistent). An explicitly pinned `MAGNETO_EXL3_MOE_DEDUP_TILE4_MAX_M` (env or `exl3_w4a8_moe_set_dedup_tile4_max_m_override_for_test`)
+//   keeps its own rule. Counts `kDedupTile4M16P29` once per dedup forward whose tile it changed from 8 to 4.
+void     exl3_w4a8_moe_set_dedup_w13_p29_override_for_test(int mode) noexcept;       // -1 = env / default, 0 / 1 / 2 (clamped)
+void     exl3_w4a8_moe_set_dedup_tile4_m16_p29_override_for_test(int mode) noexcept; // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_moe_get_dedup_w13_p29_override_for_test() noexcept;               // raw override (-1 when unset)
+int      exl3_w4a8_moe_get_dedup_tile4_m16_p29_override_for_test() noexcept;         // raw override (-1 when unset)
+uint32_t exl3_w4a8_moe_dedup_w13_p29_mode() noexcept;                                // effective mode 0 / 1 / 2
+uint32_t exl3_w4a8_moe_dedup_tile4_m16_p29_mode() noexcept;                          // effective mode 0 / 1
+bool     exl3_w4a8_moe_dedup_w13_p29_active() noexcept;                              // mode != 0
+bool     exl3_w4a8_moe_dedup_tile4_m16_p29_active() noexcept;                        // mode != 0
+// Zeroes the three P29 counters (`kDedupW13PreqP29`, `kDedupW13PreqNb2P29`, `kDedupTile4M16P29`).
+void     exl3_w4a8_reset_p29_launch_counts_for_test() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 2 [P29-W2]: 4-deep trellis-pipelined `dedup_w13_w10` + `I == 256` 2-column-block fusion on the `PREQ = 0` W10 route
+// (standalone `dedup_w13_w10` AND the P23 `SHARED_FUSE_DEDUP_P23` co-dispatch's routed slice). No signature / workspace change anywhere
+// above; 0-bit-diff vs mode 0. Knob convention as P24 .. P29 (env read ONCE, `HipGraph`-invariant; unset / empty / non-numeric = default,
+// clamped to 2; the atomic test hook takes precedence: `-1` = env / default, `0` = off, `> 0` = that mode, clamped).
+// * `MAGNETO_EXL3_W4A8_W10_P29W2` (0 = legacy `w4_moe_dedup_w13_w10_body`; 1 = default = `dedup_w13_w10_p29w2` with the `w4_dedup_w10_nbcols`
+//   column-block rule; 2 = 1 + both column blocks of an `I == 256` (TP = 2) layer in ONE workgroup unless `DEDUP_W10` test mode 3
+//   pins 1): wherever the W10 route launches `dedup_w13_w10` (4-pair tiles, `PREQ = 0`, W12 / W15 / P20 / NB4_P24 not taken) for `mul24`
+//   gate / up of EQUAL k_bits 3 or 4 and `K <= 2048`, the routed workgroups run `k_exl3_w4a8_moe_dedup_w13_w10_p29w2<KB, kNbCols>` (or the
+//   co-dispatch's `w4_moe_dedup_w13_w10_p29w2_body`): the tile's `cnt` rows are WHT-128-quantized ONCE per workgroup into a k-half-split
+//   LDS layout (two `ds_read_b128` per row per 4 k-tiles, both column blocks' `sdot4`s off the SAME activation registers), the first 4
+//   trellis tiles of every owned column block are requested BEFORE the quantizer, a 4-deep trellis stream, `cnt` 1 / 2 / 4-row
+//   instantiations, and the textually identical `w4_moe_epi128` + `w4_moe_quant_mid128` epilogue. LDS 16,672 B (<= the legacy W10 struct
+//   16,768 B -> the co-dispatch's aliased dynamic region never grows). Mixed / other k_bits, `mul1`, 8-pair tiles and the NB4_P24 route
+//   are unchanged. Counts `kDedupW13W10P29W2` once per forward that ran it (+ `kDedupW13W10Nb2P29W2` in the 2-column-block form); the
+//   existing `kDedupW10` / `kSharedFuseDedupP23` / `kSharedFuseP22` / `kDedupCnt1` counters move exactly as before.
+void     exl3_w4a8_moe_set_w10_p29w2_override_for_test(int mode) noexcept; // -1 = env / default, 0 / 1 / 2 (clamped)
+int      exl3_w4a8_moe_get_w10_p29w2_override_for_test() noexcept;         // raw override (-1 when unset)
+uint32_t exl3_w4a8_moe_w10_p29w2_mode() noexcept;                          // effective mode 0 / 1 / 2 (default 2)
+bool     exl3_w4a8_moe_w10_p29w2_active() noexcept;                        // mode != 0
+void     exl3_w4a8_reset_p29w2_launch_counts_for_test() noexcept;          // zeroes kDedupW13W10P29W2 + kDedupW13W10Nb2P29W2
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 3 [P29-W3]: ordered-ticket producer / consumer W4A8 launches (the `dense_bm16_fq_p19` protocol). No signature / workspace
+// change anywhere above; every route 0-bit-diff vs the chain it replaces. Knob convention as P24 .. P29-W2 (env read ONCE, `HipGraph`-
+// invariant; unset / empty / non-numeric = default 1, exactly `"0"` disables; the atomic test hook takes precedence: `-1` = env / default,
+// `0` = off, `> 0` = on (clamped to 1); the getter returns the raw override).
+// Both kernels share the `fq_p19` handshake (`done[248 .. 250]` = ticket / ready / depart of the persistent workspace header): thread 0 of
+// every workgroup sanitizes the three words (a value >= its limit is foreign -> 0), draws `t = atomicInc(ticket, G - 1)` (self-zeroing);
+// tickets `t < P` are PRODUCERS (never wait): they quantize their rows into the workspace, ticket 0 also zeroes `done[0 .. 247]` and
+// `done[251 .. 255]`, then agent RELEASE fence + LDS-only barrier + one relaxed arrival on `ready`. Every workgroup spins (relaxed agent
+// loads + `s_sleep`, bounded by a hang guard that poisons bit 31) until `ready == P`, departs (the last departer resets `ready` / `depart`),
+// and runs `w4_dense_bm16_body<KB, true, 1, 4, kRoll, kCoh = true>` (activations through agent-scope relaxed loads: NO acquire fence, NO
+// `global_inv`; atomic Split-K with the release-fence + relaxed-atomic hand-off on `done[gnb]`). Every well-formed launch leaves the 1 KiB
+// header all-zero. Requires the `ATOMIC_SK = 2` persistent-workspace contract (nothing else writes small values into `ws[0 .. 1024)`
+// between calls; poisoned / 0xA5 / 0xFF headers are sanitized).
+//
+// * 1A `MAGNETO_EXL3_W4A8_GDN_OUT_FUSE_P29W3` (default 1): `launch_exl3_w4a8_gdn_out_fused_p29w3` = the GDN `o_proj` input chain
+//     `launch_gated_rmsnorm_had_quant_w14(o, z, norm_w, w.suh, ws, M, nv, eps, a_i8_off, a_scale_off, 0, 1024)` (qwen4)
+//     + `launch_exl3_w4a8_dense_preq(stream, w, y, ws, M, out_is_f32, wmma_min_m, force_simt)`
+//   in ONE `k_exl3_w4a8_dense_bm16_gdn_out_fq_p29w3<KB, kNv, kRoll>` launch: the `P = min(G, M)` producers run
+//   `k_gated_rmsnorm_had_quant_w14<nv / 8, false>`'s row body VERBATIM (per 128-wide head: RMSNorm `fmaf` chain + `wave32_sum`,
+//   `1 / sqrtf(ss / 128 + eps)`, `((x * r) * w) * sigmoid(z)` -> BF16 RNE, wave transpose, `* suh`, `had128_sg`, amax (non-finite -> inf),
+//   `127 / amax`, `rintf`, clamp +-127, plain row-major `a_i8` words, `a_scale[m]`) into the `exl3_w4a8_dense_ws_bytes(M, K, N)` layout
+//   (`exl3_w4a8_dense_ws_a_offsets(M, K)`: `done` at 0, 1024 B). `y`, `a_i8`, `a_scale` and the (all-zero) `done` header are BITWISE the
+//   2-launch chain's. Shapes: `o_bf16` / `z_bf16` `[M, nv * 128]` BF16, `norm_w_bf16` `[128]` BF16, `y` `[M, w.N]` F32 / BF16.
+//   Returns true iff it launched; returns false and launches NOTHING (caller runs the 2-launch chain) unless: knob on, `!force_simt`,
+//   every pointer non-null (`o`, `z`, `norm_w`, `y`, `ws`, `w.trellis_i16`, `w.suh_f16`, `w.svh_f16`), `2 <= M <= 16`, `M >= wmma_min_m`,
+//   `w.codebook == 3`, `w.k_bits` in 3..6, `nv` in {16, 32}, `w.K == nv * 128`, `w.N >= 128`, `w.N % 128 == 0`, `w.N / 128 <= 248`, and
+//   `MAGNETO_EXL3_W4A8_ATOMIC_SK == 2`. `ws` must hold `exl3_w4a8_dense_ws_bytes(M, w.K, w.N)` bytes (caller contract: no size argument).
+//   Counts `kGdnOutFuseP29W3` per launch (+ `kBm16W13` under `MAGNETO_EXL3_W4A8_BM16_W13`, like `fq_p19`; both 1A and 1B).
+// * 1B `MAGNETO_EXL3_W4A8_MULTI_FQ_P29W3` (default 1): inside `launch_exl3_w4a8_dense_multi` (2 <= count <= 4) ahead of every older route:
+//   `suh` handles are deduplicated BY DEVICE POINTER into `U <= count` activation slots; ONE `k_exl3_w4a8_dense_bm16_multi_fq_p29w3<KB,
+//   kMaxIt, kRoll>` (uniform `k_bits`) or `_mixed<kMaxIt, kRoll>` (per-target `k_bits`) launch: `P = min(G, U * M)` producers quantize each
+//   `(slot, row)` ONCE with `w4_had128_quant_reg_packed_256<kMaxIt, false, false>` (the `had_quant_nosum_reg` body) into
+//   `w4_multi_layout(U, M, K, SK, nb_total)` (`done` 1 KiB | U x 256B-align(M K) `a_i8` | U x 256B-align(4 M) `a_scale` | U x 256B-align(4 M)
+//   (unused `sum_a`) | SK > 1: 256B-align(4 SK M nb_total 128) `int32` partials), every workgroup then runs the `bm16` body of its column
+//   block's target over its slot. Applies when: knob on, `MAGNETO_EXL3_W4A8_MULTI != 0`, `ATOMIC_SK == 2`, `MAGNETO_EXL3_W4A8_BM16_PF >= 4`,
+//   `!force_simt`, `2 <= M <= 16`, `M >= wmma_min_m`, every target `mul24` with `k_bits` in {3, 4, 5, 6, 8} (mixed allowed), the same K
+//   with `128 <= K <= 4096`, `K % 128 == 0`, `N >= 128`, `N % 128 == 0`, non-null pointers, total column blocks <= 248, and the layout above
+//   fits `exl3_w4a8_dense_ws_bytes(M, K, max N)` (the caller's existing contract; SK is lowered first). Otherwise the pre-P29W3 routes run
+//   unchanged. Every output 0-bit-diff vs `launch_exl3_w4a8_dense` on that target alone. Counts a multi launch
+//   (`exl3_w4a8_multi_launch_count_for_test`) + `kMultiFqP29W3` (+ `kMultiFqMixedP29W3` for mixed `k_bits`), NOT `kMultiFused` (suites that
+//   assert pre-P29W3 multi counters pin `exl3_w4a8_set_multi_fq_p29w3_override_for_test(0)`).
+using Exl3TensorView = Exl3LinearView; // [P29-W3] spelling used by the gdn_out launcher contract (same struct)
+
+bool launch_exl3_w4a8_gdn_out_fused_p29w3(void* hip_stream,
+                                          const Exl3TensorView& w,
+                                          const void* o_bf16,
+                                          const void* z_bf16,
+                                          const void* norm_w_bf16,
+                                          void* y,
+                                          void* ws,
+                                          uint32_t M,
+                                          uint32_t nv,
+                                          float eps,
+                                          bool out_is_f32,
+                                          uint32_t wmma_min_m,
+                                          bool force_simt);
+
+void     exl3_w4a8_set_gdn_out_fuse_p29w3_override_for_test(int mode) noexcept; // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_get_gdn_out_fuse_p29w3_override_for_test() noexcept;         // raw override (-1 when unset)
+bool     exl3_w4a8_gdn_out_fuse_p29w3_active() noexcept;                        // effective mode != 0 (default on)
+void     exl3_w4a8_set_multi_fq_p29w3_override_for_test(int mode) noexcept;     // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_get_multi_fq_p29w3_override_for_test() noexcept;             // raw override (-1 when unset)
+bool     exl3_w4a8_multi_fq_p29w3_active() noexcept;                            // effective mode != 0 (default on)
+void     exl3_w4a8_reset_p29w3_launch_counts_for_test() noexcept; // zeroes kGdnOutFuseP29W3 + kMultiFqP29W3 + kMultiFqMixedP29W3
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 5 [P29-W5]: two host-side route knobs over EXISTING kernel instantiations (no new kernel, no signature / workspace change).
+// Knob convention as P24 .. P29-W3 (env read ONCE, `HipGraph`-invariant; unset / empty / non-numeric = default, clamped; the atomic test
+// hook takes precedence: `-1` = env / default, `0` = off / mode 0, `> 0` = that mode, clamped; the getter returns the raw override).
+//
+// * `MAGNETO_EXL3_W4A8_SINGLE_FQ_P29W5` (0 / 1, default 1): single-target `launch_exl3_w4a8_dense` (M = 2..16 WMMA side, `BM16_FUSED`
+//   off, after the opt-in `DENSE_FUSE_Q_P19` route, before the P21 `dense_bm16_multi_fused` count-1 route) runs the 1B P29W3 ordered-ticket
+//   `k_exl3_w4a8_dense_bm16_multi_fq_p29w3<KB, kMaxIt, kRoll>` with `count == 1` (U = 1 activation slot): the `min(G, M)` producer
+//   workgroups quantize each row ONCE (the `had_quant_nosum_reg` body), every workgroup then runs the `bm16` body of its column block.
+//   Same predicates as 1B (knob 1B on, `MULTI != 0`, `ATOMIC_SK == 2`, `BM16_PF >= 4`, `mul24`, k_bits 3 / 4 / 5 / 6 / 8, `2 <= M <= 16`,
+//   `M >= wmma_min_m`, 128 <= K <= 4096, N / 128 <= 248, layout fits `exl3_w4a8_dense_ws_bytes(M, K, N)`); otherwise the pre-P29W5 routes
+//   run unchanged. 0-bit-diff vs `0`. Counts `kSingleFqP29W5` (+ `kBm16W13` under `BM16_W13`), NOT `kDenseFusedP21` / `kMultiFqP29W3` /
+//   the multi-launch counter (suites asserting `kDenseFusedP21` on single targets pin `exl3_w4a8_set_single_fq_p29w5_override_for_test(0)`).
+// * `MAGNETO_EXL3_W4A8_W13_T16_P29W5` (0 / 1 / 2, default 1): column blocks per routed `dedup_w13_w10_p29w2` workgroup (standalone W10
+//   route and the P23 co-dispatch's routed slice, wherever `MAGNETO_EXL3_W4A8_W10_P29W2 != 0` runs it): 0 = the P29W2 rule
+//   (`w4_dedup_w10_nbcols` P rule + the `W10_P29W2 = 2` `I == 256` fusion), 1 = one column block for every eligible layer (2x the routed
+//   workgroups, half the per-workgroup trellis stream), 2 = two column blocks whenever `I / 128 >= 2`. Explicit `DEDUP_W10` 2 / 3 test pins
+//   keep precedence. 0-bit-diff vs `0` (per-(pair, column block) results do not depend on the grouping). `kDedupW13W10Nb2P29W2` follows
+//   the effective column count.
+void     exl3_w4a8_set_single_fq_p29w5_override_for_test(int mode) noexcept; // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_get_single_fq_p29w5_override_for_test() noexcept;         // raw override (-1 when unset)
+bool     exl3_w4a8_single_fq_p29w5_enabled() noexcept;                       // effective mode != 0 (default on)
+void     exl3_w4a8_set_w13_t16_p29w5_override_for_test(int mode) noexcept;   // -1 = env / default, 0 / 1 / 2 (clamped)
+int      exl3_w4a8_get_w13_t16_p29w5_override_for_test() noexcept;           // raw override (-1 when unset)
+uint32_t exl3_w4a8_w13_t16_p29w5_mode() noexcept;                            // effective mode 0 / 1 / 2 (default 1)
+void     exl3_w4a8_reset_p29w5_launch_counts_for_test() noexcept;            // zeroes kSingleFqP29W5
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 29 Wave 6 [P29-W6]: `global_inv`-free instances of two hot decode MoE kernels (no route / grid / signature / workspace change).
+// Knob convention as P29-W3 / P29-W5 (env read ONCE, `HipGraph`-invariant; unset / empty / non-numeric = default 1, exactly `"0"` disables;
+// the atomic test hook takes precedence: `-1` = env / default, `0` = off, `> 0` = on (clamped to 1); the getter returns the raw override).
+// Both are 0-bit-diff vs `0` (only fences / load flavours change), so pre-P29W6 suites need no pin.
+//
+// * `MAGNETO_EXL3_W4A8_W13_NOINV_P29W6` (0 / 1, default 1): wherever the P23 co-dispatch runs the P29-W2 routed slice
+//   (`k_exl3_w4a8_p23_dedup_w13_w10_shared_p29w2<KBR, kNbCols, kKind, kNoInv>`, `SHARED_FUSE_DEDUP_P23` + `W10_P29W2 != 0`), it launches
+//   `kNoInv = true`: the shared-expert slice runs `w4_p22_shared_part<kKind, true>` (the `MOE_GUDN_P28` bodies: release-only Split-K arrival,
+//   release-only strip-ready bump, relaxed spin, cross-workgroup partials / `hr_ws` / `am_ws` / `sg` through relaxed agent-scope loads; no
+//   `__threadfence`, no acquire). The routed slice is unchanged (LDS-only barriers already). Counts `kW13NoInvP29W6` (on top of
+//   `kDedupW13W10P29W2` / `kSharedFuseDedupP23`).
+// * `MAGNETO_EXL3_W4A8_W2_NOINV_P29W6` (0 / 1, default 1): the fused-finalize `k_exl3_w4a8_moe_dedup_w2_p24<KB, kMul24, kNbCols, true,
+//   kNoInv>` (`DEDUP_W2_P24` + `MOE_FIN_P18`, with or without the P22 / P23 fold) launches `kNoInv = true`: the last arriver of a column
+//   block reads the fold operands `sg` / `shd` through relaxed agent-scope loads (as `acc_i64` already was). The `kFin = false` instance is
+//   untouched. Counts `kW2NoInvP29W6` (on top of `kDedupW2P24`).
+void     exl3_w4a8_set_w13_noinv_p29w6_override_for_test(int mode) noexcept; // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_get_w13_noinv_p29w6_override_for_test() noexcept;         // raw override (-1 when unset)
+bool     exl3_w4a8_w13_noinv_p29w6_enabled() noexcept;                       // effective mode != 0 (default on)
+void     exl3_w4a8_set_w2_noinv_p29w6_override_for_test(int mode) noexcept;  // -1 = env / default, 0 / 1 (clamped)
+int      exl3_w4a8_get_w2_noinv_p29w6_override_for_test() noexcept;          // raw override (-1 when unset)
+bool     exl3_w4a8_w2_noinv_p29w6_enabled() noexcept;                        // effective mode != 0 (default on)
+void     exl3_w4a8_reset_p29w6_launch_counts_for_test() noexcept;            // zeroes kW13NoInvP29W6 + kW2NoInvP29W6
 
 } // namespace magneto::kernels

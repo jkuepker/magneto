@@ -6,6 +6,7 @@
 
 #include "dflash_launchers.hpp"
 #include "exl3_head_screen.hpp"
+#include "fitq_head_screen.hpp"  // [P30] fitq_plain8_hs_argmax_supported / kFitqPlain8HsMaxRows
 #include "fitq_launchers.hpp"
 #include "qwen4_dflash_q8.hpp"  // [P21-W4] fused kp + dyn_conv launcher, MAGNETO_Q4_DFLASH_FUSE_P21, TP=2 runtime knob
 #include "../kernels/qwen4_dflash.hpp"
@@ -131,6 +132,13 @@ static_assert(k_dflash_p19::kOutIdsOffP19 == kOutIdsOff && k_dflash_p19::kOutPro
               "chain2 kernels share the packed selector-output layout");
 static_assert(k_dflash_p19::kChain2FlagOff >= kStepBytes && k_dflash_p19::kChain2FlagOff + 4u <= k_dflash_p19::kChain2StepBytes,
               "run_r2 flag sits past the Round-2 step block");
+// [P29W2] the greedy head kernels write the packed selector output through out_k / ids / probs pointers into d_out_pack_ (rows
+// <= kAmMaxRows) and receive the TP == 2 argmax return in p2p_top_recv_ (flag line + parity slots).
+static_assert(k_dflash_p29w2::kAmMaxRows == kMaxDraftTokens, "greedy head rows == packed output capacity");
+static_assert(k_dflash_p29w2::kAmFlagBytes == k_dflash_p2p::kFlagBytes, "argmax return shares the top-16 receive flag line");
+static_assert(k_dflash_p29w2::kTop16 == k_dflash::kDFlashTopK, "fused wait + merge_top16 row width");
+// [P30] the FITQ exact argmax head serves every greedy-head row count in ONE HeadScreen chunk (workspace sized for 16 rows)
+static_assert(kernels::kFitqPlain8HsMaxRows >= k_dflash_p29w2::kAmMaxRows, "FITQ argmax head covers every greedy-head row count");
 static_assert(Qwen4DFlashDrafter::kMaxBlock == 16u, "chain2 prep writes at most 16 block ids");
 // the chain2 prep (anchor_pos word 0, anchor_tok word 2) and the fused ingest RoPE (anchor_pos word 0) read these fields raw
 static_assert(offsetof(k_dflash::DFlashStepParamsDev, anchor_pos) == 0u &&
@@ -144,6 +152,14 @@ bool dflash_async_pin_enabled() noexcept {
         return !(v != nullptr && v[0] == '0');
     }();
     return enabled;
+}
+
+// [P28] MAGNETO_Q4_DF_SPIN_SYNC_P28 (default 1 = 2000 us; "0" = plain synchronize; a decimal >= 2 = that spin budget in us):
+// the proposal's small D2H readback ([nk | ids] (+ top-16 table) a few us after a ~1 ms drafter chain) is waited for by polling
+// the stream (`HipStream::synchronize_spin`) instead of the blocking wait's wake-up latency. Same Status on every error path.
+Status df_sync_small_d2h(HipStream& s) {
+    const uint32_t us = qwen4_df_spin_sync_us_p28();
+    return us != 0u ? s.synchronize_spin(us) : s.synchronize();
 }
 
 // [P16-W11] MAGNETO_Q4_DFLASH_W11 (default 1; "0" = exact previous host path): trims host-only work between verify -> ingest ->
@@ -194,6 +210,34 @@ Status call_exl3_rank_top16(G& g, uint32_t r, const DeviceView& hidden, uint32_t
 
 inline constexpr bool kHasExl3RankTop16 = HasExl3RankTop16<Qwen4Graph>;
 
+// [P29W2] Per-rank EXL3 exact ARGMAX head `Qwen4Graph::project_lm_head_argmax_exl3_rank(r, hidden_bf16_r, k, out_ids, out_vals)`
+// (the target's exact EXL3 argmax HeadScreen pipeline on rank r's vocab shard): hidden [k, H] BF16 already on rank r, writes k
+// rank-LOCAL I32 ids in [0, vocab_shard_size) and k raw F32 logits (ties -> lower id), rank r's compute stream only, no host
+// sync, graph-capturable. Declared by the graph owner of this wave; until it exists the concept is false and the greedy head
+// needs a bound `ArgmaxProjectFn` (`argmax_head_ready`). Same dependent-`G` rule as above.
+template <class G>
+concept HasExl3RankArgmax = requires(G& g, uint32_t r, const DeviceView& v) {
+    { g.project_lm_head_argmax_exl3_rank(r, v, r, v, v) } -> std::convertible_to<Status>;
+};
+
+template <class G>
+Status call_exl3_rank_argmax(G& g, uint32_t r, const DeviceView& hidden, uint32_t k, const DeviceView& ids,
+                             const DeviceView& vals) {
+    if constexpr (HasExl3RankArgmax<G>) {
+        return g.project_lm_head_argmax_exl3_rank(r, hidden, k, ids, vals);
+    } else {
+        (void)g;
+        (void)r;
+        (void)hidden;
+        (void)k;
+        (void)ids;
+        (void)vals;
+        return Status::Err(ErrorCode::Unsupported, "qwen4 dflash: Qwen4Graph::project_lm_head_argmax_exl3_rank unavailable");
+    }
+}
+
+inline constexpr bool kHasExl3RankArgmax = HasExl3RankArgmax<Qwen4Graph>;
+
 // [P17-W1] FITQ twin of the above: `Qwen4Graph::project_lm_head_top16_fitq_rank(r, hidden_bf16_r, k, out_ids, out_vals)`
 // = rank r's Plain8 lm_head shard through `launch_fitq_rotate_quant_a8` + `launch_fitq_plain8_hs_top16_wmma` (both are
 // already single-stream / single-device launchers, so no new kernel ABI is needed): rank-local ids, raw exact logits,
@@ -221,6 +265,35 @@ Status call_fitq_rank_top16(G& g, uint32_t r, const DeviceView& hidden, uint32_t
 }
 
 inline constexpr bool kHasFitqRankTop16 = HasFitqRankTop16<Qwen4Graph>;
+
+// [P30] FITQ twin of `HasExl3RankArgmax`: `Qwen4Graph::project_lm_head_argmax_fitq_rank(r, hidden_bf16_r, k, out_ids, out_vals)`
+// = rank r's Plain8 lm_head shard through `launch_fitq_rotate_quant_a8` + the EXACT `launch_fitq_plain8_hs_pipeline` (hidden
+// [k, H] BF16 already on rank r, k rank-LOCAL I32 ids in [0, vocab_shard_size) + k raw exact F32 logits, ties -> lower id, rank
+// r's compute stream only, no host sync, graph-capturable). Declared by the graph owner of this phase; until it exists the
+// concept is false, `argmax_head_ready` never selects the FITQ argmax head and the call compiles to an Unsupported error. Same
+// dependent-`G` rule as above.
+template <class G>
+concept HasFitqRankArgmax = requires(G& g, uint32_t r, const DeviceView& v) {
+    { g.project_lm_head_argmax_fitq_rank(r, v, r, v, v) } -> std::convertible_to<Status>;
+};
+
+template <class G>
+Status call_fitq_rank_argmax(G& g, uint32_t r, const DeviceView& hidden, uint32_t k, const DeviceView& ids,
+                             const DeviceView& vals) {
+    if constexpr (HasFitqRankArgmax<G>) {
+        return g.project_lm_head_argmax_fitq_rank(r, hidden, k, ids, vals);
+    } else {
+        (void)g;
+        (void)r;
+        (void)hidden;
+        (void)k;
+        (void)ids;
+        (void)vals;
+        return Status::Err(ErrorCode::Unsupported, "qwen4 dflash: Qwen4Graph::project_lm_head_argmax_fitq_rank unavailable");
+    }
+}
+
+inline constexpr bool kHasFitqRankArgmax = HasFitqRankArgmax<Qwen4Graph>;
 
 // [P17-W1] MAGNETO_Q4_DFLASH_FITQ_P2P_P17: "0" => a FITQ target keeps the host top-16 merge (project_lm_head_f32 PCIe
 // download) under TP == 2; unset / anything else => on-device P2P exchange + paired HipGraph through the per-rank FITQ
@@ -273,6 +346,38 @@ Status call_p2p_rank_top16(Qwen4Graph& g, P2pHead kind, uint32_t r, const Device
         case P2pHead::None: break;
     }
     return Status::Err(ErrorCode::Unsupported, "qwen4 dflash: no per-rank top-16 head for the P2P exchange");
+}
+
+// [P30] MAGNETO_Q4_DF_FITQ_ARGMAX_P30 (pruned to opt-in, default 0: non-empty and not starting with '0' enables; a FITQ target never
+// takes the greedy argmax head through THIS knob unless an ArgmaxProjectFn is bound). Read once per process (HipGraph invariance: the
+// head variant is part of the graph key). [P31W1] MAGNETO_Q4_FITQ_DF_ARGMAX_P31 (default 1, kernels::fitq_df_argmax_p31_enabled) is
+// the default-on successor: either knob makes the FITQ exact argmax head selectable (`fitq_df_argmax_any_enabled`).
+bool fitq_df_argmax_p30_enabled() noexcept {
+    static const bool v = []() {
+        const char* e = std::getenv("MAGNETO_Q4_DF_FITQ_ARGMAX_P30");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';  // [P30] pruned to opt-in default 0
+    }();
+    return v;
+}
+bool fitq_df_argmax_any_enabled() noexcept { return fitq_df_argmax_p30_enabled() || kernels::fitq_df_argmax_p31_enabled(); }
+
+// [P30] Which per-rank exact argmax head serves the greedy DFlash2 head (`argmax_head_ready` AND `call_rank_argmax` both use this
+// ONE predicate, so "ready" can never route to a head that then fails). EXL3 is checked first with EXACTLY the Phase 29 condition
+// (a target carries one backend, so the two are mutually exclusive in practice); FITQ needs the graph API, the P30 knob, the
+// target's FITQ HeadScreen tables and a screen-path shape (`fitq_plain8_hs_argmax_supported`). Valid for TP == 1 and TP == 2
+// (rank-local ids + raw logits; the P29W2 push / merge kernels add the shard base and pick the larger value, ties -> lower id).
+enum class ArgmaxHead : uint8_t { None = 0, Exl3 = 1, Fitq = 2 };
+
+ArgmaxHead argmax_head_kind(const Qwen4Graph& g, uint32_t k, uint32_t H) noexcept {
+    if (kHasExl3RankArgmax && exl3_dflash_hs_enabled() && g.exl3_head_screen_top16_ready() &&
+        kernels::exl3_hs_top16_supported(k, g.vocab_shard_size(), H)) {
+        return ArgmaxHead::Exl3;
+    }
+    if (kHasFitqRankArgmax && fitq_df_argmax_any_enabled() && g.fitq_head_screen_top16_ready() &&
+        kernels::fitq_plain8_hs_argmax_supported(k, g.vocab_shard_size(), H)) {
+        return ArgmaxHead::Fitq;
+    }
+    return ArgmaxHead::None;
 }
 
 uint64_t splitmix64(uint64_t* s) {
@@ -982,6 +1087,75 @@ uint16_t host_f32_to_bf16(float f) noexcept {
 }
 } // namespace
 
+// ============================================================================
+// [P29W5] TP == 2 sharded body state (see MAGNETO_Q4_DF_TP2_BODY_P29W5 in qwen4_dflash.hpp)
+// ============================================================================
+namespace {
+constexpr uint32_t kTp2PinSlotsP29W5 = 16u;  // rank-1 step-params pinned ring (>= kMaxPendingProposals x 2 rounds)
+constexpr uint64_t kTp2StepBytesP29W5 = sizeof(k_dflash::DFlashStepParamsDev);
+static_assert(kTp2StepBytesP29W5 == 64u, "rank-1 step params are one DFlashStepParamsDev");
+} // namespace
+
+struct Qwen4DFlashDrafter::Tp2P29W5 {
+    // One quantized matrix as the sharded body reads it (Q4_0 / Q8_0 g32, the Q8Lin layout).
+    struct Mat {
+        const void* w    = nullptr;
+        const void* s    = nullptr;
+        uint32_t    rows = 0, cols = 0, bits = 8;
+    };
+    struct Lay {
+        Mat         qkv, o, gu, down, akp, mkp;
+        const void* ln1    = nullptr;
+        const void* ln2    = nullptr;
+        const void* q_norm = nullptr;
+        const void* k_norm = nullptr;
+        const void* a_base = nullptr;
+        const void* m_base = nullptr;
+    };
+    struct Rank {
+        std::vector<Lay>          layers;
+        const void*               final_norm = nullptr;
+        std::vector<DeviceBuffer> own;  // every buffer this rank allocated for the sharded body (weights, rings, workspaces)
+        void*       kv     = nullptr;   // half rings [num_slots][L][2 (k|v)][kKvRingCap][kvd / 2]
+        void*       x0     = nullptr;   // workspaces (rank 0: the drafter's own rank-0 buffers)
+        void*       x1     = nullptr;
+        void*       n      = nullptr;
+        void*       c      = nullptr;
+        void*       dyn    = nullptr;
+        void*       qkv    = nullptr;
+        void*       q_rot  = nullptr;
+        void*       ml     = nullptr;
+        void*       acc    = nullptr;
+        void*       o      = nullptr;
+        void*       of32   = nullptr;   // [P32] F32 [B, H] o_proj / down partial (the F32 AllReduce input); null unless tp2_f32ar_
+        void*       mid    = nullptr;
+        void*       up     = nullptr;
+        void*       hfin   = nullptr;
+        void*       a8     = nullptr;
+        void*       a8s    = nullptr;
+        void*       cnt    = nullptr;
+        const void* ar_in0 = nullptr;   // block-input AllReduce contribution: rank 0 its embedded x0, rank 1 a zero block
+        void*       step   = nullptr;   // rank 1: its DFlashStepParamsDev (rank 0 reads d_step_ / d_step_r2_)
+        void*       mirror = nullptr;   // packed KV mirror staging [2 L][<= kKvRingCap][kvd / 2]
+        uint64_t    a8_bytes = 0, a8s_bytes = 0, mid_bytes = 0, up_bytes = 0;
+        uint32_t    cnt_cap     = 0;
+        bool        p21_room    = false;  // a8 / a8s hold the P21 activation region at p21_off / p21_sof
+        uint64_t    extra_bytes = 0;      // VRAM this rank added for the sharded body
+    };
+    std::array<Rank, 2>                     rk{};
+    std::array<k_p2p::P2PAllReduceState, 2> ar{};
+    std::unique_ptr<HipEvent>               ev_extract;  // device 0: the packed mirror staging is written
+    std::unique_ptr<HipEvent>               ev_copied;   // device 1: the peer copy of the staging is done
+    bool                                    ev_copied_live = false;
+    PinnedBuffer                            pin1;        // rank-1 step-params ring (allocated on device 1)
+    uint32_t                                pin1_ring = 0;
+    uint32_t nq = 0, nkv = 0, qd = 0, kvd = 0, I = 0, n_ar = 0;  // per-rank heads / dims; AllReduces per block body
+    uint64_t plane_bytes = 0, slot_bytes = 0, p21_off = 0, p21_sof = 0;
+    int32_t  dev_id[2] = {-1, -1};
+};
+
+void Qwen4DFlashDrafter::Tp2DeleterP29W5::operator()(Tp2P29W5* p) const noexcept { delete p; }
+
 Qwen4DFlashDrafter::~Qwen4DFlashDrafter() = default;
 
 Status Qwen4DFlashDrafter::create(Qwen4Graph& graph, const Qwen4DFlashOptions& opts,
@@ -1023,9 +1197,18 @@ Status Qwen4DFlashDrafter::create(Qwen4Graph& graph, const Qwen4DFlashOptions& o
     // [P23-W3] Confidence-gated chain (MAGNETO_Q4_SPEC_CHAIN2_CONF_P23): TP == 1 (output_multiplier == 1, the direct head) or
     // TP == 2 (the P2P head is required per proposal: `p2p_head_ok(k1)`, else the proposal is clamped to one block). It REPLACES
     // the unconditional P19 in-graph chain when both knobs are on.
-    d->chain2_p23_ = qwen4_spec_chain2_conf_p23() && c.block_size >= 2u && c.block_size <= kMaxBlock &&
+    // [P27-A] MAGNETO_Q4_DF_CHAIN2_P27 (with MAGNETO_Q4_DF_ADAPT_K_P27) drives the SAME gated split chain when P23's knob is unset
+    // (an explicit P23 keeps its probe semantics): Round 2 is then decided on the host from Round 1's top-16 table, so no probe
+    // selector is launched (p23_probe_q_ = 0: Round 1 is exactly the plain k1 proposal graph key). Same TP rule as P23. An explicit
+    // P19 opt-in (MAGNETO_Q4_DF_CHAIN2_P19=1) keeps its fused chain wherever it can run (TP == 1, output_multiplier == 1).
+    const bool p23_conf = qwen4_spec_chain2_conf_p23();
+    const bool p19_wins = qwen4_df_chain2_p19() && d->tp_ == 1u && c.output_multiplier == 1.0f;
+    const bool p27_conf = qwen4_df_chain2_p27() && !p19_wins;
+    d->chain2_p23_ = (p23_conf || p27_conf) && c.block_size >= 2u && c.block_size <= kMaxBlock &&
                      ((d->tp_ == 1u && c.output_multiplier == 1.0f) || d->tp_ == 2u);
-    d->p23_probe_q_ = d->chain2_p23_ ? qwen4_p23_tau_quant(qwen4_spec_chain2_tau_p23()) + 1u : 0u;
+    d->chain2_p27_  = d->chain2_p23_ && !p23_conf;
+    d->p27_tau_     = qwen4_df_chain2_tau_p27();
+    d->p23_probe_q_ = (d->chain2_p23_ && !d->chain2_p27_) ? qwen4_p23_tau_quant(qwen4_spec_chain2_tau_p23()) + 1u : 0u;
     // [P19-W3] Chained DFlash2 only on the TP == 1 full-proposal path (greedy; T > 0 proposals are clamped to B - 1 later).
     d->chain2_ = !d->chain2_p23_ && qwen4_df_chain2_p19() && d->tp_ == 1u && c.output_multiplier == 1.0f &&
                  c.block_size >= 2u && c.block_size <= kMaxBlock;
@@ -1058,6 +1241,8 @@ Status Qwen4DFlashDrafter::create(Qwen4Graph& graph, const Qwen4DFlashOptions& o
     st = d->fuse_fitq_layers();  // [P17-W3] FITQ q|k|v row concat (no-op for BF16 / Q8_0 sources or knob = 0)
     if (!st.ok()) return st;
     st = d->init_p2p();  // [P14-W3] TP == 2 only; keeps the host merge when anything is missing
+    if (!st.ok()) return st;
+    st = d->init_tp2_p29w5();  // [P29W5] TP == 2 + P2P head only; keeps the rank-0 body when anything is missing
     if (!st.ok()) return st;
     // One line per drafter load (startup only): the FITQ and the BF16 safetensors source must print the same geometry.
     std::fprintf(stderr, "[qwen4_dflash] %s weight_bytes=%llu\n",
@@ -1628,10 +1813,13 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
         {&d_out_r2_, kOutPackBytes},                     // [P19-W3] Round-2 packed selector output
         {&cand_ids_dev_, uint64_t(B) * kTopK * 4u},
         {&cand_base_dev_, uint64_t(B) * kTopK * 4u},
+        // [P29W4] (1A) one-pass block attention: self-resetting u32 split-arrival counters (zeroed below, before any capture)
+        {&attn_cnt_p29w4_, uint64_t(k_dflash_p29w4::p29w4_attn_counters_needed(cfg_.num_q_heads)) * 4u},
     };
     for (const Item& it : items) {
         if (!(st = A(d0, it.bytes, it.b)).ok()) return st;
     }
+    attn_cnt_cap_p29w4_ = k_dflash_p29w4::p29w4_attn_counters_needed(cfg_.num_q_heads);
 
     // [P17-W3] zero `splitk_` once: its counter tail (kFitqSplitkCounterOffset..) must start at 0 (dp.splitk_has_counters).
     // [P19-W3] the chain2 Round-2 buffers too (every proposal rewrites them before reading; zeroed for determinism only).
@@ -1639,6 +1827,8 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
     if (splitk_.size() > 0u && !(st = g_.stream(0).memset_async(splitk_.view(), 0, splitk_.size())).ok()) return st;
     if (!(st = g_.stream(0).memset_async(d_step_r2_.view(), 0, d_step_r2_.size())).ok()) return st;
     if (!(st = g_.stream(0).memset_async(d_out_r2_.view(), 0, d_out_r2_.size())).ok()) return st;
+    // [P29W4] (1A) the one-pass attention counters MUST start at zero (each completed launch leaves them zero again).
+    if (!(st = g_.stream(0).memset_async(attn_cnt_p29w4_.view(), 0, attn_cnt_p29w4_.size())).ok()) return st;
     if (!(st = g_.stream(0).synchronize()).ok()) return st;
 
     rs_.resize(tp_);
@@ -1836,8 +2026,8 @@ Status Qwen4DFlashDrafter::linear_q8(const Q8Lin& w, uint32_t row0, uint32_t row
     const void*    wq     = static_cast<const uint8_t*>(w.w.dev_ptr()) + uint64_t(row0) * w.row_bytes();
     const void*    sq     = static_cast<const uint8_t*>(w.s.dev_ptr()) + uint64_t(row0) * groups * 2u;
     if (w.bits == 4u) {
-        return launch_err(k_dflash_q8::launch_linear_q4_0(g_.stream(0).native_handle(), a8_.dev_ptr(), a8s_.dev_ptr(), wq,
-                                                          sq, out, M, rows, w.cols),
+        return launch_err(k_dflash_p29::launch_linear_q4_0_p29(g_.stream(0).native_handle(), a8_.dev_ptr(), a8s_.dev_ptr(), wq,
+                                                               sq, out, M, rows, w.cols),
                           "q4 linear");
     }
     return launch_err(k_dflash_q8::launch_linear_q8_0(g_.stream(0).native_handle(), a8_.dev_ptr(), a8s_.dev_ptr(), wq, sq,
@@ -1891,6 +2081,12 @@ Status Qwen4DFlashDrafter::ingest_rows(uint32_t slot, uint32_t pos0, uint32_t nu
     slots_[slot].kv_len = pos0 + num_rows;
     ++stats_.ingests;
     stats_.ingested_rows += num_rows;
+    // [P29W5] copy the rows this ingest wrote (at most one ring's worth: the last kKvRingCap) into both half rings.
+    if (tp2_ready_) {
+        const uint32_t n    = std::min<uint32_t>(num_rows, kKvRingCap);
+        const uint32_t row0 = static_cast<uint32_t>((uint64_t(pos0) + num_rows - n) % kKvRingCap);
+        if (!(st = tp2_mirror_p29w5(slot, row0, n)).ok()) return st;
+    }
     return Status::Ok();
 }
 
@@ -2126,6 +2322,7 @@ Status Qwen4DFlashDrafter::ingest(HipStream& /*stream*/, const DrafterIngest& in
 // ============================================================================
 
 uint32_t Qwen4DFlashDrafter::block_splits(uint32_t anchor_pos) const noexcept {
+    if (tp2_run_ && tp2_) return tp2_block_splits(anchor_pos);  // [P29W5] the sharded body's per-rank heads
     const uint32_t B      = cfg_.block_size;
     const uint32_t win_lo = anchor_pos > (cfg_.sliding_window - 1u) ? anchor_pos - (cfg_.sliding_window - 1u) : 0u;
     const uint32_t tot_k  = (anchor_pos + B) - win_lo;
@@ -2133,9 +2330,31 @@ uint32_t Qwen4DFlashDrafter::block_splits(uint32_t anchor_pos) const noexcept {
                                                cfg_.num_kv_heads * ((cfg_.num_q_heads / cfg_.num_kv_heads + 3u) >> 2u));
 }
 
+// [P29W5] Same bucketed selector over the per-rank heads (nq / 2 q heads, nkv / 2 kv heads: same GQA ratio).
+uint32_t Qwen4DFlashDrafter::tp2_block_splits(uint32_t anchor_pos) const noexcept {
+    const uint32_t B      = cfg_.block_size;
+    const uint32_t nq     = tp2_ ? tp2_->nq : cfg_.num_q_heads;
+    const uint32_t nkv    = tp2_ ? tp2_->nkv : cfg_.num_kv_heads;
+    const uint32_t win_lo = anchor_pos > (cfg_.sliding_window - 1u) ? anchor_pos - (cfg_.sliding_window - 1u) : 0u;
+    const uint32_t tot_k  = (anchor_pos + B) - win_lo;
+    return k_dflash::dflash_choose_attn_splits(tot_k, B, nkv * ((nq / nkv + 3u) >> 2u));
+}
+
 Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, bool full, bool ignore_eos,
-                                     uint32_t cut_q, uint32_t chain, uint32_t probe_q) {
+                                     uint32_t cut_q, uint32_t chain, uint32_t probe_q, bool greedy_ok) {
     HipStream& s0 = g_.stream(0);
+    // [P29W5] ONE sharded-body decision per proposal (body, splits, graph key and head all read tp2_run_): paired full proposals
+    // (TP == 2 + P2P head; never the TP == 1-only P19 chain) while the resources are up and the knob (or its override) is on.
+    // [P30W2] a body built for a FITQ -> Q4_0 drafter (MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2 opt-in at create) also honours that knob.
+    // [P31W1] ... or MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 (either opt-in keeps it running; both off => rank-0 body from this proposal on).
+    tp2_run_ = full && tp_ == 2u && chain != 1u && tp2_ready_ && tp2_ != nullptr && p2p_ &&
+               qwen4_df_tp2_body_allowed_p32(qwen4_df_tp2_body_p29w5_enabled(), tp2_fitq_q4_, tp2_fitq_q4_ ? 4u : 8u,
+                                             /*target_exl3=*/false, qwen4_df_tp2_body_fitq_p30w2_enabled(),
+                                             qwen4_df_tp2_body_fitq_p31_enabled(),
+                                             /*p32_f32_ar=*/qwen4_df_tp2_f32_ar_p32_enabled(), /*f32_ar_usable=*/tp2_f32ar_);  // [P32]
+    // [P29W2] ONE head-variant decision per proposal: the body below and the graph key both read head_p29w2_. The greedy argmax
+    // head only replaces the single-round `proposal_body` head (no chain, no gated Round 1 / Round 2, no probe).
+    head_p29w2_ = full ? pick_head_p29w2(pack_k_, cut_q, chain == 0u && probe_q == 0u && greedy_ok) : kQ4DfHeadLegacyP29W2;
     // [P19-W3] chained proposals exist only on the TP == 1 full path (callers guarantee it; never paired).
     if (chain == 1u && !(full && chain2_ && tp_ == 1u && pack_k_ > single_round_k())) {
         return bad("run_block: chained proposal outside the TP == 1 greedy full path");
@@ -2170,6 +2389,13 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
         st = s0.upload_async(pin_.view(pin_off, kStepBytes), d_step_.view(0, kStepBytes), kStepBytes);
         if (!st.ok()) return st;
         if (!capturing) staged_step_ = StagedStep{true, anchor, anchor_pos};
+    }
+    // [P29W5] rank 1's own step params (it never embeds: only anchor_pos / valid_pos_lo are read), host-known for both the plain
+    // block (anchor_pos) and the gated Round 2 (anchor_pos + k1, whatever its device-decided anchor id). Stream-ordered before g1 /
+    // rank 1's eager body on rank 1's stream.
+    if (tp2_run_) {
+        st = tp2_upload_step1_p29w5(chain == 2u ? anchor_pos + single_round_k() : anchor_pos);
+        if (!st.ok()) return st;
     }
 
     // Same bucketed selector as the eager kernel-side choice (valid_pos_lo = 0 => ctx_lo = win_lo); with device step
@@ -2207,6 +2433,24 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
     // ~one g0-launch later is never on the critical path (unlike the target graphs, whose layer-0 AllReduce needs both ranks at
     // once); (2) `p2p_replay_recover` covers exactly "g0 queued, g1 failed to launch" — a concurrent submission would add the
     // mirror case "g1 queued (spinning on a hidden epoch), g0 failed" with no recovery. The P2P head itself runs inside g0 / g1.
+    // [P29W6] Under the sharded body (tp2_run_) reason (1) no longer holds: rank 1's half opens with the BLOCK-INPUT AllReduce
+    // (tp2_body_p29w5: rank 0 embeds, rank 1 contributes zeros), which needs both ranks at once. Inspection of the p29w5_df_lru skew
+    // (rank 1's first k_p2p_allreduce_2rank spins 152-245 us, rank 0's 7.6 us; rank 1 still waits 82.6 us at the next AllReduce):
+    //   * "AR #0" is this block-input AllReduce, not o_proj's: it is g1's FIRST kernel (rank 1 spins from the instant g1 starts),
+    //     while in g0 it follows one tiny embed lookup, and g0 is submitted BEFORE g1. The only drafter work ahead of AR #0 is
+    //     rank 0: [step-block H2D unless folded] + embed, rank 1: [64 B step H2D], so the drafter's own launch order cannot make
+    //     rank 0 ~230 us late. Rank 1 can also not run ahead of a preceding ingest: tp2_mirror_p29w5 makes s1 wait on ev_extract,
+    //     recorded on s0 AFTER the rank-0 ingest + mirror extraction. The lag is therefore device-0 work queued between that event
+    //     and g0 without a rank-1 counterpart (a rank-0-only epilogue of the previous target step / previous proposal head enqueued
+    //     without a host drain of s0) or device-0 contention from another queue.
+    //   * The 82.6 us at the NEXT AllReduce points the same way: after AR #0 both ranks run identical-shape work (rmsnorm, conv,
+    //     q|k|v + RoPE, attention over nq / 2 heads, o_proj partial), so rank 0 losing another 82.6 us means device 0 was not running
+    //     g0 at full speed (concurrent dispatches on another device-0 queue: target / transfer stream / SDMA), not a drafter order.
+    //   No launch-order change is made here: the AllReduce count / order is the cross-rank protocol (n_ar = 1 + 2 L) and the paired
+    //   replay order is what p2p_replay_recover is built for. Follow-up check (rocprofv3, all queues of agent 0): list every device-0
+    //   dispatch / copy between rank 1's AR #0 start and rank 0's AR #0 start, and any non-drafter kernel overlapping AR #0 .. AR #1.
+    //   The P29W6 fusions shorten rank 0's (critical) path regardless: 9 AllReduce + res_norm pairs -> 9 launches, TP == 2 SwiGLU on
+    //   the P29 kernel.
     auto replay = [&](const BlockGraphEntry& e) -> Status {
         // [P16-W11] Single-device replay: `propose_tokens` / `ingest_rows` already made device 0 current and nothing since
         // switched it (only the paired path does), so the redundant `hipSetDevice` is skipped.
@@ -2240,7 +2484,9 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
                             full ? (paired ? 2u : 1u) : 0u,
                             chain,
                             splits2,
-                            probe_q};
+                            probe_q,
+                            head_p29w2_,
+                            tp2_run_ ? 1u : 0u};
     BlockGraphEntry* ent = nullptr;
     for (BlockGraphEntry& e : block_graphs_) {
         if (e.key == key) { ent = &e; break; }
@@ -2377,7 +2623,7 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
     // Whole-matrix Q8_0 / Q4_0 linear on an explicit activation block (== linear_q8(w, 0, w.rows, o, B) on that block).
     const auto lin8_at = [&](const Q8Lin& w, void* o, const void* a, const void* as) -> Status {
         if (w.bits == 4u) {
-            return launch_err(k_dflash_q8::launch_linear_q4_0(hs, a, as, w.w.dev_ptr(), w.s.dev_ptr(), o, B, w.rows, w.cols),
+            return launch_err(k_dflash_p29::launch_linear_q4_0_p29(hs, a, as, w.w.dev_ptr(), w.s.dev_ptr(), o, B, w.rows, w.cols),
                               "q4 linear (p21 act)");
         }
         return launch_err(k_dflash_q8::launch_linear_q8_0(hs, a, as, w.w.dev_ptr(), w.s.dev_ptr(), o, B, w.rows, w.cols),
@@ -2557,11 +2803,13 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
         // quant_act_q8 of the BF16 attention output); attn_out_ is not read anywhere else, so it is not written.
         const bool fo8 = fo8_ok && L.o8.cols == qd;
         if (fo8) {
-            if (!(st = launch_err(k_dflash_q8::launch_dflash_block_attn_q8(
+            // [P29W4] (1A) one launch (s1 + in-kernel last-split combine) when MAGNETO_Q4_DF_ATTN_1PASS_P29W4 applies; otherwise
+            // the launcher calls launch_dflash_block_attn_q8 unchanged (same bytes either way).
+            if (!(st = launch_err(k_dflash_q8::launch_dflash_block_attn_q8_p29w4(
                                       hs, q_rot_.dev_ptr(), kring, vring, attn_ml_.dev_ptr(), attn_acc_.dev_ptr(), nullptr,
                                       a8_.dev_ptr(), a8s_.dev_ptr(), B, anchor_pos, valid_pos_lo, cfg_.num_q_heads,
                                       cfg_.num_kv_heads, hd, kKvRingCap, cfg_.sliding_window, splits, dsp,
-                                      cfg_.is_causal),
+                                      cfg_.is_causal, attn_cnt_p29w4_.dev_ptr(), attn_cnt_cap_p29w4_),
                                   "dflash block attention -> q8"))
                      .ok()) {
                 return st;
@@ -2637,14 +2885,14 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
                 (H & 511u) == 0u && k_dflash_q8::q8_shape_supported(k_dflash_q8::kQ8MTile, I) &&
                 k_dflash_q8::q8_act_bytes(B, I) <= mid_.size() &&
                 k_dflash_q8::q8_act_scale_bytes(B, I) <= up_.size()) {
-                if (!(st = launch_err(k_dflash_q8::launch_swiglu_gu_q4_0_to_q8(
+                if (!(st = launch_err(k_dflash_p29::launch_swiglu_gu_q4_0_to_q8_p29(
                                           hs, gu_a, gu_as, L.gu8.w.dev_ptr(), L.gu8.s.dev_ptr(),
                                           mid_.dev_ptr(), up_.dev_ptr(), B, I, H),
                                       "q4 gate|up|swiglu->q8"))
                          .ok()) {
                     return st;
                 }
-                if (!(st = launch_err(k_dflash_q8::launch_linear_q4_0(
+                if (!(st = launch_err(k_dflash_p29::launch_linear_q4_0_p29(
                                           hs, mid_.dev_ptr(), up_.dev_ptr(), L.down8.w.dev_ptr(),
                                           L.down8.s.dev_ptr(), o_out_.dev_ptr(), B, H, I),
                                       "q4 down linear (fused q8)"))
@@ -2723,14 +2971,14 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
 Status Qwen4DFlashDrafter::proposal_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits, bool ignore_eos,
                                          uint32_t cut_q) {
     const uint32_t k = pack_k_;
-    Status st = block_body(slot, anchor_pos, splits, d_step_.dev_ptr(), k);
+    Status st = block_any(slot, anchor_pos, splits, d_step_.dev_ptr(), k);  // [P29W5] sharded on both ranks when tp2_run_
     if (!st.ok()) return st;
-    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
+    // [P29W2] greedy argmax head: per-rank exact argmax -> packed selector output (no sel_proj_ / top-16 / cand_select).
+    if (head_p29w2_ == kQ4DfHeadGreedyP29W2) return head_greedy(k, ignore_eos);
     // TP == 1: rank-0 head. TP == 2 ([P14-W3], only reached with the P2P head): both ranks, on-device merge.
-    if (!(st = head_and_top16(k)).ok()) return st;
-    if (!(st = g_.device(0).set_current()).ok()) return st;
-    launch_select(k, anchor_pos, 0.0f, 0u, static_cast<float>(cut_q) * kCutStep, ignore_eos);
-    return Status::Ok();
+    // [P29W2] (sel_and_top16) TP == 2: the hidden push is hoisted before sel_proj_ and the rank-0 wait + merge is one launch.
+    // [P29W4] (sel_top16_select) ... and with MAGNETO_Q4_DF_SEL_FAST_P29W4 the selector joins that launch.
+    return sel_top16_select(k, anchor_pos, 0.0f, 0u, static_cast<float>(cut_q) * kCutStep, ignore_eos);
 }
 
 // [P19-W3] 2-round chained greedy proposal (TP == 1, output_multiplier == 1; see the notes in qwen4_dflash.hpp). Launches only,
@@ -2749,8 +2997,7 @@ Status Qwen4DFlashDrafter::chain2_body(uint32_t slot, uint32_t anchor_pos, uint3
     // ---- Round 1: [anchor, mask x (B - 1)] at anchor_pos -> d_out_pack_ ----
     Status st = block_body(slot, anchor_pos, splits, d_step_.dev_ptr(), k1);
     if (!st.ok()) return st;
-    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k1, true, cfg_.selector_rank, 0)).ok()) return st;
-    if (!(st = head_and_top16(k1)).ok()) return st;
+    if (!(st = sel_and_top16(k1)).ok()) return st;  // TP == 1 here: == lin(sel_proj_) + head_and_top16
     if (!(st = g_.device(0).set_current()).ok()) return st;
     launch_select(k1, anchor_pos, 0.0f, 0u, cum_cut, ignore_eos, d_step_.dev_ptr(), d_out_pack_.dev_ptr());
 
@@ -2764,8 +3011,7 @@ Status Qwen4DFlashDrafter::chain2_body(uint32_t slot, uint32_t anchor_pos, uint3
 
     // ---- Round 2: [anchor2, mask x (B - 1)] at anchor_pos + k1 -> d_out_r2_ (always runs: fixed graph topology) ----
     if (!(st = block_body(slot, anchor_pos + k1, splits2, d_step_r2_.dev_ptr(), k2)).ok()) return st;
-    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k2, true, cfg_.selector_rank, 0)).ok()) return st;
-    if (!(st = head_and_top16(k2)).ok()) return st;
+    if (!(st = sel_and_top16(k2)).ok()) return st;
     if (!(st = g_.device(0).set_current()).ok()) return st;
     launch_select(k2, anchor_pos + k1, 0.0f, 0u, cum_cut, ignore_eos, d_step_r2_.dev_ptr(), d_out_r2_.dev_ptr());
 
@@ -2795,11 +3041,13 @@ Status Qwen4DFlashDrafter::r2_body(uint32_t slot, uint32_t anchor_pos, uint32_t 
                            "dflash p23 r2 prep");
     if (!st.ok()) return st;
     // ---- Round 2: [anchor2, mask x (B - 1)] at anchor_pos + k1 -> d_out_r2_ ----
-    if (!(st = block_body(slot, anchor_pos + k1, splits2, d_step_r2_.dev_ptr(), k2)).ok()) return st;
-    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k2, true, cfg_.selector_rank, 0)).ok()) return st;
-    if (!(st = head_and_top16(k2)).ok()) return st;
-    if (!(st = g_.device(0).set_current()).ok()) return st;
-    launch_select(k2, anchor_pos + k1, 0.0f, 0u, cum_cut, ignore_eos, d_step_r2_.dev_ptr(), d_out_r2_.dev_ptr());
+    // [P29W5] sharded on both ranks when tp2_run_ (rank 1's params hold anchor_pos + k1, uploaded by run_block).
+    if (!(st = block_any(slot, anchor_pos + k1, splits2, d_step_r2_.dev_ptr(), k2)).ok()) return st;
+    // [P29W2] TP == 2: hoisted hidden push + fused wait / merge (mode >= 1); [P29W4] + the selector in that launch (1B)
+    if (!(st = sel_top16_select(k2, anchor_pos + k1, 0.0f, 0u, cum_cut, ignore_eos, d_step_r2_.dev_ptr(), d_out_r2_.dev_ptr()))
+             .ok()) {
+        return st;
+    }
     // ---- merge: d_out_pack_ = [k1 + min(nk2, k2) | ids1, ids2] (run_r2 was decided true on the host from the same bytes) ----
     return launch_err(k_dflash_p19::launch_dflash_chain2_merge_p19(hs, d_step_r2_.dev_ptr(), d_out_pack_.dev_ptr(),
                                                                    d_out_r2_.dev_ptr(), k1, k1 + k2),
@@ -2815,7 +3063,8 @@ void Qwen4DFlashDrafter::launch_probe(uint32_t k1, uint32_t anchor_pos, bool ign
 }
 
 void Qwen4DFlashDrafter::launch_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
-                                       bool ignore_eos, const void* step_dev, void* out_pack) {
+                                       bool ignore_eos, const void* step_dev, void* out_pack,
+                                       k_dflash_p29w4::DfSelArgsP29W4* args_only) {
     uint8_t* const out = static_cast<uint8_t*>(out_pack != nullptr ? out_pack : d_out_pack_.dev_ptr());
     const void* const stp = step_dev != nullptr ? step_dev : d_step_.dev_ptr();
     k_dflash::DFlashSelectorLaunchArgs sa{};
@@ -2846,7 +3095,36 @@ void Qwen4DFlashDrafter::launch_select(uint32_t k, uint32_t anchor_pos, float te
     sa.seed_lo[0]      = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
     sa.seed_hi[0]      = static_cast<uint32_t>(seed >> 32);
     sa.d_step_params   = nullptr;
+    if (args_only != nullptr) {  // [P29W4] (1B): the fused select's arguments, nothing launched
+        *args_only = k_dflash_p29w4::p29w4_sel_args_from(sa);
+        return;
+    }
     k_dflash::hip_launch_dflash_cand_select(g_.stream(0).native_handle(), sa);
+}
+
+// [P29W4] (1B) The fused path replaces EXACTLY sel_and_top16's hoisted TP == 2 branch (head_p29w2_ != legacy && p2p_head_ok(k)):
+// same hidden push, same sel_proj_, same rank-1 exchange and rank-0 top-16, then ONE launch for wait + merge + selector instead
+// of the P29W2 wait + merge followed by launch_select's cand_select. The selector arguments come from select_args (the one
+// definition launch_select uses, via its args_only mode), so both paths see identical inputs.
+Status Qwen4DFlashDrafter::sel_top16_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
+                                            bool ignore_eos, const void* step_dev, void* out_pack) {
+    namespace kw4 = k_dflash_p29w4;
+    if (qwen4_df_sel_fast_p29w4_enabled() && head_p29w2_ != kQ4DfHeadLegacyP29W2 && p2p_head_ok(k)) {
+        kw4::DfSelArgsP29W4 sa{};
+        launch_select(k, anchor_pos, temperature, seed, cum_cut, ignore_eos, step_dev, out_pack, &sa);
+        if (kw4::p29w4_sel_fast_supported(sa, k, kTopK)) {
+            Status st = p2p_push_hidden(k);
+            if (!st.ok()) return st;
+            st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0);
+            if (!st.ok()) return p2p_fail(st);
+            return head_and_top16_p2p(k, /*hid_pushed=*/true, &sa);  // leaves device 0 current
+        }
+    }
+    Status st = sel_and_top16(k);
+    if (!st.ok()) return st;
+    if (!(st = g_.device(0).set_current()).ok()) return st;
+    launch_select(k, anchor_pos, temperature, seed, cum_cut, ignore_eos, step_dev, out_pack);
+    return Status::Ok();
 }
 
 // Target lm_head on every rank -> per-rank top-16 -> (host merge when tp > 1 / output_multiplier != 1) ->
@@ -3059,7 +3337,8 @@ bool Qwen4DFlashDrafter::p2p_head_ok(uint32_t k) const noexcept {
 Status Qwen4DFlashDrafter::p2p_fail(const Status& why) {
     if (g_.stream(0).is_capturing() || g_.stream(1).is_capturing()) return why;
     if (p2p_) {
-        p2p_ = false;
+        p2p_       = false;
+        tp2_ready_ = false;  // [P29W5] no paired proposal can run the sharded body any more: stop mirroring the half rings
         ++stats_.p2p_enqueue_failures;
         std::fprintf(stderr, "[qwen4_dflash] TP=2 P2P head disabled after an enqueue failure (%s): host top-16 merge\n",
                      why.message.c_str());
@@ -3067,6 +3346,9 @@ Status Qwen4DFlashDrafter::p2p_fail(const Status& why) {
     return why;
 }
 
+// [P29W2] Unchanged for the hoisted top-16 pair (same pushes / waits, only reordered on rank 0) AND for the greedy argmax pair:
+// its rank 1 -> rank 0 return rides the same top-16 epoch channel (rank 0's merge_argmax waits on p2p_top_recv_'s flag with
+// p2p_ctrl_[0][1]), so the stale push_top16 below completes it too (stale payload; that proposal fails and is discarded).
 Status Qwen4DFlashDrafter::p2p_replay_recover() {
     namespace kp = k_dflash_p2p;
     const uint32_t k       = std::max<uint32_t>(1u, pack_k_);  // the k the paired graph was captured with
@@ -3075,9 +3357,15 @@ Status Qwen4DFlashDrafter::p2p_replay_recover() {
     uint8_t* const top0    = static_cast<uint8_t*>(p2p_top_recv_.dev_ptr());  // rank 0 VRAM (its inbound top-16 flag)
     void* const    hs1     = g_.stream(1).native_handle();
     Status         st      = g_.device(1).set_current();
-    if (st.ok()) {
+    if (st.ok() && !tp2_run_) {
         st = launch_err(kp::launch_dflash_p2p_wait_flag(hs1, hid1, p2p_ctrl_[1].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18()),
                         "p2p recover: wait hidden");
+    }
+    // [P29W5] a sharded pair: rank 0's half waits in every AllReduce of the block body (no hidden push): feed them with
+    // zero-contribution AllReduces on rank 1 (stale result, the proposal is discarded), then the top-16 push below.
+    if (st.ok() && tp2_run_ && tp2_) {
+        st = tp2_balance_p29w5(1u, tp2_->n_ar);
+        if (st.ok()) st = g_.device(1).set_current();
     }
     if (st.ok()) {
         st = launch_err(kp::launch_dflash_p2p_push_top16(hs1, rs_[1].cand_ids.dev_ptr(), rs_[1].cand_vals.dev_ptr(),
@@ -3100,6 +3388,12 @@ Status Qwen4DFlashDrafter::p2p_check_errors() {
     for (uint32_t r = 0; r < 2u; ++r) {
         Status st = g_.device(r).set_current();
         if (st.ok()) st = g_.stream(r).download_sync(p2p_ctrl_[r].view(16u, 8u), &ew[r], 8u);  // ctrl[2]
+        // [P29W5] the sharded body's AllReduce error word (bit 1 here: an AllReduce wait timed out on this rank).
+        if (st.ok() && tp2_ != nullptr && tp2_->ar[r].created()) {
+            uint32_t ae = 0u;
+            st = k_p2p::p2p_allreduce_read_error(g_.stream(r), tp2_->ar[r], &ae);
+            if (st.ok() && ae != 0u) ew[r] |= 2u;
+        }
         if (!st.ok()) {
             (void)g_.device(0).set_current();
             return st;
@@ -3117,7 +3411,151 @@ Status Qwen4DFlashDrafter::p2p_check_errors() {
 //   rank 1: wait hidden -> lm_head shard top-16 -> push top-16 -> rank 0   (posts rank 0's top-16 flag)
 //   rank 0: lm_head shard top-16 -> wait top-16 -> merge into cand_ids_dev_ / cand_base_dev_
 // Leaves device 0 current.
-Status Qwen4DFlashDrafter::head_and_top16_p2p(uint32_t k) {
+// [P29W2] Rank 0's hidden push (the first launch of `head_and_top16_p2p`, or hoisted before sel_proj_ by `sel_and_top16`, or the
+// first launch of the TP == 2 greedy head). Leaves device 0 current.
+Status Qwen4DFlashDrafter::p2p_push_hidden(uint32_t k) {
+    namespace kp = k_dflash_p2p;
+    // [P29W5] the sharded body left the identical final-normed rows on BOTH ranks: no push (and rank 1 skips the matching wait),
+    // so the hidden epoch channel simply does not advance on either side.
+    if (tp2_run_) return g_.device(0).set_current();
+    const uint64_t hb   = uint64_t(k) * cfg_.hidden_size * 2u;
+    uint8_t* const hid1 = static_cast<uint8_t*>(p2p_hid_recv_.dev_ptr());  // rank 1 VRAM
+    Status st = g_.device(0).set_current();
+    if (!st.ok()) return st;  // nothing enqueued yet
+    st = launch_err(kp::launch_dflash_p2p_push_bf16(g_.stream(0).native_handle(), h_final_.dev_ptr(), hid1 + kp::kFlagBytes, hb,
+                                                    hid1, p2p_ctrl_[0].dev_ptr()),
+                    "p2p push hidden");
+    if (!st.ok()) return p2p_fail(st);
+    return Status::Ok();
+}
+
+// [P29W2] Selector projection + top-16 head. TP == 2 with the P2P head serving k and head_p29w2_ != legacy: rank 0 pushes the
+// hidden rows FIRST (rank 1's lm_head shard overlaps rank 0's sel_proj_; same kernels, same buffers, same math), then the
+// projection, then the rest of the exchange. A failure after the push turns P2P off (p2p_fail): the pushed epoch has no consumer.
+Status Qwen4DFlashDrafter::sel_and_top16(uint32_t k) {
+    Status st = Status::Ok();
+    if (head_p29w2_ != kQ4DfHeadLegacyP29W2 && p2p_head_ok(k)) {
+        if (!(st = p2p_push_hidden(k)).ok()) return st;
+        st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0);
+        if (!st.ok()) return p2p_fail(st);
+        return head_and_top16_p2p(k, /*hid_pushed=*/true);
+    }
+    if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
+    return head_and_top16(k);
+}
+
+void Qwen4DFlashDrafter::set_argmax_project_fn(ArgmaxProjectFn fn) { argmax_project_fn_ = std::move(fn); }
+
+Status Qwen4DFlashDrafter::call_rank_argmax(uint32_t r, const DeviceView& hidden, uint32_t k, const DeviceView& ids,
+                                            const DeviceView& vals) {
+    Status st = g_.device(r).set_current();
+    if (!st.ok()) return st;
+    if (argmax_project_fn_) {
+        return argmax_project_fn_(r, g_.stream(r).native_handle(), hidden.dev_ptr, ids.dev_ptr, vals.dev_ptr, k);
+    }
+    // [P30] FITQ exact argmax head when selected; every other case is the Phase 29 EXL3 call, byte for byte (incl. its errors).
+    // [P31W1] TP == 2: inside a FitqDfArgmaxP31Scope, so the target's pipeline runs the cross-rank seed-threshold exchange for this
+    // head (both ranks: head_greedy calls this for rank 1 and rank 0 with the same k => the exchange epochs stay paired).
+    if (argmax_head_kind(g_, k, cfg_.hidden_size) == ArgmaxHead::Fitq) {
+        const kernels::FitqDfArgmaxP31Scope p31_scope(tp_ == 2u);
+        return call_fitq_rank_argmax(g_, r, hidden, k, ids, vals);
+    }
+    return call_exl3_rank_argmax(g_, r, hidden, k, ids, vals);
+}
+
+bool Qwen4DFlashDrafter::argmax_head_ready(uint32_t k) const noexcept {
+    if (k == 0u || k > k_dflash_p29w2::kAmMaxRows || k > cfg_.block_size || k > g_.logits_rows_capacity()) return false;
+    if (argmax_project_fn_) return true;
+    // [P30] EXL3 (unchanged Phase 29 predicate) or the FITQ exact argmax head (MAGNETO_Q4_DF_FITQ_ARGMAX_P30).
+    return argmax_head_kind(g_, k, cfg_.hidden_size) != ArgmaxHead::None;
+}
+
+bool Qwen4DFlashDrafter::greedy_tp_ready(uint32_t k) const noexcept {
+    if (tp_ == 1u) return cfg_.output_multiplier == 1.0f && rs_.size() >= 1u;  // == the TP == 1 `full` condition
+    if (tp_ == 2u) {
+        // the P2P head is up for k rows (hidden channel + top-16 epoch channel) and both parity slots fit its payload area
+        return p2p_head_ok(k) && rs_.size() >= 2u && p2p_top_recv_.valid() &&
+               p2p_top_recv_.size() >= k_dflash_p2p::kFlagBytes + k_dflash_p29w2::kAmPayloadBytes;
+    }
+    return false;
+}
+
+uint32_t Qwen4DFlashDrafter::pick_head_p29w2(uint32_t k, uint32_t cut_q, bool single_round) const noexcept {
+    const int mode = qwen4_df_head_greedy_p29w2_mode();
+    if (mode <= 0) return kQ4DfHeadLegacyP29W2;
+    Qwen4DfHeadCtxP29W2 c;
+    c.single_round  = single_round;
+    c.cut_q         = cut_q;
+    c.step_tau      = opts_.step_tau;
+    c.tree_tab      = tree_tab_;
+    c.selector_rank = cfg_.selector_rank;
+    c.softcap       = cfg_.softcap;
+    c.argmax_ready  = single_round && argmax_head_ready(k);
+    c.tp_ready      = single_round && greedy_tp_ready(k);
+    return qwen4_df_head_variant_p29w2(mode, c);
+}
+
+// [P29W2] Greedy argmax head (head_p29w2_ == kQ4DfHeadGreedyP29W2; launches only, graph-capturable, leaves device 0 current).
+//   TP == 1: rank-0 argmax -> k_dflash_greedy_finalize_p29w2 -> d_out_pack_.
+//   TP == 2: rank 0 push hidden -> rank 1 wait hidden, argmax shard, push (id, val) into rank 0's top-16 receive parity slot
+//            (SAME epoch channel as the top-16 return) -> rank 0 argmax shard -> wait + merge -> d_out_pack_.
+// Both: [nk | ids | probs] exactly as launch_select(temp 0, cum_cut 0) on the legacy candidates (qwen4_dflash_q8.hpp (5)).
+Status Qwen4DFlashDrafter::head_greedy(uint32_t k, bool ignore_eos) {
+    namespace kq = k_dflash_p29w2;
+    const uint64_t hb      = uint64_t(k) * cfg_.hidden_size * 2u;
+    const uint64_t ob      = uint64_t(k) * 4u;
+    uint8_t* const out     = static_cast<uint8_t*>(d_out_pack_.dev_ptr());
+    const float    softcap = cfg_.softcap > 0.0f ? cfg_.softcap : 0.0f;  // == launch_select's
+    const uint32_t ig      = ignore_eos ? 1u : 0u;
+    Status         st      = Status::Ok();
+    if (tp_ == 1u) {
+        if (!(st = call_rank_argmax(0u, h_final_.view(0, hb), k, rs_[0].cand_ids.view(0, ob), rs_[0].cand_vals.view(0, ob))).ok()) {
+            return st;
+        }
+        if (!(st = g_.device(0).set_current()).ok()) return st;
+        return launch_err(kq::launch_dflash_greedy_finalize_p29w2(g_.stream(0).native_handle(), rs_[0].cand_ids.dev_ptr(),
+                                                                  rs_[0].cand_vals.dev_ptr(),
+                                                                  static_cast<int32_t>(g_.vocab_shard_begin(0)),
+                                                                  cfg_.output_multiplier, softcap, cfg_.vocab_size, eos_token_, ig,
+                                                                  k, out, out + kOutIdsOff, out + kOutProbsOff),
+                          "dflash greedy finalize");
+    }
+
+    namespace kp = k_dflash_p2p;
+    uint8_t* const hid1 = static_cast<uint8_t*>(p2p_hid_recv_.dev_ptr());  // rank 1 VRAM
+    uint8_t* const top0 = static_cast<uint8_t*>(p2p_top_recv_.dev_ptr());  // rank 0 VRAM (flag line + parity slots)
+    if (!(st = p2p_push_hidden(k)).ok()) return st;
+
+    if (!(st = g_.device(1).set_current()).ok()) return p2p_fail(st);
+    void* const hs1 = g_.stream(1).native_handle();
+    if (!tp2_run_) {  // [P29W5] sharded body: rank 1 already holds the rows (no hidden push / wait)
+        st = launch_err(kp::launch_dflash_p2p_wait_flag(hs1, hid1, p2p_ctrl_[1].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18()),
+                        "p2p wait hidden");
+        if (!st.ok()) return p2p_fail(st);
+    }
+    const DeviceView hid_r1 = tp2_run_ ? DeviceView{tp2_->rk[1].hfin, hb} : p2p_hid_recv_.view(kp::kFlagBytes, hb);
+    st = call_rank_argmax(1u, hid_r1, k, rs_[1].cand_ids.view(0, ob), rs_[1].cand_vals.view(0, ob));
+    if (!st.ok()) return p2p_fail(st);
+    if (!(st = g_.device(1).set_current()).ok()) return p2p_fail(st);
+    st = launch_err(kq::launch_dflash_p2p_push_argmax_p29w2(hs1, rs_[1].cand_ids.dev_ptr(), rs_[1].cand_vals.dev_ptr(), k, top0,
+                                                            p2p_ctrl_[1].dev_ptr()),
+                    "p2p push argmax");
+    if (!st.ok()) return p2p_fail(st);
+
+    st = call_rank_argmax(0u, h_final_.view(0, hb), k, rs_[0].cand_ids.view(0, ob), rs_[0].cand_vals.view(0, ob));
+    if (!st.ok()) return p2p_fail(st);
+    if (!(st = g_.device(0).set_current()).ok()) return p2p_fail(st);
+    st = launch_err(kq::launch_dflash_p2p_merge_argmax_p29w2(
+                        g_.stream(0).native_handle(), rs_[0].cand_ids.dev_ptr(), rs_[0].cand_vals.dev_ptr(),
+                        static_cast<int32_t>(g_.vocab_shard_begin(0)), top0, static_cast<int32_t>(g_.vocab_shard_begin(1)),
+                        p2p_ctrl_[0].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18(), cfg_.output_multiplier, softcap,
+                        cfg_.vocab_size, eos_token_, ig, k, out, out + kOutIdsOff, out + kOutProbsOff),
+                    "p2p merge argmax");
+    if (!st.ok()) return p2p_fail(st);
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::head_and_top16_p2p(uint32_t k, bool hid_pushed, const k_dflash_p29w4::DfSelArgsP29W4* sel) {
     namespace kp = k_dflash_p2p;
     const uint32_t H       = cfg_.hidden_size;
     const uint64_t hb      = uint64_t(k) * H * 2u;
@@ -3130,20 +3568,18 @@ Status Qwen4DFlashDrafter::head_and_top16_p2p(uint32_t k) {
     void* const    hs0     = g_.stream(0).native_handle();
     void* const    hs1     = g_.stream(1).native_handle();
 
-    Status st = g_.device(0).set_current();
-    if (!st.ok()) return st;  // nothing enqueued yet
-    st = launch_err(kp::launch_dflash_p2p_push_bf16(hs0, h_final_.dev_ptr(), hid1 + kp::kFlagBytes, hb, hid1,
-                                                    p2p_ctrl_[0].dev_ptr()),
-                    "p2p push hidden");
-    if (!st.ok()) return p2p_fail(st);
+    Status st = Status::Ok();
+    if (!hid_pushed && !(st = p2p_push_hidden(k)).ok()) return st;  // [P29W2] else hoisted by sel_and_top16
 
     if (!(st = g_.device(1).set_current()).ok()) return p2p_fail(st);
-    st = launch_err(kp::launch_dflash_p2p_wait_flag(hs1, hid1, p2p_ctrl_[1].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18()),
-                    "p2p wait hidden");
-    if (!st.ok()) return p2p_fail(st);
-    const P2pHead head = p2p_head_kind(g_);  // [P17-W1] EXL3 or FITQ per-rank top-16 (both: rank-local ids, raw logits)
-    st = call_p2p_rank_top16(g_, head, 1u, p2p_hid_recv_.view(kp::kFlagBytes, hb), k, rs_[1].cand_ids.view(0, ob),
-                             rs_[1].cand_vals.view(0, ob));
+    if (!tp2_run_) {  // [P29W5] sharded body: rank 1 already holds the rows (no hidden push / wait)
+        st = launch_err(kp::launch_dflash_p2p_wait_flag(hs1, hid1, p2p_ctrl_[1].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18()),
+                        "p2p wait hidden");
+        if (!st.ok()) return p2p_fail(st);
+    }
+    const P2pHead    head   = p2p_head_kind(g_);  // [P17-W1] EXL3 or FITQ per-rank top-16 (both: rank-local ids, raw logits)
+    const DeviceView hid_r1 = tp2_run_ ? DeviceView{tp2_->rk[1].hfin, hb} : p2p_hid_recv_.view(kp::kFlagBytes, hb);
+    st = call_p2p_rank_top16(g_, head, 1u, hid_r1, k, rs_[1].cand_ids.view(0, ob), rs_[1].cand_vals.view(0, ob));
     if (!st.ok()) return p2p_fail(st);
     if (!(st = g_.device(1).set_current()).ok()) return p2p_fail(st);
     st = launch_err(kp::launch_dflash_p2p_push_top16(hs1, rs_[1].cand_ids.dev_ptr(), rs_[1].cand_vals.dev_ptr(), top_ids,
@@ -3155,6 +3591,29 @@ Status Qwen4DFlashDrafter::head_and_top16_p2p(uint32_t k) {
     st = call_p2p_rank_top16(g_, head, 0u, h_final_.view(0, hb), k, rs_[0].cand_ids.view(0, ob), rs_[0].cand_vals.view(0, ob));
     if (!st.ok()) return p2p_fail(st);
     if (!(st = g_.device(0).set_current()).ok()) return p2p_fail(st);
+    if (head_p29w2_ != kQ4DfHeadLegacyP29W2 && sel != nullptr) {
+        // [P29W4] (1B) wait + merge + candidate selector in ONE launch (same epoch advance / error bit, same candidate table in
+        // cand_ids_dev_ / cand_base_dev_, same packed selector output). The caller (sel_top16_select) checked the contract.
+        st = launch_err(k_dflash_p29w4::launch_dflash_p2p_wait_merge_select_p29w4(
+                            hs0, top0, p2p_ctrl_[0].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18(), rs_[0].cand_ids.dev_ptr(),
+                            rs_[0].cand_vals.dev_ptr(), static_cast<int32_t>(g_.vocab_shard_begin(0)), top_ids, top_val,
+                            static_cast<int32_t>(g_.vocab_shard_begin(1)), kTopK, cfg_.output_multiplier, cand_ids_dev_.dev_ptr(),
+                            cand_base_dev_.dev_ptr(), k, *sel),
+                        "p2p wait + merge top16 + select");
+        if (!st.ok()) return p2p_fail(st);
+        return Status::Ok();
+    }
+    if (head_p29w2_ != kQ4DfHeadLegacyP29W2) {
+        // [P29W2] wait + merge in ONE single-wave launch (same epoch advance / error bit, 0-bit-diff candidates).
+        st = launch_err(k_dflash_p29w2::launch_dflash_p2p_wait_merge_top16_p29w2(
+                            hs0, top0, p2p_ctrl_[0].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18(), rs_[0].cand_ids.dev_ptr(),
+                            rs_[0].cand_vals.dev_ptr(), static_cast<int32_t>(g_.vocab_shard_begin(0)), top_ids, top_val,
+                            static_cast<int32_t>(g_.vocab_shard_begin(1)), kTopK, cfg_.output_multiplier, cand_ids_dev_.dev_ptr(),
+                            cand_base_dev_.dev_ptr(), k),
+                        "p2p wait + merge top16");
+        if (!st.ok()) return p2p_fail(st);
+        return Status::Ok();
+    }
     st = launch_err(kp::launch_dflash_p2p_wait_flag(hs0, top0, p2p_ctrl_[0].dev_ptr(), p2p_spin_, qwen4_df_p2p_relax_p18()),
                     "p2p wait top16");
     if (!st.ok()) return p2p_fail(st);
@@ -3165,6 +3624,775 @@ Status Qwen4DFlashDrafter::head_and_top16_p2p(uint32_t k) {
                                                       cand_base_dev_.dev_ptr(), k),
                     "p2p merge top16");
     if (!st.ok()) return p2p_fail(st);
+    return Status::Ok();
+}
+
+// ============================================================================
+// [P29W5] TP == 2 sharded DFlash2 body (MAGNETO_Q4_DF_TP2_BODY_P29W5; design notes in qwen4_dflash.hpp)
+// ============================================================================
+
+Status Qwen4DFlashDrafter::init_tp2_p29w5() {
+    tp2_ready_     = false;
+    tp2_run_       = false;
+    tp2_fitq_q4_   = false;
+    tp2_fitq_kept_ = false;
+    tp2_f32ar_     = false;
+    tp2_.reset();
+    if (tp_ != 2u || !p2p_ || !qwen4_df_tp2_body_p29w5_enabled()) return Status::Ok();
+    namespace k5 = k_dflash_p29w5;
+    const Qwen4DFlashConfig& c   = cfg_;
+    const uint32_t           H   = c.hidden_size, I = c.intermediate_size, hd = c.head_dim;
+    const uint32_t           qd  = c.num_q_heads * hd, kvd = c.num_kv_heads * hd;
+    const uint32_t           G   = c.conv_group_size != 0u ? H / c.conv_group_size : 0u;
+    const uint32_t           kp  = 2u * c.conv_kernel_size * G;
+    const char*              why = nullptr;
+    if (!q8_) {
+        why = "needs the load-time Q8_0 / Q4_0 linears (native FITQ / BF16 tiers keep the rank-0 body)";
+    } else if (!qwen4_df_tp2_shard_ok_p29w5(c.num_q_heads, c.num_kv_heads, hd, H, I, c.block_size)) {
+        why = "unsupported shard geometry";
+    } else if (c.num_layers == 0u || layers_.size() != c.num_layers || !final_norm_.valid() || G == 0u ||
+               c.conv_kernel_size == 0u || rs_.size() < 2u) {
+        why = "incomplete drafter state";
+    } else {
+        const uint32_t lb = layers_[0].qkv8.bits;
+        for (const Layer& L : layers_) {
+            const bool mats = L.qkv8.valid() && L.o8.valid() && L.gu8.valid() && L.down8.valid() && L.akp8.valid() &&
+                              L.mkp8.valid();
+            const bool dims = mats && L.qkv8.rows == qd + 2u * kvd && L.qkv8.cols == H && L.o8.rows == H && L.o8.cols == qd &&
+                              L.gu8.rows == 2u * I && L.gu8.cols == H && L.down8.rows == H && L.down8.cols == I &&
+                              L.akp8.rows == kp && L.akp8.cols == H && L.mkp8.rows == kp && L.mkp8.cols == H;
+            const bool bits = dims && (lb == 4u || lb == 8u) && L.qkv8.bits == lb && L.o8.bits == lb && L.gu8.bits == lb &&
+                              L.down8.bits == lb && (L.akp8.bits == 4u || L.akp8.bits == 8u) &&
+                              (L.mkp8.bits == 4u || L.mkp8.bits == 8u);
+            const bool cuts = bits && k5::p29w5_col_slice_ok(lb, H, qd, 0u, qd / 2u) &&
+                              k5::p29w5_col_slice_ok(lb, H, qd, qd / 2u, qd / 2u) && k5::p29w5_col_slice_ok(lb, H, I, 0u, I / 2u) &&
+                              k5::p29w5_col_slice_ok(lb, H, I, I / 2u, I / 2u) &&
+                              k5::p29w5_row_slice_ok(L.qkv8.rows, qd / 2u, qd / 2u) &&
+                              k5::p29w5_row_slice_ok(L.qkv8.rows, qd + kvd / 2u, kvd / 2u) &&
+                              k5::p29w5_row_slice_ok(L.gu8.rows, I + I / 2u, I / 2u);
+            const bool vecs = L.ln1.valid() && L.ln2.valid() && L.q_norm.valid() && L.k_norm.valid() && L.a_base.valid() &&
+                              L.m_base.valid();
+            if (!(cuts && vecs)) {
+                why = "unexpected layer layout";
+                break;
+            }
+        }
+    }
+    if (why != nullptr) {
+        std::fprintf(stderr, "[qwen4_dflash] TP=2 sharded DFlash2 body off (%s): rank-0 body + P2P head\n", why);
+        return Status::Ok();
+    }
+    // [P30W2] FITQ -> Q4_0 linears (the shipped DFlash2-FITQ-t6) on a non-EXL3 target: the sharded body measured slower (task-34235),
+    // keep rank 0. tp2_fitq_q4_ marks a body built for exactly that case (opted in), so run_block re-checks the knob per proposal.
+    // [P31W1] MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 is a second opt-in for exactly that case (see the root-cause notes in qwen4_dflash.hpp).
+    const bool target_exl3 = g_.config().is_exl3;
+    const bool fitq_q4     = !bf16_weights_ && layers_[0].qkv8.bits == 4u && !target_exl3;
+    const bool p30w2_in    = qwen4_df_tp2_body_fitq_p30w2_enabled();
+    const bool p31_in      = qwen4_df_tp2_body_fitq_p31_enabled();
+    // [P32] MAGNETO_Q4_DF_TP2_F32_AR_P32: F32 o_proj / down partials + F32 -> BF16 AllReduce. Usable when the F32-output linears cover
+    // every sharded o_proj (N = H, K = qd / 2) / down (N = H, K = I / 2): M = B <= 8, K % 512, N % 16 (Q4_0 also needs the P29 knob:
+    // the F32 Q4_0 linear is the P29 chain only). Latched here: the AllReduce payload and the F32 partial buffers depend on it.
+    const uint32_t Bk        = c.block_size;
+    const bool     f32_shape = Bk >= 1u && Bk <= 8u && (H % 16u) == 0u && ((qd / 2u) % 512u) == 0u && ((I / 2u) % 512u) == 0u &&
+                               (layers_[0].qkv8.bits == 8u || k_dflash_p29::p29_linear_applies(Bk, H, qd / 2u));
+    const bool     f32_usable = f32_shape && (layers_[0].qkv8.bits == 8u || q4_dflash_q4_opt_p29_enabled());
+    const bool p32_on      = qwen4_df_tp2_f32_ar_p32_enabled();
+    if (!qwen4_df_tp2_body_allowed_p32(true, !bf16_weights_, layers_[0].qkv8.bits, target_exl3, p30w2_in, p31_in, p32_on, f32_usable)) {
+        tp2_fitq_kept_ = true;
+        detail_p30w2::df_tp2_fitq_kept().fetch_add(1u, std::memory_order_relaxed);
+        std::fprintf(stderr, "[qwen4_dflash] TP=2 sharded DFlash2 body off for the FITQ Q4_0 drafter (non-EXL3 target): rank-0 body + "
+                             "P2P head (MAGNETO_Q4_DF_TP2_F32_AR_P32=1, MAGNETO_Q4_DF_TP2_BODY_FITQ_P31=1 or _P30W2=1 opts in)\n");
+        return Status::Ok();
+    }
+    // [P32] the FITQ gate was lifted by F32-AR alone (neither older opt-in): counted like the P31 opt-in is not (distinct knob).
+    tp2_f32ar_           = p32_on && f32_usable;
+    const bool p31_optin = fitq_q4 && !p30w2_in && p31_in;  // [P31W1] built only because of the P31 opt-in (counter after success)
+    std::unique_ptr<Tp2P29W5, Tp2DeleterP29W5> t(new Tp2P29W5());
+    Status st = tp2_build_p29w5(*t);
+    // Drain both ranks (startup copies / memsets / the AllReduce states' zeroing) whatever happened, then device 0 current.
+    Status s1 = g_.device(1).set_current();
+    if (s1.ok()) s1 = g_.stream(1).synchronize();
+    Status s0 = g_.device(0).set_current();
+    if (s0.ok()) s0 = g_.stream(0).synchronize();
+    if (st.ok()) st = !s1.ok() ? s1 : s0;
+    if (!st.ok()) {
+        std::fprintf(stderr, "[qwen4_dflash] TP=2 sharded DFlash2 body off (setup failed: %s): rank-0 body + P2P head\n",
+                     st.message.c_str());
+        t.reset();
+        tp2_f32ar_ = false;
+        return g_.device(0).set_current();
+    }
+    scratch_bytes_ += t->rk[0].extra_bytes + t->rk[1].extra_bytes;
+    std::fprintf(stderr,
+                 "[qwen4_dflash] TP=2 sharded DFlash2 body on: %u/%u q/kv heads + I %u per rank, %u in-graph P2P AllReduces / draft "
+                 "block (o/down AR %s), extra VRAM rank0 %.1f MiB / rank1 %.1f MiB (MAGNETO_Q4_DF_TP2_BODY_P29W5=0 keeps the "
+                 "rank-0 body; MAGNETO_Q4_DF_TP2_F32_AR_P32=0 reduces BF16 partials)\n",
+                 t->nq, t->nkv, t->I, t->n_ar, tp2_f32ar_ ? "F32->BF16" : "BF16", double(t->rk[0].extra_bytes) / 1048576.0,
+                 double(t->rk[1].extra_bytes) / 1048576.0);
+    tp2_         = std::move(t);
+    tp2_ready_   = true;
+    tp2_fitq_q4_ = fitq_q4;
+    if (p31_optin) detail_p31w1::df_tp2_fitq_p31_optins().fetch_add(1u, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+// Allocates every per-rank buffer, cuts the shards out of the rank-0 quantized matrices (copies on rank 0's stream; rank 1's shards
+// go through a rank-0 temporary + hipMemcpyPeerAsync), replicates the small tensors to rank 1, creates + connects the AllReduce pair.
+// The caller synchronizes both streams afterwards.
+Status Qwen4DFlashDrafter::tp2_build_p29w5(Tp2P29W5& t) {
+    namespace k5 = k_dflash_p29w5;
+    namespace kq = k_dflash_q8;
+    const Qwen4DFlashConfig& c  = cfg_;
+    const uint32_t           H  = c.hidden_size, I = c.intermediate_size, hd = c.head_dim, B = c.block_size, L = c.num_layers;
+    const uint32_t           qd = c.num_q_heads * hd, kvd = c.num_kv_heads * hd;
+    const uint32_t           G  = H / c.conv_group_size, kp = 2u * c.conv_kernel_size * G;
+    t.nq          = c.num_q_heads / 2u;
+    t.nkv         = c.num_kv_heads / 2u;
+    t.qd          = qd / 2u;
+    t.kvd         = kvd / 2u;
+    t.I           = I / 2u;
+    t.n_ar        = 1u + 2u * L;
+    t.plane_bytes = uint64_t(kKvRingCap) * t.kvd * 2u;
+    t.slot_bytes  = uint64_t(L) * 2u * t.plane_bytes;
+    // P21 activation region: the exact offsets block_body uses (full-model K bound => also past every shard activation).
+    const uint32_t kmax_b = std::max({I, qd, H});
+    t.p21_off = (kq::q8_act_bytes(B, kmax_b) + 255u) & ~uint64_t(255u);
+    t.p21_sof = (kq::q8_act_scale_bytes(B, kmax_b) + 255u) & ~uint64_t(255u);
+    for (uint32_t r = 0; r < 2u; ++r) t.dev_id[r] = g_.stream(r).device_id();
+
+    const auto own = [&](uint32_t r, uint64_t bytes, void** out) -> Status {
+        Status s = g_.device(r).set_current();
+        if (!s.ok()) return s;
+        DeviceBuffer b;
+        if (!(s = g_.device(r).alloc_device(std::max<uint64_t>(bytes, 256u), &b)).ok()) return s;
+        *out = b.dev_ptr();
+        t.rk[r].extra_bytes += b.size();
+        t.rk[r].own.push_back(std::move(b));
+        return Status::Ok();
+    };
+    const auto mat_w_bytes = [](uint32_t bits, uint32_t rows, uint32_t cols) {
+        return uint64_t(rows) * k5::p29w5_row_bytes_w(bits, cols);
+    };
+    const auto mat_s_bytes = [](uint32_t rows, uint32_t cols) { return uint64_t(rows) * k5::p29w5_row_bytes_s(cols); };
+
+    // ---- 1. allocations (shard matrices, replicated tensors, half rings, staging, rank-1 workspaces) ----
+    Status st = Status::Ok();
+    for (uint32_t r = 0; r < 2u && st.ok(); ++r) {
+        Tp2P29W5::Rank& R = t.rk[r];
+        R.layers.resize(L);
+        for (uint32_t l = 0; l < L && st.ok(); ++l) {
+            const Layer&        S = layers_[l];
+            Tp2P29W5::Lay&      Y = R.layers[l];
+            const uint32_t      b = S.qkv8.bits;
+            const auto shard = [&](Tp2P29W5::Mat* m, uint32_t rows, uint32_t cols) -> Status {
+                m->rows = rows;
+                m->cols = cols;
+                m->bits = b;
+                void*  w = nullptr;
+                void*  s = nullptr;
+                Status a = own(r, mat_w_bytes(b, rows, cols), &w);
+                if (a.ok()) a = own(r, mat_s_bytes(rows, cols), &s);
+                m->w = w;
+                m->s = s;
+                return a;
+            };
+            st = shard(&Y.qkv, t.qd + 2u * t.kvd, H);
+            if (st.ok()) st = shard(&Y.o, H, t.qd);
+            if (st.ok()) st = shard(&Y.gu, 2u * t.I, H);
+            if (st.ok()) st = shard(&Y.down, H, t.I);
+            if (!st.ok()) break;
+            if (r == 0u) {  // rank 0 reads its replicated tensors in place
+                Y.akp    = Tp2P29W5::Mat{S.akp8.w.dev_ptr(), S.akp8.s.dev_ptr(), S.akp8.rows, S.akp8.cols, S.akp8.bits};
+                Y.mkp    = Tp2P29W5::Mat{S.mkp8.w.dev_ptr(), S.mkp8.s.dev_ptr(), S.mkp8.rows, S.mkp8.cols, S.mkp8.bits};
+                Y.ln1    = S.ln1.dev_ptr();
+                Y.ln2    = S.ln2.dev_ptr();
+                Y.q_norm = S.q_norm.dev_ptr();
+                Y.k_norm = S.k_norm.dev_ptr();
+                Y.a_base = S.a_base.dev_ptr();
+                Y.m_base = S.m_base.dev_ptr();
+                continue;
+            }
+            const auto rep_mat = [&](Tp2P29W5::Mat* m, const Q8Lin& q) -> Status {
+                *m      = Tp2P29W5::Mat{nullptr, nullptr, q.rows, q.cols, q.bits};
+                void*  w = nullptr;
+                void*  s = nullptr;
+                Status a = own(1u, q.w.size(), &w);
+                if (a.ok()) a = own(1u, q.s.size(), &s);
+                m->w = w;
+                m->s = s;
+                return a;
+            };
+            const auto rep_vec = [&](const void** p, const DeviceBuffer& v) -> Status {
+                void*  d = nullptr;
+                Status a = own(1u, v.size(), &d);
+                *p       = d;
+                return a;
+            };
+            st = rep_mat(&Y.akp, S.akp8);
+            if (st.ok()) st = rep_mat(&Y.mkp, S.mkp8);
+            if (st.ok()) st = rep_vec(&Y.ln1, S.ln1);
+            if (st.ok()) st = rep_vec(&Y.ln2, S.ln2);
+            if (st.ok()) st = rep_vec(&Y.q_norm, S.q_norm);
+            if (st.ok()) st = rep_vec(&Y.k_norm, S.k_norm);
+            if (st.ok()) st = rep_vec(&Y.a_base, S.a_base);
+            if (st.ok()) st = rep_vec(&Y.m_base, S.m_base);
+        }
+        if (!st.ok()) break;
+        if (r == 0u) {
+            R.final_norm = final_norm_.dev_ptr();
+        } else {
+            void* fnorm = nullptr;
+            st          = own(1u, final_norm_.size(), &fnorm);
+            R.final_norm = fnorm;
+        }
+        if (st.ok()) st = own(r, uint64_t(num_slots_) * t.slot_bytes, &R.kv);
+        if (st.ok()) st = own(r, uint64_t(kKvRingCap) * 2u * L * t.kvd * 2u, &R.mirror);
+    }
+    if (!st.ok()) return st;
+
+    // rank 0: the drafter's own rank-0 workspaces (sized for the full model, the same stream => no aliasing hazard)
+    {
+        Tp2P29W5::Rank& R = t.rk[0];
+        R.x0        = x_[0].dev_ptr();
+        R.x1        = x_[1].dev_ptr();
+        R.n         = n_.dev_ptr();
+        R.c         = c_.dev_ptr();
+        R.dyn       = dyn_.dev_ptr();
+        R.qkv       = qkv_.dev_ptr();
+        R.q_rot     = q_rot_.dev_ptr();
+        R.ml        = attn_ml_.dev_ptr();
+        R.acc       = attn_acc_.dev_ptr();
+        R.o         = o_out_.dev_ptr();
+        R.mid       = mid_.dev_ptr();
+        R.up        = up_.dev_ptr();
+        R.hfin      = h_final_.dev_ptr();
+        R.a8        = a8_.dev_ptr();
+        R.a8s       = a8s_.dev_ptr();
+        R.cnt       = attn_cnt_p29w4_.dev_ptr();
+        R.cnt_cap   = attn_cnt_cap_p29w4_;
+        R.ar_in0    = x_[0].dev_ptr();  // in place: rank 0's embedded block
+        R.a8_bytes  = a8_.size();
+        R.a8s_bytes = a8s_.size();
+        R.mid_bytes = mid_.size();
+        R.up_bytes  = up_.size();
+        if (tp2_f32ar_ && !(st = own(0u, uint64_t(B) * H * 4u, &R.of32)).ok()) return st;  // [P32] F32 partial [B, H]
+    }
+    // rank 1: its own workspaces (shard-sized where it matters; the a8 / a8s layout mirrors rank 0's P21 offsets)
+    {
+        Tp2P29W5::Rank& R    = t.rk[1];
+        const uint64_t  xb   = uint64_t(B) * H * 2u;
+        const uint64_t  a8b  = std::max<uint64_t>(t.p21_off + k_dflash_p21::p21_act_bytes(B, H),
+                                                  kq::q8_act_bytes(B, std::max({H, t.qd, t.I})));
+        const uint64_t  a8sb = std::max<uint64_t>(t.p21_sof + k_dflash_p21::p21_act_scale_bytes(B, H),
+                                                  kq::q8_act_scale_bytes(B, std::max({H, t.qd, t.I})));
+        R.mid_bytes          = std::max<uint64_t>(uint64_t(B) * t.I * 2u, kq::q8_act_bytes(B, t.I));
+        R.up_bytes           = std::max<uint64_t>(uint64_t(B) * t.I * 2u, kq::q8_act_scale_bytes(B, t.I));
+        R.cnt_cap            = k_dflash_p29w4::p29w4_attn_counters_needed(t.nq);
+        void* zero           = nullptr;
+        const struct {
+            void**   p;
+            uint64_t bytes;
+        } items[] = {
+            {&R.x0, xb},
+            {&R.x1, xb},
+            {&R.n, xb},
+            {&R.c, xb},
+            {&R.o, xb},
+            {&R.hfin, xb},
+            {&zero, xb},
+            {&R.dyn, uint64_t(B) * kp * 2u},
+            {&R.qkv, uint64_t(B) * (t.qd + 2u * t.kvd) * 2u},
+            {&R.q_rot, uint64_t(B) * t.qd * 2u},
+            {&R.ml, uint64_t(kMaxAttnSplits) * t.nq * kAttnRowTiles * 8u},
+            {&R.acc, uint64_t(kMaxAttnSplits) * t.nq * kAttnRowTiles * hd * 4u},
+            {&R.mid, R.mid_bytes},
+            {&R.up, R.up_bytes},
+            {&R.a8, a8b},
+            {&R.a8s, a8sb},
+            {&R.cnt, uint64_t(R.cnt_cap) * 4u},
+            {&R.step, 256u},
+        };
+        for (const auto& it : items) {
+            if (!(st = own(1u, it.bytes, it.p)).ok()) return st;
+        }
+        R.ar_in0    = zero;
+        if (tp2_f32ar_ && !(st = own(1u, uint64_t(B) * H * 4u, &R.of32)).ok()) return st;  // [P32] F32 partial [B, H]
+        R.a8_bytes  = a8b;
+        R.a8s_bytes = a8sb;
+        // zero block (AllReduce contribution), one-pass attention counters (must start at 0), step params (deterministic)
+        if (!(st = g_.device(1).set_current()).ok()) return st;
+        HipStream& s1 = g_.stream(1);
+        if (!(st = s1.memset_async(DeviceView{zero, xb}, 0u, xb)).ok()) return st;
+        if (!(st = s1.memset_async(DeviceView{R.cnt, uint64_t(R.cnt_cap) * 4u}, 0u, uint64_t(R.cnt_cap) * 4u)).ok()) return st;
+        if (!(st = s1.memset_async(DeviceView{R.step, 256u}, 0u, 256u)).ok()) return st;
+        if (!(st = g_.device(1).alloc_pinned(uint64_t(kTp2PinSlotsP29W5) * kTp2StepBytesP29W5, &t.pin1)).ok()) return st;
+        std::memset(t.pin1.host_ptr(), 0, t.pin1.size());
+    }
+    for (uint32_t r = 0; r < 2u; ++r) {
+        Tp2P29W5::Rank& R = t.rk[r];
+        R.p21_room        = R.a8_bytes >= t.p21_off + k_dflash_p21::p21_act_bytes(B, H) &&
+                     R.a8s_bytes >= t.p21_sof + k_dflash_p21::p21_act_scale_bytes(B, H);
+    }
+
+    // ---- 2. shard / replicate (rank 0's stream; device 0 current) ----
+    if (!(st = g_.device(0).set_current()).ok()) return st;
+    HipStream&                s0  = g_.stream(0);
+    void* const               hs0 = s0.native_handle();
+    std::vector<DeviceBuffer> tmp;  // rank-0 temporaries of rank 1's shards (freed after every layer's drain)
+    const auto d2d = [&](const void* src, void* dst, uint64_t bytes) -> Status {
+        return s0.copy_d2d_async(DeviceView{const_cast<void*>(src), bytes}, DeviceView{dst, bytes}, bytes);
+    };
+    const auto peer = [&](const void* src0, void* dst1, uint64_t bytes) -> Status {
+        return s0.copy_peer_async(DeviceView{const_cast<void*>(src0), bytes}, t.dev_id[0], DeviceView{dst1, bytes}, t.dev_id[1], bytes);
+    };
+    const auto slice2d = [&](const void* src, void* dst, const k5::Tp2SliceP29W5& sl) -> Status {
+        k5::Tp2CopyRowsP29W5 a;
+        a.src           = static_cast<const uint8_t*>(src) + sl.src_off;
+        a.dst           = dst;
+        a.src_row_pitch = sl.src_pitch;
+        a.dst_row_pitch = sl.dst_pitch;
+        a.row_bytes     = sl.row_bytes;
+        a.rows          = sl.rows;
+        a.planes        = 1u;
+        return launch_err(k5::launch_dflash_tp2_copy_rows_p29w5(hs0, a), "tp2 weight column slice");
+    };
+    // Row ranges (row0, n) of `q` stacked into dst (w, s) on device 0.
+    const auto rows_into = [&](const Q8Lin& q, std::initializer_list<std::pair<uint32_t, uint32_t>> ranges, void* dw,
+                               void* ds) -> Status {
+        const uint64_t rbw = k5::p29w5_row_bytes_w(q.bits, q.cols), rbs = k5::p29w5_row_bytes_s(q.cols);
+        uint64_t       dr  = 0u;
+        for (const auto& [r0, n] : ranges) {
+            if (!k5::p29w5_row_slice_ok(q.rows, r0, n)) return bad("tp2 row slice out of range");
+            Status a = d2d(static_cast<const uint8_t*>(q.w.dev_ptr()) + uint64_t(r0) * rbw, static_cast<uint8_t*>(dw) + dr * rbw,
+                           uint64_t(n) * rbw);
+            if (a.ok()) {
+                a = d2d(static_cast<const uint8_t*>(q.s.dev_ptr()) + uint64_t(r0) * rbs, static_cast<uint8_t*>(ds) + dr * rbs,
+                        uint64_t(n) * rbs);
+            }
+            if (!a.ok()) return a;
+            dr += n;
+        }
+        return Status::Ok();
+    };
+    const auto cols_into = [&](const Q8Lin& q, uint32_t c0, uint32_t kc, void* dw, void* ds) -> Status {
+        if (!k5::p29w5_col_slice_ok(q.bits, q.rows, q.cols, c0, kc)) return bad("tp2 column slice not representable");
+        Status a = slice2d(q.w.dev_ptr(), dw, k5::p29w5_col_slice_w(q.bits, q.rows, q.cols, c0, kc));
+        return a.ok() ? slice2d(q.s.dev_ptr(), ds, k5::p29w5_col_slice_s(q.bits, q.rows, q.cols, c0, kc)) : a;
+    };
+    for (uint32_t l = 0; l < L && st.ok(); ++l) {
+        const Layer& S = layers_[l];
+        for (uint32_t r = 0; r < 2u && st.ok(); ++r) {
+            Tp2P29W5::Lay& Y = t.rk[r].layers[l];
+            // Rank 0 writes its shard in place; rank 1's shard is assembled in a rank-0 temporary, then copied peer-to-peer.
+            const auto put = [&](const Tp2P29W5::Mat& m, const std::function<Status(void*, void*)>& fill) -> Status {
+                const uint64_t wb = mat_w_bytes(m.bits, m.rows, m.cols), sb = mat_s_bytes(m.rows, m.cols);
+                if (r == 0u) return fill(const_cast<void*>(m.w), const_cast<void*>(m.s));
+                DeviceBuffer tw, ts;
+                Status       a = g_.device(0).alloc_device(wb, &tw);
+                if (a.ok()) a = g_.device(0).alloc_device(sb, &ts);
+                if (a.ok()) a = fill(tw.dev_ptr(), ts.dev_ptr());
+                if (a.ok()) a = peer(tw.dev_ptr(), const_cast<void*>(m.w), wb);
+                if (a.ok()) a = peer(ts.dev_ptr(), const_cast<void*>(m.s), sb);
+                tmp.push_back(std::move(tw));
+                tmp.push_back(std::move(ts));
+                return a;
+            };
+            st = put(Y.qkv, [&](void* dw, void* ds) {
+                return rows_into(S.qkv8, {{r * t.qd, t.qd}, {qd + r * t.kvd, t.kvd}, {qd + kvd + r * t.kvd, t.kvd}}, dw, ds);
+            });
+            if (st.ok()) st = put(Y.o, [&](void* dw, void* ds) { return cols_into(S.o8, r * t.qd, t.qd, dw, ds); });
+            if (st.ok()) {
+                st = put(Y.gu, [&](void* dw, void* ds) { return rows_into(S.gu8, {{r * t.I, t.I}, {I + r * t.I, t.I}}, dw, ds); });
+            }
+            if (st.ok()) st = put(Y.down, [&](void* dw, void* ds) { return cols_into(S.down8, r * t.I, t.I, dw, ds); });
+            if (!st.ok() || r == 0u) continue;
+            // replicated tensors -> rank 1
+            st = peer(S.akp8.w.dev_ptr(), const_cast<void*>(Y.akp.w), S.akp8.w.size());
+            if (st.ok()) st = peer(S.akp8.s.dev_ptr(), const_cast<void*>(Y.akp.s), S.akp8.s.size());
+            if (st.ok()) st = peer(S.mkp8.w.dev_ptr(), const_cast<void*>(Y.mkp.w), S.mkp8.w.size());
+            if (st.ok()) st = peer(S.mkp8.s.dev_ptr(), const_cast<void*>(Y.mkp.s), S.mkp8.s.size());
+            if (st.ok()) st = peer(S.ln1.dev_ptr(), const_cast<void*>(Y.ln1), S.ln1.size());
+            if (st.ok()) st = peer(S.ln2.dev_ptr(), const_cast<void*>(Y.ln2), S.ln2.size());
+            if (st.ok()) st = peer(S.q_norm.dev_ptr(), const_cast<void*>(Y.q_norm), S.q_norm.size());
+            if (st.ok()) st = peer(S.k_norm.dev_ptr(), const_cast<void*>(Y.k_norm), S.k_norm.size());
+            if (st.ok()) st = peer(S.a_base.dev_ptr(), const_cast<void*>(Y.a_base), S.a_base.size());
+            if (st.ok()) st = peer(S.m_base.dev_ptr(), const_cast<void*>(Y.m_base), S.m_base.size());
+        }
+        // drain before the temporaries die (startup only)
+        const Status ds = s0.synchronize();
+        if (st.ok()) st = ds;
+        tmp.clear();
+    }
+    if (st.ok()) st = peer(final_norm_.dev_ptr(), const_cast<void*>(t.rk[1].final_norm), final_norm_.size());
+    if (st.ok()) st = s0.synchronize();
+    if (!st.ok()) return st;
+
+    // ---- 3. the in-graph AllReduce pair (BF16 [B, H], one 512-thread block: the single-block design point at B <= 8) ----
+    // [P32] tp2_f32ar_: the o_proj / down epochs carry the F32 partial (B * H * 4 B payload).
+    const uint64_t payload = uint64_t(B) * H * (tp2_f32ar_ ? 4u : 2u);
+    for (uint32_t r = 0; r < 2u; ++r) {
+        if (!(st = g_.device(r).set_current()).ok()) return st;
+        if (!(st = k_p2p::p2p_allreduce_create(g_.device(r), int32_t(r), payload, 1u, &t.ar[r])).ok()) return st;
+        t.ar[r].spin_limit = p2p_spin_;
+    }
+    if (!(st = k_p2p::p2p_allreduce_connect(t.ar[0], t.ar[1])).ok()) return st;
+    // ---- 4. mirror events (same-device record / cross-stream wait; never captured) ----
+    if (!(st = g_.stream(0).create_event(false, &t.ev_extract)).ok()) return st;
+    if (!(st = g_.stream(1).create_event(false, &t.ev_copied)).ok()) return st;
+    return g_.device(0).set_current();
+}
+
+// Both half rings <- ring rows [row0, row0 + n) (mod kKvRingCap) of `slot`'s full rank-0 ring. Eager (never captured):
+//   s0: [wait ev_copied: the previous peer copy drained the staging] copy head block 0 -> rank-0 half ring; head block 1 -> packed
+//       staging; record ev_extract
+//   s1: wait ev_extract; hipMemcpyPeerAsync staging -> rank-1 staging; record ev_copied; scatter -> rank-1 half ring
+// Every reader of a half ring is a later kernel / graph on that rank's own stream. A failure (or an outer capture, which cannot
+// carry the cross-stream event / peer copy) turns the sharded body off for good: the half rings may be stale from then on.
+Status Qwen4DFlashDrafter::tp2_mirror_p29w5(uint32_t slot, uint32_t row0, uint32_t n) {
+    namespace k5 = k_dflash_p29w5;
+    if (!tp2_ready_ || tp2_ == nullptr || n == 0u) return Status::Ok();
+    if (slot >= num_slots_ || n > kKvRingCap || row0 >= kKvRingCap) return bad("tp2 mirror: rows out of range");
+    Tp2P29W5&  t  = *tp2_;
+    HipStream& s0 = g_.stream(0);
+    HipStream& s1 = g_.stream(1);
+    if (s0.is_capturing() || s1.is_capturing()) {
+        tp2_ready_ = false;
+        std::fprintf(stderr, "[qwen4_dflash] TP=2 sharded DFlash2 body disabled (ingest inside a stream capture): rank-0 body\n");
+        return Status::Ok();
+    }
+    const uint32_t planes     = 2u * cfg_.num_layers;
+    const uint64_t half_row   = uint64_t(t.kvd) * 2u;
+    const uint64_t full_row   = uint64_t(cfg_.num_kv_heads) * cfg_.head_dim * 2u;
+    const uint64_t pack_bytes = uint64_t(planes) * n * half_row;
+    uint8_t* const full       = static_cast<uint8_t*>(kv_slab_.dev_ptr()) + uint64_t(slot) * slot_bytes_;
+    uint8_t* const half0      = static_cast<uint8_t*>(t.rk[0].kv) + uint64_t(slot) * t.slot_bytes;
+    uint8_t* const half1      = static_cast<uint8_t*>(t.rk[1].kv) + uint64_t(slot) * t.slot_bytes;
+
+    Status st = g_.device(0).set_current();
+    if (st.ok() && t.ev_copied_live) st = s0.wait_event(*t.ev_copied);
+    k5::Tp2CopyRowsP29W5 a;
+    a.src              = full;
+    a.src_plane_stride = plane_bytes_;
+    a.src_row_pitch    = full_row;
+    a.src_row0         = row0;
+    a.src_ring         = kKvRingCap;
+    a.row_bytes        = half_row;
+    a.rows             = n;
+    a.planes           = planes;
+    a.src_col_off      = 0u;  // kv heads [0, nkv / 2) -> rank 0, same ring rows
+    a.dst              = half0;
+    a.dst_plane_stride = t.plane_bytes;
+    a.dst_row_pitch    = half_row;
+    a.dst_row0         = row0;
+    a.dst_ring         = kKvRingCap;
+    if (st.ok()) st = launch_err(k5::launch_dflash_tp2_copy_rows_p29w5(s0.native_handle(), a), "tp2 kv mirror rank 0");
+    a.src_col_off      = half_row;  // kv heads [nkv / 2, nkv) -> packed staging
+    a.dst              = t.rk[0].mirror;
+    a.dst_plane_stride = uint64_t(n) * half_row;
+    a.dst_row0         = 0u;
+    a.dst_ring         = 0u;
+    if (st.ok()) st = launch_err(k5::launch_dflash_tp2_copy_rows_p29w5(s0.native_handle(), a), "tp2 kv mirror pack");
+    if (st.ok()) st = s0.record_event(*t.ev_extract);
+
+    if (st.ok()) st = g_.device(1).set_current();
+    if (st.ok()) st = s1.wait_event(*t.ev_extract);
+    if (st.ok()) {
+        st = s1.copy_peer_async(DeviceView{t.rk[0].mirror, pack_bytes}, t.dev_id[0], DeviceView{t.rk[1].mirror, pack_bytes},
+                                t.dev_id[1], pack_bytes);
+    }
+    if (st.ok()) {
+        st = s1.record_event(*t.ev_copied);
+        if (st.ok()) t.ev_copied_live = true;
+    }
+    k5::Tp2CopyRowsP29W5 b;
+    b.src              = t.rk[1].mirror;
+    b.src_plane_stride = uint64_t(n) * half_row;
+    b.src_row_pitch    = half_row;
+    b.dst              = half1;
+    b.dst_plane_stride = t.plane_bytes;
+    b.dst_row_pitch    = half_row;
+    b.dst_row0         = row0;
+    b.dst_ring         = kKvRingCap;
+    b.row_bytes        = half_row;
+    b.rows             = n;
+    b.planes           = planes;
+    if (st.ok()) st = launch_err(k5::launch_dflash_tp2_copy_rows_p29w5(s1.native_handle(), b), "tp2 kv mirror rank 1");
+    const Status d0 = g_.device(0).set_current();
+    if (st.ok()) st = d0;
+    if (!st.ok()) {
+        tp2_ready_ = false;
+        std::fprintf(stderr, "[qwen4_dflash] TP=2 sharded DFlash2 body disabled (KV mirror failed: %s): rank-0 body\n",
+                     st.message.c_str());
+        return st;
+    }
+    ++stats_.p29w5_tp2_mirrors;
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::tp2_upload_step1_p29w5(uint32_t anchor_pos) {
+    if (tp2_ == nullptr || !tp2_->pin1.valid()) return bad("tp2 step upload: not set up");
+    Tp2P29W5&      t   = *tp2_;
+    const uint64_t off = uint64_t(t.pin1_ring++ % kTp2PinSlotsP29W5) * kTp2StepBytesP29W5;
+    k_dflash::DFlashStepParamsDev sp{};
+    sp.anchor_pos   = anchor_pos;
+    sp.valid_pos_lo = 0u;
+    std::memcpy(static_cast<uint8_t*>(t.pin1.host_ptr()) + off, &sp, sizeof(sp));
+    Status st = g_.device(1).set_current();
+    if (st.ok()) {
+        st = g_.stream(1).upload_async(t.pin1.view(off, kTp2StepBytesP29W5), DeviceView{t.rk[1].step, kTp2StepBytesP29W5},
+                                       kTp2StepBytesP29W5);
+    }
+    const Status d0 = g_.device(0).set_current();
+    return st.ok() ? d0 : st;
+}
+
+Status Qwen4DFlashDrafter::tp2_ar_p29w5(uint32_t r, const void* in, void* out) {
+    const uint64_t          n = uint64_t(cfg_.block_size) * cfg_.hidden_size;
+    k_p2p::P2PAllReduceArgs a;
+    a.input     = DeviceView{const_cast<void*>(in), n * 2u};
+    a.output    = DeviceView{out, n * 2u};
+    a.num_elems = n;
+    a.in_dtype  = k_p2p::P2PDType::BF16;
+    a.out_dtype = k_p2p::P2PDType::BF16;
+    return k_p2p::launch_p2p_allreduce(g_.stream(r), tp2_->ar[r], a);
+}
+
+// [P32] Epoch 0 (the block input) and every epoch of a !tp2_f32ar_ body: the BF16 AllReduce above. Else (o_proj / down epochs): the F32
+// partial `in` ([B, H] F32) is reduced into the BF16 `out` (y = bf16(f32(p0) + f32(p1)): ONE rounding, identical on both ranks).
+Status Qwen4DFlashDrafter::tp2_ar_epoch_p32(uint32_t r, uint32_t epoch, const void* in, void* out) {
+    if (!tp2_f32ar_ || epoch == 0u) return tp2_ar_p29w5(r, in, out);
+    const uint64_t          n = uint64_t(cfg_.block_size) * cfg_.hidden_size;
+    k_p2p::P2PAllReduceArgs a;
+    a.input     = DeviceView{const_cast<void*>(in), n * 4u};
+    a.output    = DeviceView{out, n * 2u};
+    a.num_elems = n;
+    a.in_dtype  = k_p2p::P2PDType::F32;
+    a.out_dtype = k_p2p::P2PDType::BF16;
+    return k_p2p::launch_p2p_allreduce(g_.stream(r), tp2_->ar[r], a);
+}
+
+Status Qwen4DFlashDrafter::tp2_balance_p29w5(uint32_t r, uint32_t count, uint32_t first_epoch) {
+    if (tp2_ == nullptr || count == 0u) return Status::Ok();
+    Status st = g_.device(r).set_current();
+    void*  o  = tp2_->rk[r].o;  // scratch in / out: the result is stale by design (the proposal is discarded)
+    for (uint32_t i = 0; i < count && st.ok(); ++i) {
+        // [P32] same dtype / size as the peer's call of that epoch (F32 epochs read the rank's F32 partial scratch)
+        const uint32_t e = first_epoch + i;
+        st = (tp2_f32ar_ && e != 0u) ? tp2_ar_epoch_p32(r, e, tp2_->rk[r].of32, o) : tp2_ar_p29w5(r, o, o);
+    }
+    return st;
+}
+
+// Rank 0's body, then rank 1's (each fully enqueued on its own stream; inside a paired capture nothing executes). An enqueue failure
+// part-way is balanced with zero-contribution AllReduces on the rank that enqueued fewer, so no AllReduce is left waiting forever.
+Status Qwen4DFlashDrafter::block_any(uint32_t slot, uint32_t anchor_pos, uint32_t splits, const void* step_dev, uint32_t pack_k) {
+    if (!tp2_run_) return block_body(slot, anchor_pos, splits, step_dev, pack_k);
+    uint32_t n0 = 0u, n1 = 0u;
+    Status   st = tp2_body_p29w5(0u, slot, anchor_pos, splits, step_dev, pack_k, &n0);
+    if (st.ok()) st = tp2_body_p29w5(1u, slot, anchor_pos, splits, step_dev, pack_k, &n1);
+    if (!st.ok()) {
+        const bool capturing = g_.stream(0).is_capturing() || g_.stream(1).is_capturing();
+        if (!capturing && n0 != n1) {
+            const Status bs = n0 > n1 ? tp2_balance_p29w5(1u, n0 - n1, n1) : tp2_balance_p29w5(0u, n1 - n0, n0);  // [P32] epoch dtype
+            if (!bs.ok()) p2p_orphan_wait_ = true;
+        }
+        (void)g_.device(0).set_current();
+        return p2p_fail(st);
+    }
+    ++stats_.p29w5_tp2_blocks;
+    return g_.device(0).set_current();
+}
+
+// Rank r's half of the sharded block. Mirrors block_body's fused Q8_0 sequence (W15 producers, P21 kp + dyn_conv, P22 q|k|v + RoPE +
+// ring, W16 / P29W4 attention -> Q8_0, P29 Q4_0 linears, W14 / [P29W6] P29 kW = 8 SwiGLU -> Q8_0, [P29W6] fused AllReduce +
+// res_norm) on this rank's heads / intermediate shard; the
+// replicated launches see bit-identical inputs on both ranks (every residual-stream value is an AllReduce output, identical by
+// construction), so both ranks end with the same x / n / h_final.
+Status Qwen4DFlashDrafter::tp2_body_p29w5(uint32_t r, uint32_t slot, uint32_t anchor_pos, uint32_t splits, const void* step_dev,
+                                          uint32_t pack_k, uint32_t* n_ar) {
+    namespace kq  = k_dflash_q8;
+    namespace k21 = k_dflash_p21;
+    namespace k22 = k_dflash_p22;
+    namespace k29 = k_dflash_p29;
+    using Mat     = Tp2P29W5::Mat;
+    if (tp2_ == nullptr || r > 1u || n_ar == nullptr) return bad("tp2 body: not set up");
+    Tp2P29W5&       t = *tp2_;
+    Tp2P29W5::Rank& R = t.rk[r];
+    const uint32_t  H = cfg_.hidden_size, hd = cfg_.head_dim, B = cfg_.block_size, L = cfg_.num_layers;
+    const uint32_t  G = H / cfg_.conv_group_size, Kc = cfg_.conv_kernel_size;
+    const uint32_t  nq = t.nq, nkv = t.nkv, Ih = t.I;
+    const float     eps = cfg_.rms_norm_eps;
+    if (pack_k == 0u || pack_k >= B || slot >= num_slots_ || R.layers.size() != L || step_dev == nullptr) {
+        return bad("tp2 body: bad step block / pack_k / slot");
+    }
+    const void* const dsp = r == 0u ? step_dev : R.step;  // device anchor_pos / valid_pos_lo of this rank
+    Status            st  = g_.device(r).set_current();
+    if (!st.ok()) return st;
+    void* const    hs = g_.stream(r).native_handle();
+    const uint64_t xb = uint64_t(B) * H * 2u;
+
+    // ---- block input: rank 0 embeds [anchor, mask x (B - 1)]; ONE AllReduce (rank 1 contributes zeros) => identical x ----
+    if (r == 0u) {
+        const DeviceView ids{const_cast<uint8_t*>(static_cast<const uint8_t*>(step_dev)) + kStepIdsOff, uint64_t(B) * 4u};
+        if (!(st = g_.embed_tokens_rank0(ids, DeviceView{R.x0, xb}, B)).ok()) return st;
+        if (!(st = g_.device(0).set_current()).ok()) return st;
+    }
+    if (!(st = tp2_ar_p29w5(r, R.ar_in0, R.x0)).ok()) return st;
+    ++*n_ar;
+    if (!(st = launch_err(kq::launch_dflash_rmsnorm_q8(hs, R.x0, R.layers[0].ln1, R.n, R.a8, R.a8s, B, H, eps), "tp2 rmsnorm -> q8"))
+             .ok()) {
+        return st;
+    }
+
+    uint8_t* const slab   = static_cast<uint8_t*>(R.kv) + uint64_t(slot) * t.slot_bytes;
+    void* const    p21_a8 = static_cast<uint8_t*>(R.a8) + t.p21_off;
+    void* const    p21_as = static_cast<uint8_t*>(R.a8s) + t.p21_sof;
+    const bool     p21_on = R.p21_room && q4_dflash_fuse_p21_enabled();
+    const bool     p22_on = q4_dflash_fuse_p22_enabled();
+    const bool     w14_on = q4_dflash_fuse_q8_w14_enabled();
+
+    // Whole-matrix Q4_0 / Q8_0 linear on an explicit Q8_0 activation block.
+    const auto lin = [&](const Mat& m, const void* a, const void* as, void* o) -> Status {
+        if (m.bits == 4u) {
+            return launch_err(k29::launch_linear_q4_0_p29(hs, a, as, m.w, m.s, o, B, m.rows, m.cols), "tp2 q4 linear");
+        }
+        return launch_err(kq::launch_linear_q8_0(hs, a, as, m.w, m.s, o, B, m.rows, m.cols), "tp2 q8 linear");
+    };
+    // [P32] o_proj / down partial: F32 into R.of32 (tp2_f32ar_: the AllReduce below sums the F32 partials, ONE BF16 rounding) or the
+    // BF16 R.o (the pre-P32 partial rounding). Epoch `*n_ar` is the AllReduce that consumes it.
+    const auto lin_part = [&](const Mat& m, const void* a, const void* as) -> Status {
+        if (!tp2_f32ar_) return lin(m, a, as, R.o);
+        if (m.bits == 4u) {
+            return launch_err(k29::launch_linear_q4_0_f32_p32(hs, a, as, m.w, m.s, R.of32, B, m.rows, m.cols), "tp2 q4 linear (f32)");
+        }
+        return launch_err(kq::launch_linear_q8_0_f32_p32(hs, a, as, m.w, m.s, R.of32, B, m.rows, m.cols), "tp2 q8 linear (f32)");
+    };
+    // Conv kernel projection of n (its Q8_0 activation is in a8 / a8s) + dyn_conv branch 0 -> dyn, c and c's Q8_0 activation
+    // (*qa / *qas: the P21 region, or a8 / a8s when unfused).
+    const auto conv = [&](const Mat& kpm, const void* base, const void** qa, const void** qas) -> Status {
+        if (p21_on && k21::p21_kp_dyn_conv_supported(B, H, G, Kc, kpm.bits) && kpm.rows == k21::p21_kp_rows(G, Kc) &&
+            kpm.cols == H) {
+            *qa  = p21_a8;
+            *qas = p21_as;
+            return launch_err(k21::launch_dflash_kp_dyn_conv_q8_p21(hs, R.a8, R.a8s, kpm.w, kpm.s, kpm.bits, R.n, base, R.dyn, R.c,
+                                                                    p21_a8, p21_as, B, H, G, Kc, B),
+                              "tp2 kp + dyn_conv -> q8 (p21)");
+        }
+        Status s = lin(kpm, R.a8, R.a8s, R.dyn);
+        if (!s.ok()) return s;
+        *qa  = R.a8;
+        *qas = R.a8s;
+        return launch_err(kq::launch_dflash_dyn_conv_q8(hs, R.n, R.dyn, base, R.c, R.a8, R.a8s, B, H, G, Kc, 0u, B),
+                          "tp2 dyn_conv -> q8");
+    };
+    // [P29W6] (8b) MAGNETO_Q4_DF_TP2_FUSE_AR_P29W6 (opt-in, default 0): the in-place o AllReduce + conv branch 1 + residual + norm -> n (+ Q8_0) pair as
+    // ONE launch (same main-channel epoch / wire / flags: interleaves with the plain AllReduces of this body, tp2_balance_p29w5 and
+    // p2p_replay_recover). The reduced o is not stored (nothing reads it before the next o_proj / down overwrites R.o). One epoch
+    // either way: *n_ar advances by one per pair.
+    const bool fuse_ar = !tp2_f32ar_ /* [P32] the fused kernel reads the BF16 R.o */ &&
+                         qwen4_df_tp2_fuse_ar_p29w6_enabled() && k_dflash_p29w6::p29w6_ar_res_norm_supported(B, H, G, Kc) &&
+                         t.ar[r].connected() && t.ar[r].num_blocks == 1u && uint64_t(B) * H * 2u <= t.ar[r].slot_bytes;
+    const k_dflash_p29w6::DfArP29W6 ar6 =
+        fuse_ar ? k_dflash_p29w6::p29w6_ar_from_state(t.ar[r], uint64_t(k_p2p::kP2PMaxBlocks) * k_p2p::kP2PFlagStrideU64,
+                                                      k_p2p::kP2PCtrlSeqBytes, k_p2p::kP2PErrSpinTimeout, k_p2p::p2p_spin_sleep())
+                : k_dflash_p29w6::DfArP29W6{};
+    const auto ar_res_norm = [&](const void* base, const void* residual, const void* norm_w, void* out_res,
+                                 const char* what) -> Status {
+        if (fuse_ar) {
+            k_dflash_p29w6::DfArResNormP29W6 a;
+            a.in_bf16       = R.o;
+            a.x_out_bf16    = nullptr;
+            a.dyn_kp_bf16   = R.dyn;
+            a.base_k_bf16   = base;
+            a.residual_bf16 = residual;
+            a.norm_w_bf16   = norm_w;
+            a.out_res_bf16  = out_res;
+            a.out_norm_bf16 = R.n;
+            a.a8            = R.a8;
+            a.a_scales_f32  = R.a8s;
+            a.T             = B;
+            a.H             = H;
+            a.G             = G;
+            a.K_conv        = Kc;
+            a.seq_len       = B;
+            a.eps           = eps;
+            const Status s  = launch_err(k_dflash_p29w6::launch_dflash_p2p_ar_dyn_conv_res_norm_q8_p29w6(hs, ar6, a), what);
+            if (s.ok()) ++*n_ar;
+            return s;
+        }
+        Status s = tp2_ar_epoch_p32(r, *n_ar, tp2_f32ar_ ? R.of32 : R.o, R.o);  // [P32] F32 partial -> BF16 R.o
+        if (!s.ok()) return s;
+        ++*n_ar;
+        return launch_err(kq::launch_dflash_dyn_conv_res_norm_q8(hs, R.o, R.dyn, base, residual, norm_w, out_res, R.n, R.a8, R.a8s, B,
+                                                                  H, G, Kc, 1u, B, eps),
+                          what);
+    };
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const Tp2P29W5::Lay& Y     = R.layers[l];
+        const bool           last  = l + 1u == L;
+        uint8_t* const       kring = slab + uint64_t(l) * 2u * t.plane_bytes;
+        uint8_t* const       vring = kring + t.plane_bytes;
+        const void*          qa    = nullptr;
+        const void*          qas   = nullptr;
+
+        // attention conv, then this rank's q | k | v + q/k RMSNorm + NeoX RoPE + its half-ring write
+        if (!(st = conv(Y.akp, Y.a_base, &qa, &qas)).ok()) return st;
+        if (p22_on && k22::p22_qkv_rope_supported(B, H, nq, nkv, hd, kKvRingCap, Y.qkv.bits)) {
+            st = launch_err(k22::launch_dflash_qkv_rope_ring_q8_p22(hs, qa, qas, Y.qkv.w, Y.qkv.s, Y.qkv.bits, Y.q_norm, Y.k_norm,
+                                                                    /*qkv_out=*/nullptr, R.q_rot, kring, vring, B, H, nq, nkv, hd,
+                                                                    kKvRingCap, anchor_pos, eps, cfg_.rope_theta, dsp),
+                            "tp2 qkv + rope + ring (p22)");
+            if (!st.ok()) return st;
+        } else {
+            if (!(st = lin(Y.qkv, qa, qas, R.qkv)).ok()) return st;
+            k_dflash::hip_launch_dflash_qk_rope_write_ring(hs, R.qkv, Y.q_norm, Y.k_norm, R.q_rot, kring, vring, B, anchor_pos, nq, nkv,
+                                                           hd, kKvRingCap, /*has_q=*/true, eps, cfg_.rope_theta, dsp);
+        }
+        // block attention over this rank's nq heads (its own half ring) -> the Q8_0 activation of its o_proj columns
+        if (!(st = launch_err(kq::launch_dflash_block_attn_q8_p29w4(hs, R.q_rot, kring, vring, R.ml, R.acc, nullptr, R.a8, R.a8s, B,
+                                                                     anchor_pos, 0u, nq, nkv, hd, kKvRingCap, cfg_.sliding_window,
+                                                                     splits, dsp, cfg_.is_causal, R.cnt, R.cnt_cap),
+                              "tp2 block attention -> q8"))
+                 .ok()) {
+            return st;
+        }
+        // o_proj partial over this rank's head columns -> AllReduce (both ranks: the identical full o_proj output)
+        if (!(st = lin_part(Y.o, R.a8, R.a8s)).ok()) return st;
+        // AllReduce, then attention conv branch 1 + residual + post_attention_layernorm -> x1, n (+ Q8_0) [P29W6: one launch]
+        if (!(st = ar_res_norm(Y.a_base, R.x0, Y.ln2, R.x1, "tp2 attn allreduce + res_norm -> q8")).ok()) return st;
+        // MLP conv, then gate|up|SwiGLU over this rank's I / 2 + down partial -> AllReduce
+        if (!(st = conv(Y.mkp, Y.m_base, &qa, &qas)).ok()) return st;
+        const bool fused = w14_on && Y.gu.bits == 4u && Y.down.bits == 4u && (Ih % 32u) == 0u && (H % 512u) == 0u &&
+                           kq::q8_shape_supported(kq::kQ8MTile, Ih) && kq::q8_act_bytes(B, Ih) <= R.mid_bytes &&
+                           kq::q8_act_scale_bytes(B, Ih) <= R.up_bytes;
+        if (fused) {
+            st = launch_err(k29::launch_swiglu_gu_q4_0_to_q8_p29(hs, qa, qas, Y.gu.w, Y.gu.s, R.mid, R.up, B, Ih, H),
+                            "tp2 q4 gate|up|swiglu -> q8");
+            if (st.ok()) {
+                st = tp2_f32ar_ ? lin_part(Y.down, R.mid, R.up)  // [P32] F32 partial (== the P29 down chain, F32 store)
+                                : launch_err(k29::launch_linear_q4_0_p29(hs, R.mid, R.up, Y.down.w, Y.down.s, R.o, B, H, Ih),
+                                             "tp2 q4 down");
+            }
+        } else {
+            st = Y.gu.bits == 4u
+                     ? launch_err(kq::launch_swiglu_gu_q4_0(hs, qa, qas, Y.gu.w, Y.gu.s, R.mid, B, Ih, H), "tp2 q4 gate|up|swiglu")
+                     : launch_err(kq::launch_swiglu_gu_q8_0(hs, qa, qas, Y.gu.w, Y.gu.s, R.mid, B, Ih, H), "tp2 q8 gate|up|swiglu");
+            if (st.ok()) st = launch_err(kq::launch_quantize_act_q8_0(hs, R.mid, R.a8, R.a8s, B, Ih), "tp2 mid -> q8");
+            if (st.ok()) st = lin_part(Y.down, R.a8, R.a8s);  // [P32]
+        }
+        if (!st.ok()) return st;
+        // AllReduce, then MLP conv branch 1 + residual + next ln1 (-> n + Q8_0) [P29W6: one launch] / final norm (rows 1 .. pack_k
+        // -> hfin[0, pack_k)) after a plain AllReduce on the last layer
+        if (!last) {
+            if (!(st = ar_res_norm(Y.m_base, R.x1, R.layers[l + 1u].ln1, R.x0, "tp2 mlp allreduce + res_norm -> q8")).ok()) return st;
+        } else {
+            if (!(st = tp2_ar_epoch_p32(r, *n_ar, tp2_f32ar_ ? R.of32 : R.o, R.o)).ok()) return st;  // [P32]
+            ++*n_ar;
+            k_dflash::hip_launch_dflash_dyn_conv_res_norm(hs, R.o, R.dyn, Y.m_base, R.x1, R.final_norm, R.x0, R.hfin, B, H, G, Kc, 1u,
+                                                          B, pack_k, eps);
+        }
+    }
     return Status::Ok();
 }
 
@@ -3210,18 +4438,26 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     };
     if (gated) ++stats_.p23_r2_attempts;
     // (gated => full: TP == 1 direct head, or TP == 2 with p2p_head_ok(k1) == p2p_head.)
-    if (!(st = run_block(slot, anchor, anchor_pos, full, ignore_eos, cut_q, chain ? 1u : 0u, gated ? p23_probe_q_ : 0u)).ok()) {
+    // [P29W2] greedy_ok = !gated: the gated Round 1 keeps the top-16 head (its Round-2 decision / probe read the candidates).
+    if (!(st = run_block(slot, anchor, anchor_pos, full, ignore_eos, cut_q, chain ? 1u : 0u, gated ? p23_probe_q_ : 0u, !gated))
+             .ok()) {
         return p2p_err_path(st);
     }
 
     if (!full) {
         // selector hidden projection of the packed final-normed rows (F32 [k, rank]), TP merge, selector
-        if (!(st = lin(sel_proj_, h_final_.dev_ptr(), sel_proj_f32_.dev_ptr(), k, true, cfg_.selector_rank, 0)).ok()) return st;
-        if (!(st = head_and_top16(k)).ok()) return p2p_err_path(st);
-        if (!(st = g_.device(0).set_current()).ok()) return st;
-        uint64_t seed = 0;
-        if (sampled && rng_state != nullptr) seed = splitmix64(rng_state);
-        launch_select(k, anchor_pos, temperature, seed, cut_pos, ignore_eos);
+        // [P29W2] eager top-16 head: TP == 2 P2P (sampled) gets the hoisted hidden push + fused wait / merge when the knob is on.
+        head_p29w2_ = qwen4_df_head_greedy_p29w2_mode() > 0 ? kQ4DfHeadHoistP29W2 : kQ4DfHeadLegacyP29W2;
+        if (!sampled) {
+            // [P29W4] (1B) greedy: sel_and_top16 + launch_select, or their fused TP == 2 form (no rng draw either way)
+            if (!(st = sel_top16_select(k, anchor_pos, temperature, 0u, cut_pos, ignore_eos)).ok()) return p2p_err_path(st);
+        } else {
+            if (!(st = sel_and_top16(k)).ok()) return p2p_err_path(st);
+            if (!(st = g_.device(0).set_current()).ok()) return st;
+            uint64_t seed = 0;
+            if (rng_state != nullptr) seed = splitmix64(rng_state);
+            launch_select(k, anchor_pos, temperature, seed, cut_pos, ignore_eos);
+        }
     }
 
     // ONE download of the packed `[nk | ids | probs]` block: greedy skips probs (q == 1), sampled spans ids + probs[0..k).
@@ -3238,16 +4474,19 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     // [P25] the merged top-16 table of this (single-round / Round-1) greedy proposal: rows 0 .. k - 1 of cand_ids_dev_ /
     // cand_base_dev_ are exactly what the selector just consumed. The P19 chained proposal reused them for Round 2.
     const uint32_t tab_rows  = (tree_tab_ && !sampled && !chain) ? std::min<uint32_t>(k, kMaxBlock) : 0u;
-    const uint64_t tab_bytes = uint64_t(tab_rows) * kTopK * 4u;
     // One download (+ the P2P error-word staging) of `bytes` of d_out_pack_ [+ the probe word] [+ the P25 table], ONE synchronize.
-    const auto fetch = [&](uint64_t bytes, bool with_probe, bool with_tab) -> Status {
+    // [P27-A] the table part lands at row `tab_off` of `out->cand_*` (Round 2's rows follow Round 1's); `tab_n` == 0 => no table.
+    const auto fetch = [&](uint64_t bytes, bool with_probe, uint32_t tab_n, uint32_t tab_off) -> Status {
         err_staged = false;
         Status fs  = Status::Ok();
+        if (tab_off + tab_n > kMaxDraftTokens || tab_n > kMaxBlock) tab_n = 0u;  // never past out->cand_* / the pinned slots
+        const uint64_t tab_bytes = uint64_t(tab_n) * kTopK * 4u;
+        const uint64_t tab_dst   = uint64_t(tab_off) * kTopK;  // element offset into out->cand_*
         if (pinned) {
             // [P16-W8] D2H straight into the pinned slot (no pageable bounce), host reads it only after the synchronize.
             if (!(fs = s0.download_async(d_out_pack_.view(0, bytes), pin_.view(kPinOut, bytes), bytes)).ok()) return fs;
             if (with_probe && !(fs = s0.download_async(d_out_r2_.view(0, 4u), pin_.view(kPinProbeP23, 4u), 4u)).ok()) return fs;
-            if (with_tab && tab_bytes != 0u) {
+            if (tab_bytes != 0u) {
                 if (!(fs = s0.download_async(cand_ids_dev_.view(0, tab_bytes), pin_.view(kPinTreeIdsP25, tab_bytes), tab_bytes)).ok()) {
                     return fs;
                 }
@@ -3261,22 +4500,26 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
                 if (!(fs = p21_stage_ctrl_err(g_, p2p_ctrl_[0], p2p_ctrl_[1], pin_)).ok()) return fs;
                 err_staged = true;
             }
-            if (!(fs = s0.synchronize()).ok()) return fs;
+            if (!(fs = df_sync_small_d2h(s0)).ok()) return fs;  // [P28] spin-bounded (MAGNETO_Q4_DF_SPIN_SYNC_P28)
             raw = static_cast<const uint8_t*>(pin_.host_ptr()) + kPinOut;
-            if (with_tab && tab_bytes != 0u) {
+            if (tab_bytes != 0u) {
                 const uint8_t* const pb = static_cast<const uint8_t*>(pin_.host_ptr());
-                std::memcpy(out->cand_ids.data(), pb + kPinTreeIdsP25, tab_bytes);
-                std::memcpy(out->cand_logits.data(), pb + kPinTreeValsP25, tab_bytes);
-                out->cand_rows = tab_rows;
+                std::memcpy(out->cand_ids.data() + tab_dst, pb + kPinTreeIdsP25, tab_bytes);
+                std::memcpy(out->cand_logits.data() + tab_dst, pb + kPinTreeValsP25, tab_bytes);
+                out->cand_rows = tab_off + tab_n;
             }
         } else {
             std::memset(raw_stack, 0, sizeof(raw_stack));
             if (!(fs = s0.download_sync(d_out_pack_.view(0, bytes), raw_stack, bytes)).ok()) return fs;
             if (with_probe && !(fs = s0.download_sync(d_out_r2_.view(0, 4u), probe_stack, 4u)).ok()) return fs;
-            if (with_tab && tab_bytes != 0u) {  // legacy pageable path (MAGNETO_Q4_DFLASH_ASYNC_PIN=0): A/B only
-                if (!(fs = s0.download_sync(cand_ids_dev_.view(0, tab_bytes), out->cand_ids.data(), tab_bytes)).ok()) return fs;
-                if (!(fs = s0.download_sync(cand_base_dev_.view(0, tab_bytes), out->cand_logits.data(), tab_bytes)).ok()) return fs;
-                out->cand_rows = tab_rows;
+            if (tab_bytes != 0u) {  // legacy pageable path (MAGNETO_Q4_DFLASH_ASYNC_PIN=0): A/B only
+                if (!(fs = s0.download_sync(cand_ids_dev_.view(0, tab_bytes), out->cand_ids.data() + tab_dst, tab_bytes)).ok()) {
+                    return fs;
+                }
+                if (!(fs = s0.download_sync(cand_base_dev_.view(0, tab_bytes), out->cand_logits.data() + tab_dst, tab_bytes)).ok()) {
+                    return fs;
+                }
+                out->cand_rows = tab_off + tab_n;
             }
             raw = raw_stack;
         }
@@ -3286,7 +4529,8 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     // error words are checked before a draft is used. With the production limit 0 this costs nothing.
     const auto check_p2p = [&]() -> Status {
         if (!(p2p_head && p2p_spin_ != 0u)) return Status::Ok();
-        if (!err_staged) return p2p_check_errors();
+        // [P29W5] the staged words do not cover the sharded body's AllReduce error words: full check (bounded runs only).
+        if (!err_staged || tp2_run_) return p2p_check_errors();
         uint64_t ew0 = 0u, ew1 = 0u;
         Status   cs = p21_read_ctrl_err(g_, pin_, &ew0, &ew1);
         if (cs.ok() && (ew0 | ew1) != 0u) {
@@ -3295,21 +4539,43 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
         }
         return cs;
     };
-    if (!(st = fetch(dl_bytes, gated, /*with_tab=*/true)).ok()) return st;
+    // [P27-A] a P27-driven gated proposal launched no probe: its Round-2 decision reads Round 1's table instead.
+    const bool with_probe = gated && p23_probe_q_ != 0u;
+    if (!(st = fetch(dl_bytes, with_probe, tab_rows, 0u)).ok()) return st;
     uint32_t nk = 0;
     std::memcpy(&nk, raw, sizeof(nk));
 
     // [P23-W3] Host Round-2 decision on Round 1's [nk | ids] + the probe's nk (see the P23 notes in qwen4_dflash.hpp).
     if (gated) {
         uint32_t nk_probe = 0u;
-        std::memcpy(&nk_probe, pinned ? static_cast<const uint8_t*>(pin_.host_ptr()) + kPinProbeP23 : probe_stack, sizeof(nk_probe));
+        if (with_probe) {
+            std::memcpy(&nk_probe, pinned ? static_cast<const uint8_t*>(pin_.host_ptr()) + kPinProbeP23 : probe_stack,
+                        sizeof(nk_probe));
+        }
         std::array<int32_t, kMaxDraftTokens> ids1{};
         std::memcpy(ids1.data(), raw + kOutIdsOff, uint64_t(k1) * 4u);  // k == k1: dl_bytes covers k1 ids
         const int32_t           stops[kQ4DfChain2StopSlots] = {eos_token_, kTokImEnd, kTokEndOfText};
         const Qwen4DfChain2Prep pr = qwen4_dflash_chain2_prep_ref(nk, ids1.data(), cfg_.block_size, anchor_pos,
                                                                   static_cast<int32_t>(cfg_.mask_token_id), cfg_.vocab_size,
                                                                   ignore_eos, stops, uint32_t(kQ4DfChain2StopSlots));
-        switch (qwen4_p23_r2_decide(nk, nk_probe, k1, pr.run_r2)) {
+        Qwen4P23R2Why why = Qwen4P23R2Why::LowConf;
+        if (chain2_p27_) {
+            // [P27-A] c_{k1-1} >= tau over Round 1's own ids, from the table fetched behind the same synchronize.
+            ++stats_.p27_r2_host;
+            Qwen4P27Conf conf;
+            (void)qwen4_p27_row_conf(ids1.data(), k1, out->cand_ids.data(), out->cand_logits.data(), out->cand_rows,
+                                     cfg_.softcap > 0.0f ? cfg_.softcap : 0.0f, cfg_.vocab_size, &conf);
+            switch (qwen4_p27_r2_decide(nk, k1, pr.run_r2, conf, p27_tau_)) {
+                case Qwen4P27R2Why::Run: why = Qwen4P23R2Why::Run; break;
+                case Qwen4P27R2Why::Short: why = Qwen4P23R2Why::Short; break;
+                case Qwen4P27R2Why::Prep: why = Qwen4P23R2Why::Prep; break;
+                case Qwen4P27R2Why::NoTable: ++stats_.p27_r2_skip_notable; why = Qwen4P23R2Why::LowConf; break;
+                case Qwen4P27R2Why::LowConf: why = Qwen4P23R2Why::LowConf; break;
+            }
+        } else {
+            why = qwen4_p23_r2_decide(nk, nk_probe, k1, pr.run_r2);
+        }
+        switch (why) {
             case Qwen4P23R2Why::Short: ++stats_.p23_r2_skip_short; break;
             case Qwen4P23R2Why::LowConf: ++stats_.p23_r2_skip_lowconf; break;
             case Qwen4P23R2Why::Prep: ++stats_.p23_r2_skip_prep; break;
@@ -3322,7 +4588,11 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
                 pack_k_ = k_total - k1;  // also what `p2p_replay_recover` re-pushes for the Round-2 paired graph
                 if (!(st = run_block(slot, anchor, anchor_pos, /*full=*/true, ignore_eos, cut_q, 2u, 0u)).ok()) return p2p_err_path(st);
                 dl_bytes = kOutIdsOff + uint64_t(k_total) * 4u;
-                if (!(st = fetch(dl_bytes, false, /*with_tab=*/false)).ok()) return st;  // [P25] the table stays Round 1's
+                // [P25] the table stays Round 1's. [P27-A] Round 2's head just rewrote rows 0 .. k2 - 1 of the device table with
+                // the distributions of drafts k1 .. k1 + k2 - 1: append them (cand_rows = k1 + k2) when Round 1's rows are present.
+                const uint32_t r2_tab = (chain2_p27_ && out->cand_rows == k1) ? (k_total - k1) : 0u;
+                if (!(st = fetch(dl_bytes, false, r2_tab, k1)).ok()) return st;
+                stats_.p27_r2_tab_rows += out->cand_rows > k1 ? out->cand_rows - k1 : 0u;
                 std::memcpy(&nk, raw, sizeof(nk));
                 k = k_total;
                 ++stats_.p23_r2_runs;
@@ -3413,7 +4683,7 @@ Status Qwen4DFlashDrafter::propose_collect(std::span<const ProposeTicket> ticket
         p2p_ctrl_[0].valid() && p2p_ctrl_[1].valid()) {
         err_staged = p21_stage_ctrl_err(g_, p2p_ctrl_[0], p2p_ctrl_[1], pin_).ok();
     }
-    Status sync = g_.stream(0).synchronize();
+    Status sync = df_sync_small_d2h(g_.stream(0));  // [P28] spin-bounded (MAGNETO_Q4_DF_SPIN_SYNC_P28)
     if (tp_ == 2u && qwen4_dflash_collect_sync_streams_p20(tp_) == 2u) {
         // [P18-W3] TP == 2 (paired graphs): rank 1's half of every queued proposal must have retired too (its last push only
         // proves rank 0 saw the data; rank 1's own stream may still be finishing its tail), then device 0 is current again.
@@ -3432,7 +4702,7 @@ Status Qwen4DFlashDrafter::propose_collect(std::span<const ProposeTicket> ticket
     // [P14-W3b] bounded waits only (p2p_spin_limit > 0, tests / debugging): a timed-out wait leaves a stale top-16, so the error
     // words are checked before any draft of the batch is used. With the production limit 0 this costs nothing.
     if (tp_ == 2u && p2p_spin_ != 0u) {
-        if (err_staged) {
+        if (err_staged && !tp2_ready_) {  // [P29W5] sharded body: the AllReduce error words need the full check below
             uint64_t ew0 = 0u, ew1 = 0u;
             if (Status rs = p21_read_ctrl_err(g_, pin_, &ew0, &ew1); !rs.ok()) return rs;
             if ((ew0 | ew1) != 0u) {
@@ -3572,6 +4842,8 @@ Status Qwen4DFlashDrafter::import_slot_kv(uint32_t slot, uint32_t token_count, c
     }
     if (src_off != bytes.size()) return bad("import_slot_kv: internal byte count mismatch");
     slots_[slot].kv_len = token_count;
+    // [P29W5] the imported ring rows [0, rows) feed both half rings too.
+    if (tp2_ready_) return tp2_mirror_p29w5(slot, 0u, rows);
     return Status::Ok();
 }
 

@@ -9,6 +9,8 @@
 #include "magneto/tokenizer.hpp"
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
+#include "nemochonk/nemochonk_tokenizer.hpp"
+#include "nemochonk/register_model.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 #include "../core/runtime/dp_router_engine.hpp"
@@ -89,7 +91,7 @@ const char* kv_dtype_str(magneto::KVDtype dt) noexcept {
 }
 
 void print_version() {
-    fmt::print("magneto-serve {} (magneto multi-arch C++20/ROCm HIP: inkling2, qwen4; gfx1201)\n",
+    fmt::print("magneto-serve {} (magneto multi-arch C++20/ROCm HIP: inkling2, qwen4, nemochonk; gfx1201)\n",
                kMagnetoServeVersion);
 }
 
@@ -100,26 +102,27 @@ void print_usage(const char* argv0) {
         "Model & Runtime:\n"
         "  --model <path>              Path to packed .dynamo v1 bundle (required)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: model dir, MAGNETO_TOKENIZER_DIR, or HF cache)\n"
-        "  --served-model-name <name>  Model ID reported on /v1/models (default: inkling-2-mini; qwen4: Qwen/Qwen4-35B-A3B)\n"
+        "  --served-model-name <name>  Model ID reported on /v1/models (default: inkling-2-mini; qwen4: Qwen/Qwen4-35B-A3B;\n"
+        "                              nemochonk: mistralai/NemoChonk-Nano-95B-A7B-Preview)\n"
         "  --device <id>               ROCm/HIP GPU device index honoring HIP_VISIBLE_DEVICES (default: 0)\n"
         "  --devices <id0,id1,...>     Comma-separated GPU device IDs for multi-card data parallelism (DP=N)\n"
         "  --dp <N>                    Data-parallel replica count shorthand for --devices 0,1,...,N-1\n"
         "  --ep <1|2>                  Expert parallelism over a PCIe P2P GPU pair (default: 1)\n"
         "  --ep-peer-device <id>       EP rank-1 GPU (default: --device + 1)\n"
-        "  --tp <1|2>                  Tensor parallelism over a PCIe P2P GPU pair (qwen4; default: 1)\n"
+        "  --tp <1|2>                  Tensor parallelism over a PCIe P2P GPU pair (qwen4, nemochonk; default: 1)\n"
         "  --tp-peer-device <id>       TP rank-1 GPU (default: --device + 1)\n"
         "  --quant <tier>              Weight tier label: auto|native|p12|fp8attn|turbo|exl3 (default: auto)\n"
         "  --max-model-len <N>         Maximum context length in tokens (default: 65536)\n"
         "  --max-num-seqs <N>          Maximum concurrent sequences / --max-batch (default: 16)\n"
         "  --prefill-chunk <N>         Prefill chunk size (default: 2048)\n"
         "  --busy-chunk <N>            Prefill chunk size while decode active (default: 2048)\n"
-        "  --kv-dtype <dtype>          KV cache dtype: bf16|q8|wht-q8|wht-q4 (default: bf16)\n"
+        "  --kv-dtype <dtype>          KV cache dtype: bf16|fp8|q8|wht-q8|wht-q4 (default: bf16; fp8 = nemochonk)\n"
         "  --kv-budget-mb <MiB>        VRAM budget for KV pool in MiB; 0 = auto-size from free VRAM (default: 0)\n"
         "  --kv-page-tokens <N>        Tokens per paged full-attention KV block (default: 256)\n"
         "  --pinned-staging-mb <MiB>   Hard cap on hipHostMalloc pinned staging pool in MiB (default: 512)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dflash|dflash-tree|dspark|cascade|mtp (mtp: qwen4 only; default: off)\n"
+        "  --spec <mode>               off|suffix|dflash|dflash-tree|dspark|cascade|mtp (mtp: qwen4 / nemochonk; default: off)\n"
         "  --dflash-model <dir>        Path to QAT DFlash2 directory (e.g. dflash2-nvfp4-qat/)\n"
         "  --dflash-k <N>              Max DFlash2 block-diffusion draft tokens (1..16)\n"
         "  --dflash-prec <prec>        DFlash2 precision label: nvfp4|bf16|int8|int4_g32 (default: nvfp4)\n"
@@ -227,7 +230,14 @@ std::filesystem::path resolve_hf_hub_dir() {
 bool has_tokenizer_files(const std::filesystem::path& dir) {
     return std::filesystem::exists(dir / "tiktoken" / "tokenizer.model") ||
            std::filesystem::exists(dir / "tokenizer.json") ||
-           std::filesystem::exists(dir / "tiktoken.model");
+           std::filesystem::exists(dir / "tiktoken.model") ||
+           std::filesystem::exists(dir / "tekken.json");
+}
+
+// nemochonk needs Mistral's `tekken.json` specifically (`TekkenTokenizer::load` takes its directory or the file).
+bool has_tekken_file(const std::filesystem::path& p) {
+    return std::filesystem::exists(p / "tekken.json") ||
+           (p.filename() == "tekken.json" && std::filesystem::is_regular_file(p));
 }
 
 bool has_dflash_files(const std::filesystem::path& dir) {
@@ -296,6 +306,7 @@ std::string format_device_list(const std::vector<int32_t>& devices) {
 int main(int argc, char** argv) {
     magneto::inkling2::register_model(magneto::ModelRegistry::global());
     magneto::qwen4::register_model(magneto::ModelRegistry::global());
+    magneto::nemochonk::register_model(magneto::ModelRegistry::global());
     magneto::EngineConfig engine_cfg;
     magneto::server::HttpServerConfig http_cfg;
     magneto::server::ServerLaunchMeta launch_meta;
@@ -545,8 +556,13 @@ int main(int argc, char** argv) {
             }
         } else if (flag == "--kv-dtype") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
+            engine_cfg.kv_fp8 = false;
             if (val == "bf16") {
                 engine_cfg.kv_dtype = magneto::KVDtype::BF16;
+            } else if (val == "fp8" || val == "fp8-e4m3" || val == "fp8_e4m3") {
+                // OCP E4M3FN KV + per-row F32 scales (nemochonk DSA cache); other archs keep their BF16 KV.
+                engine_cfg.kv_dtype = magneto::KVDtype::BF16;
+                engine_cfg.kv_fp8   = true;
             } else if (val == "q8" || val == "q8-b32") {
                 engine_cfg.kv_dtype = magneto::KVDtype::Q8_B32;
             } else if (val == "wht-q8" || val == "wht_kq8b16_vq8b32") {
@@ -554,7 +570,7 @@ int main(int argc, char** argv) {
             } else if (val == "wht-q4" || val == "wht_kq8b16_vq4b32") {
                 engine_cfg.kv_dtype = magneto::KVDtype::WHT_KQ8B16_VQ4B32;
             } else {
-                fmt::print(stderr, "Error: unknown --kv-dtype (expected bf16|q8|wht-q8|wht-q4): {}\n", val);
+                fmt::print(stderr, "Error: unknown --kv-dtype (expected bf16|fp8|q8|wht-q8|wht-q4): {}\n", val);
                 return 2;
             }
         } else if (flag == "--kv-budget-mb") {
@@ -665,21 +681,27 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Architecture probe (qwen4 vs inkling2). A failed probe is not fatal here: `Engine::create` reports it.
-    bool is_qwen4 = false;
+    // Architecture probe (inkling2 / qwen4 / nemochonk). A failed probe is not fatal here: `Engine::create`
+    // reports it (the arch then defaults to inkling2 for tokenizer selection).
+    magneto::ModelArch arch = magneto::ModelArch::Inkling2;
     {
         magneto::ModelProbe probe{};
-        if (magneto::probe_model(engine_cfg.model_path, &probe).ok() &&
-            probe.arch == magneto::ModelArch::Qwen4) {
-            is_qwen4 = true;
-            if (!served_model_name_explicit) {
-                engine_cfg.served_model_name = "Qwen/Qwen4-35B-A3B";
-            }
+        if (magneto::probe_model(engine_cfg.model_path, &probe).ok()) {
+            arch = probe.arch;
+        }
+    }
+    const bool is_qwen4     = arch == magneto::ModelArch::Qwen4;
+    const bool is_nemochonk = arch == magneto::ModelArch::NemoChonk;
+    if (!served_model_name_explicit) {
+        if (is_qwen4) {
+            engine_cfg.served_model_name = "Qwen/Qwen4-35B-A3B";
+        } else if (is_nemochonk) {
+            engine_cfg.served_model_name = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
         }
     }
     const bool is_mtp_mode = engine_cfg.spec.mode == magneto::SpecMode::Mtp;
-    if (is_mtp_mode && !is_qwen4) {
-        fmt::print(stderr, "Error: --spec mtp requires a qwen4 checkpoint (probe of {} did not detect qwen4)\n",
+    if (is_mtp_mode && !is_qwen4 && !is_nemochonk) {
+        fmt::print(stderr, "Error: --spec mtp requires a qwen4 or nemochonk checkpoint (probe of {} detected neither)\n",
                    engine_cfg.model_path);
         return 2;
     }
@@ -729,10 +751,11 @@ int main(int argc, char** argv) {
     constexpr uint32_t kQwen4MtpMaxK     = 7u;
     constexpr uint32_t kQwen4MtpDefaultK = 3u;
     if (is_mtp_mode) {
-        // qwen4 MTP: K chained drafts, 1..7 (default 3 when `--spec-k` omitted). No DFlash limits / auto-discovery.
-        if (has_pending_spec_k && (pending_spec_k < 1u || pending_spec_k > kQwen4MtpMaxK)) {
-            fmt::print(stderr, "Error: invalid --spec-k for --spec mtp (must be 1..{}): {}\n",
-                       kQwen4MtpMaxK, pending_spec_k);
+        // MTP: K chained drafts, qwen4 1..7, nemochonk 1..3 (built-in depth-3 MTP); default 3 when `--spec-k` omitted.
+        const uint32_t mtp_max_k = is_nemochonk ? 3u : kQwen4MtpMaxK;
+        if (has_pending_spec_k && (pending_spec_k < 1u || pending_spec_k > mtp_max_k)) {
+            fmt::print(stderr, "Error: invalid --spec-k for --spec mtp (must be 1..{}): {}\n", mtp_max_k,
+                       pending_spec_k);
             return 2;
         }
         engine_cfg.spec.max_draft_k =
@@ -821,25 +844,31 @@ int main(int argc, char** argv) {
         std::filesystem::path mp(engine_cfg.model_path);
         std::filesystem::path cand =
             std::filesystem::is_directory(mp) ? mp : mp.parent_path();
-        if (!has_tokenizer_files(cand)) {
+        // nemochonk accepts only a directory holding `tekken.json` (never another arch's tokenizer files).
+        const auto usable = [is_nemochonk](const std::filesystem::path& p) {
+            return is_nemochonk ? has_tekken_file(p) : has_tokenizer_files(p);
+        };
+        if (!usable(cand)) {
             std::vector<std::filesystem::path> default_toks;
             if (const char* env_tok = std::getenv("MAGNETO_TOKENIZER_DIR"); env_tok && env_tok[0] != '\0') {
                 default_toks.emplace_back(env_tok);
             }
-            // Never fall back to the Inkling tokenizer for a qwen4 checkpoint (a wrong vocab would load silently).
-            if (!is_qwen4) {
+            // Never fall back to the Inkling tokenizer for a qwen4 / nemochonk checkpoint (a wrong vocab would
+            // load silently).
+            const bool inkling_fallback_ok = !is_qwen4 && !is_nemochonk;
+            if (inkling_fallback_ok) {
                 default_toks.emplace_back("./Inkling-2-Mini");
                 default_toks.emplace_back("/models/Inkling-2-Mini");
             }
             bool found_tok = false;
             for (const auto& dt : default_toks) {
-                if (has_tokenizer_files(dt)) {
+                if (usable(dt)) {
                     cand = dt;
                     found_tok = true;
                     break;
                 }
             }
-            if (!found_tok && !is_qwen4) {
+            if (!found_tok && inkling_fallback_ok) {
                 const std::filesystem::path hf_hub = resolve_hf_hub_dir();
                 const std::filesystem::path snaps_dir =
                     hf_hub / "models--thinkingmachines--Inkling-2-Mini" / "snapshots";
@@ -854,6 +883,13 @@ int main(int argc, char** argv) {
             }
         }
         engine_cfg.tokenizer_dir = cand.string();
+    }
+    if (is_nemochonk && !has_tekken_file(engine_cfg.tokenizer_dir)) {
+        fmt::print(stderr,
+                   "Error: nemochonk checkpoint requires Mistral's tekken.json, not found in '{}' "
+                   "(pass --tokenizer-dir <dir containing tekken.json> or set MAGNETO_TOKENIZER_DIR)\n",
+                   engine_cfg.tokenizer_dir);
+        return 2;
     }
 
     // Create async-signal-safe self-pipe and install SIGINT/SIGTERM handlers via sigaction.
@@ -892,7 +928,11 @@ int main(int argc, char** argv) {
     fmt::print(stderr, "[magneto-serve] Loading tokenizer from {}\n", engine_cfg.tokenizer_dir);
     std::unique_ptr<magneto::ITokenizer> tok_base;
     magneto::Status st;
-    if (is_qwen4) {
+    if (is_nemochonk) {
+        std::unique_ptr<magneto::nemochonk::TekkenTokenizer> tekken_tok;
+        st = magneto::nemochonk::TekkenTokenizer::load(engine_cfg.tokenizer_dir, &tekken_tok);
+        if (st.ok()) tok_base = std::move(tekken_tok);
+    } else if (is_qwen4) {
         std::unique_ptr<magneto::qwen4::Qwen4Tokenizer> q4_tok;
         st = magneto::qwen4::Qwen4Tokenizer::load(engine_cfg.tokenizer_dir, &q4_tok);
         if (st.ok()) tok_base = std::move(q4_tok);
@@ -907,7 +947,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     fmt::print(stderr, "[magneto-serve] Tokenizer ready (arch={}, vocab={}, eos={}, pad={})\n",
-               is_qwen4 ? "qwen4" : "inkling2", tok_base->vocab_size(),
+               magneto::model_arch_name(arch), tok_base->vocab_size(),
                format_eos_list(tok_base->eos_token_ids()), tok_base->pad_token_id());
 
     std::unique_ptr<magneto::Engine> engine;

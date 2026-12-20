@@ -638,6 +638,9 @@ struct Builder {
         }
         // [P25-W4] The routed-MoE kernels decode k_bits 3 only as a UNIFORM layer (gate = up = down = 3, mul24; never a mixed
         // (3, x) w13 pair or a 3-bit down under 4-bit gate / up): reject a partially repacked layer at load time.
+        // [P27-C] + the projection-mixed layer (gate, up, down) = (3, 3, 4) (`tools/pack_qwen4_3bpw_moe.py --keep-down-4bpw-layers`),
+        // with ALL three groups `mul24` (a k_bits 3 group is already forced to `mul24` per tensor; the 4-bit down is checked here).
+        // (3, 4, 3), (4, 4, 3), (3, 4, 4), (4, 3, 4), (3, 3, 5 / 6) and a non-`mul24` (3, 3, 4) stay rejected.
         {
             const std::string dn = base + "mlp.experts.";
             const auto        g  = group_bits.find(dn + "gate_proj");
@@ -646,10 +649,16 @@ struct Builder {
             if (g != group_bits.end() && u != group_bits.end() && d != group_bits.end()) {
                 const bool any3 = g->second == 3 || u->second == 3 || d->second == 3;
                 const bool all3 = g->second == 3 && u->second == 3 && d->second == 3;
-                if (any3 && !all3) {
-                    bad.push_back(dn + "{gate,up,down}_proj: k_bits 3 must be uniform across the layer (got " +
-                                  std::to_string(g->second) + "/" + std::to_string(u->second) + "/" +
-                                  std::to_string(d->second) + ")");
+                const bool w334 = g->second == 3 && u->second == 3 && d->second == 4;
+                const auto gc = group_cb.find(dn + "gate_proj"), uc = group_cb.find(dn + "up_proj"), dc = group_cb.find(dn + "down_proj");
+                const bool all_mul24 = gc != group_cb.end() && uc != group_cb.end() && dc != group_cb.end() &&
+                                       gc->second == kCodebookMul24 && uc->second == kCodebookMul24 && dc->second == kCodebookMul24;
+                const std::string got = std::to_string(g->second) + "/" + std::to_string(u->second) + "/" + std::to_string(d->second);
+                if (any3 && !all3 && !w334) {
+                    bad.push_back(dn + "{gate,up,down}_proj: k_bits 3 must be uniform (3/3/3) or projection-mixed 3/3/4 "
+                                       "across the layer (got " + got + ")");
+                } else if (w334 && !all_mul24) {
+                    bad.push_back(dn + "{gate,up,down}_proj: k_bits 3/3/4 requires the mul24 (EXL3-INT8) codebook on gate, up and down");
                 }
             }
         }

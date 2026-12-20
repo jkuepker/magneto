@@ -2824,6 +2824,10 @@ static void test_ple_w11_int8sym32_ragged() {
 #include "test_p19_w3_dflash.inc"
 #include "test_p19_w4_engine.inc"
 #include "test_p23_w3_spec.inc"
+#include "test_p27a_spec.inc"
+#include "test_p28_copy_hyb.inc"
+#include "test_p29_spec_policy.inc"
+#include "test_p29w4_spec_policy.inc"
 
 static void test_ple_exl3_int8sym32() {
     namespace fs = std::filesystem;
@@ -3306,6 +3310,8 @@ static void test_exl3_load_plan() {
         CHECK(bad_plan(sp_partial, "missing"));
     }
 }
+
+#include "test_p27c_moe34.inc"
 
 // ---- BEGIN p12-w1 snippet ---------------------------------------------------------------------------------
 
@@ -5139,6 +5145,7 @@ int main() {
     test_exl3_f16_to_bf16_rne();
     test_exl3_tp_slicing();
     test_exl3_load_plan();
+    p27c_moe34_cpu_test();
     test_p12_w1_exl3_int8_config();
     test_p12_w1_mul1_scalar_codebook();
     test_p12_w1_int8_w32_dequant();
@@ -5157,6 +5164,10 @@ int main() {
     test_p19_w3_dflash_cpu();
     test_p19_w4_engine_cpu();
     test_p23_w3_spec_cpu();
+    p27a_spec_cpu_test();
+    CHECK(qwen4_p28_copy_hyb_test());
+    CHECK(qwen4_p29_spec_policy_test());
+    CHECK(qwen4_p29w4_spec_policy_test());
     test_bench_prompt_style_12_4();
     test_burst_spec_admission_policy();
     test_packed_prefill_planner();

@@ -196,6 +196,23 @@ bool     qwen4_gdn_pf_p23_env_enabled_for_test() noexcept;
 uint64_t qwen4_gdn_pf_p23_prep_launches_for_test() noexcept;  // pair-prep enqueues taken because of P23 (not P22)
 void     qwen4_gdn_reset_pf_p23_launches_for_test() noexcept;
 
+// ---- [P27] MAGNETO_Q4_PF_GDN_P27 (default 1; exactly "0" disables) ----------------------------------------------------------------
+// The W17 prep slot's k_gdn_chunk_prep_w10<true> launch runs k_gdn_chunk_prep_p27: the same grid / block / args and every FP32 / WMMA
+// operation of w10<true> in exactly 21,504 B of static LDS instead of 32 KiB (Step 1 in 4 quarter-d passes over 2 x 8 KiB K / Q tiles;
+// Gs / Bs / Cs in the Am pad columns; Step 2's Ls / Ts scratch in Am's strictly-upper off-diagonal blocks; Steps 3 / 4 staged through
+// an 8-row half tile in two passes), i.e. 3 resident blocks per WGP instead of 2: per 1024-token P19 slice 8 -> 6 residency rounds at
+// TP = 1 (nv = 32), 5 -> 3 at TP = 2 (nv = 16). Why this lever and not the pruned ones: prep is LDS-residency bound (VGPRs would allow 3
+// blocks / WGP), while P22 / P23 pair prep cut the block count (fewer, fatter blocks) and P20 shrank only the Step-1 tile. W / U / P
+// (hence o and S of the unchanged scan) are 0-bit-diff vs w10<true>. The scan is NOT changed (its residency is capped by ~21 KiB LDS AND
+// ~200 VGPRs together; see the P23 note above). Engagement: env / default only on the unpinned production dispatch (P23's conditions)
+// with no P23 override; an explicit P27 override decides wherever the w10<true> launch is reached (an explicitly enabled P22 / P23 pair
+// prep keeps precedence). Hooks (defined in qwen4_gdn_wmma.hip): override -1 = env / default, 0 = off, other = on.
+void     qwen4_gdn_set_pf_p27_override_for_test(int mode);
+int      qwen4_gdn_get_pf_p27_override_for_test() noexcept;
+bool     qwen4_gdn_pf_p27_env_enabled_for_test() noexcept;
+uint64_t qwen4_gdn_pf_p27_prep_launches_for_test() noexcept;  // k_gdn_chunk_prep_p27 enqueues (host count; captures count once)
+void     qwen4_gdn_reset_pf_p27_launches_for_test() noexcept;
+
 // =================================================================================================================================
 // [P25] Tree verify (one sequence, M <= 16 nodes inside the kQ4MaxVerifyRows / BM = 16 window).
 //
@@ -323,5 +340,197 @@ struct Q4TreeCompactArgs {
     float                                                   qsa_theta  = kQ4RopeTheta;
 };
 Status launch_gqa_compact_tree_kv_p25(HipStream& stream, const Q4TreeCompactArgs& args);
+
+// =================================================================================================================================
+// [P28] MAGNETO_Q4_GDN_P28 (default 1; exactly "0" disables = the pre-P28 kernels / launch sequences, bit for bit)
+//
+// (a) T = 1-per-sequence decode (`launch_gdn_fused_t1_step`, `launch_gdn_ab_t1_step_p18`, both the qwen4_kernels.hpp signatures and
+//     the Q4GdnPreqOut overloads below) runs k_gdn_t1_step_p28: the same per-element FP32 math as k_gdn_fused_t1_step /
+//     k_q4_gdn_ab_t1_step_p18, but the k-reductions of k^T S and q^T S no longer go through the 2 x 4 KiB `red_k` / `red_o` LDS
+//     tables and 2 barriers per v-head. Phase C uses k_gdn_fused_mt_step's lane map (wave = 16-column v tile, lane = (k_grp =
+//     lane >> 2, v_pair = lane & 3)) and its wave-local reduction: the 8 k-group partials are summed with `__shfl` gathers from lanes
+//     v_pair + 4 w, w = 0 .. 7 in ASCENDING order starting from 0.0f -- exactly the association of the LDS table sum
+//     (`kvm += red_k[w]`, w ascending), so o, the S records and the conv records are 0-bit identical. (A `__shfl_xor` butterfly would
+//     regroup the 8 additions and is NOT bit-exact; it is deliberately not used.) The V conv of all `ratio` heads is staged in Phase A,
+//     so the kernel has ONE workgroup barrier (q / k / v staging) instead of 1 + 2 * ratio; no LDS reduction tables (static LDS
+//     ~9.5 KiB -> ~4.2 KiB, the V staging sized for kQ4GdnT1P28MaxRatio heads). Applies when nv / nk <= kQ4GdnT1P28MaxRatio (fused a / b: <= 4, P18's contract); otherwise the pre-P28 kernel runs.
+//     k_gdn_fused_mt_step is NOT changed: its Phase C already reduces with that ascending `__shfl` gather (zero LDS, zero barriers);
+//     its LDS holds the Phase A -> C operand staging (q / k / v produced by other waves), which no shuffle can replace.
+//
+// (b) Q4GdnPreqOut: the o_proj W4A8 input of qwen4_graph.cpp's GDN tail, i.e. EXACTLY what
+//     `launch_gated_rmsnorm_had_quant_w14(stream, o_out, z, norm_w, suh_f16, dense_ws, T, nv, eps, a_i8_off, a_scale_off, done_off,
+//     done_bytes)` writes (gated RMSNorm over each 128-head -> BF16 RNE -> x suh -> WHT-128 -> per-token-row symmetric INT8 with
+//     scale = amax / 127 over the whole nv * 128 row; T == 1: `gemv_m1_preq` packed words, T >= 2: row-major; the 1 KiB `done` header
+//     zeroed). `o_out` (BF16) is ALWAYS written as well (it is the source of the quantizer and stays the reference output).
+//     * Decode (both t1 overloads), P28 on, nv in {16, 32}, `ticket` valid: FUSED into k_gdn_t1_step_p28. The per-row INT8 scale
+//       spans all nk workgroups of the token, so each workgroup release-fences its o stores at agent scope and draws a last-arriver
+//       ticket (`ticket[t]`, relaxed agent-scope fetch-add, self-reset to 0 by the last arriver; NO acquire fence -> `global_inv = 0`).
+//       The last arriver re-reads the row's BF16 o through agent-scope atomic loads and runs k_gated_rmsnorm_had_quant_w14's per-row
+//       body verbatim (same TU flags: IEEE-strict, contraction off) -> a_i8 / a_scale / done bit-identical to the unfused pair.
+//     * Otherwise (P28 off, nv not in {16, 32}, no ticket, or prefill): the GDN launch, then launch_gated_rmsnorm_had_quant_w14 (the
+//       reference itself). Prefill is deliberately NOT fused into k_gdn_chunk_scan: qwen4_gdn_wmma.hip is a -ffast-math TU (nnan /
+//       ninf / afn / contract=fast function attributes), under which expf / sqrtf / 1/x and the isfinite guards of the quantizer
+//       cannot be guaranteed 0-bit vs the IEEE-strict reference.
+//     `ticket`: U32 [num_tokens] zero-initialized ONCE (e.g. the zero-filled start-up workspace); every launch leaves it 0 again
+//     (HipGraph-replay safe). A poisoned word >= nk is sanitized at entry.
+// Signatures: the qwen4_kernels.hpp declarations are unchanged (existing callers compile untouched); the overloads below add a
+// trailing, NON-defaulted `const Q4GdnPreqOut&` (no overload ambiguity). An invalid Q4GdnPreqOut (`dense_ws` null) == the plain call.
+// =================================================================================================================================
+inline constexpr uint32_t kQ4GdnT1P28MaxRatio = 6u;  // Phase A: waves 2 .. 1 + ratio stage the V heads (8 waves per workgroup)
+
+struct Q4GdnPreqOut {
+    DeviceView z;                // BF16 [T, nv * 128] output gate (`z` of the gated RMSNorm)
+    DeviceView norm_w;           // BF16 [128] gated RMSNorm weight (`L.gdn_norm_w`)
+    DeviceView suh_f16;          // FP16 [nv * 128] o_proj input signs / scales (`L.e_gdn_out.suh`)
+    DeviceView dense_ws;         // exl3_w4a8 DenseWs (`exl3_w4a8_ws_for(...)`, size exl3_w4a8_dense_ws_bytes(T, nv * 128, N))
+    uint64_t   a_i8_off    = 0;  // from exl3_w4a8_dense_ws_a_offsets(T, nv * 128, ...)
+    uint64_t   a_scale_off = 0;
+    uint64_t   done_off    = 0;  // must be 0 (w14 contract)
+    uint64_t   done_bytes  = 0;  // must be 1024 (w14 contract)
+    float      eps         = 1e-6f;
+    DeviceView ticket;           // U32 [T] self-resetting arrival counters (fused decode path only; invalid -> unfused)
+    bool       valid() const noexcept { return dense_ws.dev_ptr != nullptr; }
+};
+
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w, const DeviceView& A_log,
+                                const DeviceView& dt_bias, const SlotStateView& conv_state, const SlotStateView& state,
+                                const DeviceView& o_out, const Q4GdnPreqOut& preq);
+Status launch_gdn_ab_t1_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnPreqOut& preq);
+// Prefill: launch_gdn_chunk64_prefill(...) then (preq valid) launch_gated_rmsnorm_had_quant_w14 (see (b): never fused, any mode).
+Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& q,
+                                  const DeviceView& k, const DeviceView& v, const DeviceView& beta, const DeviceView& g,
+                                  const SlotStateView& state, const DeviceView& o_out, const DeviceView& workspace,
+                                  const Q4GdnPreqOut& preq);
+
+// ---- [P28] test / introspection hooks (defined in qwen4_gdn.hip; host-side only, never while a captured graph is alive) ----
+// Override: -1 = MAGNETO_Q4_GDN_P28 env / default (1), 0 = off, other = on.
+void     qwen4_gdn_set_p28_override_for_test(int mode);
+bool     qwen4_gdn_p28_enabled() noexcept;
+// Host enqueue counters: k_gdn_t1_step_p28 launches (any variant) and those that carried the fused Q4GdnPreqOut epilogue.
+uint64_t qwen4_gdn_p28_t1_launches_for_test() noexcept;
+uint64_t qwen4_gdn_p28_preq_fused_launches_for_test() noexcept;
+void     qwen4_gdn_reset_p28_launches_for_test() noexcept;
+
+// =================================================================================================================================
+// [P29] MAGNETO_Q4_GDN_MT_PREQ_P29 (default 1; exactly "0" disables = the plain mt kernel + launch_gated_rmsnorm_had_quant_w14)
+//
+// The P28 (b) Q4GdnPreqOut contract for the multi-token decode / verify / MTP step: `launch_gdn_fused_mt_step` and
+// `launch_gdn_ab_mt_step_p18` overloads with a trailing, NON-defaulted `const Q4GdnPreqOut&` (the qwen4_kernels.hpp declarations
+// are unchanged and have no default arguments, so both forms resolve by arity, unambiguously). With a VALID Q4GdnPreqOut the call
+// ALWAYS writes EXACTLY what launch_gated_rmsnorm_had_quant_w14(o_out, z, norm_w, suh_f16, dense_ws, T, nv, eps, a_i8_off,
+// a_scale_off, done_off, done_bytes) writes (T >= 2: row-major a_i8; a_scale; the 1 KiB `done` header zeroed) in addition to o_out,
+// the conv records and the S records (all bit-identical to the plain call):
+//   * FUSED into the mt kernel (k_gdn_mt_step_preq_p29, one launch) when P29 is on, the fused-conv mt kernel would run
+//     (q4_gdn_fuse_conv_mt_enabled() && gdn_fused_mt_step_supported; for the ab form its own supported() contract), ONE sequence,
+//     2 <= T <= 16, nv in {16, 32}, `ticket` valid (U32 [>= T], 4 B aligned) and the descriptor passes the w14 checks. The epilogue
+//     runs after the recurrent token loop (the float4 s[16] state tile is dead): per token row, every workgroup (k-head) release-
+//     fences its o stores at agent scope and draws `ticket[t]` (relaxed agent-scope fetch-add, sanitized at >= nk, self-reset to 0 by
+//     the last arriver; NO acquire fence -> global_inv = 0); the last arriver of row t re-reads the BF16 o row through agent-scope
+//     atomic loads and runs k_gated_rmsnorm_had_quant_w14's row body verbatim (two rows per pass: waves 0-7 / 8-15) -> a_i8 / a_scale
+//     / done 0-bit-diff vs the unfused pair.
+//   * Otherwise (P29 off, no ticket, B > 1, T == 1, bad descriptor, or the separate conv_only + recurrent_from_conv launches): the
+//     GDN launch(es), then launch_gated_rmsnorm_had_quant_w14 itself (never silently skipped; a bad descriptor is reported by it).
+//   An invalid Q4GdnPreqOut (`dense_ws` null) == the plain call. The ab form returns the plain call's error when unsupported.
+// `ticket`: zero-initialized ONCE; every launch leaves it 0 again (HipGraph-replay safe; the qwen4_graph.cpp P28 ticket buffer holds
+// max(max_tokens, 64) >= 16 words).
+// =================================================================================================================================
+Status launch_gdn_fused_mt_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w, const DeviceView& A_log,
+                                const DeviceView& dt_bias, const SlotStateView& conv_state, const SlotStateView& state,
+                                const DeviceView& o_out, const DeviceView& workspace, const Q4GdnPreqOut& preq);
+Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnPreqOut& preq);
+
+// ---- [P29] hooks (defined in qwen4_gdn.hip; host-side only, never while a captured graph is alive) ----
+// Override: -1 = MAGNETO_Q4_GDN_MT_PREQ_P29 env / default (1), 0 = off, other = on.
+void     set_qwen4_gdn_mt_preq_p29_override_for_test(int mode);
+bool     qwen4_gdn_mt_preq_p29_enabled() noexcept;
+// Host enqueue counter of k_gdn_mt_step_preq_p29 (mt launches that carried the fused epilogue; a captured graph counts once).
+uint64_t qwen4_gdn_mt_preq_p29_launches_for_test() noexcept;
+void     qwen4_gdn_reset_mt_preq_p29_launches_for_test() noexcept;
+
+// =================================================================================================================================
+// [P29W3] MAGNETO_Q4_GDN_MT_P29W3 (opt-in default 0 after P29-W3 A/B; exactly "1" enables; 0 = the P18 kernel, bit for bit)
+//
+// `launch_gdn_ab_mt_step_p18` (plain signature, i.e. no valid Q4GdnPreqOut) runs k_q4_gdn_ab_mt_step_p29w3 instead of
+// k_q4_gdn_ab_mt_step_p18<true, kMaxT <= 8> when gdn_mt_p29w3_shape_ok(num_tokens, nk, nv) holds and the kVec8 path applies (C % 8
+// == 0, 16 B aligned qkv_raw / conv_w / conv records): grid (4 x the P18 grid, num_seqs), 128 threads. Each of the 4 workgroups of a
+// (k-head, sequence) recomputes the conv + qk-norm / v of all tokens into LDS (only workgroup 0 writes the conv records), its 4
+// waves each stream ONE of the k-head's a / b weight rows against every token's x row (gdn_ab_dot2048_p18's exact accumulation),
+// one LDS-only barrier, then the 4 waves run 4 of P18's 16 (v-head, v-tile) Phase C units with the k / q broadcasts read as float4
+// LDS loads instead of __shfl. o, the S records and the conv records are 0-bit-diff vs the P18 kernel.
+// In-place records (some tok_out[t] == seq_state_in of that sequence, the non-verify production layout): the sequence runs on
+// workgroup 0 alone (all 16 Phase C units in 4 rounds) -- a cross-workgroup conv-record WAR would otherwise exist; decided in-kernel
+// from the device descriptor, so the host shape (and a captured graph) is unaffected.
+// Fallbacks (P18 / P29 path, never skipped): knob off, T == 1 or T > 8, nk not in {8, 16}, nv != 2 nk, non-vec8, valid preq.
+// `launch_gdn_fused_mt_step` (a_raw / b_raw, no fused a / b projections) is NOT changed by P29W3.
+// =================================================================================================================================
+inline constexpr uint32_t kQ4GdnMtP29w3MaxT = 8u;  // LDS / token capacity (qs / ks [8][128], vs [2][8][128])
+inline constexpr uint32_t kQ4GdnMtP29w3Subs = 4u;  // workgroups per (k-head, sequence); 4 waves each = P18's 16 Phase C units
+
+// Host shape gate (num_tokens T, local k / v heads). The knob, kVec8 and the Q4GdnPreqOut check are applied by the launcher.
+constexpr bool gdn_mt_p29w3_shape_ok(uint32_t T, uint32_t nk, uint32_t nv) noexcept {
+    return T >= 2u && T <= kQ4GdnMtP29w3MaxT && (nk == 8u || nk == 16u) && nv == 2u * nk;
+}
+static_assert(gdn_mt_p29w3_shape_ok(2u, 8u, 16u) && gdn_mt_p29w3_shape_ok(8u, 16u, 32u), "P29W3: TP=2 / TP=1 shapes, T = 2 .. 8");
+static_assert(!gdn_mt_p29w3_shape_ok(1u, 8u, 16u) && !gdn_mt_p29w3_shape_ok(9u, 8u, 16u), "P29W3: T == 1 / T > 8 fall back");
+static_assert(!gdn_mt_p29w3_shape_ok(4u, 16u, 16u) && !gdn_mt_p29w3_shape_ok(4u, 4u, 8u) && !gdn_mt_p29w3_shape_ok(4u, 32u, 64u),
+              "P29W3: ratio != 2 / nk not in {8, 16} fall back");
+
+// ---- [P29W3] hooks (defined in qwen4_gdn.hip; host-side only, never while a captured graph is alive) ----
+// Override: -1 = MAGNETO_Q4_GDN_MT_P29W3 env / opt-in default (0), 0 = off, other = on.
+void     set_qwen4_gdn_mt_p29w3_override_for_test(int mode);
+bool     qwen4_gdn_mt_p29w3_enabled() noexcept;
+// Host enqueue counter of k_q4_gdn_ab_mt_step_p29w3 (a captured graph counts once; the P18 counter is bumped as well).
+uint64_t qwen4_gdn_mt_p29w3_launches_for_test() noexcept;
+void     qwen4_gdn_reset_mt_p29w3_launches_for_test() noexcept;
+
+// =================================================================================================================================
+// [P29W5] MAGNETO_Q4_GDN_MT_P29W5 (default 1; exactly "0" disables = the P18 kernel, bit for bit)
+//
+// `launch_gdn_ab_mt_step_p18` runs k_q4_gdn_ab_mt_step_p29w5<kVec8, kMaxT> instead of k_q4_gdn_ab_mt_step_p18<kVec8, kMaxT> (every token
+// capacity kMaxT in {1, 4, 8, 16} and both kVec8 forms): the SAME grid (nk [+ pad], num_seqs), block (512), ONE workgroup per (k-head,
+// sequence), the same Phase A (conv + qk-norm / v) / Phase B (fused a / b) / Phase C (recurrent) split behind ONE LDS-only barrier,
+// with the occupancy cliffs of the P18 kernel removed (ISA audit #19866 of <true, 8> / <true, 16>: 149 VGPRs, 16,512 B LDS):
+//   * LDS: the V conv outputs are exact BF16 values (gdn_conv4_reg = bf2f(f2bf_rne(.))), so vs is stored as BF16 (uint16_t) and read
+//     back with bf_lo / bf_hi (identical F32 words): 12,416 B at kMaxT = 8 (<= 16 KiB), 24,832 B at kMaxT = 16 (P18: 32,896 B);
+//   * VGPRs: the fused a / b pair loads x and the w_a row once and refills each w_a chunk with the w_b chunk after that chunk's a
+//     partial is reduced (<= 64 instead of up to 96 operand VGPRs); Phase C reads the k / q broadcasts as float4 LDS loads of the same
+//     elements (P29W3's broadcast), re-read in the second pass (no 16-VGPR kb set live across the delta step), and the float4 s[16]
+//     state loads cannot be scheduled into Phase A's live range; __launch_bounds__(512, 1) (no artificial waves-per-EU pressure).
+// Every FP32 instruction and order is P18's => o, the S records and the conv records are 0-bit-diff vs MAGNETO_Q4_GDN_MT_P29W5=0 (rows_exact).
+// Precedence: a valid Q4GdnPreqOut that FUSES (P29, k_gdn_mt_step_preq_p29) and an enabled P29W3 whose shape fits keep their kernels;
+// otherwise P29W5 runs (a valid Q4GdnPreqOut that did not fuse is then served by the unfused w14, exactly like the P18 path). With the
+// override at -1 P29W5 also yields when the P29W3 override is pinned (>= 0), so the P29W3 suite keeps its exact routes; an override > 0
+// forces it. The P18 launch counter keeps counting every fused-a / b mt enqueue; the P29W5 counter counts k_q4_gdn_ab_mt_step_p29w5.
+// `launch_gdn_fused_mt_step` (a_raw / b_raw) is NOT changed. The tatooine ISA audit must confirm VGPR / LDS / PRIV = VSP = SSP = 0.
+// =================================================================================================================================
+inline constexpr uint32_t kQ4GdnMtP29w5LdsMaxT   = 8u;      // token capacities up to this one fit ...
+inline constexpr uint32_t kQ4GdnMtP29w5LdsBudget = 16384u;  // ... in 16 KiB of LDS (static_assert'ed in the kernel)
+// Static LDS bytes of k_q4_gdn_ab_mt_step_p29w5<., kMaxT>: qs + ks (F32 [kMaxT][128]) + vs (BF16 [2][kMaxT][128]) + bts / egs.
+constexpr uint32_t q4_gdn_mt_p29w5_lds_bytes(uint32_t max_t) noexcept {
+    return 2u * max_t * 128u * 4u + 2u * max_t * 128u * 2u + 2u * 2u * max_t * 4u;
+}
+static_assert(q4_gdn_mt_p29w5_lds_bytes(8u) == 12416u && q4_gdn_mt_p29w5_lds_bytes(8u) <= kQ4GdnMtP29w5LdsBudget,
+              "P29W5: kMaxT = 8 fits in 16 KiB (P18: 16,512 B)");
+static_assert(q4_gdn_mt_p29w5_lds_bytes(16u) == 24832u, "P29W5: kMaxT = 16 (P18: 32,896 B)");
+
+// ---- [P29W5] hooks (defined in qwen4_gdn.hip; host-side only, never while a captured graph is alive) ----
+// Override: -1 = MAGNETO_Q4_GDN_MT_P29W5 env / default (1), 0 = off, other = on (stored 1). enabled() reports the knob (override /
+// env) without the P29W3 yield rule.
+void     qwen4_gdn_set_mt_p29w5_override_for_test(int mode);
+int      qwen4_gdn_get_mt_p29w5_override_for_test() noexcept;
+bool     qwen4_gdn_mt_p29w5_enabled() noexcept;
+// Host enqueue counter of k_q4_gdn_ab_mt_step_p29w5 (a captured graph counts once; the P18 counter is bumped as well).
+uint64_t qwen4_gdn_mt_p29w5_launches_for_test() noexcept;
+void     qwen4_gdn_reset_mt_p29w5_launches_for_test() noexcept;
 
 } // namespace magneto::qwen4

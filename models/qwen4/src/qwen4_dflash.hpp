@@ -99,6 +99,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -107,6 +108,11 @@
 #include <vector>
 
 namespace magneto::qwen4 {
+
+// [P29W4] (1B) fused TP == 2 wait + merge + select arguments (defined in ../kernels/qwen4_dflash_q8.hpp (6)).
+namespace k_dflash_p29w4 {
+struct DfSelArgsP29W4;
+}  // namespace k_dflash_p29w4
 
 // Verify draft-length buckets (T = 1 + k): rounds `raw_m` UP to {1,3,5,7,11,15}, clamped to `k_max`
 // (0 stays 0). Bounds verify shapes to <= 6 graph sizes {2,4,6,8,12,16}.
@@ -197,6 +203,11 @@ inline constexpr uint32_t kQ4DfGateOffMinTok     = 6;
 inline constexpr uint32_t kQ4DfGateOffLoseStreak = 4;
 inline constexpr uint32_t kQ4DfGateRefreshEvery  = 256;   // gated on: refresh t_dec this often ...
 inline constexpr uint32_t kQ4DfGateRefreshLen    = 2;     // ... with this many plain steps
+// [P29] B == 1 Deep-mode tuning (MAGNETO_Q4_DF_GATE_P29, see "P29 gate" below): a parked drafter needs a longer losing streak, and the
+// t_dec refresh (a stretch of plain steps while drafting is winning) becomes rarer and one step long once t_dec has been measured.
+inline constexpr uint32_t kQ4DfGateP29OffLoseStreak = 12;
+inline constexpr uint32_t kQ4DfGateP29RefreshEvery  = 2048;
+inline constexpr uint32_t kQ4DfGateP29RefreshLen    = 1;
 
 // MAGNETO_Q4_DFLASH_GATE: `v2` | `legacy` (pre-[12-6] EMA gate, A/B only) | `deep` (engine default; v2 with the single
 // candidate depth m_max: the gate only decides drafting on / off, never a shallower depth) | `always` (never gate:
@@ -253,6 +264,60 @@ struct Qwen4DFlashGate {
     uint32_t lose_streak = 0;                     // consecutive losing on / off evaluations (reset by any win)
     uint32_t off_every = kQ4DfGateOffProbeEvery;  // current gated-off re-probe interval (8 -> 16 -> 32, reset on a win)
 };
+
+// ---- [P29] gate tuning (MAGNETO_Q4_DF_GATE_P29, default ON, "0" disables; read once, test override wins) ----------------
+// Scope: B == 1 groups in `Deep` mode only (`qwen4_dflash_gate_p29_applies`). The tuning is a PARAMETER of `qwen4_dflash_gate_choose`
+// (trailing `bool p29`, default false = the exact pre-P29 gate), never a field of the gate (the engine resets gates with
+// `Qwen4DFlashGate{}`) and never an env read inside `choose` (every existing 3-argument caller keeps its behaviour). The gate only decides
+// HOW MANY drafts are requested, so T = 0 parity cannot depend on it.
+//  * off_lose_streak 4 -> 12: a hard stretch of prose / chat has to lose 12 consecutive on / off evaluations before drafting parks.
+//  * refresh 256 steps x 2 plain steps -> 2048 x 1, but only once t_dec is measured (cell[0].n_ms >= kQ4DfGateColdPlain); before that
+//    the legacy 256 x 2 applies so the cold-start plain calibration is untouched. (Through `choose` the cold branch is unreachable:
+//    exploration never reaches the win path while cell[0].n_ms < 2; the helper is pinned directly by the CPU tests.)
+namespace detail_p29 {
+inline std::atomic<int>& gate_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+}  // namespace detail_p29
+inline void qwen4_set_df_gate_p29_override_for_test(int mode) noexcept {
+    detail_p29::gate_override().store(detail_p27::norm_override(mode), std::memory_order_relaxed);
+}
+// Default-ON flag rule (`qwen4_p27_flag_on`): unset / empty / anything not starting with '0' => ON.
+inline bool qwen4_df_gate_p29_enabled() noexcept {
+    const int ov = detail_p29::gate_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool v = qwen4_p27_flag_on(std::getenv("MAGNETO_Q4_DF_GATE_P29"));
+    return v;
+}
+// The engine passes `qwen4_dflash_gate_p29_applies(qwen4_df_gate_p29_enabled(), B, mode)` as `choose`'s `p29` argument.
+constexpr bool qwen4_dflash_gate_p29_applies(bool enabled, uint32_t B, Qwen4DFlashGateMode mode) noexcept {
+    return enabled && B == 1u && mode == Qwen4DFlashGateMode::Deep;
+}
+constexpr uint32_t qwen4_dflash_gate_off_lose_streak(bool p29) noexcept {
+    return p29 ? kQ4DfGateP29OffLoseStreak : kQ4DfGateOffLoseStreak;
+}
+struct Qwen4DFlashRefresh {
+    uint32_t every = kQ4DfGateRefreshEvery;  // gated-on steps between t_dec refreshes
+    uint32_t len   = kQ4DfGateRefreshLen;    // plain steps per refresh
+};
+constexpr Qwen4DFlashRefresh qwen4_dflash_gate_refresh(bool p29, const Qwen4DFlashGate& g) noexcept {
+    if (p29 && g.cell[0].n_ms >= kQ4DfGateColdPlain) return {kQ4DfGateP29RefreshEvery, kQ4DfGateP29RefreshLen};
+    return {};
+}
+// A new request starts on this gate bucket: drop the TRANSIENT drafting-off state so a hard prompt (prose / chat) can neither park
+// DFlash2 on itself nor leave it parked for the next prompt: the losing streak, the gated-off re-probe cadence / window, and a pending
+// t_dec refresh or deeper-probe window. The learned state is kept: every `cell[d]` (timings, tok / p_sat / gain, counters), `step` (the
+// stale-probe clocks are `step - last_run` differences: never rewound), the win counter toward the next refresh (`on_steps`), `prev_best`
+// and the deeper-probe back-off. The next `choose` re-evaluates from the measured cells; it parks again only after a FRESH losing streak.
+constexpr void qwen4_dflash_gate_on_new_request(Qwen4DFlashGate& g) noexcept {
+    g.lose_streak  = 0u;
+    g.off_steps    = 0u;
+    g.probe_left   = 0u;
+    g.refresh_left = 0u;
+    g.up_left      = 0u;
+    g.off_every    = kQ4DfGateOffProbeEvery;
+}
 
 // Candidate depths, deduplicated and ascending. Returns the count (>= 1 for m_max >= 1, else 0).
 inline uint32_t qwen4_dflash_gate_cands(uint32_t m_max, Qwen4DFlashGateMode mode, std::array<uint32_t, 3>* cand) noexcept {
@@ -374,12 +439,14 @@ inline bool qwen4_dflash_gate_exploring(const Qwen4DFlashGate& g, uint32_t m_max
     return g.cell[0].n_ms < 2u;
 }
 
-// Draft depth of the next group step of this bucket (0 = plain decode).
-inline uint32_t qwen4_dflash_gate_choose(Qwen4DFlashGate& g, uint32_t m_max, Qwen4DFlashGateMode mode) noexcept {
+// Draft depth of the next group step of this bucket (0 = plain decode). `p29` (default false = the exact pre-P29 gate): the B == 1 Deep
+// tuning of `qwen4_dflash_gate_p29_applies` (ignored outside Deep mode).
+inline uint32_t qwen4_dflash_gate_choose(Qwen4DFlashGate& g, uint32_t m_max, Qwen4DFlashGateMode mode, bool p29 = false) noexcept {
     std::array<uint32_t, 3> cand{};
     const uint32_t          nc = qwen4_dflash_gate_cands(m_max, mode, &cand);
     if (nc == 0u) return 0u;
-    const uint32_t deep = cand[nc - 1u];
+    const uint32_t deep  = cand[nc - 1u];
+    const bool     tuned = p29 && mode == Qwen4DFlashGateMode::Deep;  // [P29]
     ++g.step;
     if (mode == Qwen4DFlashGateMode::Always) return deep;  // never gated off: no refresh / probe / exploration state
     if (g.refresh_left > 0u) {
@@ -422,7 +489,7 @@ inline uint32_t qwen4_dflash_gate_choose(Qwen4DFlashGate& g, uint32_t m_max, Qwe
     const bool win = best_tok * g.cell[0].ms > kQ4DfGateMargin * g.cell[best].ms;
     g.lose_streak  = win ? 0u : g.lose_streak + 1u;
     // A losing evaluation only gates the drafter off once it is backed by enough samples and a streak of losses.
-    const bool gate_off = !win && g.cell[best].n_tok >= kQ4DfGateOffMinTok && g.lose_streak >= kQ4DfGateOffLoseStreak;
+    const bool gate_off = !win && g.cell[best].n_tok >= kQ4DfGateOffMinTok && g.lose_streak >= qwen4_dflash_gate_off_lose_streak(tuned);
     if (!win && !gate_off) {  // not (yet) convincing: keep drafting at the best depth
         g.off_steps = 0u;
         return best;
@@ -430,9 +497,9 @@ inline uint32_t qwen4_dflash_gate_choose(Qwen4DFlashGate& g, uint32_t m_max, Qwe
     if (win) {
         g.off_steps = 0u;
         g.off_every = kQ4DfGateOffProbeEvery;  // drafting stays on: the back-off starts over
-        if (++g.on_steps >= kQ4DfGateRefreshEvery) {
+        if (const Qwen4DFlashRefresh rf = qwen4_dflash_gate_refresh(tuned, g); ++g.on_steps >= rf.every) {
             g.on_steps     = 0u;
-            g.refresh_left = kQ4DfGateRefreshLen;
+            g.refresh_left = rf.len;
         }
         // (c) re-time a candidate that has not run for a long time (one step; its timing drifts with context length)
         for (uint32_t ci = 0; ci < nc; ++ci) {
@@ -468,6 +535,142 @@ inline uint32_t qwen4_dflash_gate_choose(Qwen4DFlashGate& g, uint32_t m_max, Qwe
     }
     return 0u;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// [P29] Per-slot adaptive cut (MAGNETO_Q4_DF_ADAPT_CUT_P29) and the proposal pipeline (MAGNETO_Q4_DF_PIPE_P29). Pure host, constexpr /
+// inline, allocation-free; CPU-tested in `test_p29_spec_policy.inc`. Both only choose HOW the next proposal is shaped / when it is
+// launched, never what the target verifies, so T = 0 parity is structural.
+//
+// MAGNETO_Q4_DF_ADAPT_CUT_P29 (default 1; "0" / "1" / "2", anything else => 1; read once, test override wins). The cut is
+// `qwen4_dflash_adaptive_cut_p29(k, ema, mode)` with `ema` = an acceptance RATE in [0, 1] (accepted / proposed of the drafter's own
+// portion) and exp_acc = ema * k:
+//     0  the legacy cut (`qwen4_dflash_adaptive_cut`, qwen4_mtp.hpp) on the GLOBAL EMA (`qwen4_p29_adapt_ema` picks the EMA),
+//     1  the SAME thresholds on the slot's own EMA (`Qwen4P29SlotAcc`, falling back to the global EMA while the slot has no history),
+//     2  per-slot EMA with the tuned TP = 2 thresholds: 0 if exp_acc >= 2.6, 0.10 if >= 1.6, else 0.20.
+// As in both existing adaptive cuts, k <= 3 never cuts (0), whatever the mode. Mode 2 is NOT the engine's existing
+// MAGNETO_Q4_DFLASH_ADAPTIVE_CUT=2 (`qwen4_dflash_adaptive_cut_v2`, 0.25 / 0.40): that one is a different A/B knob. The caller still
+// quantizes the result to 0.05 steps (0.10 / 0.15 / 0.20 / 0.30 are already on that grid), so graph keys stay bounded.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace detail_p29 {
+inline std::atomic<int>& adapt_cut_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline std::atomic<int>& pipe_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+}  // namespace detail_p29
+
+inline void qwen4_set_df_adapt_cut_p29_override_for_test(int mode) noexcept {
+    detail_p29::adapt_cut_override().store(detail_p29::norm_mode_override(mode), std::memory_order_relaxed);
+}
+// MAGNETO_Q4_DF_ADAPT_CUT_P29 mode in {0, 1, 2}; default 0 (opt-in after A/B pruning).
+inline int qwen4_df_adapt_cut_p29_mode() noexcept {
+    const int ov = detail_p29::adapt_cut_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    static const int v = qwen4_p29_parse_mode(std::getenv("MAGNETO_Q4_DF_ADAPT_CUT_P29"), 0);
+    return v;
+}
+
+// `mode` 0 / 1 (and anything else but 2): bit-identical to `qwen4_dflash_adaptive_cut(k, slot_ema)`; mode 2: the tuned thresholds.
+constexpr float qwen4_dflash_adaptive_cut_p29(uint32_t k, double slot_ema, int mode) noexcept {
+    const double exp_acc = slot_ema * static_cast<double>(k);
+    if (k <= 3u) return 0.0f;
+    if (mode == 2) return exp_acc >= 2.6 ? 0.0f : (exp_acc >= 1.6 ? 0.10f : 0.20f);
+    if (exp_acc >= 2.0) return 0.0f;
+    return exp_acc >= 1.2 ? 0.15f : 0.30f;
+}
+
+// Per-slot EMA of the drafter's acceptance rate (lives in the engine's per-request state; value-initialized per request).
+inline constexpr double kQ4P29SlotAccAlpha = 0.2;  // == kQ4GateAlpha (the global EMA's weight, qwen4_mtp.hpp)
+struct Qwen4P29SlotAcc {
+    double ema = -1.0;  // < 0: no observation yet
+    // The EMA the cut should use: this slot's once it has history, else `fallback` (the global EMA).
+    constexpr double value(double fallback) const noexcept { return ema >= 0.0 ? ema : fallback; }
+    // One verified DFlash2 step of the slot: `proposed` drafter drafts verified, `accepted` of them accepted. No-op for proposed == 0.
+    // The first sample moves the EMA from `prior` (the global EMA) instead of replacing it by one noisy rate.
+    constexpr void record(uint32_t proposed, uint32_t accepted, double prior) noexcept {
+        if (proposed == 0u) return;
+        if (accepted > proposed) accepted = proposed;
+        if (!(ema >= 0.0)) ema = prior < 0.0 ? 0.0 : (prior > 1.0 ? 1.0 : prior);
+        ema += kQ4P29SlotAccAlpha * (double(accepted) / double(proposed) - ema);
+        ema = ema < 0.0 ? 0.0 : (ema > 1.0 ? 1.0 : ema);
+    }
+};
+// Which EMA feeds the cut: mode 0 => the global EMA, mode >= 1 => the slot's (global while it has no history).
+constexpr double qwen4_p29_adapt_ema(int mode, double global_ema, const Qwen4P29SlotAcc& slot) noexcept {
+    return mode <= 0 ? global_ema : slot.value(global_ema);
+}
+
+// ---- MAGNETO_Q4_DF_PIPE_P29 (default 0 after P29 BetterBench A/B; "0" / "1" / "2", anything else => 0) ----------------------------------------------------
+//   0  legacy: the post-verify DFlash2 ingest runs after `deliver()` (unless the P18 knob MAGNETO_Q4_DF_EARLY_ING_P18 moves it),
+//   1  early `df_ingest_step` BEFORE `deliver()` for a step that keeps going (`will_finish` false, like the P18 early ingest),
+//   2  mode 1 + an async `propose_enqueue` PREFETCH of the next proposal before `deliver()` for B == 1, greedy, non-finishing,
+//      non-hold steps. The next step's `k` (gate) and `cut` (adaptive) are not known yet, so the prefetch is a guess keyed by
+//      `Qwen4P29PrefetchTicket`: the next `draft()` reuses it only when slot, anchor, position, k, cut and ignore_eos all match
+//      exactly; otherwise the ticket is dropped and the step proposes normally (so a wrong guess costs one wasted launch, never output).
+inline void qwen4_set_df_pipe_p29_override_for_test(int mode) noexcept {
+    detail_p29::pipe_override().store(detail_p29::norm_mode_override(mode), std::memory_order_relaxed);
+}
+inline int qwen4_df_pipe_p29_mode() noexcept {
+    const int ov = detail_p29::pipe_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    static const int v = qwen4_p29_parse_mode(std::getenv("MAGNETO_Q4_DF_PIPE_P29"), 0);
+    return v;
+}
+
+// Early ingest before `deliver()`: `p18_early` = the existing MAGNETO_Q4_DF_EARLY_ING_P18 flag (still honoured in mode 0), `will_finish`
+// = the predicate `deliver` applies. A finishing request never ingests early (its slot is released by `deliver`).
+constexpr bool qwen4_p29_early_ingest(int mode, bool p18_early, bool will_finish) noexcept {
+    return !will_finish && (mode >= 1 || p18_early);
+}
+// Prefetch the next proposal before `deliver()` (mode 2 only): B == 1 group (`single_seq`), plain greedy request, a step that keeps
+// going, the next step will not bypass the GPU proposal through copy_hold (`hold_next` = the slot's P28 hold after this step's record)
+// and the drafter can enqueue without a synchronize (`deferrable` = `propose_deferrable_k(k)` of the guessed depth).
+constexpr bool qwen4_p29_prefetch_eligible(int mode, bool single_seq, bool greedy, bool will_finish, bool hold_next,
+                                           bool deferrable) noexcept {
+    return mode >= 2 && single_seq && greedy && !will_finish && !hold_next && deferrable;
+}
+
+// The guess a prefetched proposal was enqueued for: exactly the arguments of `Qwen4DFlashDrafter::propose_enqueue(slot, anchor, pos0,
+// k, cut, ignore_eos, ..)` (the drafter's own `ProposeTicket` is kept next to it by the engine). Single shot: `take` consumes it.
+// NOTE for the engine: a dropped / mismatched ticket still has its proposal queued in the drafter; that proposal must be drained through
+// `propose_collect` before the next `propose_enqueue` (the pending queue is bounded and the pinned output slot is per ticket).
+struct Qwen4P29PrefetchTicket {
+    bool     valid       = false;
+    uint32_t slot        = 0;
+    int32_t  anchor      = 0;
+    uint32_t pos0        = 0;
+    uint32_t k           = 0;
+    float    cut         = 0.0f;
+    bool     ignore_eos  = false;
+
+    constexpr void clear() noexcept { *this = Qwen4P29PrefetchTicket{}; }
+    constexpr void arm(uint32_t slot_, int32_t anchor_, uint32_t pos0_, uint32_t k_, float cut_, bool ignore_eos_) noexcept {
+        valid      = true;
+        slot       = slot_;
+        anchor     = anchor_;
+        pos0       = pos0_;
+        k          = k_;
+        cut        = cut_;
+        ignore_eos = ignore_eos_;
+    }
+    // Armed and every field equal (`cut` compared exactly: both sides come from the same quantized computation; NaN never matches).
+    constexpr bool ticket_matches(uint32_t slot_, int32_t anchor_, uint32_t pos0_, uint32_t k_, float cut_, bool ignore_eos_) const noexcept {
+        return valid && slot == slot_ && anchor == anchor_ && pos0 == pos0_ && k == k_ && cut == cut_ && ignore_eos == ignore_eos_;
+    }
+    // The next `draft()` asks for the prefetch: true iff it matches; the ticket is consumed either way (a mismatch invalidates it).
+    constexpr bool take(uint32_t slot_, int32_t anchor_, uint32_t pos0_, uint32_t k_, float cut_, bool ignore_eos_) noexcept {
+        const bool ok = ticket_matches(slot_, anchor_, pos0_, k_, cut_, ignore_eos_);
+        clear();
+        return ok;
+    }
+    // The slot finished / failed / was reset: its prefetch is void.
+    constexpr void invalidate_slot(uint32_t slot_) noexcept {
+        if (valid && slot == slot_) clear();
+    }
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Strict 4-gram prompt lookup (Phase 12 [12-4], `MAGNETO_Q4_DFLASH_PL_BYPASS=1`). Pure host code.
@@ -1177,6 +1380,222 @@ struct Qwen4DFlashConfig {
     std::array<uint32_t, kQ4DFlashMaxTaps> target_layer_ids{};  // e.g. {19, 23, 27, 31, 35}
 };
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [P29W5] MAGNETO_Q4_DF_TP2_BODY_P29W5 (default ON: unset / empty / anything not starting with '0'; a leading '0' disables; read
+// ONCE per process => HipGraph-invariant; the host test override wins). TP == 2 sharded DFlash2 body.
+//
+// Before: the paired TP == 2 proposal ran all 5 drafter layers on rank 0 (~775 us) while rank 1 spun in k_dflash_p2p_wait_flag.
+// Now (Qwen4DFlashDrafter, `create` with TP == 2 + the P2P head + Q8_0 / Q4_0 linears from EITHER source -- FITQ requantized
+// (`MAGNETO_Q4_DFLASH_FITQ_Q4`, the shipped DFlash2-FITQ-t6) or BF16 safetensors -- and `qwen4_df_tp2_shard_ok_p29w5`):
+//  * weights, rank r in {0, 1} (cut ONCE at startup from the already-quantized rank-0 matrices, so every shard is bit-identical to
+//    the TP == 1 weights; see k_dflash_p29w5 (7b) in ../kernels/qwen4_dflash_q8.hpp):
+//      q|k|v : q rows [r qd/2, (r+1) qd/2) | k rows [r kvd/2, ..) | v rows [r kvd/2, ..)   -> [(nq + 2 nkv) / 2 hd, H]
+//      o     : COLUMN shard [r qd/2, (r+1) qd/2) of [H, qd]                               -> [H, qd / 2]
+//      gate|up: gate rows [r I/2, ..) | up rows [r I/2, ..)                               -> [I, H] (SwiGLU width I / 2)
+//      down  : COLUMN shard [r I/2, (r+1) I/2) of [H, I]                                  -> [H, I / 2]
+//    replicated on rank 1 (copied once): norms, conv kernel projections + bases, final norm. fc stays on rank 0 (ingest only).
+//    Rank 0 KEEPS its full matrices and full KV ring (the TP == 1 / knob-off / P2P-off / sampled paths are unchanged).
+//  * KV: each rank owns a HALF ring (nkv / 2 heads: rank r = kv heads [r nkv/2, ..)). Ingest is unchanged on rank 0 (full ring);
+//    afterwards the new ring rows are MIRRORED: head block 0 -> rank 0's half ring (copy kernel), head block 1 -> a packed staging
+//    block -> hipMemcpyPeerAsync on rank 1's stream (after a cross-stream event; never inside a graph) -> rank 1's half ring. The
+//    half rings are therefore byte-identical to the corresponding head columns of the TP == 1 ring.
+//  * paired full proposal (graph key `tp2` = 1, g0 on rank 0, g1 on rank 1): rank 0 embeds the block, ONE BF16 P2P AllReduce
+//    (rank 1 contributes zeros) gives both ranks the identical x; per layer both ranks run the replicated conv / norm launches and
+//    their head / intermediate shard (q|k|v + RoPE + their own half ring write, block attention over nq / 2 heads, o_proj partial,
+//    gate|up|SwiGLU over I / 2, down partial), with TWO in-graph `k_p2p::launch_p2p_allreduce` (BF16 [B, H], F32 sum in fixed rank
+//    order -> rank0 == rank1 bit-exact) after o_proj and after down. Both ranks end with the identical final-normed rows, so the
+//    top-16 / argmax head runs on rank 1 from its LOCAL rows: the hidden push and rank 1's hidden wait are skipped. 1 + 2 L
+//    AllReduces per block (11 at L = 5); epochs / parity live in the AllReduce state's device memory (no cross-device hipEvent).
+//    Rank 1's step params (anchor_pos only: rank 1 never embeds) are one 64 B H2D on rank 1's stream before the pair launch.
+//  * TP == 1 and MAGNETO_Q4_DF_TP2_BODY_P29W5=0 (at create) are byte-for-byte the previous code paths. Numerics vs TP == 1: the
+//    shards use identical weights / activations; only o_proj / down are summed as bf16(bf16(p0) + bf16(p1)) instead of one
+//    rounding (BF16-level difference, < 2e-2 relative).
+//  * [P29W6] (../kernels/qwen4_dflash_q8.hpp (8), both 0-bit-diff): MAGNETO_Q4_DF_SWIGLU_TP2_P29W6 (default ON) runs the I / 2 = 3072
+//    gate|up|SwiGLU -> Q8_0 (split-K kW = 8) on the P29 tile chain instead of k_q4_swiglu_gu_q8_w14<8u>; MAGNETO_Q4_DF_TP2_FUSE_AR_P29W6
+//    (opt-in, default 0: pruned after A/B #19894) makes each of the 9 per-block "AllReduce(o) + dyn_conv_res_norm_q8" pairs ONE launch
+//    (k_dflash_p29w6::launch_dflash_p2p_ar_dyn_conv_res_norm_q8_p29w6, same main-channel epoch: still 1 + 2 L epochs per block).
+namespace detail_p29w5 {
+inline std::atomic<int>& tp2_body_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+}  // namespace detail_p29w5
+constexpr bool qwen4_df_tp2_body_p29w5_parse(const char* s) noexcept { return qwen4_p27_flag_on(s); }
+inline void    qwen4_set_df_tp2_body_p29w5_override_for_test(int mode) noexcept {
+    detail_p29w5::tp2_body_override().store(detail_p27::norm_override(mode), std::memory_order_relaxed);
+}
+inline bool qwen4_df_tp2_body_p29w5_enabled() noexcept {
+    const int ov = detail_p29w5::tp2_body_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool v = qwen4_df_tp2_body_p29w5_parse(std::getenv("MAGNETO_Q4_DF_TP2_BODY_P29W5"));
+    return v;
+}
+// [P30W2] MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2 (default OFF = opt-in: non-empty and not starting with '0' => ON, `qwen4_p27_opt_in_on`;
+// read ONCE per process => HipGraph-invariant; the host test override wins). The P29W5 sharded body measured SLOWER on the shipped
+// FITQ drafter (DFlash2-FITQ-t6 requantized to Q4_0 g32 linears, task-34235, TP == 2): TP2_BODY_P29W5=1 g128 370.5 tok/s (al 4.70) /
+// g256 388.1 (al 5.00) vs =0 g128 384.1 (al 4.88) / g256 399.2 burst, 395.4 sust (al 5.10). So a drafter whose qkv / o / gate|up / down
+// were requantized from FITQ to Q4_0 (`!weights_bf16() && layers_[0].qkv8.bits == 4`) serving a NON-EXL3 target keeps the rank-0
+// body + P2P head unless this knob is on. Unchanged (no measurement says they regress): Q8_0 linears (lb == 8), the BF16-safetensors-
+// sourced Q4_0 drafter (MAGNETO_Q4_DFLASH_Q4 default) and EVERY drafter of an EXL3 / EXL3-INT8 target (P29 measured the sharded body
+// as a win there, e.g. 3.2bpw-moe34 TP=2 df lru +67.5; the FITQ drafter defaults to Q4_0 for any target, so the bits alone would
+// not protect it). Decided at create (init_tp2_p29w5: no TP2 resources => zero extra VRAM) and re-checked
+// per proposal (run_block), exactly like MAGNETO_Q4_DF_TP2_BODY_P29W5. TP == 1 and the P29W5 knob are untouched.
+namespace detail_p30w2 {
+inline std::atomic<int>& df_tp2_fitq_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline std::atomic<uint64_t>& df_tp2_fitq_kept() noexcept {
+    static std::atomic<uint64_t> v{0u};
+    return v;
+}
+}  // namespace detail_p30w2
+constexpr bool qwen4_df_tp2_body_fitq_p30w2_parse(const char* s) noexcept { return qwen4_p27_opt_in_on(s); }
+inline void    qwen4_set_df_tp2_body_fitq_p30w2_override_for_test(int mode) noexcept {
+    detail_p30w2::df_tp2_fitq_override().store(detail_p27::norm_override(mode), std::memory_order_relaxed);
+}
+inline int qwen4_get_df_tp2_body_fitq_p30w2_override_for_test() noexcept {
+    return detail_p30w2::df_tp2_fitq_override().load(std::memory_order_relaxed);
+}
+inline bool qwen4_df_tp2_body_fitq_p30w2_enabled() noexcept {
+    const int ov = detail_p30w2::df_tp2_fitq_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool v = qwen4_df_tp2_body_fitq_p30w2_parse(std::getenv("MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2"));
+    return v;
+}
+// Creates (init_tp2_p29w5) that kept the rank-0 body because of this rule (diagnostics / tests).
+inline uint64_t qwen4_df_tp2_body_fitq_p30w2_kept_for_test() noexcept {
+    return detail_p30w2::df_tp2_fitq_kept().load(std::memory_order_relaxed);
+}
+inline void qwen4_reset_df_tp2_body_fitq_p30w2_kept_for_test() noexcept {
+    detail_p30w2::df_tp2_fitq_kept().store(0u, std::memory_order_relaxed);
+}
+// Pure decision (CPU-tested): may the TP == 2 sharded body run? `tp2_body_knob` = MAGNETO_Q4_DF_TP2_BODY_P29W5, `fitq_source` = the
+// linears were requantized from FITQ (not BF16 safetensors), `lin_bits` = layers_[0].qkv8.bits (4 = Q4_0, 8 = Q8_0), `target_exl3` =
+// the target graph is EXL3 / EXL3-INT8 (Qwen4Config::is_exl3), `fitq_q4_opt_in` = MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2.
+constexpr bool qwen4_df_tp2_body_allowed_p30w2(bool tp2_body_knob, bool fitq_source, uint32_t lin_bits, bool target_exl3,
+                                               bool fitq_q4_opt_in) noexcept {
+    return tp2_body_knob && !(fitq_source && lin_bits == 4u && !target_exl3 && !fitq_q4_opt_in);
+}
+static_assert(qwen4_df_tp2_body_allowed_p30w2(true, false, 8u, false, false) && qwen4_df_tp2_body_allowed_p30w2(true, true, 8u, false, false) &&
+                  qwen4_df_tp2_body_allowed_p30w2(true, false, 4u, false, false) &&
+                  !qwen4_df_tp2_body_allowed_p30w2(true, true, 4u, false, false) &&
+                  qwen4_df_tp2_body_allowed_p30w2(true, true, 4u, true, false) &&
+                  qwen4_df_tp2_body_allowed_p30w2(true, true, 4u, false, true) &&
+                  !qwen4_df_tp2_body_allowed_p30w2(false, true, 8u, true, true),
+              "P30W2: a FITQ Q4_0 drafter of a non-EXL3 target keeps the rank-0 body unless opted in; everything else follows "
+              "TP2_BODY_P29W5");
+static_assert(!qwen4_df_tp2_body_fitq_p30w2_parse(nullptr) && !qwen4_df_tp2_body_fitq_p30w2_parse("") &&
+                  !qwen4_df_tp2_body_fitq_p30w2_parse("0") && qwen4_df_tp2_body_fitq_p30w2_parse("1"),
+              "P30W2: MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2 is opt-in (default 0)");
+
+// [P31W1] MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 -- root cause of the P30W2 "FITQ regression" and the (kept) gate.
+// Opt-in (default 0 = the P30W2 decision unchanged; non-empty and not starting with '0' => ON, `qwen4_p27_opt_in_on`; read ONCE per
+// process => HipGraph-invariant; the host test override wins: -1 = env, 0 = off, else on). ON == MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2=1:
+// the FITQ -> Q4_0 drafter of a non-EXL3 target may run the P29W5 sharded body (decided at create, re-checked per proposal).
+// It stays OPT-IN because the Phase-31 analysis found NO bug in the sharded body, the P2P head or the P30W2 gate:
+//   (1) The accept-length "drop" is exactly ONE extra proposal (the first token comes from prefill => gen - 1 drafted tokens):
+//       127 / 4.88 = 26.0 -> 127 / 4.70 = 27.0 proposals (g128) and 255 / 5.10 = 50.0 -> 255 / 5.00 = 51.0 (g256 shares the g128
+//       prefix: the same single flipped draft decision on one deterministic prompt). Cycle time per proposal is flat
+//       (127 / 384.1 / 26 = 12.72 ms vs 127 / 370.5 / 27 = 12.70 ms; 384.1 * 4.70 / 4.88 = 369.9 predicted vs 370.5 measured), i.e.
+//       the whole -13.6 tok/s is that one flip and the sharded body is cycle-NEUTRAL per proposal on this drafter. The deciding
+//       check is a multi-prompt A/B (BetterBench / code / edit) of TP2_BODY on / off, not one lru prompt.
+//   (2) Not RNG / sync: the greedy (T == 0) proposal never draws from rng_state (splitmix64 only on the sampled path, launch_select
+//       seed 0); the AllReduces are epoch / parity sequenced (rank 0 == rank 1 bit-exact: fixed-order F32 x0 + x1, one RNE); the
+//       rank-1 step ring cannot be overwritten before use (the AllReduces couple rank 1's body j to rank 0's synchronized
+//       proposal j); the KV mirror is stream-ordered (ev_extract / ev_copied); the Q4_0 row / column shards are byte-exact
+//       ([N / 16][G][16] fp16 scales: 16-row tiles are contiguous, 128-column superblock slices); `run_block`'s
+//       `qwen4_df_tp2_body_allowed_p30w2(.., tp2_fitq_q4_ ? 4 : 8, /*exl3*/ false, ..)` is equivalent to the create-time check.
+//       Both targets also run the SAME head: DFlash2's selector_rank is 256 (the checkpoint's candidate_selector.hidden_projection
+//       is [256, 2048]), so MAGNETO_Q4_DF_HEAD_GREEDY_P29W2 mode 1 (default) never takes the greedy argmax head -- EXL3 and FITQ
+//       both run the hoisted top-16 + P29W4 fused select.
+//   (3) It IS a true numerical difference: the sharded body is not 0-bit-diff vs the rank-0 body (nq 16 / nkv 2 / I 6144 / H 2048):
+//         * gate|up|SwiGLU: p29_q4_waves(6144, 2048) = 4 split-K waves on rank 0, p29_q4_waves(3072, 2048) = 8 on a shard (P29W6);
+//         * o_proj / down (column shards): kW = 8 over K / 2 (4 resp. 12 groups per wave instead of 8 resp. 24) AND two BF16
+//           roundings bf16(bf16(p0) + bf16(p1)) instead of one;
+//         * block attention: `tp2_block_splits` picks the KV splits for nq / 2, nkv / 2 heads (different split-combine order);
+//         * q|k|v is exact (kW = 8 at N = 2560 and at N = 1280).
+//       Any such ULP-level drift flips a near-tie draft decision now and then; on the lru prompt it flipped one decision against
+//       FITQ (al 4.88 -> 4.70). The EXL3 "+67.5 tok/s, al 5.29" is the whole P28 -> P29 bundle (W13/W2 NOINV, SWIGLU_TP2,
+//       P2P head, spec policy, TP2_BODY), not an isolated TP2_BODY A/B, so it says nothing about this drift either way.
+//   (4) Why cycle-neutral: the B = 8 five-layer body is launch / latency-bound (~775 us for ~120 MB of Q4_0 weights that stream in
+//       ~190 us), so halving each launch's work barely shortens it, while the sharded body ADDS 1 + 2 L = 11 serialized in-graph
+//       P2P AllReduces per block plus the per-ingest KV mirror (2 copy kernels + peer copy + scatter).
+// A 0-bit-diff sharded body would need (a) the rank-0 attention split selector on the shards, (b) a forced kW = 4 gate|up shard
+// kernel, and (c) for o_proj / down an exchange of per-wave F32 split-K partials with a single left fold + one rounding on both
+// ranks (a new AllReduce-fold kernel); (c) alone is a new P2P protocol, so the gate is kept instead (see the P31W1 summary).
+namespace detail_p31w1 {
+inline std::atomic<int>& df_tp2_fitq_p31_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline std::atomic<uint64_t>& df_tp2_fitq_p31_optins() noexcept {
+    static std::atomic<uint64_t> v{0u};
+    return v;
+}
+}  // namespace detail_p31w1
+constexpr bool qwen4_df_tp2_body_fitq_p31_parse(const char* s) noexcept { return qwen4_p27_opt_in_on(s); }
+inline void    qwen4_set_df_tp2_body_fitq_p31_override_for_test(int mode) noexcept {
+    detail_p31w1::df_tp2_fitq_p31_override().store(detail_p27::norm_override(mode), std::memory_order_relaxed);
+}
+inline int qwen4_get_df_tp2_body_fitq_p31_override_for_test() noexcept {
+    return detail_p31w1::df_tp2_fitq_p31_override().load(std::memory_order_relaxed);
+}
+inline bool qwen4_df_tp2_body_fitq_p31_enabled() noexcept {
+    const int ov = detail_p31w1::df_tp2_fitq_p31_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool v = qwen4_df_tp2_body_fitq_p31_parse(std::getenv("MAGNETO_Q4_DF_TP2_BODY_FITQ_P31"));
+    return v;
+}
+// Creates (init_tp2_p29w5) whose FITQ Q4_0 sharded body was built ONLY because of the P31 opt-in (P30W2 off).
+inline uint64_t qwen4_df_tp2_body_fitq_p31_optins_for_test() noexcept {
+    return detail_p31w1::df_tp2_fitq_p31_optins().load(std::memory_order_relaxed);
+}
+inline void qwen4_reset_df_tp2_body_fitq_p31_optins_for_test() noexcept {
+    detail_p31w1::df_tp2_fitq_p31_optins().store(0u, std::memory_order_relaxed);
+}
+// Pure decision (CPU-tested): the P30W2 rule with either opt-in (P30W2 or P31) lifting the FITQ Q4_0 / non-EXL3 gate.
+constexpr bool qwen4_df_tp2_body_allowed_p31(bool tp2_body_knob, bool fitq_source, uint32_t lin_bits, bool target_exl3,
+                                             bool p30w2_opt_in, bool p31_opt_in) noexcept {
+    return qwen4_df_tp2_body_allowed_p30w2(tp2_body_knob, fitq_source, lin_bits, target_exl3, p30w2_opt_in || p31_opt_in);
+}
+static_assert(!qwen4_df_tp2_body_allowed_p31(true, true, 4u, false, false, false) &&
+                  qwen4_df_tp2_body_allowed_p31(true, true, 4u, false, false, true) &&
+                  qwen4_df_tp2_body_allowed_p31(true, true, 4u, false, true, false) &&
+                  qwen4_df_tp2_body_allowed_p31(true, true, 4u, true, false, false) &&
+                  qwen4_df_tp2_body_allowed_p31(true, true, 8u, false, false, false) &&
+                  qwen4_df_tp2_body_allowed_p31(true, false, 4u, false, false, false) &&
+                  !qwen4_df_tp2_body_allowed_p31(false, true, 4u, false, true, true),
+              "P31W1: either opt-in lifts the FITQ Q4_0 / non-EXL3 gate; TP2_BODY_P29W5 off always wins");
+static_assert(!qwen4_df_tp2_body_fitq_p31_parse(nullptr) && !qwen4_df_tp2_body_fitq_p31_parse("") &&
+                  !qwen4_df_tp2_body_fitq_p31_parse("0") && qwen4_df_tp2_body_fitq_p31_parse("1"),
+              "P31W1: MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 is opt-in (default 0: no bug found, the gate stays)");
+
+// [P32] MAGNETO_Q4_DF_TP2_F32_AR_P32 (opt-in default 0 after P32 Slot 1 pruning; only "1" enables; qwen4_dflash_q8.hpp (9)): the sharded body's o_proj / down_proj
+// partials are reduced in F32 (ONE BF16 rounding of the sum, like TP == 1) instead of BF16(p0) + BF16(p1) -- the double-rounding drift
+// that flipped a FITQ draft token. With it on the FITQ Q4_0 / Q8_0 drafter may run the sharded body WITHOUT the P30W2 / P31 opt-ins.
+// Pure decision (CPU-tested): the P32 knob is a third opt-in lifting the FITQ Q4_0 / non-EXL3 gate; TP2_BODY_P29W5 off always wins.
+// `f32_ar_usable` = the F32-output linears + the F32 AllReduce are available for this drafter (latched at create).
+constexpr bool qwen4_df_tp2_body_allowed_p32(bool tp2_body_knob, bool fitq_source, uint32_t lin_bits, bool target_exl3, bool p30w2_opt_in,
+                                             bool p31_opt_in, bool p32_f32_ar, bool f32_ar_usable) noexcept {
+    return qwen4_df_tp2_body_allowed_p31(tp2_body_knob, fitq_source, lin_bits, target_exl3, p30w2_opt_in, p31_opt_in || (p32_f32_ar && f32_ar_usable));
+}
+static_assert(!qwen4_df_tp2_body_allowed_p32(true, true, 4u, false, false, false, false, true) &&
+                  !qwen4_df_tp2_body_allowed_p32(true, true, 4u, false, false, false, true, false) &&
+                  qwen4_df_tp2_body_allowed_p32(true, true, 4u, false, false, false, true, true) &&
+                  qwen4_df_tp2_body_allowed_p32(true, true, 8u, false, false, false, false, false) &&
+                  qwen4_df_tp2_body_allowed_p32(true, true, 4u, true, false, false, false, false) &&
+                  !qwen4_df_tp2_body_allowed_p32(false, true, 4u, false, true, true, true, true),
+              "P32: F32-AR lifts the FITQ Q4_0 / non-EXL3 gate; TP2_BODY_P29W5 off always wins");
+// Shard geometry the sharded body supports (pure; CPU-tested): even q / kv heads (each rank keeps whole GQA groups), head_dim 128
+// (block attention -> Q8_0), 2 <= B <= 16, H % 512 == 0 && H <= 2048 (rmsnorm / res_norm -> Q8_0), per-rank q_dim and I multiples
+// of 512 (Q4_0 / Q8_0 K contract + 128-column Q4_0 superblock slices), gqa <= 8.
+constexpr bool qwen4_df_tp2_shard_ok_p29w5(uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t H, uint32_t I, uint32_t B) noexcept {
+    return nq != 0u && nkv != 0u && (nq % 2u) == 0u && (nkv % 2u) == 0u && (nq % nkv) == 0u && (nq / nkv) <= 8u && hd == 128u &&
+           B >= 2u && B <= 16u && H != 0u && (H % 512u) == 0u && H <= 2048u && I != 0u && (I % 2u) == 0u &&
+           ((nq / 2u) * hd) % 512u == 0u && (I / 2u) % 512u == 0u;
+}
+
 // Reads ONLY the `.fitq` canonical JSON header (no VRAM, no payload): lets `Qwen4Engine` learn
 // `target_layer_ids` BEFORE it creates the `Qwen4Graph` (`Qwen4GraphOptions::dflash_tap_layers`).
 // `path` is the `.fitq` file or a directory containing exactly one `*.fitq`. Validates
@@ -1467,6 +1886,8 @@ struct Qwen4DFlashOptions {
 // chain node r; global vocab ids, merged raw logits * output_multiplier, descending). Piggybacked on the proposal's single
 // synchronize (`Qwen4DFlashDrafter::set_tree_table_p25`).
 inline constexpr uint32_t kQ4DfTreeTopK = 16u;
+static_assert(kQ4P27TopK == kQ4DfTreeTopK && kQ4P27MaxRows == kMaxDraftTokens,
+              "P27 confidence helpers read the P25 top-16 table layout (qwen4_verify_util.hpp)");
 
 struct Qwen4DFlashDraft {
     uint32_t                             num_draft = 0;
@@ -1656,7 +2077,37 @@ struct Qwen4DFlashStats {
     uint64_t p23_r2_skip_short    = 0;  // Round 1 stopped early (nk1 < k1)
     uint64_t p23_r2_skip_lowconf  = 0;  // Round-1 cumulative confidence < tau (probe nk < k1)
     uint64_t p23_r2_skip_prep     = 0;  // a Round-1 id is out of vocab / a stop token
+    // [P27-A] host-table Round-2 decisions (MAGNETO_Q4_DF_CHAIN2_P27; P23 counters above still count attempts / runs / skips).
+    uint64_t p27_r2_host          = 0;  // gated proposals decided from Round 1's top-16 table (no probe launch)
+    uint64_t p27_r2_skip_notable  = 0;  // ... skipped because the table did not cover Round 1 (tree table off)
+    uint64_t p27_r2_tab_rows      = 0;  // Round-2 table rows fetched behind Round 2's synchronize
+    // [P29W5] TP == 2 sharded body (MAGNETO_Q4_DF_TP2_BODY_P29W5).
+    uint64_t p29w5_tp2_blocks     = 0;  // sharded block bodies enqueued (eager runs + captures; replays not counted)
+    uint64_t p29w5_tp2_mirrors    = 0;  // KV ring mirrors (ingests / imports copied into both half rings)
 };
+
+// [P29W2] Head variant of one DFlash2 proposal (MAGNETO_Q4_DF_HEAD_GREEDY_P29W2; knob, kernels and the exactness contract:
+// models/qwen4/kernels/qwen4_dflash_q8.hpp (5)). `Qwen4DFlashDrafter::run_block` evaluates it ONCE per proposal, bakes it into
+// the HipGraph key (`BlockGraphKey::head`) and every body reads that same value.
+inline constexpr uint32_t kQ4DfHeadLegacyP29W2 = 0u;  // the exact pre-Wave-2 head
+inline constexpr uint32_t kQ4DfHeadHoistP29W2  = 1u;  // top-16 head; TP == 2: hidden push before sel_proj_ + fused wait / merge
+inline constexpr uint32_t kQ4DfHeadGreedyP29W2 = 2u;  // greedy argmax head (no sel_proj_ / top-16 / cand_select)
+struct Qwen4DfHeadCtxP29W2 {
+    bool     single_round  = false;  // `proposal_body`: full greedy proposal, no chain, no gated round, no probe
+    uint32_t cut_q         = 0;      // quantized confidence cut (0 = none)
+    float    step_tau      = 0.0f;   // Qwen4DFlashOptions::step_tau (> 0: the selector stops on top-16 confidence)
+    bool     tree_tab      = false;  // [P25] the proposal downloads the top-16 table (needs cand_ids_dev_ / cand_base_dev_)
+    uint32_t selector_rank = 0;      // 0: cand_select is the identity on its top-1
+    float    softcap       = 0.0f;   // > 0: cand_select compares softcapped logits (mode 1 keeps the selector then)
+    bool     argmax_ready  = false;  // ArgmaxProjectFn bound, or the target's per-rank EXL3 / [P30] FITQ argmax head usable for k rows
+    bool     tp_ready      = false;  // TP == 1 direct head (output_multiplier == 1) or TP == 2 with the P2P head up for k rows
+};
+constexpr uint32_t qwen4_df_head_variant_p29w2(int mode, const Qwen4DfHeadCtxP29W2& c) noexcept {
+    if (mode <= 0) return kQ4DfHeadLegacyP29W2;
+    const bool greedy = c.single_round && c.cut_q == 0u && !(c.step_tau > 0.0f) && !c.tree_tab && c.argmax_ready && c.tp_ready &&
+                        (mode >= 2 || (c.selector_rank == 0u && !(c.softcap > 0.0f)));
+    return greedy ? kQ4DfHeadGreedyP29W2 : kQ4DfHeadHoistP29W2;
+}
 
 // [P15-W3] What the NEXT proposal of a slot will most likely use (the bonus token just delivered and the committed
 // seq_len). `ingest_rows` writes the matching step block into the same H2D as the ingest's own params; `run_block`
@@ -1685,9 +2136,20 @@ public:
     bool            chain2_p23_active() const noexcept { return chain2_p23_; }
     uint32_t        single_round_depth() const noexcept { return single_round_k(); }
     uint32_t        chained_max_k() const noexcept { return chain2_p23_ ? max_k_ : std::min<uint32_t>(max_k_, single_round_k()); }
+    // [P27-A] The gated chain above is driven by MAGNETO_Q4_DF_CHAIN2_P27 (P23's knob unset): Round 2 is decided on the host from
+    // Round 1's top-16 table (`qwen4_p27_r2_decide`, tau = MAGNETO_Q4_DF_CHAIN2_TAU_P27: the TARGET-HEAD probability of the selected
+    // ids, not the selector's own codebook-adjusted confidence the P23 probe thresholds) instead of the probe selector launch, so
+    // Round 1 is the plain k1 proposal graph key, and Round 2's table rows are fetched too (cand_rows = k1 + k2). Needs the tree
+    // table on (`set_tree_table_p25(true)`); without it every gated proposal stays single-round (p27_r2_skip_notable).
+    bool            chain2_p27_active() const noexcept { return chain2_p27_; }
     // [P23-W3] Engine sizing: the max draft depth to create the drafter with when the gated chain is on (2 (B - 1) capped).
     static uint32_t p23_chained_cap(uint32_t block_size) noexcept {
         return qwen4_spec_chain2_conf_p23() ? qwen4_dflash_effective_max_k(block_size, true) : 0u;
+    }
+    // [P27-A] Same sizing when the P27 chain may drive the gated chain (the engine takes the max of both). TP-agnostic upper bound:
+    // `create` may still decline (TP > 2, output_multiplier != 1 at TP == 1, an explicit P19 fused chain winning at TP == 1).
+    static uint32_t p27_chained_cap(uint32_t block_size) noexcept {
+        return qwen4_df_chain2_p27() ? qwen4_dflash_effective_max_k(block_size, true) : 0u;
     }
 
     ~Qwen4DFlashDrafter() override;
@@ -1828,6 +2290,32 @@ public:
     }
     // [P14-W3] TP == 2: the on-device P2P head exchange (+ paired full-proposal HipGraph) is set up.
     bool        p2p_head_enabled() const noexcept { return p2p_; }
+    // [P29W5] TP == 2 sharded body resources are up (MAGNETO_Q4_DF_TP2_BODY_P29W5 at create); paired greedy proposals then run
+    // it whenever the knob (or its test override) is on at proposal time and the P2P head is still up.
+    bool        tp2_body_ready() const noexcept { return tp2_ready_; }
+    // [P32] the sharded body reduces o_proj / down partials in F32 (MAGNETO_Q4_DF_TP2_F32_AR_P32 latched at create; false if !ready).
+    bool        tp2_f32_ar_p32() const noexcept { return tp2_ready_ && tp2_f32ar_; }
+    // [P29W5] The last run_block issued the sharded body (diagnostics / tests).
+    bool        last_tp2_body() const noexcept { return tp2_run_; }
+    // [P30W2] create kept the rank-0 body: FITQ -> Q4_0 linears, non-EXL3 target, MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2 off
+    // ([P31W1] and MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 off).
+    bool        tp2_body_kept_fitq_q4_p30w2() const noexcept { return tp2_fitq_kept_; }
+
+    // [P29W2] Target exact argmax head for the greedy head (MAGNETO_Q4_DF_HEAD_GREEDY_P29W2, qwen4_dflash_q8.hpp (5)). Contract:
+    // rank `rank`'s vocab shard, launched on `stream` (== the graph's rank-`rank` compute stream, hipStream_t as void*; device
+    // `rank` is current when it is called), `x_bf16` = [M, H] BF16 final-normed rows already resident on rank `rank`; writes M
+    // rank-LOCAL int32 ids in [0, vocab_shard_size) to `out_ids_i32` and the M matching raw F32 logits (before
+    // output_multiplier / softcap; ties -> lower id) to `out_vals_f32`, both on rank `rank`. Launches only: no host sync, no
+    // allocation, graph-capturable (it is captured into the proposal graphs). M <= block_size.
+    // Unbound => `Qwen4Graph::project_lm_head_argmax_exl3_rank(r, hidden, M, ids, vals)` when that API exists (same contract,
+    // HasExl3RankArgmax in qwen4_dflash.cpp), MAGNETO_EXL3_DFLASH_HS is on and the target's EXL3 HeadScreen tables are built.
+    // Bind it once at startup, before the first proposal (captured graphs keep the callee they were captured with).
+    using ArgmaxProjectFn = std::function<Status(uint32_t rank, void* stream, const void* x_bf16, void* out_ids_i32,
+                                                 void* out_vals_f32, uint32_t M)>;
+    void        set_argmax_project_fn(ArgmaxProjectFn fn);
+    bool        has_argmax_project_fn() const noexcept { return static_cast<bool>(argmax_project_fn_); }
+    // [P29W2] Head variant (kQ4DfHead*P29W2) of the last full proposal run_block issued (diagnostics / tests).
+    uint32_t    last_head_p29w2() const noexcept { return head_p29w2_; }
 
     const Qwen4DFlashConfig& config() const noexcept { return cfg_; }
     const Qwen4DFlashOptions& options() const noexcept { return opts_; }
@@ -1899,8 +2387,12 @@ private:
     // 2's attention splits (0 when not chained).
     // [P23-W3] `chain` == 2: the gated Round-2 graph (prep -> block_body(d_step_r2_) -> head -> selector -> merge; pack_k = k2,
     // `splits` = Round 2's splits, no step-block H2D). `probe` = tau_q + 1 of the Round-1 confidence probe (0 = no probe).
+    // [P29W2] `head` = the kQ4DfHead*P29W2 variant the body issued (legacy / hoisted + fused top-16 / greedy argmax); 0 for
+    // block-only graphs. Keeps graphs of different head topologies apart when the knob override flips at run time.
+    // [P29W5] `tp2` = 1: the paired graphs run the sharded TP == 2 body (`splits` then counts the per-rank heads).
     struct BlockGraphKey {
-        uint32_t slot = 0, splits = 0, pack_k = 0, ignore_eos = 0, cut_q = 0, full = 0, chain = 0, splits2 = 0, probe = 0;
+        uint32_t slot = 0, splits = 0, pack_k = 0, ignore_eos = 0, cut_q = 0, full = 0, chain = 0, splits2 = 0, probe = 0, head = 0;
+        uint32_t tp2 = 0;
         bool operator==(const BlockGraphKey&) const noexcept = default;
     };
     // `full` == 2 ([P14-W3], TP == 2 + P2P head): a PAIR of single-device graphs, `exec` on rank 0 and `exec1` on rank 1,
@@ -1967,8 +2459,9 @@ private:
     // [P23-W3] `chain` == 2: the gated Round-2 graph (requires `full` and chain2_p23_; pack_k_ = k2; `anchor_pos` = Round 1's;
     // no step-block H2D: d_step_r2_ is written on device by the prep kernel). `probe_q` (> 0 only with chain == 0 && full):
     // append the Round-1 confidence probe (selector with cum_cut = (probe_q - 1) * 0.05 into d_out_r2_).
+    // [P29W2] `greedy_ok` == false keeps the greedy argmax head off for this proposal (the gated P23 / P27 Round 1).
     Status run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, bool full, bool ignore_eos, uint32_t cut_q,
-                     uint32_t chain = 0u, uint32_t probe_q = 0u);
+                     uint32_t chain = 0u, uint32_t probe_q = 0u, bool greedy_ok = true);
     // The graph-capturable rank-0 body of run_block (reads anchor_pos / ids from the step block `step_dev` -- d_step_, or
     // [P19-W3] d_step_r2_ for chained Round 2; launches only). The last layer packs rows 1..pack_k into h_final_.
     Status block_body(uint32_t slot, uint32_t anchor_pos, uint32_t splits, const void* step_dev, uint32_t pack_k);
@@ -1995,7 +2488,28 @@ private:
     // only after its matching push, so an enqueue failure can never leave a kernel spinning; it turns P2P off for good.
     Status init_p2p();
     bool   p2p_head_ok(uint32_t k) const noexcept;
-    Status head_and_top16_p2p(uint32_t k);
+    // [P29W2] `hid_pushed`: rank 0 already pushed h_final_[0, k) (`p2p_push_hidden`, hoisted before sel_proj_). With
+    // head_p29w2_ != legacy rank 0's wait + merge is the fused single launch.
+    // [P29W4] (1B) `sel` != nullptr (only with head_p29w2_ != legacy): rank 0's wait + merge + candidate selector is ONE launch
+    // (`k_dflash_p29w4::launch_dflash_p2p_wait_merge_select_p29w4`) writing `sel`'s packed output; the caller then skips
+    // launch_select.
+    Status head_and_top16_p2p(uint32_t k, bool hid_pushed = false, const k_dflash_p29w4::DfSelArgsP29W4* sel = nullptr);
+    // [P29W2] rank 0: push h_final_[0, k) to rank 1 (posts rank 1's hidden epoch); failure => p2p_fail. Leaves device 0 current.
+    Status p2p_push_hidden(uint32_t k);
+    // [P29W2] selector projection + top-16 head (+ the TP == 2 hoist when head_p29w2_ != legacy and the P2P head serves k):
+    // the one sequence proposal_body / chain2_body / r2_body / the eager propose path issue before the selector.
+    Status sel_and_top16(uint32_t k);
+    // [P29W2] Greedy argmax head: per-rank argmax -> (TP == 2: P2P exchange) -> packed selector output in d_out_pack_.
+    // Replaces sel_proj_ + head_and_top16 + launch_select of proposal_body (head_p29w2_ == kQ4DfHeadGreedyP29W2 only).
+    Status head_greedy(uint32_t k, bool ignore_eos);
+    // [P29W2] One rank's argmax (argmax_project_fn_ or the graph's EXL3 argmax head; [P30] or the graph's FITQ exact argmax head
+    // `project_lm_head_argmax_fitq_rank`, MAGNETO_Q4_DF_FITQ_ARGMAX_P30); makes device r current first.
+    Status call_rank_argmax(uint32_t r, const DeviceView& hidden, uint32_t k, const DeviceView& ids, const DeviceView& vals);
+    // [P29W2] The greedy argmax head can serve k rows (bound fn / graph API: EXL3, [P30] or FITQ).
+    bool   argmax_head_ready(uint32_t k) const noexcept;
+    bool   greedy_tp_ready(uint32_t k) const noexcept;
+    // [P29W2] kQ4DfHead*P29W2 variant of a full proposal of depth k (`single_round` = proposal_body path, greedy allowed).
+    uint32_t pick_head_p29w2(uint32_t k, uint32_t cut_q, bool single_round) const noexcept;
     Status p2p_fail(const Status& why);
     // [P14-W3b] A paired replay queued rank 0's half but rank 1's launch failed: rank 0's graph pushes the hidden rows and
     // then waits for rank 1's top-16 epoch. Enqueues on rank 1 the matching wait (consumes the hidden epoch) + a top-16
@@ -2015,8 +2529,48 @@ private:
     void   fill_step_block(uint8_t* dst, int32_t anchor, uint32_t anchor_pos) const noexcept;
     // Launches the candidate selector on rank 0's stream, writing the packed `out_pack` block (nullptr => `d_out_pack_`); the
     // anchor (predecessor of draft 0) is block id 0 of `step_dev` (nullptr => `d_step_`).
+    // [P29W4] `args_only` != nullptr: fill it with the fused-select view of the SAME arguments and launch nothing.
     void launch_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
-                       bool ignore_eos, const void* step_dev = nullptr, void* out_pack = nullptr);
+                       bool ignore_eos, const void* step_dev = nullptr, void* out_pack = nullptr,
+                       k_dflash_p29w4::DfSelArgsP29W4* args_only = nullptr);
+    // [P29W4] (1B) `sel_and_top16(k)` + (device 0 current) + `launch_select(...)` with the SAME arguments: when
+    // MAGNETO_Q4_DF_SEL_FAST_P29W4 is on, the TP == 2 hoisted P2P head serves k (head_p29w2_ != legacy) and the selector call is
+    // greedy with k <= 8 / top_k 16 (`k_dflash_p29w4::p29w4_sel_fast_supported`), the rank-0 wait + merge and the selector are
+    // ONE launch; otherwise exactly the legacy sequence. Same bytes in cand_ids_dev_ / cand_base_dev_ / the packed output.
+    // Leaves device 0 current on success.
+    Status sel_top16_select(uint32_t k, uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut, bool ignore_eos,
+                            const void* step_dev = nullptr, void* out_pack = nullptr);
+
+    // ---- [P29W5] TP == 2 sharded body (see the MAGNETO_Q4_DF_TP2_BODY_P29W5 notes above Qwen4DFlashConfig) ----
+    struct Tp2P29W5;  // per-rank shard weights / half rings / workspaces / AllReduce pair (defined in qwen4_dflash.cpp)
+    struct Tp2DeleterP29W5 {  // out-of-line deleter: the header never needs the complete type
+        void operator()(Tp2P29W5* p) const noexcept;
+    };
+    // create(), after init_p2p(): builds everything when TP == 2, the P2P head is up, the knob is on and the geometry fits; any
+    // failure leaves the sharded body off (logged) and the drafter fully functional.
+    Status init_tp2_p29w5();
+    Status tp2_build_p29w5(Tp2P29W5& t);
+    // The drafter block of one proposal: `block_body` (rank 0) or, when tp2_run_, the sharded body on both ranks (leaves device 0
+    // current). Same arguments as block_body; `step_dev` is rank 0's step block (rank 1 reads its own uploaded params).
+    Status block_any(uint32_t slot, uint32_t anchor_pos, uint32_t splits, const void* step_dev, uint32_t pack_k);
+    // Rank r's half of the sharded block (launches only, graph-capturable, device r current on return). `*n_ar` counts the
+    // AllReduces enqueued so a failure can be balanced on the other rank.
+    Status tp2_body_p29w5(uint32_t r, uint32_t slot, uint32_t anchor_pos, uint32_t splits, const void* step_dev, uint32_t pack_k,
+                          uint32_t* n_ar);
+    // One BF16 [B, H] AllReduce on rank r (in may alias out exactly).
+    Status tp2_ar_p29w5(uint32_t r, const void* in, void* out);
+    // `count` zero-contribution AllReduces on rank r: completes a peer's pending AllReduces after a partial enqueue failure.
+    // [P32] `first_epoch` = the body's AllReduce index of the first balancing call (epoch 0 = BF16 block input; with tp2_f32ar_ every
+    // later epoch is an F32 -> BF16 reduction): each balancing call must use the dtype / size the peer used for that epoch.
+    Status tp2_balance_p29w5(uint32_t r, uint32_t count, uint32_t first_epoch = 0u);
+    // [P32] one AllReduce of the body: epoch 0 / !tp2_f32ar_ => BF16 [B, H] in -> out; else F32 partial `in` -> BF16 `out`.
+    Status tp2_ar_epoch_p32(uint32_t r, uint32_t epoch, const void* in, void* out);
+    // Rank 1's step params (anchor_pos) for the next pair: one 64 B H2D on rank 1's stream (pinned ring on device 1).
+    Status tp2_upload_step1_p29w5(uint32_t anchor_pos);
+    // Mirrors ring rows [row0, row0 + n) (mod kKvRingCap, n <= kKvRingCap) of `slot`'s full rank-0 ring into both half rings.
+    Status tp2_mirror_p29w5(uint32_t slot, uint32_t row0, uint32_t n);
+    // Per-rank attention split count of a sharded block at `anchor_pos`.
+    uint32_t tp2_block_splits(uint32_t anchor_pos) const noexcept;
 
     Qwen4Graph&         g_;
     Qwen4DFlashOptions  opts_;
@@ -2043,6 +2597,10 @@ private:
     DeviceBuffer        x_[2], n_, dyn_, c_, qkv_, q_rot_, attn_ml_, attn_acc_, attn_out_, o_out_, mid_, up_, h_final_;
     DeviceBuffer        dyn2_;                           // [P23-W3] MEGA: MLP conv kernels (attention ones stay in dyn_)
     DeviceBuffer        sel_proj_f32_;                   // [block, selector_rank] F32
+    // [P29W4] (1A) self-resetting split-arrival counters of the one-pass block attention (u32, zeroed once at create; every
+    // completed launch leaves them zero). `attn_cnt_cap_p29w4_` = k_dflash_p29w4::p29w4_attn_counters_needed(num_q_heads).
+    DeviceBuffer        attn_cnt_p29w4_;
+    uint32_t            attn_cnt_cap_p29w4_ = 0;
     // Fixed-address step block: [0, 64) DFlashStepParamsDev | [64, 128) I32 block ids [anchor, mask x (B - 1)] |
     // [P15-W3] [128, 192) DFlashStepParamsDev of a graphed ingest (pos0; formerly the separate `d_ing_step_`), so ONE
     // H2D can refresh both the ingest params and the next proposal's step block.
@@ -2067,6 +2625,8 @@ private:
     bool                tree_tab_ = false;               // [P25] fetch the top-16 table with greedy proposals
     bool                chain2_ = false;                 // knob at create && TP == 1 && output_multiplier == 1
     bool                chain2_p23_ = false;             // [P23-W3] gated chain (knob at create, TP 1 / 2); chain2_ then false
+    bool                chain2_p27_ = false;             // [P27-A] the gated chain is P27's (host-table Round-2 decision, no probe)
+    float               p27_tau_    = kQ4P27DefTauChain2;  // [P27-A] Round-2 cumulative-confidence threshold (read at create)
     uint32_t            p23_probe_q_ = 0;                // [P23-W3] tau quanta + 1 of the Round-1 probe (read at create)
     bool                fuse_p19_ = false;               // fused ingest RoPE / ring write (kv_ingest_ sized per layer)
     DeviceBuffer        cand_ids_dev_, cand_base_dev_;    // [block, 16] I32 / F32 on rank 0 (selector inputs)
@@ -2088,6 +2648,11 @@ private:
     DeviceBuffer        p2p_top_recv_;                   // rank 0, fine-grained: [flag line | ids B x 16 | vals B x 16]
     std::array<DeviceBuffer, 2> p2p_ctrl_{};             // per rank, plain VRAM: u64 [pushed, consumed, error]
     bool                p2p_orphan_wait_ = false;        // a rank-0 wait may lack its push (recovery failed): never sync on it
+    // [P29W2] greedy argmax head (see set_argmax_project_fn) + the head variant of the proposal being built (run_block sets it
+    // before the body / key, like pack_k_). The TP == 2 argmax return rides the top-16 epoch channel (p2p_top_recv_ parity
+    // slots), so it needs no buffer of its own.
+    ArgmaxProjectFn     argmax_project_fn_;
+    uint32_t            head_p29w2_ = 0;
 
     // host scratch (reserved in create)
     std::vector<int32_t> h_ids_[kQ4MaxTpRanks];
@@ -2098,6 +2663,16 @@ private:
 
     std::vector<SlotState> slots_;
     Qwen4DFlashStats       stats_;
+
+    // [P29W5] sharded TP == 2 body (null unless tp2_ready_). Declared before the graph caches: graphs die first.
+    std::unique_ptr<Tp2P29W5, Tp2DeleterP29W5> tp2_;
+    bool tp2_ready_ = false;  // resources built at create (half rings are mirrored on every ingest)
+    bool tp2_run_   = false;  // the proposal run_block is building runs the sharded body
+    // [P30W2] the sharded body was built for (tp2_fitq_q4_) / kept off on (tp2_fitq_kept_) a FITQ-sourced Q4_0 drafter.
+    bool tp2_fitq_q4_   = false;
+    bool tp2_fitq_kept_ = false;
+    // [P32] MAGNETO_Q4_DF_TP2_F32_AR_P32 latched at create (the AllReduce payload / F32 partial buffers are sized by it).
+    bool tp2_f32ar_ = false;
 
     // Declared last: graph execs are destroyed before any buffer they reference.
     std::vector<BlockGraphEntry>  block_graphs_;

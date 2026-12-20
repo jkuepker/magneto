@@ -26,7 +26,14 @@ Usage:
     python3 tools/pack_qwen4_3bpw_moe.py --dry-run-unit                 # CPU unit tests (pure Python OK; NumPy adds checks)
     python3 tools/pack_qwen4_3bpw_moe.py --smoke [--devices 0]          # GPU smoke (builds / loads libpack_exl3_moe.so)
     python3 tools/pack_qwen4_3bpw_moe.py --out-dir /scratch/Qwen4-35B-A3B-EXL3-INT8-3bpw-moe \\
-        [--src-exl3-4bpw DIR] [--src-fp8 DIR] [--devices 0,1] [--keep-4bpw-layers 0,1,39] [--mtp keep|repack]
+        [--src-exl3-4bpw DIR] [--src-fp8 DIR] [--devices 0,1] [--keep-4bpw-layers 0,1,39] [--mtp keep|repack] \\
+        [--keep-down-4bpw-layers 4-35]
+
+[P27-C] `--keep-down-4bpw-layers <spec>`: in those (repacked) main-LM layers only `gate_proj` / `up_proj` are re-quantized to KB = 3;
+every `down_proj` expert (trellis / suh / svh / codebook marker) is copied VERBATIM from the 4bpw source -> the projection-mixed
+(gate, up, down) = (3, 3, 4) `mul24` layer the runtime accepts (`weights_exl3.cpp` / `w4_kb_moe3_ok`). The kept down must be KB = 4 with
+the `mul24` codebook (checked at plan time). Layers in `--keep-4bpw-layers` (or outside `--layers`) stay fully 4bpw whatever this says.
+Omitted / empty: byte-for-byte the pre-P27 behavior (no new config / report keys).
 
 Real conversions need NumPy + a ROCm `hipcc` (gfx1201). Host RAM stays bounded: only one layer's packed experts (~0.3 GB for
 Qwen4-35B-A3B) plus the in-flight batches (`--batch-tiles`) are resident; the FP8 checkpoint is read tensor by tensor (`pread`).
@@ -674,16 +681,73 @@ def parse_int_set(s):
 
 class Plan:
     def __init__(self):
-        self.layers = {}  # layer prefix -> {"repack": bool, "bases": {base: info}}
+        self.layers = {}  # layer prefix -> {"repack": bool, "bases": {base: info}, "down4": bool, "kept_bases": {base: info}}
         self.drop = set()  # source tensor names replaced by the repack
         self.n_repack = 0
 
 
-def build_plan(src_exl3, src_fp8, keep_layers, mtp_mode, only_layers=None):
+MUL24_MULT = 0x00DCD12D
+MUL1_MULT = 0x83DCD12D
+
+
+def _src_default_codebook(src_dir):
+    """Checkpoint-wide default codebook of the 4bpw source (mirror of `weights_exl3.cpp` `detect_default_codebook`): 3 when
+    `config.json` / `quantization_config.json` names `mul24` / `exl3_int8` (string) or codebook 3, else 2."""
+    def names_mul24(q):
+        if not isinstance(q, dict):
+            return False
+        for key in ("codebook", "quant_method"):
+            v = q.get(key)
+            if isinstance(v, str) and v.strip().lower() in ("mul24", "exl3_int8"):
+                return True
+            if key == "codebook" and isinstance(v, int) and not isinstance(v, bool) and v == 3:
+                return True
+        return False
+
+    for fn, root_is_quant in (("config.json", False), ("quantization_config.json", True)):
+        p = os.path.join(src_dir, fn)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p) as f:
+                top = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(top, dict):
+            continue
+        cands = [top.get("quantization_config"), (top.get("text_config") or {}).get("quantization_config")
+                 if isinstance(top.get("text_config"), dict) else None]
+        if root_is_quant:
+            cands.append(top)
+        if any(names_mul24(q) for q in cands):
+            return 3
+    return 2
+
+
+def marker_codebook(names, leaves, src_dir):
+    """Codebook (3 = `mul24`, 2 = `mul1`) of one EXL3 linear from its marker leaf, like the C++ loader: `.mul24` / `.exl3_int8` -> 3;
+    `.mul1` scalar 0x00DCD12D -> 3, 0x83DCD12D -> 2, empty / other value -> the checkpoint default."""
+    if "mul24" in leaves or "exl3_int8" in leaves:
+        return 3
+    t = leaves.get("mul1")
+    if t is None:
+        return None
+    _, _, raw = names[t][1].read(t)
+    if len(raw) == 4:
+        (v,) = struct.unpack("<I", raw)
+        if v == MUL24_MULT:
+            return 3
+        if v == MUL1_MULT:
+            return 2
+    return _src_default_codebook(src_dir)
+
+
+def build_plan(src_exl3, src_fp8, keep_layers, mtp_mode, only_layers=None, keep_down_layers=None):
     names, hdrs = name_to_shard(src_exl3)
     fp8 = fp8_index(src_fp8)
     plan = Plan()
     plan.names, plan.hdrs, plan.fp8 = names, hdrs, fp8
+    keep_down_layers = set(keep_down_layers or ())
     groups = {}
     for t in names:
         m = EXPERT_RE.match(t)
@@ -697,7 +761,9 @@ def build_plan(src_exl3, src_fp8, keep_layers, mtp_mode, only_layers=None):
         repack = (mtp_mode == "repack") if is_mtp else (lid not in keep_layers)
         if only_layers is not None and not is_mtp and lid not in only_layers:
             repack = False
-        bases = {}
+        # [P27-C] (3, 3, 4): only gate / up are repacked, every down_proj expert stays verbatim (main-LM layers only)
+        down4 = repack and not is_mtp and lid in keep_down_layers
+        bases, kept = {}, {}
         for base, leaves in sorted(groups[layer].items()):
             for leaf in ("trellis", "suh", "svh"):
                 if leaf not in leaves:
@@ -710,6 +776,16 @@ def build_plan(src_exl3, src_fp8, keep_layers, mtp_mode, only_layers=None):
                 raise ValueError("%s.trellis: expected I16 [K/16, N/16, 16 k_bits], got %s %s" % (base, dt, shape))
             k, n = shape[0] * 16, shape[1] * 16
             info = {"K": k, "N": n, "leaves": leaves, "src_kb": shape[2] // 16}
+            em = EXPERT_BASE_RE.match(base)
+            if down4 and em is not None and em.group("proj") == "down_proj":
+                if info["src_kb"] != 4:
+                    raise ValueError("%s: --keep-down-4bpw-layers needs a KB = 4 source down_proj (got KB = %d)" %
+                                     (base, info["src_kb"]))
+                if marker_codebook(names, leaves, src_exl3) != 3:
+                    raise ValueError("%s: --keep-down-4bpw-layers needs a mul24 (EXL3-INT8) source down_proj (the runtime "
+                                     "rejects a non-mul24 (3, 3, 4) layer)" % base)
+                kept[base] = info
+                continue
             if repack:
                 wname = sname = None
                 for cand in fp8_aliases(base):
@@ -722,17 +798,20 @@ def build_plan(src_exl3, src_fp8, keep_layers, mtp_mode, only_layers=None):
                 plan.drop.update(leaves[leaf] for leaf in ("trellis", "suh", "svh"))
                 plan.n_repack += 1
             bases[base] = info
-        # one-to-one: every FP8 expert weight of a repacked layer maps to an EXL3 base
+        # one-to-one: every FP8 expert weight of a repacked layer maps to an EXL3 base ([P27-C] the verbatim down_proj of a
+        # --keep-down-4bpw-layers layer has no FP8 counterpart in the plan)
         if repack:
             fp8_layer = set()
             for cand in fp8_aliases(layer):
                 pre = cand + ".mlp.experts."
                 fp8_layer |= {k[:-len(".weight")] for k in fp8 if k.startswith(pre) and k.endswith("_proj.weight")}
+            if down4:
+                fp8_layer = {k for k in fp8_layer if not k.endswith(".down_proj")}
             mapped = {b["fp8_w"][:-len(".weight")] for b in bases.values()}
             if fp8_layer and fp8_layer != mapped:
                 raise ValueError("%s: FP8 / EXL3 routed experts are not one-to-one (%d FP8, %d EXL3)" %
                                  (layer, len(fp8_layer), len(mapped)))
-        plan.layers[layer] = {"repack": repack, "bases": bases, "mtp": is_mtp, "id": lid}
+        plan.layers[layer] = {"repack": repack, "bases": bases, "mtp": is_mtp, "id": lid, "down4": down4, "kept_bases": kept}
     return plan
 
 
@@ -1339,6 +1418,9 @@ def update_quant_json(obj, plan, bits_avg):
         return
     obj["magneto_moe_bits"] = KB
     obj["magneto_moe_bits_layers"] = sorted(L for L, v in plan.layers.items() if v["repack"])
+    down4 = sorted(L for L, v in plan.layers.items() if v.get("down4"))
+    if down4:  # [P27-C] (3, 3, 4) layers: down_proj kept 4bpw (key absent without --keep-down-4bpw-layers)
+        obj["magneto_moe_down4_layers"] = down4
     if bits_avg is not None and "bits" in obj:
         obj["bits"] = round(bits_avg, 4)
     ts = obj.get("tensor_storage")
@@ -1360,11 +1442,16 @@ def convert(args, packers=None):
     if os.path.isdir(out) and os.listdir(out) and not (args.overwrite or getattr(args, "resume", False)):
         raise ValueError("--out-dir %s is not empty (pass --overwrite or --resume)" % out)
     plan = build_plan(src, args.src_fp8, parse_int_set(args.keep_4bpw_layers), args.mtp,
-                      parse_int_set(args.layers) if args.layers else None)
+                      parse_int_set(args.layers) if args.layers else None,
+                      parse_int_set(getattr(args, "keep_down_4bpw_layers", "") or ""))
     rep = [L for L, v in plan.layers.items() if v["repack"]]
+    down4 = [L for L in rep if plan.layers[L].get("down4")]
     log("plan: %d routed-expert layers, %d repacked to KB=3 (%d matrices), %d kept 4bpw: %s" %
         (len(plan.layers), len(rep), plan.n_repack, len(plan.layers) - len(rep),
          ",".join(layer_tag(L) for L, v in plan.layers.items() if not v["repack"]) or "-"))
+    if down4:
+        log("plan: %d layers (3, 3, 4) (down_proj kept 4bpw verbatim, %d matrices): %s" %
+            (len(down4), sum(len(plan.layers[L]["kept_bases"]) for L in down4), ",".join(layer_tag(L) for L in down4)))
     if args.plan_only:
         return {"plan": plan}
     if packers is None:
@@ -1500,6 +1587,8 @@ def convert(args, packers=None):
               "src_exl3_4bpw": src, "src_fp8": os.path.abspath(args.src_fp8), "seed": args.seed, "svh_gain": args.svh_gain,
               "layers": stats, "kept_4bpw": [L for L, v in plan.layers.items() if not v["repack"]],
               "bits_avg_all_trellis": bits_avg, "seconds": time.time() - t_start}
+    if down4:
+        report["kept_down_4bpw"] = down4  # [P27-C]
     with open(os.path.join(out, "magneto_moe3_report.json"), "w") as f:
         json.dump(report, f, indent=1)
     log("done: %d layers repacked, avg %.4f bpw over all trellis linears, %.1fs" %
@@ -1789,7 +1878,8 @@ def _build_synthetic(root, rnd, layers=3, experts=2, hidden=256, inter=128):
     with open(os.path.join(exl, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {"total_size": 0}, "weight_map": wm}, f)
     qc = {"quant_method": "exl3_int8", "bits": 4.0, "tensor_storage": {
-        prefixes[0] + ".mlp.experts.0.gate_proj": {"bits_per_weight": 4}, prefixes[0] + ".self_attn.o_proj": {"bits_per_weight": 6}}}
+        prefixes[0] + ".mlp.experts.0.gate_proj": {"bits_per_weight": 4}, prefixes[0] + ".self_attn.o_proj": {"bits_per_weight": 6},
+        prefixes[0] + ".mlp.experts.0.down_proj": {"bits_per_weight": 4}}}
     with open(os.path.join(exl, "config.json"), "w") as f:
         json.dump({"model_type": "qwen4_moe", "quantization_config": dict(qc)}, f)
     with open(os.path.join(exl, "quantization_config.json"), "w") as f:
@@ -1858,8 +1948,10 @@ def unit_convert(rnd):
             assert q["quant_method"] == "exl3_int8" and "codebook" not in q and q["magneto_moe_bits"] == 3
             assert q["magneto_moe_bits_layers"] == sorted(rep)
             assert q["tensor_storage"][prefixes[0] + ".mlp.experts.0.gate_proj"]["bits_per_weight"] == 3
+            assert q["tensor_storage"][prefixes[0] + ".mlp.experts.0.down_proj"]["bits_per_weight"] == 3
             assert q["tensor_storage"][prefixes[0] + ".self_attn.o_proj"]["bits_per_weight"] == 6
             assert abs(q["bits"] - res["bits_avg"]) < 1e-4 and 3.0 < q["bits"] < 6.0
+            assert "magneto_moe_down4_layers" not in q  # [P27-C] key only with --keep-down-4bpw-layers
         # --- numerics of one repacked expert: decode the WRITTEN trellis, inverse-transform, compare with FP8 dequant --------
         base = prefixes[2] + ".mlp.experts.1.down_proj"
         codes, scale, n, k = dense[base]
@@ -1907,10 +1999,94 @@ def unit_convert(rnd):
         plan2 = convert(args2, packers)["plan"]
         assert {L for L, v in plan2.layers.items() if v["repack"]} == {prefixes[3]}
         assert parse_int_set("0,1, 39,4-6") == {0, 1, 39, 4, 5, 6}
+        with open(os.path.join(out, "magneto_moe3_report.json")) as f:
+            assert "kept_down_4bpw" not in json.load(f)
+        assert not any(v["down4"] or v["kept_bases"] for v in plan.layers.values())
     _ok("checkpoint rewrite (mock packer x 2 workers): %d tensors verbatim, %d replaced (trellis I16 [K/16, N/16, 48], suh / "
         "svh F16), --keep-4bpw-layers / --mtp keep, side shards + optional/ + tokenizer copied, index == shards, configs "
         "(magneto_moe_bits, tensor_storage, bits avg), decoded expert cos %.3f vs FP8 dequant (%.1fs)" %
         (n_same, n_new, cos, time.time() - t0))
+
+
+def unit_convert_keep_down(rnd):
+    """[P27-C] --keep-down-4bpw-layers: (3, 3, 4) layers = gate / up KB = 3, every down_proj verbatim (4bpw, source shard)."""
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="pack_qwen4_3bpw_unit_kd_") as root:
+        exl, fp8, prefixes, _ = _build_synthetic(root, rnd)
+        out = os.path.join(root, "out")
+        # layer 1 is kept fully 4bpw (wins over --keep-down-4bpw-layers), layer 0 -> (3, 3, 4), layer 2 -> (3, 3, 3), MTP kept
+        args = argparse.Namespace(src_exl3_4bpw=exl, src_fp8=fp8, out_dir=out, keep_4bpw_layers="1", keep_down_4bpw_layers="0-1",
+                                  mtp="keep", layers=None, devices="0,1", packer="mock", so_path=None, build_so=False,
+                                  hipcc="hipcc", offload_arch="gfx1201", batch_tiles=300, seed=11, svh_gain=1.0,
+                                  link_mode="copy", overwrite=False, resume=False, plan_only=False)
+        packers = [MockPacker(0), MockPacker(1)]
+        res = convert(args, packers)
+        plan = res["plan"]
+        rep = {L for L, v in plan.layers.items() if v["repack"]}
+        assert rep == {prefixes[0], prefixes[2]}, rep
+        assert plan.layers[prefixes[0]]["down4"] and not plan.layers[prefixes[1]]["down4"]
+        assert not plan.layers[prefixes[2]]["down4"] and not plan.layers[prefixes[3]]["down4"]
+        assert all(EXPERT_BASE_RE.match(b).group("proj") != "down_proj" for b in plan.layers[prefixes[0]]["bases"])
+        assert len(plan.layers[prefixes[0]]["kept_bases"]) == 2  # 2 experts x down_proj
+        assert plan.n_repack == 2 * 2 + 3 * 2  # L0: gate + up of 2 experts, L2: all 3 projections of 2 experts
+        src_names, _ = name_to_shard(exl)
+        out_names, _ = name_to_shard(out)
+        assert set(out_names) == set(src_names), "tensor set changed"
+        with open(os.path.join(out, "model.safetensors.index.json")) as f:
+            wm = json.load(f)["weight_map"]
+        assert wm == {t: v[0] for t, v in out_names.items()}, "index weight_map != shard contents"
+        n_same = n_new = 0
+        kbits = {}
+        for t, (fn, h) in src_names.items():
+            m = EXPERT_RE.match(t)
+            got = out_names[t][1].read(t)
+            kept_down = bool(m) and m.group("layer") == prefixes[0] and m.group("proj") == "down_proj"
+            new = bool(m) and m.group("layer") in rep and m.group("leaf") in ("trellis", "suh", "svh") and not kept_down
+            if m and m.group("leaf") == "trellis":
+                kbits.setdefault(m.group("layer"), {})[m.group("proj")] = got[1][2] // 16
+            if new:
+                n_new += 1
+                assert out_names[t][0].startswith("model-moe3-"), t
+            else:
+                assert got == h.read(t), "not verbatim: " + t
+                if kept_down:
+                    assert out_names[t][0] == fn, (t, out_names[t][0], fn)  # still in its source shard
+                n_same += 1
+        assert kbits[prefixes[0]] == {"gate_proj": 3, "up_proj": 3, "down_proj": 4}, kbits[prefixes[0]]
+        assert kbits[prefixes[1]] == {"gate_proj": 4, "up_proj": 4, "down_proj": 4}, kbits[prefixes[1]]
+        assert kbits[prefixes[2]] == {"gate_proj": 3, "up_proj": 3, "down_proj": 3}, kbits[prefixes[2]]
+        # the moe3 shard of layer 0 carries only gate / up tensors
+        h0 = StHeader(os.path.join(out, "model-moe3-%s.safetensors" % layer_tag(prefixes[0])))
+        assert h0.tensors and all(".down_proj." not in t for t in h0.tensors), sorted(h0.tensors)[:4]
+        for cfg_name in ("config.json", "quantization_config.json"):
+            with open(os.path.join(out, cfg_name)) as f:
+                q = json.load(f)
+            q = q.get("quantization_config", q) if cfg_name == "config.json" else q
+            assert q["magneto_moe_down4_layers"] == [prefixes[0]], q.get("magneto_moe_down4_layers")
+            assert q["magneto_moe_bits_layers"] == sorted(rep)
+            assert q["tensor_storage"][prefixes[0] + ".mlp.experts.0.gate_proj"]["bits_per_weight"] == 3
+            assert q["tensor_storage"][prefixes[0] + ".mlp.experts.0.down_proj"]["bits_per_weight"] == 4
+        with open(os.path.join(out, "magneto_moe3_report.json")) as f:
+            assert json.load(f)["kept_down_4bpw"] == [prefixes[0]]
+        # --resume: the gate / up-only moe3 shard is recognized (0 packer calls), index unchanged
+        args_res = argparse.Namespace(**vars(args))
+        args_res.resume = True
+        res_packers = [MockPacker(0), MockPacker(1)]
+        convert(args_res, res_packers)
+        assert sum(p.calls for p in res_packers) == 0, [p.calls for p in res_packers]
+        with open(os.path.join(out, "model.safetensors.index.json")) as f:
+            assert json.load(f)["weight_map"] == wm
+        # source codebook probe: `.mul1` scalar 0x00DCD12D (layer 0 expert 0) and `.mul24` both read as mul24
+        leaves0 = {}
+        for t in src_names:
+            m = EXPERT_RE.match(t)
+            if m and m.group("base") == prefixes[0] + ".mlp.experts.0.down_proj":
+                leaves0[m.group("leaf")] = t
+        assert "mul1" in leaves0 and marker_codebook(src_names, leaves0, exl) == 3
+        assert _src_default_codebook(exl) == 3 and _src_default_codebook(root) == 2
+    _ok("--keep-down-4bpw-layers: (3, 3, 4) layer = gate / up KB 3 + %d verbatim 4bpw down tensors (source shard, mul24 checked), "
+        "fully-kept layer wins, configs (magneto_moe_down4_layers, down bits_per_weight 4), report, --resume 0 calls; %d replaced "
+        "(%.1fs)" % (n_same, n_new, time.time() - t0))
 
 
 def unit_ldlq_and_calib(rnd):
@@ -2064,6 +2240,7 @@ def dry_run_unit(args):
     unit_transform(rnd)
     unit_viterbi(rnd, args.quality_tiles, args.compare_4096)
     unit_convert(rnd)
+    unit_convert_keep_down(rnd)
     unit_ldlq_and_calib(rnd)
     unit_backends()
     log("DRY-RUN UNIT PASSED (%.1fs)" % (time.time() - t0))
@@ -2083,6 +2260,9 @@ def main(argv=None):
     ap.add_argument("--hipcc", default="hipcc")
     ap.add_argument("--offload-arch", default="gfx1201")
     ap.add_argument("--keep-4bpw-layers", default="", help="main-LM layer ids kept 4bpw verbatim, e.g. 0,1,39 or 0-3")
+    ap.add_argument("--keep-down-4bpw-layers", default="",
+                    help="[P27-C] main-LM layer ids whose down_proj experts are kept 4bpw verbatim while gate / up are packed "
+                         "KB=3 -> (3, 3, 4) mul24 layers, e.g. 4-35 (no effect on --keep-4bpw-layers layers)")
     ap.add_argument("--layers", help="debug: only repack these main-LM layer ids (all others kept 4bpw)")
     ap.add_argument("--mtp", choices=("keep", "repack"), default="keep", help="MTP head routed experts (default: keep 4bpw)")
     ap.add_argument("--batch-tiles", type=int, default=65536, help="tiles per packer call (host RAM ~ 1 KiB / tile)")

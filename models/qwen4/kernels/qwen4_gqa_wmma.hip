@@ -24,6 +24,7 @@
 // k_gqa_sparse_wmma_grouped 23,364 B (was 37,764 B) -> >= 2 workgroups per CU.
 
 #include "qwen4_gqa_internal.hpp"
+#include "qwen4_gqa_wmma.hpp"
 
 #include "common.cuh"
 
@@ -4368,7 +4369,9 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_w15(
 // after the V^T store (vb dead) through P V (s0 / s1 dead), i.e. below W15's softmax-phase peak (o_acc 128 + vb 16 + s0 / s1 16).
 // Static LDS = W15's 20,628 B (BF16) + 336 B = 20,964 B (<= 21,504 B: 3 WGs / WGP kept). LDS-only barriers, none inside a
 // lane- / wave-dependent branch; every loop exit is block-uniform (n_keys from LDS after a barrier).
-template <uint32_t kKvMode, bool kW17 = false>
+// [P27] kDenseOnly (MAGNETO_Q4_PF_QSA_P27): sparse blocks exit right after the block-uniform s_dense broadcast (before any tile work;
+// k_gqa_sparse_wmma_bq8_p27 owns them); exact-dense blocks run the unchanged code => bit-identical to kDenseOnly = false on them.
+template <uint32_t kKvMode, bool kW17 = false, bool kDenseOnly = false>
 __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_p23(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, const uint8_t* __restrict__ k_cache,
     const uint8_t* __restrict__ v_cache, const int32_t* __restrict__ page_table, uint32_t max_pages,
@@ -4495,6 +4498,9 @@ __global__ __launch_bounds__(256) void k_gqa_sparse_wmma_grouped_p23(
     q4_lds_barrier();
     const bool     dense_block = q4_uniform_u32(s_dense) != 0u;
     const uint32_t dense_end   = q4_uniform_u32(s_max_qpos) + 1u;  // wave 0, dense blocks only
+    if constexpr (kDenseOnly) {
+        if (!dense_block) return;  // block-uniform, before any further barrier: the P27 sparse kernel owns this block
+    }
     if (!dense_block) {  // block-uniform: dense blocks never touch s_sel_buf / s_wbase
         refill(0xFFFFu);
     }
@@ -4845,6 +4851,936 @@ bool gqa_pf_qsa_p23_on() noexcept {
         return !(e != nullptr && std::string_view(e) == "0");
     }();
     return enabled;
+}
+
+// ==== [P27] MAGNETO_Q4_PF_QSA_P27 (default 1; exactly "0" disables): union-reduced sparse QSA prefill ===========================
+// Why P23 is slow on sparse blocks: its 16-token block streams the UNION of 16 top-2048 lists, ~3x one list (the P24 header's
+// measurement), so ~2/3 of every S^T / softmax / P V WMMA column-slot is masked out. Each 32-key tile costs a block 8 waves x 64
+// WMMAs + 64 KiB of LDS fragment reads no matter how many of its 16 x 8 (query, head) columns select the key.
+// Why the earlier fixes lost: bq4 / W14 qpack cut the union but ran 4-wave (128-thread) blocks (12 waves / WGP instead of 24: latency
+// bound) and bq4 / bq8 split D across waves (a per-tile score exchange + 2 extra barriers; bq8 at 27 KiB = 2 WGs / WGP); P21 split-D
+// also changed the score chain; P20 (32 tokens) doubled the union.
+// P27 = TWO launches in the P23 slot (both write disjoint tokens; HipGraph-invariant host shapes only):
+//   (1) k_gqa_sparse_wmma_grouped_p23<.., kDenseOnly = true>: every exact-dense 16-token block runs P23's code unchanged (sparse
+//       blocks exit after the s_dense broadcast) => the QSA exact-dense (<= 2051) output keeps P23's / W12's bits;
+//   (2) k_gqa_sparse_wmma_bq8_p27: every SPARSE 16-token chunk is split into two 8-token blocks (each with its own key union: 8 lists,
+//       ~2/3 of the 16-list union under the observed overlap). 256 threads = 8 waves = 4 head pairs x 2 key halves:
+//       * WMMA columns = 2 heads x 8 tokens (lane & 15 -> head 2 hp + (col >> 3), token col & 7), so ALL 8 Q heads of the KV head
+//         still share every K / V tile (one K / V load per tile per block, as P23), with 16 useful columns per WMMA;
+//       * wave (hp, kh) computes S^T and P V for keys kh * 16 .. + 15 of each 32-key tile (16 + 16 WMMAs) with its OWN online
+//         softmax state (m, l, O) per column -- no per-tile cross-wave exchange or extra barrier; the two key halves are merged ONCE
+//         per block (flash-decoding style: m = max, O = O0 2^(m0 - m) + O1 2^(m1 - m)) through LDS in 4 passes of 4 d-tiles;
+//       * P23's tile pipeline verbatim: wave 0 builds the next tile's key table (the W12 merge over <= 8 lists) during the current
+//         tile into a double-buffered table, the next K tile is register-prefetched under B3 + P V, V^T loads fly under the softmax,
+//         4 LDS-only barriers per tile, same LDS layouts (static LDS 19,256 B BF16 / 19,504 B 1 B KV <= 21,504 B: 3 WGs / WGP).
+//   Sparse-block numerics: log2-domain exp2f softmax (P23's sparse math), FP32 accumulation, BF16 WMMA only (never FP8); results
+//   differ from P23 only by FP32 rounding of the split online softmax (validated against the double-precision reference).
+// VGPRs: P23's working set with s0 / s1 (16) replaced by one s (8) and pb0 / pb1 (8) by pb (4): <= P23 (o_acc 128 + V staging 16 +
+// K staging 16 + merge state), which compiles spill-free under the same __launch_bounds__(256); the end-of-block merge holds o_acc +
+// 8 exchanged floats per d-tile. Work per (query, head): ~0.64x P23's WMMA / LDS / exp work at the measured 3x union inflation
+// (estimate; union(8) / union(16) from a common + private list model), ~1.3x its K / V tile and Q-fragment loads (L2 / L0 hits).
+constexpr uint32_t kBQ8P27   = 8u;  // tokens per sparse block
+constexpr uint32_t kP27Pairs = 4u;  // head pairs per block (8 Q heads of the KV head)
+static_assert(kBQ8P27 * (kSelWinW12 / 4u) == 96u, "P27 refill: 96 quad threads (64 x 8-quad + 32 x 4-quad)");
+static_assert(detail::kGqaSparseWmmaRatio == 2u * kP27Pairs, "P27: 4 head pairs cover the 8 Q heads of a KV head");
+static_assert(kP27Pairs * 4u * 8u * 32u * 4u <= sizeof(KVTileGrouped), "P27: one o_acc exchange pass fits the K / V tile");
+static_assert(kBQ8P27 * kSelWinW12 >= kP27Pairs * 2u * 32u, "P27: the m / l exchange fits s_sel_buf");
+
+std::atomic<int>      g_gqa_pf_qsa_p27_override{-1};
+std::atomic<uint64_t> g_gqa_pf_qsa_p27_launches{0};
+
+// Pruned in Gate 1A (opt-in default 0; non-empty != "0" enables).
+bool gqa_pf_qsa_p27_env_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_QSA_P27");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+template <uint32_t kKvMode, bool kW17 = false>
+__global__ __launch_bounds__(256) void k_gqa_sparse_wmma_bq8_p27(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache, const int32_t* __restrict__ page_table, uint32_t max_pages,
+    uint32_t page_tokens, uint64_t page_stride, const int32_t* __restrict__ tok_pos,
+    const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ sel,
+    const int32_t* __restrict__ sel_count, uint32_t num_seqs, uint32_t sel_stride, uint16_t* __restrict__ out,
+    uint32_t nq, uint32_t nkv, [[maybe_unused]] const float* __restrict__ k_scales,
+    [[maybe_unused]] const float* __restrict__ v_scales, [[maybe_unused]] uint64_t scale_stride) {
+    __shared__ KVTileGrouped s_kv;
+    __shared__ uint64_t      s_kptr[2][kBK];
+    [[maybe_unused]] __shared__ uint32_t s_sc[2][kKvMode != 0u ? kBK : 1u];  // FP8 / INT8 only: per-slot scale index
+    __shared__ __attribute__((aligned(16))) int32_t  s_sel_buf[kBQ8P27 * kSelWinW12];  // + the end-of-block m / l exchange
+    __shared__ __attribute__((aligned(16))) uint16_t s_mask[2][kBK];
+    __shared__ int32_t  s_idx[kBQ8P27];
+    __shared__ int32_t  s_last[kBQ8P27];
+    __shared__ int32_t  s_cnt[kBQ8P27];
+    __shared__ int32_t  s_qpos[kBQ8P27];
+    __shared__ int32_t  s_wbase[kBQ8P27];
+    __shared__ uint32_t s_nkeys[2];
+    __shared__ uint32_t s_refill_mask[2];
+    static_assert(sizeof(KVTileGrouped) + 2u * kBK * 8u + 2u * (kKvMode != 0u ? kBK : 1u) * 4u + kBQ8P27 * kSelWinW12 * 4u +
+                          2u * kBK * 2u + 5u * kBQ8P27 * 4u + 4u * 4u <= 21504u,
+                  "P27 static LDS must stay <= 21504 B (3 WGs / WGP)");
+    static_assert(kBK * 8u == 256u && kW15VtChunks * 8u * 8u == kHd, "P27 V^T staging: 256 threads = 32 keys x 8 lanes");
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t w     = tid >> 5;
+    const uint32_t hp    = w & 3u;   // head pair: Q heads 2 hp, 2 hp + 1 of the KV head
+    const uint32_t kh    = w >> 2;   // key half of every 32-key tile
+    const uint32_t kvh   = blockIdx.y;
+    const uint32_t ratio = nq / nkv;
+    uint16_t* const s_k  = s_kv.k;
+
+    // ---- block -> (16-token chunk of P23's mapping, 8-token half) ----
+    uint32_t total16 = 0u;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t b0 = cu_seqlens[s];
+        const int32_t b1 = cu_seqlens[s + 1u];
+        total16 += (b1 > b0) ? (uint32_t(b1 - b0) + kBQ - 1u) / kBQ : 0u;
+    }
+    if (blockIdx.x >= 2u * total16) return;  // block-uniform (padding / stall-avoidance blocks)
+    const uint32_t half = blockIdx.x & 1u;
+    const uint32_t blk  = kW17 ? (total16 - 1u - (blockIdx.x >> 1)) : (blockIdx.x >> 1);  // [P17-W17] heaviest-first
+    uint32_t tc0 = 0u, nrows16 = 0u, first = 0u;
+    bool     found = false;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t  b0  = cu_seqlens[s];
+        const int32_t  b1  = cu_seqlens[s + 1u];
+        const uint32_t len = (b1 > b0) ? uint32_t(b1 - b0) : 0u;
+        const uint32_t nch = (len + kBQ - 1u) / kBQ;
+        if (blk < first + nch) {
+            tc0     = uint32_t(b0) + (blk - first) * kBQ;
+            nrows16 = min(kBQ, uint32_t(b1) - tc0);
+            found   = true;
+            break;
+        }
+        first += nch;
+    }
+    if (!found) return;
+
+    // P23's slot rule over the WHOLE 16-token chunk (so both halves and the dense-only P23 launch agree on it).
+    int32_t slot = -1;
+    for (uint32_t r = 0u; r < nrows16; ++r) {
+        const int32_t sl = tok_slot[tc0 + r];
+        if (slot < 0 && sl >= 0 && tok_pos[tc0 + r] >= 0) slot = sl;
+    }
+    // P23's exact-dense predicate over the 16-token chunk, evaluated redundantly by every wave (lanes 0..15; wave-uniform result,
+    // identical in all waves => block-uniform exit without a barrier). Dense chunks belong to the kDenseOnly P23 launch.
+    {
+        const bool    q_act = lane < nrows16;
+        const bool    ok_q  = q_act && slot >= 0 && tok_slot[tc0 + lane] == slot && tok_pos[tc0 + lane] >= 0;
+        const int32_t qp    = ok_q ? tok_pos[tc0 + lane] : -1;
+        const int32_t cnt   = ok_q ? max(0, sel_count[tc0 + lane]) : 0;
+        const bool    d_ok  = !q_act || (qp >= 0 && qp <= 2050 && cnt == qp + 1);
+        const uint32_t any_bad = static_cast<uint32_t>(__ballot(!d_ok));
+        int32_t       mq    = q_act ? qp : -1;
+        mq                  = max(mq, __shfl_xor(mq, 1, 32));
+        mq                  = max(mq, __shfl_xor(mq, 2, 32));
+        mq                  = max(mq, __shfl_xor(mq, 4, 32));
+        mq                  = max(mq, __shfl_xor(mq, 8, 32));
+        const int32_t mq0   = __shfl(mq, 0, 32);
+        if (slot >= 0 && mq0 >= 0 && any_bad == 0u) return;  // block-uniform: exact-dense chunk
+    }
+    if (nrows16 <= half * kBQ8P27) return;  // block-uniform: empty second half of a short chunk
+    const uint32_t t0    = tc0 + half * kBQ8P27;
+    const uint32_t nrows = min(kBQ8P27, nrows16 - half * kBQ8P27);
+
+    if (tid < kBQ8P27) {
+        const bool ok_q = (tid < nrows) && (slot >= 0) && (tok_slot[t0 + tid] == slot) && (tok_pos[t0 + tid] >= 0);
+        s_cnt[tid]   = ok_q ? max(0, sel_count[t0 + tid]) : 0;
+        s_qpos[tid]  = ok_q ? tok_pos[t0 + tid] : -1;
+        s_idx[tid]   = 0;
+        s_last[tid]  = -1;
+        s_wbase[tid] = 0;
+    }
+
+    const bool sel_vec = ((reinterpret_cast<uintptr_t>(sel) & 15u) == 0u) && ((sel_stride & 3u) == 0u);
+    // W12's coalesced, division-free refill of the 48-entry windows of the queries in `rmask` (8 queries: 96 quad threads).
+    auto refill = [&](uint32_t rmask) {
+        if (tid < kBQ8P27 * (kSelWinW12 / 4u)) {
+            uint32_t qq, j;
+            if (tid < 64u) { qq = tid >> 3; j = tid & 7u; }
+            else           { qq = (tid - 64u) >> 2; j = 8u + (tid & 3u); }
+            if (((rmask >> qq) & 1u) == 0u) return;
+            const uint32_t ucnt = uint32_t(s_cnt[qq]);
+            const uint32_t base = uint32_t(s_idx[qq]) & ~3u;
+            const uint32_t e0   = base + 4u * j;
+            int4           val  = make_int4(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
+            if (e0 < ucnt) {
+                const int32_t* row = sel + uint64_t(t0 + qq) * sel_stride;
+                if (sel_vec && e0 + 4u <= ucnt) {
+                    val = *reinterpret_cast<const int4*>(row + e0);
+                } else {
+                    val.x = row[e0];
+                    if (e0 + 1u < ucnt) val.y = row[e0 + 1u];
+                    if (e0 + 2u < ucnt) val.z = row[e0 + 2u];
+                    if (e0 + 3u < ucnt) val.w = row[e0 + 3u];
+                }
+            }
+            *reinterpret_cast<int4*>(&s_sel_buf[qq * kSelWinW12 + 4u * j]) = val;
+            if (j == 0u) s_wbase[qq] = int32_t(base);
+        }
+    };
+    q4_lds_barrier();
+    refill(0xFFu);
+    q4_lds_barrier();
+
+    const uint32_t     col       = lane & 15u;  // WMMA B / C column (S^T / O^T); also the A row (key) index of S^T
+    const uint32_t     hh        = lane >> 4;
+    const uint32_t     qtok      = col & 7u;    // token of the column inside the block
+    const uint32_t     hq        = kvh * ratio + 2u * hp + (col >> 3);
+    const bool         pt_pow2   = (page_tokens & (page_tokens - 1u)) == 0u;
+    const uint32_t     pt_shift  = pt_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int32_t>(page_tokens)) - 1) : 0u;
+    const uint32_t     pt_mask   = page_tokens - 1u;
+    constexpr uint64_t kRowBytes = uint64_t(kHd) * (kKvMode != 0u ? 1u : 2u);
+    const bool         q_in      = qtok < nrows;
+    const uint16_t*    qrow      = q + (uint64_t(t0 + (q_in ? qtok : 0u)) * nq + hq) * kHd;
+    const int32_t*     pt_row    = page_table + (slot >= 0 ? uint64_t(uint32_t(slot)) * max_pages : 0ull);
+
+    v8f32 o_acc[16];
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 16u; ++dt) {
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt][v] = 0.0f;
+    }
+    float    m_run  = kNeg;  // log2 units (P23's sparse math), this wave's key half only
+    float    l_part = 0.0f;
+    uint32_t cur    = 1u;    // table half of the current tile (the first table is built into half 0 = cur ^ 1)
+    uint32_t n_cur  = 0u;    // keys of the current tile (0: no current tile yet, first iteration)
+    uint4    vb[kW15VtChunks];  // V^T staging registers (BF16)
+    uint2    vq[kW15VtChunks];  // V^T staging registers (FP8 / INT8 raw codes)
+    float    vsc = 0.0f;        // FP8 / INT8 row scale of this thread's V row
+#pragma unroll
+    for (uint32_t cq = 0u; cq < kW15VtChunks; ++cq) {
+        vb[cq] = make_uint4(0u, 0u, 0u, 0u);
+        vq[cq] = make_uint2(0u, 0u);
+    }
+
+    while (true) {
+        const uint32_t nb = cur ^ 1u;  // table half being built for the next tile
+        v8f32          sv;
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) sv[v] = 0.0f;
+        if (n_cur != 0u) {  // block-uniform
+#pragma unroll 4
+            for (uint32_t ks = 0u; ks < 16u; ++ks) {
+                const uint4 qu = q_in ? *reinterpret_cast<const uint4*>(qrow + ks * 16u + hh * 8u)
+                                      : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 ka = *reinterpret_cast<const uint4*>(&s_k[(kh * 16u + col) * kKStride + ks * 16u + hh * 8u]);
+                sv             = wmma_bf16(u4_to_v8bf16(ka), u4_to_v8bf16(qu), sv);
+            }
+            // V^T global loads of the current tile (W15 / P23): consumed only after B2.
+            vt_w15_load<kKvMode>(vb, vq, vsc, v_cache, v_scales, s_kptr[cur], s_sc[cur], tid);
+        }
+
+        // ---- softmax of this wave's key half (P23's sparse log2-domain math) ----
+        uint4 pb = make_uint4(0u, 0u, 0u, 0u);
+        if (n_cur != 0u) {  // block-uniform
+            float          mt     = kNeg;
+            const uint4    mk     = *reinterpret_cast<const uint4*>(&s_mask[cur][kh * 16u + hh * 8u]);
+            const uint32_t mw[4]  = {mk.x, mk.y, mk.z, mk.w};
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                const uint32_t m  = (mw[v >> 1] >> ((v & 1u) * 16u)) & 0xFFFFu;
+                const bool     ok = q_in && (((m >> qtok) & 1u) != 0u);
+                sv[v]             = ok ? sv[v] * kScoreLog2 : kNeg;
+                mt                = fmaxf(mt, sv[v]);
+            }
+            mt                = fmaxf(mt, __shfl_xor(mt, 16, 32));
+            const float m_new = fmaxf(m_run, mt);
+            const float corr  = exp2f(m_run - m_new);
+            float       psum  = 0.0f;
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                sv[v] = (sv[v] > kNegHalf) ? exp2f(sv[v] - m_new) : 0.0f;
+                psum += sv[v];
+            }
+            l_part = l_part * corr + psum;
+            m_run  = m_new;
+            if (__any(corr != 1.0f)) {
+#pragma unroll
+                for (uint32_t dt = 0u; dt < 16u; ++dt) {
+#pragma unroll
+                    for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt][v] *= corr;
+                }
+            }
+            pb = make_uint4(bf_pack2(sv[0], sv[1]), bf_pack2(sv[2], sv[3]), bf_pack2(sv[4], sv[5]), bf_pack2(sv[6], sv[7]));
+        }
+        // ---- wave 0: key table of the NEXT tile into half nb (P23's sparse merge verbatim over <= 8 lists) ----
+        if (w == 0u) {
+            const bool     q_act = (lane < nrows);
+            const uint32_t ucnt  = q_act ? uint32_t(s_cnt[lane]) : 0u;
+            const int32_t  qlim  = q_act ? s_qpos[lane] : -1;
+            uint32_t       idx   = q_act ? uint32_t(s_idx[lane]) : 0u;
+            int32_t        last  = q_act ? s_last[lane] : -1;
+            const uint32_t wbase = q_act ? uint32_t(s_wbase[lane]) : 0u;
+            const int32_t* wbuf  = &s_sel_buf[(lane & 7u) * kSelWinW12];
+            const int32_t* tselq = sel + uint64_t(t0 + (q_act ? lane : 0u)) * sel_stride;
+            auto sel_at = [&](uint32_t i) -> int32_t {
+                const uint32_t o = i - wbase;
+                return (o < kSelWinW12) ? wbuf[o] : tselq[i];
+            };
+            auto scan = [&]() -> int32_t {
+                while (idx < ucnt) {
+                    const int32_t v = sel_at(idx);
+                    if (v > last && v < 0x7FFFFFFF) return v;
+                    ++idx;
+                }
+                return 0x7FFFFFFF;
+            };
+            int32_t  nk      = scan();
+            int32_t  my_key  = -1;
+            uint32_t my_mask = 0u;
+            uint32_t r       = 0u;
+            while (r < kBK) {
+                int32_t kmin = nk;
+                kmin = min(kmin, __shfl_xor(kmin, 1, 32));
+                kmin = min(kmin, __shfl_xor(kmin, 2, 32));
+                kmin = min(kmin, __shfl_xor(kmin, 4, 32));
+                kmin = min(kmin, __shfl_xor(kmin, 8, 32));
+                kmin = min(kmin, __shfl_xor(kmin, 16, 32));
+                if (kmin == 0x7FFFFFFF) break;
+                const bool     hit  = (nk == kmin);
+                const uint32_t mask = static_cast<uint32_t>(__ballot(hit)) & 0xFFu;
+                uint32_t       step = 1u;
+                if ((kmin & 3) == 0 && r + 4u <= kBK && kmin < 0x7FFFFFF0) {
+                    uint32_t cand = ((kmin & 15) == 0 && r + 16u <= kBK) ? 16u
+                                    : (((kmin & 7) == 0 && r + 8u <= kBK) ? 8u : 4u);
+                    while (true) {
+                        const int32_t kend = kmin + int32_t(cand) - 1;
+                        bool          ok;
+                        if (hit) {
+                            ok = (idx + cand - 1u < ucnt) && (kend <= qlim) && (sel_at(idx + cand - 1u) == kend);
+                        } else {
+                            ok = (uint32_t(nk) - uint32_t(kmin)) >= cand;
+                        }
+                        if (static_cast<uint32_t>(__ballot(!ok)) == 0u) {
+                            step = cand;
+                            break;
+                        }
+                        if (cand == 4u) break;
+                        cand >>= 1;
+                    }
+                }
+                if (lane - r < step) {
+                    my_key  = kmin + int32_t(lane - r);
+                    my_mask = mask;
+                }
+                r += step;
+                if (hit) {
+                    last = kmin + int32_t(step) - 1;
+                    idx += step;
+                    nk = (r < kBK) ? scan() : 0x7FFFFFFF;
+                }
+            }
+            uint64_t off = kNoRow;
+            [[maybe_unused]] uint32_t sidx = 0u;  // FP8 / INT8 scale float index of the row
+            if (lane < r && my_key >= 0) {
+                const uint32_t upos  = uint32_t(my_key);
+                const uint32_t p_idx = pt_pow2 ? (upos >> pt_shift) : (upos / page_tokens);
+                if (p_idx < max_pages) {
+                    const int32_t  page = pt_row[p_idx];
+                    const uint32_t row  = pt_pow2 ? (upos & pt_mask) : (upos % page_tokens);
+                    off                 = uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * kRowBytes;
+                    if constexpr (kKvMode != 0u) {
+                        sidx = static_cast<uint32_t>(uint64_t(page) * scale_stride + uint64_t(row) * nkv + kvh);
+                    }
+                }
+            }
+            s_kptr[nb][lane] = off;
+            if constexpr (kKvMode != 0u) s_sc[nb][lane] = sidx;
+            s_mask[nb][lane] = static_cast<uint16_t>(lane < r ? my_mask : 0u);
+            if (q_act) {
+                s_idx[lane]  = int32_t(idx);
+                s_last[lane] = last;
+            }
+            const bool     need = q_act && (idx - wbase > kSelWinW12 - kBK) && (wbase + kSelWinW12 < ucnt);
+            const uint32_t rm   = static_cast<uint32_t>(__ballot(need)) & 0xFFu;
+            if (lane == 0u) {
+                s_nkeys[nb]       = r;
+                s_refill_mask[nb] = rm;
+            }
+        }
+
+        q4_lds_barrier();  // B2: K tile reads done (V^T aliases it); the next table (half nb) is published
+
+        const uint32_t n_next = q4_uniform_u32(s_nkeys[nb]);
+        if (n_cur != 0u) vt_w15_store<kKvMode>(s_kv.vt, tid, vb, vq, vsc);
+        if (n_next != 0u) {  // block-uniform: the sel windows the next merge needs (P23)
+            const uint32_t rm = q4_uniform_u32(s_refill_mask[nb]);
+            if (rm != 0u) refill(rm);
+        }
+        // K tile of the next tile into registers (P23 verbatim: rows r = it * 8 + w, 16 B column = lane; kNoRow -> +0).
+        [[maybe_unused]] uint4 kb4[4];
+        [[maybe_unused]] uint2 kq2[4];
+        [[maybe_unused]] float ksc[4];
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t r   = it * 8u + w;
+            const uint64_t off = s_kptr[nb][r];
+            const bool     ok  = off != kNoRow;
+            kb4[it]            = make_uint4(0u, 0u, 0u, 0u);
+            kq2[it]            = make_uint2(0u, 0u);
+            ksc[it]            = 0.0f;
+            if constexpr (kKvMode != 0u) {
+                if (ok) {
+                    kq2[it] = *reinterpret_cast<const uint2*>(k_cache + off + lane * 8u);
+                    ksc[it] = k_scales[sc_at<kKvMode>(s_sc[nb], r)];
+                }
+            } else {
+                if (ok) kb4[it] = *reinterpret_cast<const uint4*>(k_cache + off + lane * 16u);
+            }
+        }
+        q4_lds_barrier();  // B3: V^T staged
+
+        if (n_cur != 0u) {  // block-uniform: P V over this wave's 16 keys (V^T chunks 2 kh + hh)
+#pragma unroll
+            for (uint32_t dt = 0u; dt < 16u; ++dt) {
+                const uint32_t d  = dt * 16u + col;
+                const uint32_t sw = (d >> 3) & 3u;
+                const uint4    va = s_kv.vt[d][(2u * kh + hh) ^ sw];
+                o_acc[dt]         = wmma_bf16(u4_to_v8bf16(va), u4_to_v8bf16(pb), o_acc[dt]);
+            }
+        }
+        if (n_next == 0u) break;  // block-uniform
+
+        q4_lds_barrier();  // B0': every wave done reading V^T (aliases the K tile)
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t r = it * 8u + w;
+            uint4          u = kb4[it];
+            if constexpr (kKvMode == 2u) u = kv_dequant8_q8(kq2[it], ksc[it]);
+            else if constexpr (kKvMode == 1u) u = kv_dequant8(kq2[it], ksc[it]);
+            *reinterpret_cast<uint4*>(&s_k[r * kKStride + lane * 8u]) = u;
+        }
+        q4_lds_barrier();  // B1: K tile staged
+
+        cur   = nb;
+        n_cur = n_next;
+    }
+
+    // ---- merge the two key halves of every column: waves kh = 1 -> LDS -> waves kh = 0 (4 passes of 4 d-tiles) ----
+    q4_lds_barrier();  // every wave done reading the last V^T tile (the exchange aliases s_kv) and s_sel_buf
+    float* const xo  = reinterpret_cast<float*>(&s_kv);
+    float* const xml = reinterpret_cast<float*>(&s_sel_buf[0]);
+    if (kh == 1u) {
+        xml[(hp * 2u + 0u) * 32u + lane] = m_run;
+        xml[(hp * 2u + 1u) * 32u + lane] = l_part;
+    }
+    float c0 = 1.0f, c1 = 0.0f;
+#pragma unroll
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        if (kh == 1u) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) xo[((hp * 4u + i) * 8u + v) * 32u + lane] = o_acc[pass * 4u + i][v];
+            }
+        }
+        q4_lds_barrier();
+        if (kh == 0u) {
+            if (pass == 0u) {
+                const float m1 = xml[(hp * 2u + 0u) * 32u + lane];
+                const float l1 = xml[(hp * 2u + 1u) * 32u + lane];
+                const float mm = fmaxf(m_run, m1);
+                c0             = exp2f(m_run - mm);
+                c1             = exp2f(m1 - mm);
+                l_part         = l_part * c0 + l1 * c1;
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) {
+                    o_acc[pass * 4u + i][v] = o_acc[pass * 4u + i][v] * c0 + xo[((hp * 4u + i) * 8u + v) * 32u + lane] * c1;
+                }
+            }
+        }
+        q4_lds_barrier();
+    }
+
+    if (kh != 0u || !q_in) return;  // lanes l and l ^ 16 share the column (and q_in): the xor-16 partner is active
+    const float    l    = l_part + __shfl_xor(l_part, 16, 32);
+    const float    inv  = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const uint64_t base = (uint64_t(t0 + qtok) * nq + hq) * kHd;
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 16u; ++dt) {
+        const uint32_t d0    = dt * 16u + hh * 8u;
+        const uint4    gu    = *reinterpret_cast<const uint4*>(gate + base + d0);
+        const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
+        float          o[8];
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) {
+            const float g = __uint_as_float((gw[v >> 1] << ((v & 1u) ? 0u : 16u)) & 0xFFFF0000u);
+            o[v]          = o_acc[dt][v] * inv * (1.0f / (1.0f + expf(-g)));
+        }
+        *reinterpret_cast<uint4*>(out + base + d0) =
+            make_uint4(bf_pack2(o[0], o[1]), bf_pack2(o[2], o[3]), bf_pack2(o[4], o[5]), bf_pack2(o[6], o[7]));
+    }
+}
+
+// ==== [P30W2] MAGNETO_Q4_PF_QSA_P30W2 (default 1; exactly "0" disables): bitmap-union BQ = 8 sparse QSA prefill ==================
+// Why bq8_p27 never ran in production: gqa_pf_qsa_p27_env_enabled() was turned opt-in when P27 was pruned in Gate 1A (only a
+// non-empty MAGNETO_Q4_PF_QSA_P27 != "0" enables it; the qwen4_gqa_internal.hpp comment still says "default 1"), and
+// MAGNETO_Q4_PF_QSA_BQ4_P24 defaults to 0 as well, so the unpinned production dispatch falls through to gqa_pf_qsa_p23_on() and
+// launches k_gqa_sparse_wmma_grouped_p23<kMode, kW17 = true, kDenseOnly = false> for EVERY 16-token chunk (the rocprofv3 symbol).
+// Why P23 is slow at T = 4K..8K: (1) its 16-token block streams the UNION of 16 top-2048 lists (~3x one list), so ~2/3 of every
+// S^T / softmax / P V WMMA column slot is masked out; (2) the union is built by wave 0's serial kmin / ballot merge: one 5-shuffle
+// min-reduction + ballot + run probe PER KEY (or aligned run), ~32 dependent iterations per 32-key tile, plus the 48-entry window
+// refills -- the other 7 waves wait for it every tile. P27 cut (1) to 8-token unions but kept the serial merge (2).
+// P30W2 = TWO launches in the P23 slot (disjoint tokens; host shapes only => HipGraph-invariant):
+//   (1) k_gqa_sparse_wmma_grouped_p23<.., kDenseOnly = true>: exact-dense 16-token chunks run P23's code unchanged => the QSA
+//       exact-dense (<= 2051) output is bit-identical to P23 / W15 / W12 (and therefore to the dense-attention gate);
+//   (2) k_gqa_sparse_wmma_bq8_p30w2: every SPARSE 16-token chunk as two 8-token blocks (P27's mapping, dense chunks exit) with an
+//       EXACT, deduplicated, sorted union built in parallel through an LDS bitmap instead of the serial merge:
+//       * window [w0, w0 + kWinP30) of key positions, one mask byte per position (bit t = token t of the block selects it);
+//         wave t scatters token t's sel entries of the window with ds_or_b32 (4 independent coalesced 128 B sel loads per round,
+//         the consumed prefix advances by popcount(ballot) -- the lists are ascending, k_qsa_select's contract), duplicates
+//         collapse into the same bit, negative entries / 0x7FFFFFFF padding are skipped exactly like P23's scan();
+//       * w0 = min over the 8 tokens of their next unconsumed entry (empty position ranges are skipped, never scanned);
+//       * the key table of the NEXT tile is the next <= 32 non-zero mask bytes from wave 0's cursor (32 positions per step:
+//         one ds_read_u8 + ballot + popcount rank; ~2-4 steps per tile at the observed 25-50 % union density) and ONE page-table
+//         lookup per slot after the loop (P23 issued it per merged key run as well);
+//       * a window rebuild (clear after B2, scatter after B3 + P V; both behind barriers the tile loop already has) happens
+//         when wave 0's cursor exhausts the window: every ~30 tiles at 8K, no extra barrier;
+//       * compute: P27's verbatim -- 4 head pairs x 2 key halves (WMMA columns = 2 heads x 8 tokens), per-key-half online softmax
+//         in log2 units merged once per block, P23's double-buffered table + register-prefetched K tile + V^T loads under the
+//         softmax, 4 LDS-only barriers per tile.
+//   Numerics (sparse blocks): BF16 WMMA (v_wmma_f32_16x16x16_bf16) with FP32 accumulation ONLY (FP8 / INT8 KV is dequantized to
+//   BF16 at staging exactly like P23), log2-domain exp2f softmax, the same keys / masks per (token, head) as P23 (the union order
+//   is ascending as P23's): outputs differ from P23 by FP32 rounding of the split online softmax only.
+// LDS (static): K | V^T union 16,896 + s_kptr 512 + s_sc 256 (1 B KV; 8 BF16) + bitmap kWinP30 (3,328) + masks 64 + slot offsets
+// 128 + next keys 64 + 16 = 21,264 B (1 B KV) / 21,016 B (BF16) <= 21,504 B: 3 WGs / WGP like P23 / P27.
+// VGPRs: P27's working set (o_acc 128 + V staging 16 + K staging 16 + s 8 + pb 4 + softmax / merge state) with the merge
+// state replaced by the cursor scan (<= 6 transient VGPRs on wave 0) and the scatter (<= 12 transient VGPRs, only live in the
+// rebuild branch after P V where s / pb are dead) -- at or below P27's peak; every array index is a compile-time constant.
+// Barriers: q4_lds_barrier only (s_wait_dscnt + s_barrier, never __syncthreads => no global_inv), none inside a lane- / wave-
+// dependent branch; every early return precedes the first barrier and is block-uniform. Atomics: LDS-scope relaxed ds_or only.
+constexpr uint32_t kBQ8P30  = 8u;      // tokens per sparse block (= waves: wave t scatters token t)
+constexpr uint32_t kWinP30  = 3328u;   // key positions per bitmap window (one mask byte each; 13 x 256)
+constexpr uint32_t kScatP30 = 4u;      // independent 32-entry sel loads per scatter round (128 entries)
+static_assert(kBQ8P30 == 2u * kP27Pairs && kBQ8P30 * 32u == 256u, "P30W2: 8 waves = 8 tokens = 4 head pairs x 2 key halves");
+static_assert(kWinP30 % 4u == 0u && kWinP30 >= kP27Pairs * 2u * 32u * 4u, "P30W2: bitmap words; the m / l exchange fits");
+
+std::atomic<int>      g_gqa_pf_qsa_p30w2_override{-1};
+std::atomic<uint64_t> g_gqa_pf_qsa_p30w2_launches{0};
+
+// MAGNETO_Q4_PF_QSA_P30W2: default on, exactly "0" disables. Read once and cached (HipGraph-invariant).
+bool gqa_pf_qsa_p30w2_env_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_QSA_P30W2");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
+// Relaxed, workgroup-scope LDS OR (ds_or_b32; no cache maintenance, no global_inv).
+__device__ __forceinline__ void p30w2_lds_or(uint32_t* p, uint32_t v) {
+    (void)__hip_atomic_fetch_or(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+}
+
+template <uint32_t kKvMode, bool kW17 = false>
+__global__ __launch_bounds__(256) void k_gqa_sparse_wmma_bq8_p30w2(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache, const int32_t* __restrict__ page_table, uint32_t max_pages,
+    uint32_t page_tokens, uint64_t page_stride, const int32_t* __restrict__ tok_pos,
+    const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ sel,
+    const int32_t* __restrict__ sel_count, uint32_t num_seqs, uint32_t sel_stride, uint16_t* __restrict__ out,
+    uint32_t nq, uint32_t nkv, [[maybe_unused]] const float* __restrict__ k_scales,
+    [[maybe_unused]] const float* __restrict__ v_scales, [[maybe_unused]] uint64_t scale_stride) {
+    __shared__ KVTileGrouped s_kv;
+    __shared__ uint64_t      s_kptr[2][kBK];
+    [[maybe_unused]] __shared__ uint32_t s_sc[2][kKvMode != 0u ? kBK : 1u];  // FP8 / INT8 only: per-slot scale index
+    __shared__ __attribute__((aligned(16))) uint32_t s_bm[kWinP30 / 4u];     // byte k: token mask of key w0 + k (+ m / l exchange)
+    __shared__ __attribute__((aligned(16))) uint8_t  s_mask[2][kBK];         // token mask of every tile slot
+    __shared__ int32_t  s_slot_off[kBK];                                     // wave 0: window offset of every slot
+    __shared__ int32_t  s_next[2][kBQ8P30];                                  // next unconsumed sel entry per token
+    __shared__ uint32_t s_nkeys[2];
+    __shared__ uint32_t s_rebuild[2];
+    static_assert(sizeof(KVTileGrouped) + 2u * kBK * 8u + 2u * (kKvMode != 0u ? kBK : 1u) * 4u + kWinP30 + 2u * kBK +
+                          kBK * 4u + 2u * kBQ8P30 * 4u + 4u * 4u <= 21504u,
+                  "P30W2 static LDS must stay <= 21504 B (3 WGs / WGP)");
+    static_assert(kBK * 8u == 256u && kW15VtChunks * 8u * 8u == kHd, "P30W2 V^T staging: 256 threads = 32 keys x 8 lanes");
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t w     = tid >> 5;
+    const uint32_t hp    = w & 3u;   // head pair: Q heads 2 hp, 2 hp + 1 of the KV head
+    const uint32_t kh    = w >> 2;   // key half of every 32-key tile
+    const uint32_t kvh   = blockIdx.y;
+    const uint32_t ratio = nq / nkv;
+    uint16_t* const s_k  = s_kv.k;
+    const uint8_t* const s_bm8 = reinterpret_cast<const uint8_t*>(&s_bm[0]);
+
+    // ---- block -> (16-token chunk of P23's mapping, 8-token half): P27 verbatim ----
+    uint32_t total16 = 0u;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t b0 = cu_seqlens[s];
+        const int32_t b1 = cu_seqlens[s + 1u];
+        total16 += (b1 > b0) ? (uint32_t(b1 - b0) + kBQ - 1u) / kBQ : 0u;
+    }
+    if (blockIdx.x >= 2u * total16) return;  // block-uniform (padding / stall-avoidance blocks)
+    const uint32_t half = blockIdx.x & 1u;
+    const uint32_t blk  = kW17 ? (total16 - 1u - (blockIdx.x >> 1)) : (blockIdx.x >> 1);  // [P17-W17] heaviest-first
+    uint32_t tc0 = 0u, nrows16 = 0u, first = 0u;
+    bool     found = false;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t  b0  = cu_seqlens[s];
+        const int32_t  b1  = cu_seqlens[s + 1u];
+        const uint32_t len = (b1 > b0) ? uint32_t(b1 - b0) : 0u;
+        const uint32_t nch = (len + kBQ - 1u) / kBQ;
+        if (blk < first + nch) {
+            tc0     = uint32_t(b0) + (blk - first) * kBQ;
+            nrows16 = min(kBQ, uint32_t(b1) - tc0);
+            found   = true;
+            break;
+        }
+        first += nch;
+    }
+    if (!found) return;
+
+    // P23's slot rule over the WHOLE 16-token chunk (both halves and the dense-only P23 launch agree on it).
+    int32_t slot = -1;
+    for (uint32_t r = 0u; r < nrows16; ++r) {
+        const int32_t sl = tok_slot[tc0 + r];
+        if (slot < 0 && sl >= 0 && tok_pos[tc0 + r] >= 0) slot = sl;
+    }
+    // P23's exact-dense predicate over the 16-token chunk, evaluated redundantly by every wave (wave-uniform, identical in all
+    // waves => block-uniform exit without a barrier). Dense chunks belong to the kDenseOnly P23 launch.
+    {
+        const bool    q_act = lane < nrows16;
+        const bool    ok_q  = q_act && slot >= 0 && tok_slot[tc0 + lane] == slot && tok_pos[tc0 + lane] >= 0;
+        const int32_t qp    = ok_q ? tok_pos[tc0 + lane] : -1;
+        const int32_t cnt   = ok_q ? max(0, sel_count[tc0 + lane]) : 0;
+        const bool    d_ok  = !q_act || (qp >= 0 && qp <= 2050 && cnt == qp + 1);
+        const uint32_t any_bad = static_cast<uint32_t>(__ballot(!d_ok));
+        int32_t       mq    = q_act ? qp : -1;
+        mq                  = max(mq, __shfl_xor(mq, 1, 32));
+        mq                  = max(mq, __shfl_xor(mq, 2, 32));
+        mq                  = max(mq, __shfl_xor(mq, 4, 32));
+        mq                  = max(mq, __shfl_xor(mq, 8, 32));
+        const int32_t mq0   = __shfl(mq, 0, 32);
+        if (slot >= 0 && mq0 >= 0 && any_bad == 0u) return;  // block-uniform: exact-dense chunk
+    }
+    if (nrows16 <= half * kBQ8P30) return;  // block-uniform: empty second half of a short chunk
+    const uint32_t t0    = tc0 + half * kBQ8P30;
+    const uint32_t nrows = min(kBQ8P30, nrows16 - half * kBQ8P30);
+
+    // ---- wave w owns token w of the block for the union scatter (P23's per-query validity / count rule) ----
+    const bool     tok_ok  = (w < nrows) && (slot >= 0) && (tok_slot[t0 + w] == slot) && (tok_pos[t0 + w] >= 0);
+    const uint32_t tok_cnt = tok_ok ? uint32_t(max(0, sel_count[t0 + w])) : 0u;
+    const int32_t* tok_sel = sel + uint64_t(t0 + (w < nrows ? w : 0u)) * sel_stride;
+    uint32_t       tok_idx = 0u;  // first unconsumed entry of this wave's list (wave-uniform)
+    // Consume this token's entries below w0 + wlen: negatives are skipped (P23's `v > last` with last = -1), entries in
+    // [w0, w0 + wlen) set bit w of their mask byte. Ascending lists => the consumed entries are a prefix of every 128-entry
+    // round. Returns the next unconsumed entry (0x7FFFFFFF = none). Wave-uniform loop, called by all 32 lanes.
+    auto scatter = [&](uint32_t w0, uint32_t wlen) -> int32_t {
+        while (tok_idx < tok_cnt) {
+            int32_t v[kScatP30];
+#pragma unroll
+            for (uint32_t j = 0u; j < kScatP30; ++j) {
+                const uint32_t i = tok_idx + j * 32u + lane;
+                v[j]             = (i < tok_cnt) ? tok_sel[i] : 0x7FFFFFFF;
+            }
+            uint32_t taken = 0u;
+#pragma unroll
+            for (uint32_t j = 0u; j < kScatP30; ++j) {
+                const uint32_t o    = uint32_t(v[j]) - w0;
+                const bool     in_w = (v[j] >= 0) && (v[j] != 0x7FFFFFFF) && (o < wlen);
+                if (in_w) p30w2_lds_or(&s_bm[o >> 2], (1u << w) << ((o & 3u) * 8u));
+                taken += static_cast<uint32_t>(__popc(static_cast<uint32_t>(__ballot((v[j] < 0) || in_w))));
+            }
+            tok_idx += taken;
+            if (taken < kScatP30 * 32u) break;
+        }
+        return (tok_idx < tok_cnt) ? tok_sel[tok_idx] : 0x7FFFFFFF;
+    };
+    // Smallest next entry over the 8 tokens (block-uniform; LDS after a barrier).
+    auto next_min = [&](uint32_t p) -> int32_t {
+        int32_t m = s_next[p][0];
+#pragma unroll
+        for (uint32_t t = 1u; t < kBQ8P30; ++t) m = min(m, s_next[p][t]);
+        return static_cast<int32_t>(q4_uniform_u32(static_cast<uint32_t>(m)));
+    };
+
+    // ---- prologue: skip negative entries, clear the bitmap, first window ----
+    {
+        const int32_t nx = scatter(0u, 0u);
+        if (lane == 0u) s_next[0][w] = nx;
+    }
+    for (uint32_t i = tid; i < kWinP30 / 4u; i += 256u) s_bm[i] = 0u;
+    q4_lds_barrier();
+    uint32_t par   = 0u;  // s_next[par]: every token's next entry past the current window
+    uint32_t wbase = 0u;  // current window base (block-uniform)
+    const int32_t first_key = next_min(0u);
+    const bool    any_keys  = first_key != 0x7FFFFFFF;  // block-uniform
+    if (any_keys) {
+        wbase            = uint32_t(first_key);
+        const int32_t nx = scatter(wbase, kWinP30);
+        if (lane == 0u) s_next[1][w] = nx;
+        par = 1u;
+    }
+    q4_lds_barrier();
+
+    const uint32_t     col       = lane & 15u;  // WMMA B / C column (S^T / O^T); also the A row (key) index of S^T
+    const uint32_t     hh        = lane >> 4;
+    const uint32_t     qtok      = col & 7u;    // token of the column inside the block
+    const uint32_t     hq        = kvh * ratio + 2u * hp + (col >> 3);
+    const bool         pt_pow2   = (page_tokens & (page_tokens - 1u)) == 0u;
+    const uint32_t     pt_shift  = pt_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int32_t>(page_tokens)) - 1) : 0u;
+    const uint32_t     pt_mask   = page_tokens - 1u;
+    constexpr uint64_t kRowBytes = uint64_t(kHd) * (kKvMode != 0u ? 1u : 2u);
+    const bool         q_in      = qtok < nrows;
+    const uint16_t*    qrow      = q + (uint64_t(t0 + (q_in ? qtok : 0u)) * nq + hq) * kHd;
+    const int32_t*     pt_row    = page_table + (slot >= 0 ? uint64_t(uint32_t(slot)) * max_pages : 0ull);
+
+    v8f32 o_acc[16];
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 16u; ++dt) {
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt][v] = 0.0f;
+    }
+    float    m_run  = kNeg;  // log2 units (P23's sparse math), this wave's key half only
+    float    l_part = 0.0f;
+    uint32_t cur    = 1u;    // table half of the current tile (the first table is built into half 0 = cur ^ 1)
+    uint32_t n_cur  = 0u;    // keys of the current tile (0: no current tile / bubble)
+    uint32_t cursor = any_keys ? 0u : kWinP30;  // wave 0: next unscanned position of the window (no keys: exhausted)
+    uint4    vb[kW15VtChunks];  // V^T staging registers (BF16)
+    uint2    vq[kW15VtChunks];  // V^T staging registers (FP8 / INT8 raw codes)
+    float    vsc = 0.0f;        // FP8 / INT8 row scale of this thread's V row
+#pragma unroll
+    for (uint32_t cq = 0u; cq < kW15VtChunks; ++cq) {
+        vb[cq] = make_uint4(0u, 0u, 0u, 0u);
+        vq[cq] = make_uint2(0u, 0u);
+    }
+
+    while (true) {
+        const uint32_t nb = cur ^ 1u;  // table half being built for the next tile
+        v8f32          sv;
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) sv[v] = 0.0f;
+        if (n_cur != 0u) {  // block-uniform
+#pragma unroll 4
+            for (uint32_t ks = 0u; ks < 16u; ++ks) {
+                const uint4 qu = q_in ? *reinterpret_cast<const uint4*>(qrow + ks * 16u + hh * 8u)
+                                      : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 ka = *reinterpret_cast<const uint4*>(&s_k[(kh * 16u + col) * kKStride + ks * 16u + hh * 8u]);
+                sv             = wmma_bf16(u4_to_v8bf16(ka), u4_to_v8bf16(qu), sv);
+            }
+            // V^T global loads of the current tile (W15 / P23): consumed only after B2.
+            vt_w15_load<kKvMode>(vb, vq, vsc, v_cache, v_scales, s_kptr[cur], s_sc[cur], tid);
+        }
+
+        // ---- softmax of this wave's key half (P27's log2-domain math; 8-bit token masks) ----
+        uint4 pb = make_uint4(0u, 0u, 0u, 0u);
+        if (n_cur != 0u) {  // block-uniform
+            float       mt = kNeg;
+            const uint2 mk = *reinterpret_cast<const uint2*>(&s_mask[cur][kh * 16u + hh * 8u]);
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                const uint32_t m  = ((v < 4u ? mk.x : mk.y) >> ((v & 3u) * 8u)) & 0xFFu;
+                const bool     ok = q_in && (((m >> qtok) & 1u) != 0u);
+                sv[v]             = ok ? sv[v] * kScoreLog2 : kNeg;
+                mt                = fmaxf(mt, sv[v]);
+            }
+            mt                = fmaxf(mt, __shfl_xor(mt, 16, 32));
+            const float m_new = fmaxf(m_run, mt);
+            const float corr  = exp2f(m_run - m_new);
+            float       psum  = 0.0f;
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                sv[v] = (sv[v] > kNegHalf) ? exp2f(sv[v] - m_new) : 0.0f;
+                psum += sv[v];
+            }
+            l_part = l_part * corr + psum;
+            m_run  = m_new;
+            if (__any(corr != 1.0f)) {
+#pragma unroll
+                for (uint32_t dt = 0u; dt < 16u; ++dt) {
+#pragma unroll
+                    for (uint32_t v = 0u; v < 8u; ++v) o_acc[dt][v] *= corr;
+                }
+            }
+            pb = make_uint4(bf_pack2(sv[0], sv[1]), bf_pack2(sv[2], sv[3]), bf_pack2(sv[4], sv[5]), bf_pack2(sv[6], sv[7]));
+        }
+        // ---- wave 0: table of the NEXT tile into half nb = the next <= 32 non-zero mask bytes from the cursor ----
+        if (w == 0u) {
+            uint32_t r = 0u;
+            while (r < kBK && cursor < kWinP30) {  // wave-uniform (r / cursor derive from ballots)
+                const uint32_t pos  = cursor + lane;
+                const uint32_t mb   = (pos < kWinP30) ? uint32_t(s_bm8[pos]) : 0u;
+                const uint32_t bal  = static_cast<uint32_t>(__ballot(mb != 0u));
+                const uint32_t rank = static_cast<uint32_t>(__popc(bal & ((1u << lane) - 1u)));
+                const uint32_t need = kBK - r;
+                if (mb != 0u && rank < need) {
+                    s_slot_off[r + rank] = int32_t(pos);
+                    s_mask[nb][r + rank] = static_cast<uint8_t>(mb);
+                }
+                const uint32_t cnt = static_cast<uint32_t>(__popc(bal));
+                if (cnt >= need) {  // the tile is full: resume right after its last key
+                    const uint32_t lastb = static_cast<uint32_t>(__ballot(mb != 0u && rank == need - 1u));
+                    cursor += static_cast<uint32_t>(__ffs(static_cast<int32_t>(lastb)));
+                    r = kBK;
+                } else {
+                    cursor += 32u;
+                    r += cnt;
+                }
+            }
+            bool want_rb = false;
+            if (cursor >= kWinP30) {  // wave-uniform: window exhausted -> rebuild iff any token has entries left
+                int32_t m = s_next[par][0];
+#pragma unroll
+                for (uint32_t t = 1u; t < kBQ8P30; ++t) m = min(m, s_next[par][t]);
+                want_rb = m != 0x7FFFFFFF;
+            }
+            uint64_t off = kNoRow;
+            [[maybe_unused]] uint32_t sidx = 0u;  // FP8 / INT8 scale float index of the row
+            if (lane < r) {
+                const uint32_t upos  = wbase + uint32_t(s_slot_off[lane]);
+                const uint32_t p_idx = pt_pow2 ? (upos >> pt_shift) : (upos / page_tokens);
+                if (p_idx < max_pages) {
+                    const int32_t  page = pt_row[p_idx];
+                    const uint32_t row  = pt_pow2 ? (upos & pt_mask) : (upos % page_tokens);
+                    off                 = uint64_t(page) * page_stride + (uint64_t(row) * nkv + kvh) * kRowBytes;
+                    if constexpr (kKvMode != 0u) {
+                        sidx = static_cast<uint32_t>(uint64_t(page) * scale_stride + uint64_t(row) * nkv + kvh);
+                    }
+                }
+            } else {
+                s_mask[nb][lane] = static_cast<uint8_t>(0u);
+            }
+            s_kptr[nb][lane] = off;
+            if constexpr (kKvMode != 0u) s_sc[nb][lane] = sidx;
+            if (lane == 0u) {
+                s_nkeys[nb]   = r;
+                s_rebuild[nb] = want_rb ? 1u : 0u;
+            }
+        }
+
+        q4_lds_barrier();  // B2: K tile reads done (V^T aliases it); the next table (half nb) is published
+
+        const uint32_t n_next  = q4_uniform_u32(s_nkeys[nb]);
+        const bool     rebuild = q4_uniform_u32(s_rebuild[nb]) != 0u;
+        if (n_cur != 0u) vt_w15_store<kKvMode>(s_kv.vt, tid, vb, vq, vsc);
+        uint32_t nwin = 0u;
+        if (rebuild) {  // block-uniform: next window base + clear (wave 0's bitmap reads all precede B2)
+            nwin = uint32_t(next_min(par));
+            for (uint32_t i = tid; i < kWinP30 / 4u; i += 256u) s_bm[i] = 0u;
+        }
+        // K tile of the next tile into registers (P23 verbatim: rows r = it * 8 + w, 16 B column = lane; kNoRow -> +0).
+        [[maybe_unused]] uint4 kb4[4];
+        [[maybe_unused]] uint2 kq2[4];
+        [[maybe_unused]] float ksc[4];
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t r   = it * 8u + w;
+            const uint64_t off = s_kptr[nb][r];
+            const bool     ok  = off != kNoRow;
+            kb4[it]            = make_uint4(0u, 0u, 0u, 0u);
+            kq2[it]            = make_uint2(0u, 0u);
+            ksc[it]            = 0.0f;
+            if constexpr (kKvMode != 0u) {
+                if (ok) {
+                    kq2[it] = *reinterpret_cast<const uint2*>(k_cache + off + lane * 8u);
+                    ksc[it] = k_scales[sc_at<kKvMode>(s_sc[nb], r)];
+                }
+            } else {
+                if (ok) kb4[it] = *reinterpret_cast<const uint4*>(k_cache + off + lane * 16u);
+            }
+        }
+        q4_lds_barrier();  // B3: V^T staged; the bitmap is clear (rebuild)
+
+        if (n_cur != 0u) {  // block-uniform: P V over this wave's 16 keys (V^T chunks 2 kh + hh)
+#pragma unroll
+            for (uint32_t dt = 0u; dt < 16u; ++dt) {
+                const uint32_t d  = dt * 16u + col;
+                const uint32_t sw = (d >> 3) & 3u;
+                const uint4    va = s_kv.vt[d][(2u * kh + hh) ^ sw];
+                o_acc[dt]         = wmma_bf16(u4_to_v8bf16(va), u4_to_v8bf16(pb), o_acc[dt]);
+            }
+        }
+        if (rebuild) {  // block-uniform: scatter the next window (read by wave 0's build after B0' / B1)
+            wbase            = nwin;
+            const int32_t nx = scatter(wbase, kWinP30);
+            if (lane == 0u) s_next[par ^ 1u][w] = nx;
+            par ^= 1u;
+            cursor = 0u;
+        }
+        if (n_next == 0u && !rebuild) break;  // block-uniform
+
+        q4_lds_barrier();  // B0': every wave done reading V^T (aliases the K tile)
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t r = it * 8u + w;
+            uint4          u = kb4[it];
+            if constexpr (kKvMode == 2u) u = kv_dequant8_q8(kq2[it], ksc[it]);
+            else if constexpr (kKvMode == 1u) u = kv_dequant8(kq2[it], ksc[it]);
+            *reinterpret_cast<uint4*>(&s_k[r * kKStride + lane * 8u]) = u;
+        }
+        q4_lds_barrier();  // B1: K tile staged; the scattered window is complete
+
+        cur   = nb;
+        n_cur = n_next;
+    }
+
+    // ---- merge the two key halves of every column: waves kh = 1 -> LDS -> waves kh = 0 (P27 verbatim, m / l in the bitmap) ----
+    q4_lds_barrier();  // every wave done reading the last V^T tile (the exchange aliases s_kv) and the bitmap
+    float* const xo  = reinterpret_cast<float*>(&s_kv);
+    float* const xml = reinterpret_cast<float*>(&s_bm[0]);
+    if (kh == 1u) {
+        xml[(hp * 2u + 0u) * 32u + lane] = m_run;
+        xml[(hp * 2u + 1u) * 32u + lane] = l_part;
+    }
+    float c0 = 1.0f, c1 = 0.0f;
+#pragma unroll
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        if (kh == 1u) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) xo[((hp * 4u + i) * 8u + v) * 32u + lane] = o_acc[pass * 4u + i][v];
+            }
+        }
+        q4_lds_barrier();
+        if (kh == 0u) {
+            if (pass == 0u) {
+                const float m1 = xml[(hp * 2u + 0u) * 32u + lane];
+                const float l1 = xml[(hp * 2u + 1u) * 32u + lane];
+                const float mm = fmaxf(m_run, m1);
+                c0             = exp2f(m_run - mm);
+                c1             = exp2f(m1 - mm);
+                l_part         = l_part * c0 + l1 * c1;
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) {
+                    o_acc[pass * 4u + i][v] = o_acc[pass * 4u + i][v] * c0 + xo[((hp * 4u + i) * 8u + v) * 32u + lane] * c1;
+                }
+            }
+        }
+        q4_lds_barrier();
+    }
+
+    if (kh != 0u || !q_in) return;  // lanes l and l ^ 16 share the column (and q_in): the xor-16 partner is active
+    const float    l    = l_part + __shfl_xor(l_part, 16, 32);
+    const float    inv  = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const uint64_t base = (uint64_t(t0 + qtok) * nq + hq) * kHd;
+#pragma unroll
+    for (uint32_t dt = 0u; dt < 16u; ++dt) {
+        const uint32_t d0    = dt * 16u + hh * 8u;
+        const uint4    gu    = *reinterpret_cast<const uint4*>(gate + base + d0);
+        const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
+        float          o[8];
+#pragma unroll
+        for (uint32_t v = 0u; v < 8u; ++v) {
+            const float g = __uint_as_float((gw[v >> 1] << ((v & 1u) ? 0u : 16u)) & 0xFFFF0000u);
+            o[v]          = o_acc[dt][v] * inv * (1.0f / (1.0f + expf(-g)));
+        }
+        *reinterpret_cast<uint4*>(out + base + d0) =
+            make_uint4(bf_pack2(o[0], o[1]), bf_pack2(o[2], o[3]), bf_pack2(o[4], o[5]), bf_pack2(o[6], o[7]));
+    }
 }
 
 // ==== [P21-W1] k_gqa_sparse_wmma_grouped_p21: split-D grouped sparse QSA (2 waves per Q head, Q resident in VGPRs) ===========
@@ -8253,6 +9189,30 @@ uint64_t qwen4_gqa_pf_qsa_p23_launches_for_test() { return g_gqa_pf_qsa_p23_laun
 
 void qwen4_gqa_reset_pf_qsa_p23_launches_for_test() { g_gqa_pf_qsa_p23_launches.store(0u, std::memory_order_relaxed); }
 
+// [P27] MAGNETO_Q4_PF_QSA_P27 hooks (declared in qwen4_gqa_internal.hpp).
+void qwen4_gqa_set_pf_qsa_p27_override_for_test(int mode) {
+    g_gqa_pf_qsa_p27_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      qwen4_gqa_get_pf_qsa_p27_override_for_test() { return g_gqa_pf_qsa_p27_override.load(std::memory_order_relaxed); }
+bool     qwen4_gqa_pf_qsa_p27_env_enabled_for_test() { return gqa_pf_qsa_p27_env_enabled(); }
+uint64_t qwen4_gqa_pf_qsa_p27_launches_for_test() { return g_gqa_pf_qsa_p27_launches.load(std::memory_order_relaxed); }
+void     qwen4_gqa_reset_pf_qsa_p27_launches_for_test() { g_gqa_pf_qsa_p27_launches.store(0u, std::memory_order_relaxed); }
+
+// [P30W2] MAGNETO_Q4_PF_QSA_P30W2 hooks (declared in qwen4_gqa_wmma.hpp).
+void qwen4_gqa_set_pf_qsa_p30w2_override_for_test(int mode) {
+    g_gqa_pf_qsa_p30w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_gqa_get_pf_qsa_p30w2_override_for_test() {
+    return g_gqa_pf_qsa_p30w2_override.load(std::memory_order_relaxed);
+}
+bool qwen4_gqa_pf_qsa_p30w2_env_enabled_for_test() { return gqa_pf_qsa_p30w2_env_enabled(); }
+uint64_t qwen4_gqa_pf_qsa_p30w2_launches_for_test() {
+    return g_gqa_pf_qsa_p30w2_launches.load(std::memory_order_relaxed);
+}
+void qwen4_gqa_reset_pf_qsa_p30w2_launches_for_test() {
+    g_gqa_pf_qsa_p30w2_launches.store(0u, std::memory_order_relaxed);
+}
+
 // [P24-W2] test hooks (MAGNETO_Q4_PF_QSA_BQ4_P24; declared in qwen4_gqa_internal.hpp):
 // -1 = env / default (1 = bq4, 2 = bq8, 0 = P23 kBQ=16; unpinned production dispatch only), 0 = off (P23 / W15),
 // 1 = bq4, 2 = bq8 (> 0 forces the chosen mode wherever the W15 slot is reached and geometry fits).
@@ -8590,6 +9550,84 @@ Status gqa_sparse_wmma_run_t(const GqaSparseWmmaArgs& a) {
                         }
                         g_gqa_pf_qsa_bq4_p24_launches.fetch_add(1u, std::memory_order_relaxed);
                         g_gqa_pf_qsa_bq4_p24_mode2_launches.fetch_add(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                    // [P27] MAGNETO_Q4_PF_QSA_P27: exact-dense 16-token blocks on P23<.., kDenseOnly> (bit-identical), sparse chunks
+                    // on k_gqa_sparse_wmma_bq8_p27 (two 8-token union blocks each). Activation (the P24 rule): the test override
+                    // (> 0) always when the geometry fits; otherwise ONLY the unpinned production default dispatch (no pinned 7b /
+                    // W10 / W12 / W15 / W17 / P20 / P21 / P23 / BQ4_P24 test override). The W15 / W17 slot counters keep counting.
+                    const int  ov_p27   = g_gqa_pf_qsa_p27_override.load(std::memory_order_relaxed);
+                    const bool p27_geom = (a.nq == kGqaSparseWmmaRatio * a.nkv) && (a.sel != nullptr) && (a.sel_count != nullptr);
+                    const bool use_p27  =
+                        p27_geom && ((ov_p27 > 0) ||
+                                     (ov_p27 < 0 && gqa_pf_qsa_p27_env_enabled() && !pinned && ov_w12 < 0 && ov_w10 < 0 &&
+                                      ov_w15 < 0 && ov_p20 < 0 && ov_p21 < 0 && ov_p24 < 0 &&
+                                      g_gqa_w17_override.load(std::memory_order_relaxed) < 0 &&
+                                      g_gqa_pf_qsa_p23_override.load(std::memory_order_relaxed) < 0));
+                    if (use_p27) {
+                        // Upper bound of 2 x sum_s ceil(len_s / 16) from host shapes only (HipGraph-invariant); 8 waves per block.
+                        const uint32_t gx27 = moe_grid_avoid_stall(a.nkv, 2u * chunks, 8u);
+                        if (gqa_w17_enabled()) {
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_grouped_p23<kMode, true, true>), dim3(gx, a.nkv), dim3(256), 0,
+                                             st, a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_bq8_p27<kMode, true>), dim3(gx27, a.nkv), dim3(256), 0, st,
+                                             a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            g_gqa_w17_launches.fetch_add(1u, std::memory_order_relaxed);
+                        } else {
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_grouped_p23<kMode, false, true>), dim3(gx, a.nkv), dim3(256), 0,
+                                             st, a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_bq8_p27<kMode, false>), dim3(gx27, a.nkv), dim3(256), 0, st,
+                                             a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                        }
+                        g_gqa_pf_qsa_p27_launches.fetch_add(1u, std::memory_order_relaxed);
+                        g_gqa_w15_launches.fetch_add(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                    // [P30W2] MAGNETO_Q4_PF_QSA_P30W2 (default 1; exactly "0" disables): exact-dense 16-token chunks on
+                    // P23<.., kDenseOnly> (bit-identical), sparse chunks on k_gqa_sparse_wmma_bq8_p30w2 (bitmap-union 8-token
+                    // blocks). Activation: the test override (> 0) always when the geometry fits; otherwise ONLY the unpinned
+                    // production default dispatch (no pinned 7b / W10 / W12 / W15 / W17 / P20 / P21 / BQ4_P24 / P23 / P27 test
+                    // override). Same grids as P27 (HipGraph-invariant host shapes); the W15 / W17 slot counters keep counting.
+                    const int  ov_p30w2  = g_gqa_pf_qsa_p30w2_override.load(std::memory_order_relaxed);
+                    const bool use_p30w2 =
+                        p27_geom && ((ov_p30w2 > 0) ||
+                                     (ov_p30w2 < 0 && gqa_pf_qsa_p30w2_env_enabled() && !pinned && ov_w12 < 0 &&
+                                      ov_w10 < 0 && ov_w15 < 0 && ov_p20 < 0 && ov_p21 < 0 && ov_p24 < 0 && ov_p27 < 0 &&
+                                      g_gqa_w17_override.load(std::memory_order_relaxed) < 0 &&
+                                      g_gqa_pf_qsa_p23_override.load(std::memory_order_relaxed) < 0));
+                    if (use_p30w2) {
+                        // Upper bound of 2 x sum_s ceil(len_s / 16) from host shapes only; 8 waves per block (stall-avoided).
+                        const uint32_t gx30 = moe_grid_avoid_stall(a.nkv, 2u * chunks, 8u);
+                        if (gqa_w17_enabled()) {
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_grouped_p23<kMode, true, true>), dim3(gx, a.nkv), dim3(256), 0,
+                                             st, a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_bq8_p30w2<kMode, true>), dim3(gx30, a.nkv), dim3(256), 0, st,
+                                             a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            g_gqa_w17_launches.fetch_add(1u, std::memory_order_relaxed);
+                        } else {
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_grouped_p23<kMode, false, true>), dim3(gx, a.nkv), dim3(256), 0,
+                                             st, a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                            Q4_SPARSE_LAUNCH((k_gqa_sparse_wmma_bq8_p30w2<kMode, false>), dim3(gx30, a.nkv), dim3(256), 0, st,
+                                             a.q, a.gate, a.k_cache, a.v_cache, a.page_table, a.max_pages, a.page_tokens,
+                                             a.page_stride, a.tok_pos, a.tok_slot, a.cu_seqlens, a.sel, a.sel_count,
+                                             a.num_seqs, a.sel_stride, a.out, a.nq, a.nkv);
+                        }
+                        g_gqa_pf_qsa_p30w2_launches.fetch_add(1u, std::memory_order_relaxed);
+                        g_gqa_w15_launches.fetch_add(1u, std::memory_order_relaxed);
                         return;
                     }
                     if (gqa_pf_qsa_p23_on()) {

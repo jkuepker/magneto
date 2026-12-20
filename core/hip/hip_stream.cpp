@@ -3,6 +3,7 @@
 #include "hip_internal.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,6 +11,10 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>  // _mm_pause (HipStreamImpl::synchronize_spin)
+#endif
 
 namespace magneto {
 
@@ -298,6 +303,28 @@ public:
 
     Status synchronize() override {
         return hip_detail::hip_status(hipStreamSynchronize(stream_), "hipStreamSynchronize");
+    }
+
+    // [P28] Polls `hipStreamQuery` (with `_mm_pause` on x86-64) for up to `max_spin_us`, then blocks in
+    // `hipStreamSynchronize`. hipSuccess => Ok; any error other than hipErrorNotReady is returned like `synchronize()`
+    // returns its own (`hip_status`). Device binding: like `synchronize()`, a stream query needs no current device.
+    Status synchronize_spin(uint32_t max_spin_us) override {
+        if (max_spin_us == 0u) return synchronize();
+        hipError_t q = hipStreamQuery(stream_);
+        if (q == hipSuccess) return Status::Ok();
+        if (q != hipErrorNotReady) return hip_detail::hip_status(q, "hipStreamQuery");
+        const auto t0    = std::chrono::steady_clock::now();
+        const auto limit = std::chrono::microseconds(max_spin_us);
+        for (;;) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+            q = hipStreamQuery(stream_);
+            if (q == hipSuccess) return Status::Ok();
+            if (q != hipErrorNotReady) return hip_detail::hip_status(q, "hipStreamQuery");
+            if (std::chrono::steady_clock::now() - t0 >= limit) break;
+        }
+        return synchronize();
     }
 
     Status begin_capture() override {

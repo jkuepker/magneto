@@ -324,8 +324,14 @@ Status SafetensorsIndex::load_directory_index(const std::string& dir, Safetensor
         return Status::Err(ErrorCode::IoError, "safetensors: not a directory: '" + dir + "'");
     }
 
-    // Optional HF shard index.
-    const fs::path index_path = fs::path(dir) / "model.safetensors.index.json";
+    // Optional HF shard index (standard `model.safetensors.index.json` or Mistral `consolidated.safetensors.index.json`).
+    fs::path index_path = fs::path(dir) / "model.safetensors.index.json";
+    if (!fs::is_regular_file(index_path, ec)) {
+        const fs::path consolidated_idx = fs::path(dir) / "consolidated.safetensors.index.json";
+        if (fs::is_regular_file(consolidated_idx, ec)) {
+            index_path = consolidated_idx;
+        }
+    }
     std::map<std::string, std::string> weight_map;
     const bool has_index = fs::is_regular_file(index_path, ec);
     std::set<std::string> shard_names;

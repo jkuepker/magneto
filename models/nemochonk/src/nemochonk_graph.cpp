@@ -1,0 +1,3423 @@
+// models/nemochonk/src/nemochonk_graph.cpp — NemoChonkGraph (TP = 1 / 2). See nemochonk_graph.hpp for the
+// equations. Pure C++20 host TU: zero HIP headers; zero runtime allocations inside `forward()` (one DeviceArena
+// per rank + pinned staging, all sized at create()).
+
+#include "nemochonk_graph.hpp"
+
+#include "nemochonk/config.hpp"
+#include "nemochonk/weights_nemochonk.hpp"
+#include "nemochonk_dsa_moe.hpp"
+#include "nemochonk_gdp_wmma.hpp"
+#include "nemochonk_linear.hpp"
+#include "nemochonk_mqa_wmma.hpp"
+#include "nemochonk_mtp_ops.hpp"
+#include "nemochonk_p2p.hpp"
+#include "nemochonk_wide_gdp.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+
+#define NC_TRY(expr)                              \
+    do {                                          \
+        ::magneto::Status _nc_st = (expr);        \
+        if (!_nc_st.ok()) return _nc_st;          \
+    } while (0)
+
+namespace magneto::nemochonk {
+
+namespace {
+
+Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "nemochonk_graph: " + m); }
+Status fmt_err(const std::string& m) { return Status::Err(ErrorCode::FormatError, "nemochonk_graph: " + m); }
+
+constexpr uint64_t kBf16 = 2, kF32 = 4, kI32 = 4;
+
+uint64_t align256(uint64_t b) { return nc_align256(b); }
+
+// Env knobs (read at create(); a set variable overrides the option).
+bool env_set(const char* name) {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] != '\0';
+}
+bool env_flag(const char* name, bool dflt) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return dflt;
+    return e[0] != '0';
+}
+uint32_t env_u32(const char* name, uint32_t dflt) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return dflt;
+    return uint32_t(std::strtoul(e, nullptr, 10));
+}
+
+DeviceView tail(const DeviceView& v, uint64_t off) { return v.slice(off, std::numeric_limits<uint64_t>::max()); }
+
+bool aligned16(const DeviceView& v) noexcept { return (v.gpu_addr() & 15u) == 0u; }
+
+// Int offsets of one step-descriptor region inside the blob (layout: tok | pos | slot | seq | tso (rows each) | cu
+// (S + 1) | seq_slot | seq_state_in (S each)).
+struct NcBlobOffs {
+    uint32_t tok = 0, pos = 0, slot = 0, seq = 0, tso = 0, cu = 0, sslot = 0, sin = 0;
+};
+
+// Device views of the step descriptor blob (see Impl::forward).
+struct NcStepDesc {
+    DeviceView token_ids;      // I32 [T]
+    DeviceView tok_pos;        // I32 [T]   absolute position
+    DeviceView tok_slot;       // I32 [T]   slot (page-table row)
+    DeviceView tok_seq;        // I32 [T]   sequence index within the step
+    DeviceView tok_state_out;  // I32 [T]   recurrent record written after token t (-1 = none)
+    DeviceView cu_seqlens;     // I32 [S + 1]
+    DeviceView seq_slot;       // I32 [S]
+    DeviceView seq_state_in;   // I32 [S]   recurrent record read (-1 = zero state)
+    uint32_t   num_tokens = 0;
+    uint32_t   num_seqs   = 0;
+    uint32_t   max_ctx    = 0;     // max (pos + 1) over the step
+    bool       sparse     = false; // max_ctx > index_topk: the DSA indexer runs (rows with pos + 1 <= topk stay dense)
+    uint32_t   idx_stride = 0;     // indexer scores stride (>= max_ctx; power-of-two bucket for T <= 64 steps so a
+                                   // captured HipGraph serves every context inside its bucket)
+};
+
+SlotStateView slot_state(const NcRecordView& r) noexcept { return SlotStateView{r.layer0, r.record_stride}; }
+
+// =====================================================================================================================
+// Kernel adapter — every call site in this file goes through `nck::*` (thin, typed wrappers over
+// nemochonk_wide_gdp.hpp / nemochonk_dsa_moe.hpp).
+// =====================================================================================================================
+namespace nck {
+
+inline Status wide_init(HipStream& st, const DeviceView& x, const DeviceView& streams, uint32_t T, uint32_t S,
+                        uint32_t dim) {
+    return launch_wide_residual_init(st, x, streams, T, S, dim);
+}
+
+inline Status wide_read_rmsnorm(HipStream& st, const DeviceView& streams, const DeviceView& read_logits,
+                                const DeviceView& norm_w, const DeviceView& out, uint32_t T, uint32_t S, uint32_t dim,
+                                float eps) {
+    return launch_wide_residual_read_rmsnorm(st, streams, read_logits, norm_w, out, T, S, dim, eps);
+}
+
+inline Status wide_write(HipStream& st, const DeviceView& streams, const DeviceView& update, const DeviceView& extra,
+                         const NcWideResidualViews& wr, float max_forget, uint32_t T, uint32_t S, uint32_t dim) {
+    return launch_wide_residual_write(st, streams, update, extra, wr.write_logits, wr.retention_logits, max_forget, T,
+                                      S, dim);
+}
+
+inline Status rmsnorm_bf16(HipStream& st, const DeviceView& x, const DeviceView& w, const DeviceView& out,
+                           uint32_t rows, uint32_t cols, float eps) {
+    return launch_rmsnorm_bf16(st, x, w, out, rows, cols, eps);
+}
+
+inline Status layernorm_bf16(HipStream& st, const DeviceView& x, const DeviceView& w, const DeviceView& b,
+                             const DeviceView& out, uint32_t rows, uint32_t cols, float eps) {
+    return launch_layernorm_bf16(st, x, w, b, out, rows, cols, eps);
+}
+
+inline Status embed_gather_tp(HipStream& st, const DeviceView& ids, const DeviceView& embed_local,
+                              const DeviceView& out, uint32_t T, uint32_t dim, uint32_t vbegin, uint32_t vend) {
+    return launch_embed_gather_tp(st, ids, embed_local, out, T, dim, vbegin, vend);
+}
+
+inline Status pack_qkv(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                       const DeviceView& out, uint32_t T, uint32_t qd, uint32_t kd, uint32_t vd) {
+    return launch_pack_qkv_bf16(st, q, k, v, out, T, qd, kd, vd);
+}
+
+inline Status split_qkv(HipStream& st, const DeviceView& in, const DeviceView& q, const DeviceView& k,
+                        const DeviceView& v, uint32_t T, uint32_t qd, uint32_t kd, uint32_t vd) {
+    return launch_split_qkv_bf16(st, in, q, k, v, T, qd, kd, vd);
+}
+
+inline Status gdp_conv1d_silu(HipStream& st, const DeviceView& qkv, const NcBlockViews& b, const NcRecordView& cs,
+                              const NcStepDesc& d, const DeviceView& out, uint32_t qd, uint32_t kd, uint32_t vd,
+                              uint32_t K) {
+    return launch_gdp_conv1d_silu(st, qkv, b.gdp_q_conv, b.gdp_k_conv, b.gdp_v_conv, out, slot_state(cs), d.cu_seqlens,
+                                  d.seq_state_in, d.tok_state_out, d.num_tokens, d.num_seqs, qd, kd, vd, K);
+}
+
+inline Status gdp_householder(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                              const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
+                              const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out, uint32_t nh,
+                              uint32_t hr) {
+    return launch_gdp_householder_step(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
+                                       d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, d.num_tokens, d.num_seqs, nh,
+                                       hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+}
+
+// [NC-W4] chunked WY prefill on BF16 WMMA: drop-in for gdp_householder (same contract, prefill gates).
+inline Status gdp_householder_wmma(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                                   const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
+                                   const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out, uint32_t nh,
+                                   uint32_t hr) {
+    return launch_gdp_householder_prefill_wmma(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
+                                               d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, d.num_tokens,
+                                               d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+}
+
+inline Status gdp_gated_rmsnorm(HipStream& st, const DeviceView& o, const DeviceView& gate, const DeviceView& w,
+                                const DeviceView& out, uint32_t T, uint32_t nh, uint32_t hd, float eps) {
+    return launch_gdp_gated_rmsnorm(st, o, gate, w, out, T, nh, hd, eps);
+}
+
+inline Status clamped_relu2(HipStream& st, const DeviceView& x, const DeviceView& out, uint64_t n, float c) {
+    return launch_clamped_relu2_bf16(st, x, out, n, c);
+}
+
+inline Status moe_router_topk(HipStream& st, const DeviceView& logits, const DeviceView& bias, const DeviceView& ids,
+                              const DeviceView& w, uint32_t T, uint32_t E, uint32_t k, float scale,
+                              bool bias_on_logits) {
+    return launch_moe_router_topk(st, logits, bias, ids, w, T, E, k, scale, bias_on_logits);
+}
+
+inline Status mxfp4_moe_forward(HipStream& st, const DeviceView& z, const DeviceView& ids, const DeviceView& w,
+                                const NcBlockViews& b, const DeviceView& workspace, const DeviceView& out, uint32_t T,
+                                uint32_t E, uint32_t k, uint32_t latent, uint32_t inter_local, float clamp) {
+    return launch_mxfp4_moe_forward(st, z, b.moe_w1_blocks, b.moe_w1_scales, b.moe_w2_blocks, b.moe_w2_scales, ids, w,
+                                    workspace, out, T, E, k, latent, inter_local, clamp);
+}
+
+inline Status mxfp4_moe_forward_grouped(HipStream& st, const DeviceView& z, const DeviceView& ids, const DeviceView& w,
+                                        const NcBlockViews& b, const DeviceView& workspace, const DeviceView& out,
+                                        uint32_t T, uint32_t E, uint32_t k, uint32_t latent, uint32_t inter_local,
+                                        float clamp) {
+    return launch_mxfp4_moe_forward_grouped(st, z, b.moe_w1_blocks, b.moe_w1_scales, b.moe_w2_blocks, b.moe_w2_scales,
+                                            ids, w, workspace, out, T, E, k, latent, inter_local, clamp);
+}
+
+// [NC-W4] FP8-WMMA grouped MoE: same contract / workspace / geometry predicate as mxfp4_moe_forward_grouped.
+inline Status mxfp4_moe_forward_grouped_fp8(HipStream& st, const DeviceView& z, const DeviceView& ids,
+                                            const DeviceView& w, const NcBlockViews& b, const DeviceView& workspace,
+                                            const DeviceView& out, uint32_t T, uint32_t E, uint32_t k, uint32_t latent,
+                                            uint32_t inter_local, float clamp) {
+    return launch_mxfp4_moe_forward_grouped_fp8(st, z, b.moe_w1_blocks, b.moe_w1_scales, b.moe_w2_blocks,
+                                                b.moe_w2_scales, ids, w, workspace, out, T, E, k, latent, inter_local,
+                                                clamp);
+}
+
+inline Status dsa_kv_cache_write(HipStream& st, const DeviceView& k, const DeviceView& v, const DeviceView& ik,
+                                 const NcDsaCacheView& c, const NcStepDesc& d, uint32_t hd, uint32_t ihd) {
+    return launch_dsa_kv_cache_write(st, k, v, ik, c.k, c.v, c.ik, c.page_table, d.tok_slot, d.tok_pos, d.num_tokens,
+                                     c.max_pages_per_slot, c.page_tokens, hd, ihd, c.ks, c.vs, c.iks);
+}
+
+inline Status gdp_conv1d_silu_split(HipStream& st, const DeviceView& qkv, const NcBlockViews& b, const NcRecordView& cs,
+                                    const NcStepDesc& d, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                                    uint32_t qd, uint32_t kd, uint32_t vd, uint32_t K) {
+    return launch_gdp_conv1d_silu_split(st, qkv, b.gdp_q_conv, b.gdp_k_conv, b.gdp_v_conv, q, k, v, slot_state(cs),
+                                        d.cu_seqlens, d.seq_state_in, d.tok_state_out, d.num_tokens, d.num_seqs, qd,
+                                        kd, vd, K);
+}
+
+// Rows [r0, r0 + n) of the step (q_idx / w_idx / tok_slot / tok_pos / out_topk_pos are row-sliced by the caller).
+inline Status dsa_indexer_topk(HipStream& st, const DeviceView& qi, const DeviceView& wi, const NcDsaCacheView& c,
+                               const DeviceView& tok_slot, const DeviceView& tok_pos, const DeviceView& scores,
+                               uint32_t scores_stride, const DeviceView& out_topk_pos, uint32_t n, uint32_t ih,
+                               uint32_t ihd, uint32_t topk, float weights_scale) {
+    return launch_dsa_indexer_topk(st, qi, wi, c.ik, c.page_table, tok_slot, tok_pos, scores, scores_stride,
+                                   out_topk_pos, n, c.max_pages_per_slot, c.page_tokens, ih, ihd, topk, weights_scale,
+                                   c.iks);
+}
+
+// `topk_pos` empty => exact dense attention over [0, pos_t] for every row.
+inline Status dsa_sparse_mqa(HipStream& st, const DeviceView& q, const NcDsaCacheView& c, const NcStepDesc& d,
+                             const DeviceView& topk_pos, const DeviceView& out, uint32_t nq, uint32_t hd,
+                             uint32_t topk) {
+    const float scale = 1.0f / std::sqrt(float(hd));
+    return launch_dsa_sparse_mqa(st, q, c.k, c.v, c.page_table, d.tok_slot, d.tok_pos, topk_pos, out, d.num_tokens,
+                                 c.max_pages_per_slot, c.page_tokens, nq, hd, topk, scale, c.ks, c.vs);
+}
+
+// [NC-W4] BF16-WMMA prefill MQA: drop-in for dsa_sparse_mqa (same contract, prefill gates).
+inline Status dsa_mqa_wmma(HipStream& st, const DeviceView& q, const NcDsaCacheView& c, const NcStepDesc& d,
+                           const DeviceView& topk_pos, const DeviceView& out, uint32_t nq, uint32_t hd, uint32_t topk) {
+    const float scale = 1.0f / std::sqrt(float(hd));
+    return launch_dsa_mqa_prefill_wmma(st, q, c.k, c.v, c.page_table, d.tok_slot, d.tok_pos, topk_pos, out,
+                                       d.num_tokens, c.max_pages_per_slot, c.page_tokens, nq, hd, topk, scale, c.ks,
+                                       c.vs);
+}
+
+} // namespace nck
+
+// =====================================================================================================================
+// View binding core: ONE size table shared by the name-lookup path (tests) and the loader-slot path (checkpoint).
+// =====================================================================================================================
+struct NcBindSource {
+    // View of `slot` for block `block` (-1 = global); `rel` = name relative to "layers.{i}." for BlockExtra.
+    std::function<DeviceView(int32_t block, NemoChonkSlot slot, std::string_view rel)> get;
+    // Human-readable name for error messages.
+    std::function<std::string(int32_t block, NemoChonkSlot slot, std::string_view rel)> name;
+    // Optional fused GDP wqkv (name-lookup path only).
+    std::function<DeviceView(int32_t block)> fused_wqkv;
+};
+
+bool is_ffn_side_slot(NemoChonkSlot s) noexcept {
+    using S = NemoChonkSlot;
+    return s == S::FfnNorm || s == S::FfnReadLogit || s == S::FfnWriteLogit || s == S::FfnRetentionLogit ||
+           s == S::DenseW1 || s == S::DenseW2 || s == S::DenseW3;
+}
+
+Status bind_core(const NemoChonkDims& dims, uint32_t tp, const NcBindSource& src, const NcPackWqkvFn* pack_wqkv,
+                 NemoChonkRankViews* out) {
+    if (out == nullptr || !src.get || !src.name) return bad("bind: null out / source");
+    NC_TRY(dims.validate(tp));
+    using S = NemoChonkSlot;
+    // Every view is checked against its exact TP-LOCAL byte size (BF16 = 2 B, F32 = 4 B, U8 = 1 B; a view up to the
+    // next 256 B is accepted) and sliced to exactly that size. A wrong dtype or an un-sharded tensor fails here.
+    std::string err;
+    auto check = [&](DeviceView v, const std::string& nm, uint64_t bytes) -> DeviceView {
+        if (!err.empty()) return DeviceView{};
+        if (!v.valid()) {
+            err = "missing tensor '" + nm + "'";
+            return DeviceView{};
+        }
+        if (v.size < bytes || v.size > align256(bytes)) {
+            err = "tensor '" + nm + "' has " + std::to_string(v.size) + " bytes, expected " + std::to_string(bytes) +
+                  " (TP-local, tp=" + std::to_string(tp) + ")";
+            return DeviceView{};
+        }
+        return v.slice(0, bytes);
+    };
+    auto need = [&](int32_t b, S s, uint64_t bytes, std::string_view rel = {}) -> DeviceView {
+        if (!err.empty()) return DeviceView{};
+        return check(src.get(b, s, rel), src.name(b, s, rel), bytes);
+    };
+    auto absent = [&](int32_t b, S s, const char* why) {
+        if (err.empty() && src.get(b, s, {}).valid()) err = "tensor '" + src.name(b, s, {}) + "' unsupported: " + why;
+    };
+
+    const uint64_t dim  = dims.dim;
+    const uint64_t nres = dims.num_residuals;
+    NemoChonkRankViews rv;
+    rv.embed          = need(-1, S::TokEmbeddings, uint64_t(dims.vocab_local(tp)) * dim * kBf16);
+    rv.output         = need(-1, S::OutputWeight, uint64_t(dims.vocab_local(tp)) * dim * kBf16);
+    rv.final_norm     = need(-1, S::NormWeight, dim * kBf16);
+    rv.readout_logits = need(-1, S::WideResidualReadLogit, nres * kF32);
+    rv.blocks.resize(dims.blocks.size());
+
+    for (const NcBlock& b : dims.blocks) {
+        if (!err.empty()) break;
+        NcBlockViews& v  = rv.blocks[b.block_idx];
+        const int32_t bi = int32_t(b.block_idx);
+        v.attn_wr.read_logits      = need(bi, S::AttReadLogit, nres * kF32);
+        v.attn_wr.write_logits     = need(bi, S::AttWriteLogit, nres * kF32);
+        v.attn_wr.retention_logits = need(bi, S::AttRetentionLogit, nres * kF32);
+        v.attention_norm           = need(bi, S::AttNorm, dim * kBf16);
+        if (b.mixer == NcMixerKind::Gdp) {
+            const uint64_t nh = dims.gdp_heads_local(tp), hr = dims.gdp_householder, od = dims.gdp_o_dim_local(tp);
+            const uint64_t qd = dims.gdp_q_dim_local(tp), kd = dims.gdp_k_dim_local(tp), vd = dims.gdp_v_dim_local(tp);
+            const uint64_t K  = dims.gdp_conv_kernel;
+            v.gdp_wq = need(bi, S::GdpWq, qd * dim * kBf16);
+            v.gdp_wk = need(bi, S::GdpWk, kd * dim * kBf16);
+            v.gdp_wv = need(bi, S::GdpWv, vd * dim * kBf16);
+            if (const DeviceView fused = src.fused_wqkv ? src.fused_wqkv(bi) : DeviceView{}; fused.valid()) {
+                v.gdp_wqkv = check(fused, "block " + std::to_string(bi) + " fused wqkv", (qd + kd + vd) * dim * kBf16);
+            } else if (pack_wqkv != nullptr && *pack_wqkv && err.empty()) {
+                NC_TRY((*pack_wqkv)(b.block_idx, v.gdp_wq, v.gdp_wk, v.gdp_wv, &v.gdp_wqkv));
+                v.gdp_wqkv = check(v.gdp_wqkv, "block " + std::to_string(bi) + " packed wqkv", (qd + kd + vd) * dim * kBf16);
+            }
+            v.gdp_wo_gate = need(bi, S::GdpWoGate, od * dim * kBf16);
+            v.gdp_w_decay = need(bi, S::GdpWDecay, nh * dim * kBf16);
+            v.gdp_w_beta  = need(bi, S::GdpWBeta, nh * hr * dim * kBf16);
+            v.gdp_q_conv  = need(bi, S::GdpQConv1d, qd * K * kBf16);
+            v.gdp_k_conv  = need(bi, S::GdpKConv1d, kd * K * kBf16);
+            v.gdp_v_conv  = need(bi, S::GdpVConv1d, vd * K * kBf16);
+            v.gdp_A_log   = need(bi, S::GdpALog, nh * kF32);
+            v.gdp_dt_bias = need(bi, S::GdpDtBias, nh * kF32);
+            // o_norm: per-channel [nv_local * dv] (real checkpoint, row-split) or shared [dv] (replicated).
+            if (err.empty()) {
+                const DeviceView on = src.get(bi, S::GdpONorm, {});
+                const uint64_t   full = od * kBf16, shared = uint64_t(dims.gdp_v_head_dim) * kBf16;
+                v.gdp_o_norm = check(on, src.name(bi, S::GdpONorm, {}), on.valid() && on.size >= full ? full : shared);
+            }
+            v.gdp_wo = need(bi, S::GdpWo, dim * od * kBf16);
+        } else {
+            const uint64_t qd = uint64_t(dims.dsa_heads_local(tp)) * dims.dsa_head_dim;
+            const uint64_t kd = uint64_t(dims.dsa_kv_heads) * dims.dsa_head_dim;
+            const uint64_t ih = dims.index_heads, ihd = dims.index_head_dim;
+            v.dsa_wq           = need(bi, S::DsaWq, qd * dim * kBf16);
+            v.dsa_wk           = need(bi, S::DsaWk, kd * dim * kBf16);
+            v.dsa_wv           = need(bi, S::DsaWv, kd * dim * kBf16);
+            v.dsa_wo           = need(bi, S::DsaWo, dim * qd * kBf16);
+            v.idx_wq_b         = need(bi, S::BlockExtra, ih * ihd * dim * kBf16, "attention.indexer.wq_b.weight");
+            v.idx_wk           = need(bi, S::BlockExtra, ihd * dim * kBf16, "attention.indexer.wk.weight");
+            v.idx_weights_proj = need(bi, S::BlockExtra, ih * dim * kBf16, "attention.indexer.weights_proj.weight");
+            v.idx_q_norm_w     = need(bi, S::BlockExtra, dim * kBf16, "attention.indexer.q_input_norm.weight");
+            v.idx_q_norm_b     = need(bi, S::BlockExtra, dim * kBf16, "attention.indexer.q_input_norm.bias");
+            v.idx_k_norm_w     = need(bi, S::BlockExtra, ihd * kBf16, "attention.indexer.k_norm.weight");
+            v.idx_k_norm_b     = need(bi, S::BlockExtra, ihd * kBf16, "attention.indexer.k_norm.bias");
+        }
+        if (!b.has_ffn()) continue;
+        v.ffn_wr.read_logits      = need(bi, S::FfnReadLogit, nres * kF32);
+        v.ffn_wr.write_logits     = need(bi, S::FfnWriteLogit, nres * kF32);
+        v.ffn_wr.retention_logits = need(bi, S::FfnRetentionLogit, nres * kF32);
+        v.ffn_norm                = need(bi, S::FfnNorm, dim * kBf16);
+        if (b.ffn == NcFfnKind::Dense) {
+            const uint64_t hl = dims.hidden_local(tp);
+            v.ffn_w1 = need(bi, S::DenseW1, hl * dim * kBf16);
+            v.ffn_w2 = need(bi, S::DenseW2, dim * hl * kBf16);
+            absent(bi, S::DenseW3, "gated (w3) dense FFN; NemoChonk uses clamped_relu2(w1 x)");
+        } else {
+            const uint64_t E = dims.num_experts, lat = dims.expert_latent_dim, il = dims.expert_hidden_local(tp);
+            const uint64_t sl = dims.shared_hidden_local(tp);
+            v.moe_reader_logits = need(bi, S::ShortcutReadLogit, nres * kF32);
+            v.moe_pre_norm      = need(bi, S::ShortcutMoePreNorm, dim * kBf16);
+            v.moe_gate          = need(bi, S::MoeGate, E * dim * kBf16);
+            v.moe_router_bias   = need(bi, S::MoeRouterBiases, E * kF32);
+            v.moe_down_proj     = need(bi, S::RoutedExpertDownProj, lat * dim * kBf16);
+            v.moe_expert_norm   = need(bi, S::RoutedExpertNorm, lat * kBf16);
+            v.moe_up_proj       = need(bi, S::RoutedExpertUpProj, dim * lat * kBf16);
+            v.moe_w1_blocks     = need(bi, S::ExpertsW1, E * il * lat / 2u);
+            v.moe_w1_scales     = need(bi, S::ExpertsW1Scale, E * il * lat / kNcMxfp4Block);
+            v.moe_w2_blocks     = need(bi, S::ExpertsW2, E * lat * il / 2u);
+            v.moe_w2_scales     = need(bi, S::ExpertsW2Scale, E * lat * il / kNcMxfp4Block);
+            v.shared_w1         = need(bi, S::SharedW1, sl * dim * kBf16);
+            v.shared_w2         = need(bi, S::SharedW2, dim * sl * kBf16);
+            absent(bi, S::SharedW3, "gated (w3) shared expert; NemoChonk uses clamped_relu2(w1 x)");
+        }
+    }
+    if (!err.empty()) return fmt_err(err);
+    *out = std::move(rv);
+    return Status::Ok();
+}
+
+// MTP views (TP-local, exact sizes). get_blk(slot, rel): an mtp_layers.0 tensor (rel = name relative to the layer for
+// BlockExtra); get_glob(name): "mtp_norm_e.weight" | "mtp_norm_h.weight" | "mtp_norm.weight" | "mtp_linear.half0" |
+// "mtp_linear.half1" (the [dim, dim] column halves; TP = 2: half0 = this rank's half).
+Status bind_mtp_core(const NemoChonkDims& D, uint32_t tp, const std::function<DeviceView(NemoChonkSlot, std::string_view)>& get_blk,
+                     const std::function<DeviceView(std::string_view)>& get_glob, NcMtpViews* out) {
+    using S = NemoChonkSlot;
+    std::string err;
+    auto check = [&](DeviceView v, const std::string& nm, uint64_t bytes) -> DeviceView {
+        if (!err.empty()) return DeviceView{};
+        if (!v.valid()) {
+            err = "missing MTP tensor '" + nm + "'";
+            return DeviceView{};
+        }
+        if (v.size < bytes || v.size > align256(bytes)) {
+            err = "MTP tensor '" + nm + "' has " + std::to_string(v.size) + " bytes, expected " + std::to_string(bytes);
+            return DeviceView{};
+        }
+        return v.slice(0, bytes);
+    };
+    auto blk = [&](S s, uint64_t bytes, std::string_view rel = {}) {
+        return check(get_blk(s, rel), "mtp_layers.0 " + std::string(rel.empty() ? nemochonk_slot_name(s) : rel), bytes);
+    };
+    const uint64_t dim = D.dim, qd = uint64_t(D.dsa_heads_local(tp)) * D.dsa_head_dim, kd = uint64_t(D.dsa_kv_heads) * D.dsa_head_dim;
+    const uint64_t ih = D.index_heads, ihd = D.index_head_dim, E = D.num_experts, lat = D.expert_latent_dim;
+    const uint64_t il = D.expert_hidden_local(tp), sl = D.shared_hidden_local(tp);
+    NcMtpViews m;
+    NcBlockViews& v    = m.blk;
+    v.attention_norm   = blk(S::AttNorm, dim * kBf16);
+    v.ffn_norm         = blk(S::FfnNorm, dim * kBf16);
+    v.dsa_wq           = blk(S::DsaWq, qd * dim * kBf16);
+    v.dsa_wk           = blk(S::DsaWk, kd * dim * kBf16);
+    v.dsa_wv           = blk(S::DsaWv, kd * dim * kBf16);
+    v.dsa_wo           = blk(S::DsaWo, dim * qd * kBf16);
+    v.idx_wq_b         = blk(S::BlockExtra, ih * ihd * dim * kBf16, "attention.indexer.wq_b.weight");
+    v.idx_wk           = blk(S::BlockExtra, ihd * dim * kBf16, "attention.indexer.wk.weight");
+    v.idx_weights_proj = blk(S::BlockExtra, ih * dim * kBf16, "attention.indexer.weights_proj.weight");
+    v.idx_q_norm_w     = blk(S::BlockExtra, dim * kBf16, "attention.indexer.q_input_norm.weight");
+    v.idx_q_norm_b     = blk(S::BlockExtra, dim * kBf16, "attention.indexer.q_input_norm.bias");
+    v.idx_k_norm_w     = blk(S::BlockExtra, ihd * kBf16, "attention.indexer.k_norm.weight");
+    v.idx_k_norm_b     = blk(S::BlockExtra, ihd * kBf16, "attention.indexer.k_norm.bias");
+    v.moe_pre_norm     = blk(S::ShortcutMoePreNorm, dim * kBf16);
+    v.moe_gate         = blk(S::MoeGate, E * dim * kBf16);
+    v.moe_router_bias  = blk(S::MoeRouterBiases, E * kF32);
+    v.moe_down_proj    = blk(S::RoutedExpertDownProj, lat * dim * kBf16);
+    v.moe_expert_norm  = blk(S::RoutedExpertNorm, lat * kBf16);
+    v.moe_up_proj      = blk(S::RoutedExpertUpProj, dim * lat * kBf16);
+    v.moe_w1_blocks    = blk(S::ExpertsW1, E * il * lat / 2u);
+    v.moe_w1_scales    = blk(S::ExpertsW1Scale, E * il * lat / kNcMxfp4Block);
+    v.moe_w2_blocks    = blk(S::ExpertsW2, E * lat * il / 2u);
+    v.moe_w2_scales    = blk(S::ExpertsW2Scale, E * lat * il / kNcMxfp4Block);
+    v.shared_w1        = blk(S::SharedW1, sl * dim * kBf16);
+    v.shared_w2        = blk(S::SharedW2, dim * sl * kBf16);
+    m.norm_e           = check(get_glob("mtp_norm_e.weight"), "mtp_norm_e.weight", dim * kBf16);
+    m.norm_h           = check(get_glob("mtp_norm_h.weight"), "mtp_norm_h.weight", dim * kBf16);
+    m.norm             = check(get_glob("mtp_norm.weight"), "mtp_norm.weight", dim * kBf16);
+    m.lin[0]           = check(get_glob("mtp_linear.half0"), "mtp_linear (half 0)", dim * dim * kBf16);
+    if (tp == 1u) m.lin[1] = check(get_glob("mtp_linear.half1"), "mtp_linear (half 1)", dim * dim * kBf16);
+    if (!err.empty()) return fmt_err(err);
+    *out = std::move(m);
+    return Status::Ok();
+}
+
+// Exact-size view of a loaded tensor (shape x dtype size; the allocation may be rounded up).
+DeviceView exact_view(const NemoChonkTensor* t) noexcept {
+    if (t == nullptr || !t->valid()) return DeviceView{};
+    uint64_t n = t->shape.empty() ? 0u : 1u;
+    for (uint64_t d : t->shape) n *= d;
+    const uint64_t bytes = n * safetensors_dtype_size(t->dtype);
+    if (bytes == 0u || bytes > t->buf.size()) return t->view();   // let the size check report it
+    return t->view().slice(0, bytes);
+}
+
+} // namespace
+
+// =====================================================================================================================
+// NemoChonkDims / names / config adapter
+// =====================================================================================================================
+std::string_view NcNames::rel_name(NemoChonkSlot s) noexcept {
+    using S = NemoChonkSlot;
+    switch (s) {
+        case S::TokEmbeddings:         return kEmbed;
+        case S::OutputWeight:          return kOutput;
+        case S::NormWeight:            return kNorm;
+        case S::WideResidualReadLogit: return kReadout;
+        case S::AttNorm:               return "attention_norm.weight";
+        case S::AttReadLogit:          return "attention_connection.reader.read_logit";
+        case S::AttWriteLogit:         return "attention_connection.writer.write_logit";
+        case S::AttRetentionLogit:     return "attention_connection.writer.discount.retention_logit";
+        case S::GdpWq:                 return "attention.wq.weight";
+        case S::GdpWk:                 return "attention.wk.weight";
+        case S::GdpWv:                 return "attention.wv.weight";
+        case S::GdpWoGate:             return "attention.wo_gate.weight";
+        case S::GdpQConv1d:            return "attention.q_conv1d.weight";
+        case S::GdpKConv1d:            return "attention.k_conv1d.weight";
+        case S::GdpVConv1d:            return "attention.v_conv1d.weight";
+        case S::GdpWDecay:             return "attention.w_decay.weight";
+        case S::GdpWBeta:              return "attention.w_beta.weight";
+        case S::GdpALog:               return "attention.decay.A_log";
+        case S::GdpDtBias:             return "attention.decay.dt_bias";
+        case S::GdpONorm:              return "attention.o_norm.weight";
+        case S::GdpWo:                 return "attention.wo.weight";
+        case S::DsaWq:                 return "attention.wq.weight";
+        case S::DsaWk:                 return "attention.wk.weight";
+        case S::DsaWv:                 return "attention.wv.weight";
+        case S::DsaWo:                 return "attention.wo.weight";
+        case S::FfnNorm:               return "ffn_norm.weight";
+        case S::FfnReadLogit:          return "ffn_connection.reader.read_logit";
+        case S::FfnWriteLogit:         return "ffn_connection.writer.write_logit";
+        case S::FfnRetentionLogit:     return "ffn_connection.writer.discount.retention_logit";
+        case S::DenseW1:               return "ffn.ffn.w1.weight";
+        case S::DenseW2:               return "ffn.ffn.w2.weight";
+        case S::DenseW3:               return "ffn.ffn.w3.weight";
+        case S::MoeGate:               return "gate.weight";
+        case S::MoeRouterBiases:       return "router_biases";
+        case S::RoutedExpertDownProj:  return "routed_expert_down_proj.weight";
+        case S::RoutedExpertNorm:      return "routed_expert_norm.weight";
+        case S::RoutedExpertUpProj:    return "routed_expert_up_proj.weight";
+        case S::ShortcutMoePreNorm:    return "shortcut_moe_pre_norm.weight";
+        case S::ShortcutReadLogit:     return "shortcut_moe_reader.read_logit";
+        case S::SharedW1:              return "shared_experts.w1.weight";
+        case S::SharedW2:              return "shared_experts.w2.weight";
+        case S::SharedW3:              return "shared_experts.w3.weight";
+        case S::ExpertsW1:             return kExpertsW1;
+        case S::ExpertsW1Scale:        return kExpertsW1Scale;
+        case S::ExpertsW2:             return kExpertsW2;
+        case S::ExpertsW2Scale:        return kExpertsW2Scale;
+        case S::BlockExtra:
+        case S::Mtp:
+        case S::Count:                 return {};
+    }
+    return {};
+}
+
+Status dims_from_config(const NemoChonkConfig& c, NemoChonkDims* d) {
+    if (d == nullptr) return bad("dims_from_config: null out");
+    d->dim                   = c.dim;
+    d->vocab_size            = c.vocab_size;
+    d->hidden_dim            = c.hidden_dim;
+    d->rms_eps               = float(c.rms_norm_eps);
+    d->num_residuals         = c.num_residuals;
+    d->max_forget            = float(c.wide_residual_max_forget);
+    d->gdp_qk_heads          = c.gdp.n_qk_heads;
+    d->gdp_v_heads           = c.gdp.n_v_heads;
+    d->gdp_qk_head_dim       = c.gdp.qk_head_dim;
+    d->gdp_v_head_dim        = c.gdp.v_head_dim;
+    d->gdp_householder       = c.gdp.num_householder;
+    d->gdp_conv_kernel       = c.gdp.conv_kernel_size;
+    d->dsa_heads             = c.dsa.n_heads;
+    d->dsa_kv_heads          = c.dsa.n_kv_heads;
+    d->dsa_head_dim          = c.dsa.head_dim;
+    d->index_heads           = c.dsa.index_n_heads;
+    d->index_head_dim        = c.dsa.index_head_dim;
+    d->index_topk            = c.dsa.index_topk;
+    d->indexer_eps           = float(c.dsa.indexer_norm_eps);
+    d->num_experts           = c.moe.num_experts;
+    d->moe_topk              = c.moe.topk;
+    d->routed_scale          = float(c.moe.routed_scale);
+    d->expert_hidden_dim     = c.moe.expert_hidden_dim;
+    d->expert_latent_dim     = c.moe.expert_latent_dim;
+    d->shared_hidden_dim     = c.moe.expert_hidden_dim;   // overridden from the loaded shared_experts.w1 shape
+    d->tanh_clamp            = float(c.squared_relu_tanh_clamp_scale > 0.0 ? c.squared_relu_tanh_clamp_scale
+                                                                          : c.moe.activation_tanh_clamp_scale);
+    d->router_bias_on_logits = c.moe.router_bias_space == "logits" || c.moe.router_bias_space == "logit";
+    return NemoChonkDims::parse_pattern(c.hybrid_layer_pattern, &d->blocks);
+}
+
+Status NemoChonkDims::parse_pattern(std::string_view pattern, std::vector<NcBlock>* out) {
+    if (out == nullptr) return bad("parse_pattern: null out");
+    out->clear();
+    uint32_t n_gdp = 0, n_dsa = 0, n_dense = 0, n_moe = 0;
+    for (uint32_t i = 0; i < uint32_t(pattern.size()); ++i) {
+        const char c = pattern[i];
+        if (c == 'M' || c == '*') {
+            NcBlock b;
+            b.block_idx      = uint32_t(out->size());
+            b.mixer_sublayer = i;
+            b.mixer          = c == 'M' ? NcMixerKind::Gdp : NcMixerKind::Dsa;
+            b.mixer_ordinal  = c == 'M' ? n_gdp++ : n_dsa++;
+            out->push_back(b);
+        } else if (c == '-' || c == 'E') {
+            if (out->empty()) return bad("hybrid_layer_pattern: FFN sublayer before the first mixer");
+            NcBlock& b = out->back();
+            if (b.has_ffn()) return bad("hybrid_layer_pattern: two FFN sublayers in one block");
+            b.ffn_sublayer = i;
+            b.ffn          = c == '-' ? NcFfnKind::Dense : NcFfnKind::Moe;
+            b.ffn_ordinal  = c == '-' ? n_dense++ : n_moe++;
+        } else {
+            return bad(std::string("hybrid_layer_pattern: unknown symbol '") + c + "'");
+        }
+    }
+    if (out->empty()) return bad("hybrid_layer_pattern: no mixer sublayers");
+    return Status::Ok();
+}
+
+uint32_t NemoChonkDims::num_gdp_layers() const noexcept {
+    return uint32_t(std::count_if(blocks.begin(), blocks.end(), [](const NcBlock& b) { return b.mixer == NcMixerKind::Gdp; }));
+}
+uint32_t NemoChonkDims::num_dsa_layers() const noexcept {
+    return uint32_t(std::count_if(blocks.begin(), blocks.end(), [](const NcBlock& b) { return b.mixer == NcMixerKind::Dsa; }));
+}
+uint32_t NemoChonkDims::num_moe_layers() const noexcept {
+    return uint32_t(std::count_if(blocks.begin(), blocks.end(), [](const NcBlock& b) { return b.ffn == NcFfnKind::Moe; }));
+}
+uint32_t NemoChonkDims::num_dense_layers() const noexcept {
+    return uint32_t(std::count_if(blocks.begin(), blocks.end(), [](const NcBlock& b) { return b.ffn == NcFfnKind::Dense; }));
+}
+
+Status NemoChonkDims::validate(uint32_t tp) const {
+    if (tp != 1u && tp != 2u) return bad("tp must be 1 or 2");
+    if (dim == 0u || vocab_size == 0u || blocks.empty()) return bad("dims: empty model");
+    if (vocab_size % tp != 0u) return bad("vocab_size must divide by tp");
+    if (num_residuals == 0u || num_residuals > 8u) return bad("num_residuals must be in [1, 8]");
+    if (!(max_forget >= 0.0f && max_forget <= 1.0f)) return bad("wide residual max_forget must be in [0, 1]");
+    if (!(rms_eps > 0.0f)) return bad("rms_norm_eps must be > 0");
+    if (num_gdp_layers() > 0u) {
+        if (gdp_qk_heads != gdp_v_heads) return bad("GDP: n_qk_heads must equal n_v_heads");
+        if (gdp_qk_head_dim != kNcGdpDk || gdp_v_head_dim != kNcGdpDv) return bad("GDP: head dims must be 128 / 64");
+        if (gdp_v_heads % tp != 0u) return bad("GDP: heads must divide by tp");
+        if (gdp_householder == 0u || gdp_householder > 3u) return bad("GDP: num_householder must be in [1, 3]");
+        if (gdp_conv_kernel != 4u) return bad("GDP: conv_kernel_size must be 4");
+    }
+    if (num_dsa_layers() > 0u) {
+        if (dsa_heads % tp != 0u) return bad("DSA: q heads must divide by tp");
+        if (dsa_kv_heads != 1u) return bad("DSA: MQA requires n_kv_heads == 1 (replicated)");
+        if (dsa_head_dim != 128u && dsa_head_dim != 256u) return bad("DSA: head_dim must be 128 or 256");
+        if (index_topk == 0u || index_heads == 0u || index_heads > kNcIdxMaxHeads) {
+            return bad("DSA: indexer topk / heads invalid (heads in [1, 8])");
+        }
+        if (index_head_dim == 0u || index_head_dim % 8u != 0u || index_head_dim > kNcIdxMaxHeadDim) {
+            return bad("DSA: indexer head_dim must be a multiple of 8 and <= 256");
+        }
+        if (!(indexer_eps > 0.0f)) return bad("DSA: indexer norm eps must be > 0");
+    }
+    if (num_dense_layers() > 0u && (hidden_dim == 0u || hidden_dim % tp != 0u)) {
+        return bad("dense hidden_dim must be > 0 and divide by tp");
+    }
+    if ((num_dense_layers() > 0u || num_moe_layers() > 0u) && !(tanh_clamp > 0.0f)) {
+        return bad("squared_relu_tanh_clamp_scale must be > 0");
+    }
+    if (num_moe_layers() > 0u) {
+        if (num_experts == 0u || num_experts > kNcRouterMaxExperts) return bad("MoE: num_experts must be in [1, 512]");
+        if (moe_topk == 0u || moe_topk > std::min(num_experts, kNcRouterMaxTopk)) return bad("MoE: invalid topk");
+        if (expert_hidden_dim % (tp * kNcMxfp4Block) != 0u) return bad("MoE: expert_hidden_dim / tp must be % 32");
+        if (expert_hidden_local(tp) == 0u || expert_hidden_local(tp) > kNcMoeMaxDim) {
+            return bad("MoE: expert_hidden_dim / tp must be in [32, 4096]");
+        }
+        if (expert_latent_dim == 0u || expert_latent_dim % kNcMxfp4Block != 0u || expert_latent_dim > kNcMoeMaxDim) {
+            return bad("MoE: expert_latent_dim must be a multiple of 32 and <= 4096");
+        }
+        if (shared_hidden_dim == 0u || shared_hidden_dim % tp != 0u) return bad("MoE: shared_hidden_dim must divide by tp");
+    }
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// View binding (public entry points)
+// =====================================================================================================================
+Status bind_rank_views(const NemoChonkDims& dims, uint32_t tp, const NcTensorLookup& lookup,
+                       const NcPackWqkvFn& pack_wqkv, NemoChonkRankViews* out) {
+    if (!lookup) return bad("bind_rank_views: null lookup");
+    NC_TRY(dims.validate(tp));
+    auto name = [&dims](int32_t b, NemoChonkSlot s, std::string_view rel) -> std::string {
+        if (b < 0) return std::string(NcNames::rel_name(s));
+        const NcBlock& blk = dims.blocks[size_t(b)];
+        if (s == NemoChonkSlot::BlockExtra) return NcNames::layer(blk.mixer_sublayer, rel);
+        const uint32_t sub = is_ffn_side_slot(s) ? blk.ffn_key_sublayer() : blk.mixer_sublayer;
+        return NcNames::layer(sub, NcNames::rel_name(s));
+    };
+    NcBindSource src;
+    src.name       = name;
+    src.get        = [&](int32_t b, NemoChonkSlot s, std::string_view rel) { return lookup(name(b, s, rel)); };
+    src.fused_wqkv = [&](int32_t b) {
+        return lookup(NcNames::layer(dims.blocks[size_t(b)].mixer_sublayer, NcNames::kGdpWqkv));
+    };
+    NC_TRY(bind_core(dims, tp, src, &pack_wqkv, out));
+    // Optional MTP module (names: mtp_norm_{e,h}.weight, mtp_norm.weight, synthetic mtp_linear.half{0,1} TP-local
+    // column halves, mtp_layers.0.<trunk block names incl. packed experts.w{1,2}.{blocks,scales}>).
+    if (lookup("mtp_norm_e.weight").valid()) {
+        auto get_blk = [&](NemoChonkSlot s, std::string_view rel) {
+            return lookup("mtp_layers.0." + std::string(s == NemoChonkSlot::BlockExtra ? rel : NcNames::rel_name(s)));
+        };
+        auto get_glob = [&](std::string_view n) { return lookup(std::string(n)); };
+        NC_TRY(bind_mtp_core(dims, tp, get_blk, get_glob, &out->mtp));
+    }
+    return Status::Ok();
+}
+
+Status bind_rank_views_from_weights(const NemoChonkDims& dims, const NemoChonkDeviceWeights& w,
+                                    NemoChonkRankViews* out) {
+    if (out == nullptr) return bad("bind_rank_views_from_weights: null out");
+    const uint32_t tp = w.tp;
+    NC_TRY(dims.validate(tp));
+    if (w.blocks.size() != dims.blocks.size()) return fmt_err("weights: block count differs from the pattern");
+    for (const NcBlock& b : dims.blocks) {
+        const NemoChonkBlockSpec& sp = w.blocks[b.block_idx].spec;
+        if (sp.mixer_sublayer != b.mixer_sublayer || sp.is_dsa != (b.mixer == NcMixerKind::Dsa) ||
+            sp.is_moe != (b.ffn == NcFfnKind::Moe) || sp.is_dense != (b.ffn == NcFfnKind::Dense)) {
+            return fmt_err("weights: block " + std::to_string(b.block_idx) + " spec differs from the pattern");
+        }
+    }
+    // `slot()` / `global_slot()` are non-const accessors returning member pointers; the weights are only read here.
+    auto& mw = const_cast<NemoChonkDeviceWeights&>(w);
+    NcBindSource src;
+    src.get = [&mw](int32_t b, NemoChonkSlot s, std::string_view rel) -> DeviceView {
+        if (b < 0) return exact_view(mw.global_slot(s));
+        NemoChonkBlockWeights& bw = mw.blocks[size_t(b)];
+        return exact_view(s == NemoChonkSlot::BlockExtra ? bw.find_extra(rel) : bw.slot(s));
+    };
+    src.name = [&dims](int32_t b, NemoChonkSlot s, std::string_view rel) -> std::string {
+        if (b < 0) return std::string(nemochonk_slot_name(s));
+        const NcBlock& blk = dims.blocks[size_t(b)];
+        if (s == NemoChonkSlot::BlockExtra) return NcNames::layer(blk.mixer_sublayer, rel);
+        return "block " + std::to_string(b) + " (layers." + std::to_string(blk.mixer_sublayer) + ") " +
+               std::string(nemochonk_slot_name(s));
+    };
+    NemoChonkRankViews rv;
+    NC_TRY(bind_core(dims, tp, src, nullptr, &rv));
+    rv.vocab_begin = w.v_begin;
+    rv.vocab_end   = w.v_end;
+    *out = std::move(rv);
+    return Status::Ok();
+}
+
+NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) {
+    NemoChonkGraphOptions o;
+    o.tp               = e.tp_size == 2u ? 2u : 1u;
+    o.device_ids[0]    = e.device_id;
+    o.device_ids[1]    = e.tp_peer_device_id >= 0 ? e.tp_peer_device_id : e.device_id + 1;
+    o.max_slots        = std::clamp<uint32_t>(e.max_num_seqs, 1u, kNcMaxBatchSeqs);
+    o.max_model_len    = e.max_model_len;
+    o.max_tokens       = std::max<uint32_t>(16u, e.prefill_chunk);
+    o.logits_rows      = std::max<uint32_t>(64u, o.max_slots);
+    o.page_tokens      = e.kv_page_tokens ? e.kv_page_tokens : 256u;
+    o.kv_budget_bytes  = uint64_t(e.kv_budget_mb) << 20;
+    o.enable_snapshots = e.enable_ring_snapshots;
+    o.scratch_records  = 0u;   // the engine never checkpoints / rolls back (no speculative decoding yet)
+    o.use_hip_graphs   = e.use_hip_graphs;                        // --no-hip-graphs
+    o.trunk_fp8        = !env_flag("MAGNETO_NC_TRUNK_BF16", false); // tier fp8+mxfp4 (default) vs bf16+mxfp4
+    o.lm_head_fp8      = env_flag("MAGNETO_NC_LM_HEAD_FP8", true);
+    // strict rows-exact: keep every MoE row on the T-invariant SIMT path (grouped WMMA rows differ in FP32 rounding).
+    if (e.strict_rows_exact) o.moe_grouped_min_tokens = 0u;
+    o.kv_fp8 = e.kv_fp8;   // --kv-dtype fp8
+    // --spec mtp: built-in MTP, K = --spec-k chained drafts (1..3, default 3).
+    if (e.spec.mode == SpecMode::Mtp) {
+        o.mtp_depth = std::clamp<uint32_t>(e.spec.max_draft_k == 0u ? kNcMtpMaxDepth : e.spec.max_draft_k, 1u,
+                                           kNcMtpMaxDepth);
+    }
+    return o;
+}
+
+// =====================================================================================================================
+// TP = 2 paired HipGraph launch: rank 1's hipGraphLaunch is submitted by a persistent per-graph worker thread
+// CONCURRENTLY with rank 0's on the caller (the qwen4 [P21-W4] pattern, private copy: nemochonk never links qwen4).
+// A ~40-block paired-AllReduce graph spends ~100+ us of host time in hipGraphLaunch; serial submission would start
+// GPU 1 that much later and park GPU 0 inside its first AllReduce. Jobs are synchronous (the caller returns after BOTH
+// launches returned on the host), capture is never parallelized, the worker is owned by the graph's Impl (no
+// process-global state) and joined in its destructor. Pre-woken at the top of an eligible forward so the futex wake-up
+// overlaps host staging.
+// =====================================================================================================================
+namespace {
+
+inline void nc_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+class NcTp2Launcher {
+public:
+    using JobFn = Status (*)(void* ctx);
+
+    NcTp2Launcher() = default;
+    ~NcTp2Launcher() { stop(); }
+    NcTp2Launcher(const NcTp2Launcher&)            = delete;
+    NcTp2Launcher& operator=(const NcTp2Launcher&) = delete;
+
+    bool start() noexcept {
+        try {
+            th_ = std::thread([this]() { loop(); });
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void stop() noexcept {
+        if (!th_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_relaxed);
+        }
+        cv_.notify_all();
+        th_.join();
+    }
+
+    void prewake() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++wake_;
+        }
+        cv_.notify_one();
+    }
+
+    // fn1(ctx1) on the worker and fn0(ctx0) on the calling thread, concurrently; returns after both returned.
+    void run_pair(JobFn fn0, void* ctx0, JobFn fn1, void* ctx1, Status* st0, Status* st1) noexcept {
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_  = fn1;
+            ctx_ = ctx1;
+            seq  = posted_.load(std::memory_order_relaxed) + 1u;
+            posted_.store(seq, std::memory_order_release);
+        }
+        cv_.notify_one();
+        *st0 = run_job(fn0, ctx0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+        while (done_.load(std::memory_order_acquire) < seq && std::chrono::steady_clock::now() < deadline) {
+            for (int i = 0; i < 32; ++i) nc_cpu_relax();
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return done_.load(std::memory_order_relaxed) >= seq; });
+        *st1 = result_;
+    }
+
+private:
+    static Status run_job(JobFn fn, void* ctx) noexcept {
+        if (fn == nullptr) return Status::Ok();
+        try {
+            return fn(ctx);
+        } catch (...) {
+            return Status::Err(ErrorCode::HipError, "nemochonk_graph: TP=2 launcher job threw");
+        }
+    }
+
+    void loop() noexcept {
+        uint64_t seen = 0u, seen_wake = 0u;
+        auto     spin_until = std::chrono::steady_clock::now();
+        for (;;) {
+            while (posted_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_relaxed) &&
+                   std::chrono::steady_clock::now() < spin_until) {
+                for (int i = 0; i < 64; ++i) nc_cpu_relax();
+            }
+            JobFn    fn  = nullptr;
+            void*    ctx = nullptr;
+            uint64_t job = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    return stop_.load(std::memory_order_relaxed) || posted_.load(std::memory_order_relaxed) != seen ||
+                           wake_ != seen_wake;
+                });
+                if (posted_.load(std::memory_order_relaxed) == seen) {
+                    if (stop_.load(std::memory_order_relaxed)) return;
+                    seen_wake  = wake_;
+                    spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(2000);
+                    continue;
+                }
+                job = posted_.load(std::memory_order_relaxed);
+                fn  = fn_;
+                ctx = ctx_;
+            }
+            Status st = run_job(fn, ctx);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                result_ = std::move(st);
+                fn_     = nullptr;
+                ctx_    = nullptr;
+                done_.store(job, std::memory_order_release);
+            }
+            cv_done_.notify_one();
+            seen       = job;
+            spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+        }
+    }
+
+    std::thread             th_;
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::condition_variable cv_done_;
+    std::atomic<uint64_t>   posted_{0u};
+    std::atomic<uint64_t>   done_{0u};
+    std::atomic<bool>       stop_{false};
+    uint64_t                wake_   = 0u;
+    JobFn                   fn_     = nullptr;
+    void*                   ctx_    = nullptr;
+    Status                  result_ = Status::Ok();
+};
+
+struct NcLaunchJob {
+    HipDevice*          dev  = nullptr;
+    HipStream*          st   = nullptr;
+    const HipGraphExec* exec = nullptr;
+};
+
+Status nc_launch_job(void* p) {
+    const auto* j = static_cast<const NcLaunchJob*>(p);
+    if (Status s = j->dev->set_current(); !s.ok()) return s;
+    return j->st->launch_graph(*j->exec);
+}
+
+// A projection: BF16 weight view and/or its FP8 overlay (FP8 wins when valid).
+struct NcLinW {
+    DeviceView  w;
+    NcQuantView q;
+};
+
+NcGemvSeg nc_seg(const NcLinW& l, const DeviceView& out, uint32_t n, uint32_t ldc = 0u, bool f32 = false) {
+    NcGemvSeg s;
+    if (l.q.valid()) {
+        s.w     = l.q.q;
+        s.scale = l.q.scale;
+        s.fp8   = true;
+    } else {
+        s.w = l.w;
+    }
+    s.out     = out;
+    s.n       = n;
+    s.ldc     = ldc;
+    s.out_f32 = f32;
+    return s;
+}
+
+// Exact dense rows-to-graph key of a pure decode step (T tokens, one per sequence, every one a logits row).
+uint64_t nc_graph_key(uint32_t T, uint32_t R, bool sparse, uint32_t stride) noexcept {
+    return (uint64_t(stride) << 32) | (uint64_t(R) << 24) | (uint64_t(sparse ? 1u : 0u) << 16) | uint64_t(T);
+}
+
+// Max rows of a captured (uniform decode / verify) step: 64 sequences x R <= 4.
+constexpr uint32_t kNcGraphMaxRows = kNcMaxBatchSeqs * kNcExactMaxRows;
+// Graph-key tag of MTP steps (trunk keys never set bit 63: stride <= 2^31).
+constexpr uint64_t kNcGraphKeyMtp = uint64_t(1) << 63;
+
+} // namespace
+
+// =====================================================================================================================
+// Workspace / Impl
+// =====================================================================================================================
+struct NemoChonkGraph::Workspace {
+    std::unique_ptr<DeviceArena> arena;
+    DeviceView blob;                                                  // I32 step descriptor (fixed address)
+    DeviceView x_embed, streams, xn, sc, xf, mix_out, ffn_out, shared_out, routed;
+    DeviceView mixmoe;                                                // [mp * latent | mp * dim] (mix_out = tail)
+    DeviceView qkv, gq, gk, gv, gate, dec, beta, o, y;                // GDP
+    DeviceView dq, dk, dv, qi_in, qi, ki_raw, ki, wi, topk_pos, scores, attn_o;   // DSA
+    DeviceView ffn_h, ffn_a;                                          // dense / shared FFN hidden
+    DeviceView router_logits, topk_ids, topk_w, z, moe_ws, moe_yn;                 // MoE (moe_y: Impl::moe_y_at)
+    DeviceView xr, lg_in, logits;                                     // head
+    DeviceView wdq;                                                   // FP8 -> BF16 dequant scratch (M > 16 GEMMs)
+    // MTP (mtp_on): trunk hidden rows normed by mtp_norm_h (every trunk forward), gathered MTP h input, en, x0, h1,
+    // h2, the TP = 1 second mtp_linear partial, and the next-depth normed h.
+    DeviceView mtp_hn, mtp_hin, mtp_en, mtp_x0, mtp_h1, mtp_h2, mtp_p, mtp_hnext;
+    DeviceView am;                                                    // device argmax: I32 ids [rows_capp] | F32 vals
+    // [NC-W4] trunk W8A8 prefill (trunk_fp8_w4): per-row E4M3FN activations U8 [mp, max_k] + F32 scales [mp].
+    DeviceView x_fp8, x_scale;
+    // [nc-w4-mtp-chain] device drafts I32 [kNcMtpMaxDepth * max_seqs] (column-major, one D2H per chain).
+    DeviceView chain_out;
+    PinnedBuffer chain_host;                                          // D2H chain drafts
+    PinnedBuffer stage;                                               // H2D step blob
+    PinnedBuffer logits_host;                                         // D2H logits shard [rows_cap, V_local] F32
+    PinnedBuffer am_host;                                             // D2H argmax rows (ids | vals)
+    k_p2p::P2PAllReduceState ar;
+};
+
+// One paired (per-rank) HipGraph of a pure decode step shape.
+struct NcPairedGraph {
+    std::array<std::unique_ptr<HipGraphExec>, kNcMaxTpRanks> g{};
+    uint32_t seen     = 0;      // eager executions so far (warm-up)
+    bool     disabled = false;  // capture failed: this key stays eager
+};
+
+struct NemoChonkGraph::Impl {
+    explicit Impl(NemoChonkGraph& graph) : g(graph) {}
+
+    NemoChonkGraph&        g;
+    std::vector<Workspace> ws;
+    uint32_t mp        = 0;   // padded max rows of every activation buffer
+    uint32_t rows_cap  = 0;   // logits rows capacity (unpadded)
+    uint32_t rows_capp = 0;   // padded
+    uint32_t max_seqs  = 0;
+    uint32_t moe_rows  = 0;   // rows per MoE launch (moe_ws sized for it)
+    uint64_t score_bytes = 0; // indexer scratch bytes (>= max_model_len * 4)
+    uint32_t off_tok = 0, off_pos = 0, off_slot = 0, off_seq = 0, off_tso = 0, off_cu = 0, off_sslot = 0, off_sin = 0;
+    uint32_t blob_ints = 0;   // trunk / catch-up descriptor region (what forward / mtp_forward upload)
+    // [nc-w4-mtp-chain] (mtp_on) regions after blob_ints: the S-row chained-step descriptor, the catch-up h-row gather
+    // codes [mp] and the catch-up last-row codes [max_seqs]; blob_ints_all = the whole blob (one chain H2D).
+    NcBlobOffs chain_off;
+    uint32_t   off_hcodes = 0, off_lcodes = 0, blob_ints_all = 0;
+    std::vector<int32_t>    blob_host;
+    std::vector<NcLogitRow> rows;
+    std::vector<uint32_t>   row_tok;
+    uint32_t num_rows    = 0;
+    uint32_t last_tokens = 0;
+    uint64_t steps       = 0;
+    uint64_t tokens      = 0;
+    uint64_t ar_calls    = 0;
+    uint64_t prepinned   = 0;
+    uint64_t ws_bytes    = 0;
+    bool     poisoned    = false;   // TP = 2 step failed mid-protocol (see forward)
+
+    // Phase 2 Wave 1 state.
+    bool     gemv_on      = true;
+    bool     fuse_mix_moe = false;  // TP = 2 MoE blocks: one P2P AllReduce over [moe_y | mix_out]
+    bool     exact        = false;  // current step is rows-exact (every sequence <= kNcExactMaxRows tokens)
+    // MTP
+    bool     mtp_on            = false;
+    uint32_t mtp_layer         = 0;      // DSA cache layer index of the MTP layer (== trunk DSA layer count)
+    bool     mtp_swap_eh       = false;  // MAGNETO_NC_MTP_SWAP_EH: concat order [h | e] instead of [e | h]
+    bool     mtp_post_norm_h   = true;   // MAGNETO_NC_MTP_POST_NORM_H (default 1): h = post-final-norm hidden
+    bool     mtp_moe_post_attn = false;  // MAGNETO_NC_MTP_MOE_POST_ATTN: shortcut MoE reads h1 instead of x0
+    std::vector<uint32_t> mtp_prev_last;  // previous mtp_forward: row of each sequence's last token
+    std::vector<int32_t>  mtp_blob;       // host MTP step descriptor
+    uint64_t mtp_steps = 0, mtp_rows = 0, exact_steps = 0, mtp_graph_steps = 0;
+    bool     graphs_on    = false;
+    bool     dev_argmax   = true;
+    bool     moe_grouped  = false;  // geometry supported AND enabled
+    uint32_t moe_min_t    = 0;
+    uint32_t warmup       = 1;
+    uint64_t wdq_bytes    = 0;      // largest FP8-overlaid trunk weight as BF16 (dequant scratch)
+    bool     logits_on_host = false;  // logits_host holds the last forward's rows
+    bool     am_on_host     = false;  // am_host holds the last forward's per-rank argmax rows
+    uint64_t graph_hits = 0, graph_misses = 0, graph_captures = 0, graph_capture_failures = 0, eager_ineligible = 0;
+    uint64_t greedy_dev_steps = 0, moe_grouped_launches = 0;
+    std::unordered_map<uint64_t, NcPairedGraph> graphs;
+    std::unique_ptr<NcTp2Launcher>              launcher;   // TP = 2 + HipGraphs
+    // [nc-w4-mtp-chain] paired graphs of whole chains, keyed by EVERY baked shape value (T, n0, K, S, then per depth
+    // (sparse, stride)); a separate map so no key can collide with the trunk / MTP keys.
+    std::map<std::vector<uint32_t>, NcPairedGraph> chain_graphs;
+
+    // ---- Phase 2 Wave 4 knobs (env, read ONCE at create(); default on) ----
+    bool p2p_wide_w4  = true;   // MAGNETO_NC_P2P_WIDE_W4: TP = 2 decode AllReduce + wide write fused (1wg channel)
+    bool p2p_bulk_w4  = true;   // MAGNETO_NC_P2P_BULK_W4: TP = 2 eager prefill AllReduces on the copy-engine bulk channel
+    bool gdp_wmma_w4  = false;  // MAGNETO_NC_GDP_WMMA_W4 (opt-in): GDP chunked WY WMMA (pruned from default: rank-3 regression + tp=1 test_graph sensitivity)
+    bool mqa_wmma_w4  = true;   // MAGNETO_NC_MQA_WMMA_W4: DSA MQA prefill on BF16 WMMA
+    bool moe_fp8_w4   = true;   // MAGNETO_NC_MOE_FP8_W4: grouped MoE prefill on FP8 WMMA
+    bool trunk_fp8_w4 = false;  // MAGNETO_NC_TRUNK_FP8_W4 (opt-in): W8A8 hipBLASLt GEMMs (pruned: ROCm 10.2 gfx1201 non-determinism/hangs + 2048->1984 chunk shrink)
+    uint32_t fp8_max_k = 0;     // x_fp8 row capacity (max K over FP8 overlays, multiple of 16; 0 = no W8A8 scratch)
+    uint64_t trunk_fp8_gemms = 0;
+    // Per-rank "x_fp8 / x_scale hold quantize(x[0 .. M), K)" key, only trusted by an mm() call that passes reuse_x
+    // (every reuse_x = false call clears it first): see mm().
+    struct Fp8XKey {
+        const void* ptr = nullptr;
+        uint32_t    M = 0, K = 0;
+    };
+    std::array<Fp8XKey, kNcMaxTpRanks> fp8x{};
+
+    uint32_t tp() const noexcept { return g.opts_.tp; }
+    HipStream& stream(uint32_t r) const noexcept { return g.devices_[r]->compute_stream(); }
+    const NemoChonkDims& d() const noexcept { return g.dims_; }
+
+    // hipBLASLt M bucketing: exact for decode-sized M, 64-row buckets above (every bucket is pre-pinned).
+    uint32_t gemm_rows(uint32_t T) const noexcept {
+        if (T <= 16u) return T;
+        return std::min<uint32_t>(mp, (T + 63u) / 64u * 64u);
+    }
+
+    // GEMV (instead of hipBLASLt) for decode-sized steps, and for EVERY row count on rows-exact steps (16-row passes).
+    bool small(uint32_t T) const noexcept { return gemv_on && (T <= kNcGemvMaxRows || exact); }
+
+    // launch_nc_gemv over T rows in 16-row passes (rows m0 .. m0 + 15 of x / every per-segment x and output): the
+    // per-row arithmetic of the GEMV never depends on M, so any T is row-invariant.
+    Status gemv(HipStream& s, const DeviceView& x, uint32_t T, uint32_t K, const NcGemvSeg* segs, uint32_t n) {
+        if (T <= kNcGemvMaxRows) return launch_nc_gemv(s, x, T, K, segs, n);
+        std::array<NcGemvSeg, kNcGemvMaxSegs> c{};
+        for (uint32_t m0 = 0; m0 < T; m0 += kNcGemvMaxRows) {
+            const uint32_t m = std::min<uint32_t>(kNcGemvMaxRows, T - m0);
+            for (uint32_t i = 0; i < n; ++i) {
+                c[i]                = segs[i];
+                const uint64_t ks   = segs[i].k != 0u ? segs[i].k : K;
+                const uint64_t ldc  = segs[i].ldc != 0u ? segs[i].ldc : segs[i].n;
+                const uint64_t eb   = segs[i].out_f32 ? kF32 : kBf16;
+                c[i].out            = tail(segs[i].out, uint64_t(m0) * ldc * eb);
+                if (segs[i].x.valid()) c[i].x = tail(segs[i].x, uint64_t(m0) * ks * kBf16);
+            }
+            NC_TRY(launch_nc_gemv(s, x.valid() ? tail(x, uint64_t(m0) * K * kBf16) : DeviceView{}, m, K, c.data(), n));
+        }
+        return Status::Ok();
+    }
+
+    // Indexer scores stride: >= max_ctx; power-of-two buckets for graph-sized steps (T <= 64) so one captured graph
+    // serves every context inside its bucket (k_nc_idx_scores / select early-exit beyond tok_pos + 1).
+    uint32_t idx_stride(uint32_t max_ctx, uint32_t T) const noexcept {
+        uint64_t s = (uint64_t(max_ctx) + 63u) / 64u * 64u;
+        if (T <= kNcGraphMaxRows) {
+            uint64_t p = 64u;
+            while (p < max_ctx) p <<= 1u;
+            s = p;
+        }
+        return uint32_t(std::min<uint64_t>(g.opts_.max_model_len, s));
+    }
+
+    // W8A8 eligibility of one FP8-overlaid projection (BF16 output only: gfx1201 hipBLASLt has no FP8 -> F32 with
+    // OUTER_VEC scales). Rows-exact steps keep the dequant path (their GEMMs only run with the GEMV disabled).
+    bool fp8_gemm_ok(const NcLinW& l, uint32_t r, uint32_t M, uint32_t K, bool f32) const noexcept {
+        return trunk_fp8_w4 && l.q.valid() && !f32 && !exact && K % 16u == 0u && K <= fp8_max_k &&
+               uint64_t(M) * K <= ws[r].x_fp8.size && uint64_t(M) * kF32 <= ws[r].x_scale.size;
+    }
+
+    // out[T, N] = x[T, K] @ W^T: GEMV (T <= 16), else hipBLASLt: FP8 overlays as W8A8 (x quantized per row to E4M3FN
+    // into x_fp8 / x_scale, trunk_fp8_w4) or BF16 (FP8 weights dequantized into `wdq` first; also the fallback).
+    // reuse_x: the caller guarantees the PREVIOUS mm() on this rank read the same x and nothing wrote x since, so a
+    // matching (x, M, K) quantization still in x_fp8 is reused. reuse_x = false always clears that key first.
+    Status mm(uint32_t r, const DeviceView& x, const NcLinW& l, const DeviceView& out, uint32_t T, uint32_t N,
+              uint32_t K, bool f32, bool reuse_x = false) {
+        if (!reuse_x) fp8x[r] = Fp8XKey{};
+        if (small(T)) {
+            const NcGemvSeg s = nc_seg(l, out, N, 0u, f32);
+            return gemv(stream(r), x, T, K, &s, 1u);
+        }
+        const uint32_t M = gemm_rows(T);
+        if (fp8_gemm_ok(l, r, M, K, f32)) {
+            Workspace&       w  = ws[r];
+            const DeviceView xq = w.x_fp8.slice(0, uint64_t(M) * K);
+            const DeviceView xs = w.x_scale.slice(0, uint64_t(M) * kF32);   // exactly M floats (M = 1: scalar mode)
+            const Fp8XKey&   c  = fp8x[r];
+            bool             ok = c.ptr == x.dev_ptr && c.M == M && c.K == K && c.ptr != nullptr;
+            if (!ok) {
+                fp8x[r] = Fp8XKey{};
+                ok      = launch_nc_fp8_quantize_rows(stream(r), x.slice(0, uint64_t(M) * K * kBf16), xq, xs, M, K).ok();
+                if (ok) fp8x[r] = Fp8XKey{x.dev_ptr, M, K};
+            }
+            if (ok) {
+                HipBlasLtContext& bl = g.devices_[r]->blaslt();
+                if (bl.gemm_fp8_to_bf16(stream(r), xq, l.q.q, xs, l.q.scale, out, M, N, K, false, true, 1.0f, 0.0f).ok()) {
+                    if (r == 0u) ++trunk_fp8_gemms;
+                    return Status::Ok();
+                }
+            }
+            // Quantize / W8A8 GEMM rejected before enqueuing anything: the BF16 dequant path below.
+        }
+        if (l.q.valid()) {
+            const uint64_t b = uint64_t(N) * K * kBf16;
+            if (b > ws[r].wdq.size) return bad("FP8 dequant scratch too small");
+            NC_TRY(launch_nc_fp8_dequant_bf16(stream(r), l.q.q, l.q.scale, ws[r].wdq, N, K));
+            return gemm(r, x, ws[r].wdq.slice(0, b), out, M, N, K, f32);
+        }
+        return gemm(r, x, l.w, out, M, N, K, f32);
+    }
+
+    // lm_head rows [0, n) of x -> logits (F32, ld V_local): GEMV passes of <= 16 rows (always for an FP8 head),
+    // else hipBLASLt BF16 on the padded bucket.
+    Status head(uint32_t r, const DeviceView& x, uint32_t n) {
+        const NemoChonkRankViews& rv = g.views_[r];
+        const uint32_t            Vl = d().vocab_local(tp()), dim = d().dim;
+        if (rv.output_q.valid() || small(n)) {
+            const NcLinW l{rv.output, rv.output_q};
+            for (uint32_t i0 = 0; i0 < n; i0 += kNcGemvMaxRows) {
+                const uint32_t  m = std::min<uint32_t>(kNcGemvMaxRows, n - i0);
+                const NcGemvSeg s = nc_seg(l, tail(ws[r].logits, uint64_t(i0) * Vl * kF32), Vl, 0u, true);
+                NC_TRY(launch_nc_gemv(stream(r), tail(x, uint64_t(i0) * dim * kBf16), m, dim, &s, 1u));
+            }
+            return Status::Ok();
+        }
+        const uint32_t Mh = n <= 16u ? n : std::min<uint32_t>(rows_capp, (n + 63u) / 64u * 64u);
+        return gemm(r, x, rv.output, ws[r].logits, Mh, Vl, dim, true);
+    }
+
+    // Enqueues one segment per rank (rank 0 first). Each rank's device is made current before its segment, like
+    // qwen4 (hipBLASLt handles / launches follow the calling thread's current device).
+    template <class F>
+    Status each(F&& f) {
+        for (uint32_t r = 0; r < tp(); ++r) {
+            if (tp() > 1u) NC_TRY(g.devices_[r]->set_current());
+            NC_TRY(f(r));
+        }
+        return Status::Ok();
+    }
+
+    Status gemm(uint32_t r, const DeviceView& a, const DeviceView& w, const DeviceView& c, uint32_t M, uint32_t N,
+                uint32_t K, bool f32_out, float alpha = 1.0f) {
+        HipBlasLtContext& bl = g.devices_[r]->blaslt();
+        return f32_out ? bl.gemm_bf16_to_f32(stream(r), a, w, c, M, N, K, false, true, alpha, 0.0f)
+                       : bl.gemm_bf16_to_bf16(stream(r), a, w, c, M, N, K, false, true, alpha, 0.0f);
+    }
+
+    // Paired TP = 2 AllReduce: rank 0 then rank 1 are enqueued back to back (each rank's preceding segment was
+    // already enqueued by the caller's `each`), so both streams issue the same call sequence and the host never
+    // blocks on a spinning kernel. TP = 1: no-op (never loopback: that would compute x + x).
+    Status allreduce(DeviceView Workspace::*buf, uint64_t elems) {
+        std::array<DeviceView, kNcMaxTpRanks> v{};
+        for (uint32_t r = 0; r < tp(); ++r) v[r] = ws[r].*buf;
+        return allreduce_views(v, elems);
+    }
+    Status allreduce_views(const std::array<DeviceView, kNcMaxTpRanks>& v, uint64_t elems) {
+        if (tp() == 1u || elems == 0u) return Status::Ok();
+        ++ar_calls;
+        return each([&](uint32_t r) {
+            k_p2p::P2PAllReduceArgs a;
+            a.input     = v[r];
+            a.output    = v[r];
+            a.num_elems = elems;
+            a.in_dtype  = k_p2p::P2PDType::BF16;
+            a.out_dtype = k_p2p::P2PDType::BF16;
+            return k_p2p::launch_p2p_allreduce(stream(r), ws[r].ar, a);
+        });
+    }
+    // In-place BF16 AllReduce of a [T, hidden] payload (rows 0..T-1 of each v[r]). TP = 2 + p2p_bulk_w4: the eager
+    // prefill copy-engine bulk channel when BOTH ranks support it (T >= 256, not capturing, fits the slot; a pure
+    // function of symmetric inputs, decided before enqueuing), else the main-channel launch_p2p_allreduce. Bit-identical.
+    Status allreduce_shaped(const std::array<DeviceView, kNcMaxTpRanks>& v, uint32_t T, uint32_t hidden) {
+        if (tp() == 1u || T == 0u || hidden == 0u) return Status::Ok();
+        const uint64_t bytes = uint64_t(T) * hidden * kBf16;
+        if (p2p_bulk_w4 && tp() == 2u && T >= kNcP2PBulkMinTokens) {
+            bool bulk = true;
+            for (uint32_t r = 0; r < tp() && bulk; ++r) {
+                bulk = v[r].size >= bytes && aligned16(v[r]) && nc_p2p_bulk_bf16_supported(stream(r), ws[r].ar, T, hidden);
+            }
+            if (bulk) {
+                ++ar_calls;
+                return each([&](uint32_t r) {
+                    const DeviceView x = v[r].slice(0, bytes);
+                    return launch_nc_p2p_allreduce_bulk_bf16(stream(r), ws[r].ar, x, x, T, hidden);
+                });
+            }
+        }
+        return allreduce_views(v, uint64_t(T) * hidden);
+    }
+    Status allreduce_shaped(DeviceView Workspace::*buf, uint32_t T, uint32_t hidden) {
+        std::array<DeviceView, kNcMaxTpRanks> v{};
+        for (uint32_t r = 0; r < tp(); ++r) v[r] = ws[r].*buf;
+        return allreduce_shaped(v, T, hidden);
+    }
+
+    // Wide-residual write (+ reads) whose update `reduce` (a Workspace member, nullptr = already reduced / TP = 1) still
+    // needs the TP AllReduce: `build(r, &wr, rd)` fills rank r's write / reads and returns num_reads. TP = 2 +
+    // p2p_wide_w4 + nc_p2p_wide_fused_supported on both ranks (decode T <= 16) + every pointer 16 B aligned: ONE fused
+    // launch_nc_p2p_allreduce_wide_fused per rank (1wg channel); the reduced buffer is put in write.update (the other
+    // operand -- if any -- in write.extra: update + extra is one commutative FP32 add, so the swap is bit-exact).
+    // Otherwise: allreduce_shaped(reduce) + launch_wide_residual_fused (the reference 2-launch sequence).
+    template <class Build>
+    Status wide_write_ar(DeviceView Workspace::*reduce, uint32_t T, Build&& build) {
+        const NemoChonkDims& D   = d();
+        const uint32_t       S   = D.num_residuals;
+        const uint32_t       dim = D.dim;
+        const float          eps = D.rms_eps;
+        if (reduce != nullptr && tp() == 2u && p2p_wide_w4) {
+            std::array<NcWideWrite, kNcMaxTpRanks>                                 wr{};
+            std::array<std::array<NcWideRead, kNcWideMaxReads>, kNcMaxTpRanks>     rd{};
+            std::array<uint32_t, kNcMaxTpRanks>                                    nr{};
+            bool                                                                   ok = true;
+            for (uint32_t r = 0; r < tp(); ++r) {
+                nr[r]               = build(r, &wr[r], rd[r].data());
+                const DeviceView& u = ws[r].*reduce;
+                if (wr[r].update.dev_ptr != u.dev_ptr) std::swap(wr[r].update, wr[r].extra);
+                ok = ok && wr[r].update.dev_ptr == u.dev_ptr && nr[r] == nr[0] &&
+                     nc_p2p_wide_fused_supported(ws[r].ar, T, S, dim, nr[r]) && aligned16(ws[r].streams) &&
+                     aligned16(wr[r].update) && (!wr[r].extra.valid() || aligned16(wr[r].extra));
+                for (uint32_t i = 0; i < nr[r] && ok; ++i) ok = aligned16(rd[r][i].norm_w) && aligned16(rd[r][i].out);
+            }
+            if (ok) {
+                ++ar_calls;
+                return each([&](uint32_t r) {
+                    return launch_nc_p2p_allreduce_wide_fused(stream(r), ws[r].ar, ws[r].streams, wr[r], rd[r].data(),
+                                                              nr[r], T, S, dim, eps);
+                });
+            }
+        }
+        if (reduce != nullptr) NC_TRY(allreduce_shaped(reduce, T, dim));
+        return each([&](uint32_t r) {
+            NcWideWrite                             wr{};
+            std::array<NcWideRead, kNcWideMaxReads> rd{};
+            const uint32_t                          nr = build(r, &wr, rd.data());
+            return launch_wide_residual_fused(stream(r), ws[r].streams, &wr, rd.data(), nr, T, S, dim, eps);
+        });
+    }
+
+    NcStepDesc desc(uint32_t r, uint32_t T, uint32_t S, uint32_t max_ctx, bool sparse, uint32_t stride) const {
+        NcBlobOffs o;
+        o.tok = off_tok, o.pos = off_pos, o.slot = off_slot, o.seq = off_seq, o.tso = off_tso, o.cu = off_cu;
+        o.sslot = off_sslot, o.sin = off_sin;
+        return desc_at(r, o, T, S, max_ctx, sparse, stride);
+    }
+    NcStepDesc desc_at(uint32_t r, const NcBlobOffs& o, uint32_t T, uint32_t S, uint32_t max_ctx, bool sparse,
+                       uint32_t stride) const {
+        const DeviceView& b = ws[r].blob;
+        NcStepDesc        s;
+        s.token_ids     = b.slice(uint64_t(o.tok) * kI32, uint64_t(T) * kI32);
+        s.tok_pos       = b.slice(uint64_t(o.pos) * kI32, uint64_t(T) * kI32);
+        s.tok_slot      = b.slice(uint64_t(o.slot) * kI32, uint64_t(T) * kI32);
+        s.tok_seq       = b.slice(uint64_t(o.seq) * kI32, uint64_t(T) * kI32);
+        s.tok_state_out = b.slice(uint64_t(o.tso) * kI32, uint64_t(T) * kI32);
+        s.cu_seqlens    = b.slice(uint64_t(o.cu) * kI32, uint64_t(S + 1u) * kI32);
+        s.seq_slot      = b.slice(uint64_t(o.sslot) * kI32, uint64_t(S) * kI32);
+        s.seq_state_in  = b.slice(uint64_t(o.sin) * kI32, uint64_t(S) * kI32);
+        s.num_tokens    = T;
+        s.num_seqs      = S;
+        s.max_ctx       = max_ctx;
+        s.sparse        = sparse;
+        s.idx_stride    = stride;
+        return s;
+    }
+
+    // DSA cache of one layer with an EXACT [max_slots, max_pages] page-table view (the kernels derive num_slots
+    // from its size).
+    NcDsaCacheView dsa_cache(uint32_t r, uint32_t ordinal) const {
+        NcDsaCacheView c = g.pool_->dsa_cache(r, ordinal);
+        c.page_table     = c.page_table.slice(0, uint64_t(g.opts_.max_slots) * c.max_pages_per_slot * kI32);
+        return c;
+    }
+
+    Status init_workspace();
+    Status init_allreduce();
+    Status prepin();
+    Status run_block(const NcBlock& b, std::span<const NcStepDesc> dsc, uint32_t T, const NcBlock* next,
+                     bool head_read);
+    uint32_t next_reads(uint32_t r, const NcBlock* next, bool head_read, NcWideRead* out);
+    uint32_t moe_gemv_segs(uint32_t r, const NcBlockViews& v, NcGemvSeg* sg);
+    Status   dsa_mixer(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd, uint32_t T,
+                       const NcGemvSeg* extra, uint32_t n_extra);
+    Status   moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done, const DeviceView& my);
+    Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my);
+    Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows);
+    Status   mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts);
+    Status   mtp_forward_chain(const NcMtpRequest& req, uint32_t chain_depth, std::span<int32_t> out_drafts_col_major);
+    // Routed MoE latent rows of a T-token step: the T * latent elements IMMEDIATELY BEFORE mix_out inside `mixmoe`,
+    // so [moe_y | mix_out rows 0..T-1] is one contiguous P2P AllReduce payload (zero copies).
+    // Unfused (fuse_mix_moe off): moe_y lives at the 256 B aligned head of mixmoe instead, so its P2P view is 16 B
+    // aligned for any latent width / T.
+    DeviceView moe_y_at(uint32_t r, uint32_t T) const {
+        const uint64_t lat = d().num_moe_layers() ? d().expert_latent_dim : 0u;
+        const uint64_t cap = uint64_t(mp) * lat * kBf16, n = uint64_t(T) * lat * kBf16;
+        return ws[r].mixmoe.slice(fuse_mix_moe ? cap - n : 0u, n);
+    }
+    // The fused AllReduce payload [moe_y rows 0..T-1 | mix_out rows 0..T-1]: T * (latent + dim) BF16, contiguous.
+    // Starts at (mp - T) * latent * 2 B: a multiple of 16 B because fuse_mix_moe requires latent % 8 == 0.
+    DeviceView mixmoe_at(uint32_t r, uint32_t T) const {
+        const uint64_t lat = d().expert_latent_dim;
+        const uint64_t cap = uint64_t(mp) * lat * kBf16, n = uint64_t(T) * lat * kBf16;
+        return ws[r].mixmoe.slice(cap - n, n + uint64_t(T) * d().dim * kBf16);
+    }
+    // Everything from the embedding to the lm_head logits rows (device only: capturable).
+    Status run_body(std::span<const NcStepDesc> dsc, uint32_t T);
+    Status replay(const NcPairedGraph& pg);
+    Status run_graphed(NcPairedGraph* pg, const std::function<Status()>& body, const char* what);
+    Status forward(const NcForwardRequest& req, NcForwardResult* out);
+    Status ensure_host_logits();
+
+    ~Impl() {
+        if (launcher) launcher->stop();
+    }
+};
+
+Status NemoChonkGraph::Impl::init_workspace() {
+    const NemoChonkDims& D = d();
+    const uint32_t       t = tp();
+    rows_cap  = std::max<uint32_t>(1u, g.opts_.logits_rows);
+    rows_capp = rows_cap <= 16u ? rows_cap : (rows_cap + 63u) / 64u * 64u;
+    max_seqs  = g.opts_.max_slots;
+
+    const uint64_t dim     = D.dim;
+    const uint64_t nres    = D.num_residuals;
+    const bool     has_gdp = D.num_gdp_layers() > 0u;
+    const bool     has_dsa = D.num_dsa_layers() > 0u;
+    const bool     has_moe = D.num_moe_layers() > 0u;
+    const uint64_t qd      = has_gdp ? D.gdp_q_dim_local(t) : 0u;
+    const uint64_t kd      = has_gdp ? D.gdp_k_dim_local(t) : 0u;
+    const uint64_t vd      = has_gdp ? D.gdp_v_dim_local(t) : 0u;
+    const uint64_t C       = qd + kd + vd;
+    const uint64_t odim    = has_gdp ? D.gdp_o_dim_local(t) : 0u;
+    const uint64_t nh      = has_gdp ? D.gdp_heads_local(t) : 0u;
+    const uint64_t hr      = has_gdp ? D.gdp_householder : 0u;
+    const uint64_t dqd     = has_dsa ? uint64_t(D.dsa_heads_local(t)) * D.dsa_head_dim : 0u;
+    const uint64_t hd      = has_dsa ? uint64_t(D.dsa_kv_heads) * D.dsa_head_dim : 0u;
+    const uint64_t ihd     = has_dsa ? D.index_head_dim : 0u;
+    const uint64_t ih      = has_dsa ? D.index_heads : 0u;
+    const uint64_t topk    = has_dsa ? D.index_topk : 0u;
+    uint64_t       hid     = D.num_dense_layers() ? D.hidden_local(t) : 0u;
+    if (has_moe) hid = std::max<uint64_t>(hid, D.shared_hidden_local(t));
+    const uint64_t E   = has_moe ? D.num_experts : 0u;
+    const uint64_t K   = has_moe ? D.moe_topk : 0u;
+    const uint64_t lat = has_moe ? D.expert_latent_dim : 0u;
+    const uint64_t il  = has_moe ? D.expert_hidden_local(t) : 0u;
+    const uint64_t Vl  = D.vocab_local(t);
+    const uint64_t ctx = g.opts_.max_model_len;
+
+    // FP8 dequant scratch: the largest FP8-overlaid trunk projection as BF16 (prefill hipBLASLt operand). W8A8
+    // activation scratch (trunk_fp8_w4): the largest K (= q bytes / rows) of those projections, rounded up to 16.
+    wdq_bytes = 0;
+    uint64_t max_k = 0;
+    auto     overlay = [&](const NcQuantView& q) {
+        if (!q.valid()) return;
+        wdq_bytes = std::max<uint64_t>(wdq_bytes, q.q.size * kBf16);
+        const uint64_t n = q.scale.size / kF32;
+        if (n > 0u) max_k = std::max<uint64_t>(max_k, q.q.size / n);
+    };
+    for (const NemoChonkRankViews& rv : g.views_) {
+        for (const NcBlockViews& bv : rv.blocks) {
+            for (const NcQuantView& q : bv.q) overlay(q);
+        }
+        if (mtp_on) {   // MTP projections + mtp_linear halves (prefill catch-up GEMMs)
+            for (const NcQuantView& q : rv.mtp.blk.q) overlay(q);
+            for (const NcQuantView& q : rv.mtp.lin_q) overlay(q);
+        }
+    }
+    fp8_max_k = trunk_fp8_w4 && max_k > 0u ? uint32_t((max_k + 15u) / 16u * 16u) : 0u;
+    if (fp8_max_k == 0u) trunk_fp8_w4 = false;
+
+    struct Item {
+        DeviceView Workspace::*v;
+        uint64_t                bytes;
+    };
+    // Every buffer as a function of the padded row capacity `M`. The indexer scores ([rows, ctx] F32) and the MoE
+    // stage-1 intermediate ([rows * topk, I_local] F32) are capped separately; their kernels run in row chunks.
+    auto plan = [&](uint64_t M, std::vector<Item>* items, uint32_t* moe_rows_out, uint64_t* score_bytes_out) {
+        const uint64_t sb = has_dsa ? std::max<uint64_t>(ctx * kF32, std::min<uint64_t>(g.opts_.indexer_scores_bytes,
+                                                                                         M * ctx * kF32))
+                                    : 0u;
+        // MoE scratch per row chunk: the larger of the SIMT and grouped-WMMA layouts (one row chunk serves both).
+        auto moe_bytes = [&](uint64_t rows) -> uint64_t {
+            const uint64_t simt = mxfp4_moe_workspace_bytes(uint32_t(rows), uint32_t(K), uint32_t(il), uint32_t(lat));
+            const uint64_t grp  = moe_grouped ? mxfp4_moe_grouped_workspace_bytes(uint32_t(rows), uint32_t(K),
+                                                                                  uint32_t(il), uint32_t(lat),
+                                                                                  uint32_t(E))
+                                              : 0u;
+            return std::max(simt, grp);
+        };
+        uint64_t mr = 0;
+        if (has_moe) {
+            mr = g.opts_.moe_workspace_bytes / std::max<uint64_t>(1u, moe_bytes(1u));
+            mr = std::clamp<uint64_t>(mr / 16u * 16u, 16u, std::max<uint64_t>(16u, M));
+            while (mr > 16u && moe_bytes(mr) > g.opts_.moe_workspace_bytes) mr -= 16u;
+        }
+        *moe_rows_out    = uint32_t(mr);
+        *score_bytes_out = sb;
+        // blob layout: tok | pos | slot | seq | tok_state_out (M each) | cu (S + 1) | seq_slot | seq_state_in (S each)
+        // [+ MTP chain: chained-step descriptor (8 S + 1) | catch-up h-row codes (M) | catch-up last-row codes (S)]
+        const uint64_t ms   = max_seqs;
+        const uint64_t blob = (5u * M + 3u * ms + 1u + (mtp_on ? 8u * ms + 1u + M + ms : 0u)) * kI32;
+        *items = {
+            {&Workspace::blob, blob},
+            {&Workspace::x_embed, M * dim * kBf16},        {&Workspace::streams, M * nres * dim * kBf16},
+            {&Workspace::xn, M * dim * kBf16},             {&Workspace::sc, has_moe ? M * dim * kBf16 : 0u},
+            {&Workspace::xf, M * dim * kBf16},             {&Workspace::mixmoe, M * (dim + lat) * kBf16},
+            {&Workspace::ffn_out, M * dim * kBf16},        {&Workspace::shared_out, has_moe ? M * dim * kBf16 : 0u},
+            {&Workspace::routed, has_moe ? M * dim * kBf16 : 0u},
+            {&Workspace::qkv, M * C * kBf16},
+            {&Workspace::gq, M * qd * kBf16},              {&Workspace::gk, M * kd * kBf16},
+            {&Workspace::gv, M * vd * kBf16},              {&Workspace::gate, M * odim * kBf16},
+            {&Workspace::dec, M * nh * kBf16},             {&Workspace::beta, M * nh * hr * kBf16},
+            {&Workspace::o, M * odim * kBf16},             {&Workspace::y, M * odim * kBf16},
+            {&Workspace::dq, M * dqd * kBf16},             {&Workspace::dk, M * hd * kBf16},
+            {&Workspace::dv, M * hd * kBf16},              {&Workspace::qi_in, has_dsa ? M * dim * kBf16 : 0u},
+            {&Workspace::qi, M * ih * ihd * kBf16},        {&Workspace::ki_raw, M * ihd * kBf16},
+            {&Workspace::ki, M * ihd * kBf16},             {&Workspace::wi, M * ih * kBf16},
+            {&Workspace::topk_pos, M * topk * kI32},       {&Workspace::scores, sb},
+            {&Workspace::attn_o, M * dqd * kBf16},
+            {&Workspace::ffn_h, M * hid * kBf16},          {&Workspace::ffn_a, M * hid * kBf16},
+            {&Workspace::router_logits, M * E * kF32},     {&Workspace::topk_ids, M * K * kI32},
+            {&Workspace::topk_w, M * K * kF32},            {&Workspace::z, M * lat * kBf16},
+            {&Workspace::moe_ws, has_moe ? moe_bytes(mr) : 0u},
+            {&Workspace::moe_yn, M * lat * kBf16},
+            {&Workspace::xr, M * dim * kBf16},             {&Workspace::lg_in, uint64_t(rows_capp) * dim * kBf16},
+            {&Workspace::logits, uint64_t(rows_capp) * Vl * kF32},
+            {&Workspace::wdq, wdq_bytes},                  {&Workspace::am, uint64_t(rows_capp) * 2u * kI32},
+            {&Workspace::mtp_hn, mtp_on ? M * dim * kBf16 : 0u},    {&Workspace::mtp_hin, mtp_on ? M * dim * kBf16 : 0u},
+            {&Workspace::mtp_en, mtp_on ? M * dim * kBf16 : 0u},    {&Workspace::mtp_x0, mtp_on ? M * dim * kBf16 : 0u},
+            {&Workspace::mtp_h1, mtp_on ? M * dim * kBf16 : 0u},    {&Workspace::mtp_h2, mtp_on ? M * dim * kBf16 : 0u},
+            {&Workspace::mtp_p, mtp_on && t == 1u ? M * dim * kBf16 : 0u},
+            {&Workspace::mtp_hnext, mtp_on ? M * dim * kBf16 : 0u},
+            {&Workspace::x_fp8, M * fp8_max_k},            {&Workspace::x_scale, fp8_max_k ? M * kF32 : 0u},
+            {&Workspace::chain_out, mtp_on ? uint64_t(kNcMtpMaxDepth) * ms * kI32 : 0u},
+        };
+        uint64_t total = 0;
+        for (const Item& it : *items) total += align256(it.bytes);
+        return total;
+    };
+
+    // Lower the prefill chunk (64-row steps) until the arena fits the per-rank budget.
+    const uint32_t     req_tokens = g.opts_.max_tokens;
+    std::vector<Item>  items;
+    uint64_t           total = 0;
+    mp = std::max<uint32_t>(16u, (req_tokens + 63u) / 64u * 64u);
+    for (;;) {
+        total = plan(mp, &items, &moe_rows, &score_bytes);
+        if (total <= g.opts_.workspace_budget_bytes || mp <= 64u) break;
+        mp -= 64u;
+    }
+    if (mp < req_tokens) {
+        g.opts_.max_tokens = mp;
+        std::fprintf(stderr,
+                     "nemochonk_graph: max_tokens (prefill chunk) lowered %u -> %u to fit the %llu MiB workspace budget\n",
+                     req_tokens, mp, static_cast<unsigned long long>(g.opts_.workspace_budget_bytes >> 20));
+    }
+
+    off_tok   = 0;
+    off_pos   = off_tok + mp;
+    off_slot  = off_pos + mp;
+    off_seq   = off_slot + mp;
+    off_tso   = off_seq + mp;
+    off_cu    = off_tso + mp;
+    off_sslot = off_cu + max_seqs + 1u;
+    off_sin   = off_sslot + max_seqs;
+    blob_ints = off_sin + max_seqs;
+    blob_ints_all = blob_ints;
+    if (mtp_on) {
+        NcBlobOffs& c = chain_off;
+        c.tok         = blob_ints;
+        c.pos         = c.tok + max_seqs;
+        c.slot        = c.pos + max_seqs;
+        c.seq         = c.slot + max_seqs;
+        c.tso         = c.seq + max_seqs;
+        c.cu          = c.tso + max_seqs;
+        c.sslot       = c.cu + max_seqs + 1u;
+        c.sin         = c.sslot + max_seqs;
+        off_hcodes    = c.sin + max_seqs;
+        off_lcodes    = off_hcodes + mp;
+        blob_ints_all = off_lcodes + max_seqs;
+    }
+    blob_host.assign(blob_ints_all, 0);
+    rows.reserve(rows_cap);
+    row_tok.reserve(rows_cap);
+
+    ws.resize(t);
+    for (uint32_t r = 0; r < t; ++r) {
+        Workspace& w   = ws[r];
+        HipDevice& dev = *g.devices_[r];
+        NC_TRY(dev.set_current());
+        NC_TRY(DeviceArena::create(dev, total + kDeviceArenaAlign, &w.arena));
+        for (const Item& it : items) {
+            w.*(it.v) = DeviceView{};
+            if (it.bytes == 0u) continue;
+            NC_TRY(w.arena->alloc(it.bytes, kDeviceArenaAlign, &(w.*(it.v))));
+        }
+        // mix_out = the [mp, dim] tail of mixmoe (the latent head [mp, latent] holds moe_y, see moe_y_at).
+        w.mix_out = tail(w.mixmoe, uint64_t(mp) * lat * kBf16);
+        // Zero everything once so padded GEMM rows never read uninitialised (possibly non-finite) bytes.
+        NC_TRY(stream(r).memset_async(w.arena->base_view(), 0u, w.arena->used_bytes()));
+        NC_TRY(dev.alloc_pinned(uint64_t(blob_ints_all) * kI32, &w.stage));
+        if (mtp_on) NC_TRY(dev.alloc_pinned(uint64_t(kNcMtpMaxDepth) * max_seqs * kI32, &w.chain_host));
+        NC_TRY(dev.alloc_pinned(uint64_t(rows_capp) * Vl * kF32, &w.logits_host));
+        NC_TRY(dev.alloc_pinned(uint64_t(rows_capp) * 2u * kI32, &w.am_host));
+        NC_TRY(stream(r).synchronize());
+        ws_bytes = total;
+    }
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::Impl::init_allreduce() {
+    if (tp() != 2u) return Status::Ok();
+    HipDevice&    d0  = *g.devices_[0];
+    HipDevice&    d1  = *g.devices_[1];
+    const int32_t id0 = d0.caps().device_id, id1 = d1.caps().device_id;
+    if (id0 != id1) {   // idempotent in the HAL (hipErrorPeerAccessAlreadyEnabled is OK)
+        NC_TRY(d0.set_current());
+        NC_TRY(d0.enable_peer_access(id1));
+        NC_TRY(d1.set_current());
+        NC_TRY(d1.enable_peer_access(id0));
+    }
+    const NemoChonkDims& D       = d();
+    // Largest single call: the fused [moe_y | mix_out] payload of a MoE block (mp * (latent + dim) BF16).
+    const uint64_t       cols    = uint64_t(D.dim) + (D.num_moe_layers() ? D.expert_latent_dim : 0u);
+    const uint64_t       payload = uint64_t(mp) * cols * kBf16;
+    for (uint32_t r = 0; r < 2u; ++r) {
+        NC_TRY(g.devices_[r]->set_current());
+        NC_TRY(k_p2p::p2p_allreduce_create(*g.devices_[r], int32_t(r), payload, g.opts_.p2p_blocks, &ws[r].ar));
+        ws[r].ar.spin_limit = g.opts_.p2p_spin_limit;
+    }
+    return k_p2p::p2p_allreduce_connect(ws[0].ar, ws[1].ar);
+}
+
+// Runs every (M bucket, N, K, out dtype) GEMM shape of the model once at startup so hipBLASLt selects and pins its
+// algos before serving (HIPBLAS_COMPUTE_32F is the context's only compute type).
+Status NemoChonkGraph::Impl::prepin() {
+    if (!g.opts_.prepin_blaslt) return Status::Ok();
+    const NemoChonkDims& D = d();
+    const uint32_t       t = tp();
+    struct Shape {
+        uint32_t n = 0, k = 0, max_m = 0;
+        bool     f32 = false;
+        bool     fp8 = false;   // W8A8 (trunk_fp8_w4): FP8 x FP8 -> BF16 with outer-vec scales
+        bool operator<(const Shape& o) const noexcept {
+            return std::tie(n, k, max_m, f32, fp8) < std::tie(o.n, o.k, o.max_m, o.f32, o.fp8);
+        }
+        bool operator==(const Shape& o) const noexcept {
+            return n == o.n && k == o.k && max_m == o.max_m && f32 == o.f32 && fp8 == o.fp8;
+        }
+    };
+    // B is the REAL bound weight of each GEMM site (so the lm_head shard and every projection are pinned exactly
+    // as served); A / C are startup-only scratch buffers.
+    struct Site {
+        Shape      s;
+        DeviceView w;
+        DeviceView w_scale;   // fp8 only: F32 [n]
+    };
+    const uint32_t dim = D.dim;
+    for (uint32_t r = 0; r < t; ++r) {
+        const NemoChonkRankViews& rv = g.views_[r];
+        std::vector<Site>         sites;
+        // FP8-overlaid projections run hipBLASLt on the dequant scratch (same shape, same pinned algo), plus -- when the
+        // W8A8 path can serve them (trunk_fp8_w4, BF16 out, K % 16 == 0) -- their FP8 x FP8 shape. The dequant shape
+        // stays pinned: it is the per-call fallback.
+        auto add = [&](const DeviceView& w, uint32_t n, uint32_t k, bool f32, uint32_t max_m,
+                       const NcQuantView* q = nullptr) {
+            Site x;
+            x.s.n = n, x.s.k = k, x.s.max_m = max_m, x.s.f32 = f32;
+            x.w   = q != nullptr && q->valid() ? ws[r].wdq.slice(0, uint64_t(n) * k * kBf16) : w;
+            if (!x.w.valid()) return;
+            sites.push_back(x);
+            if (q != nullptr && q->valid() && trunk_fp8_w4 && !f32 && k % 16u == 0u && k <= fp8_max_k) {
+                Site y    = x;
+                y.s.fp8   = true;
+                y.w       = q->q;
+                y.w_scale = q->scale;
+                sites.push_back(y);
+            }
+        };
+        for (const NcBlock& b : D.blocks) {
+            const NcBlockViews& v = rv.blocks[b.block_idx];
+            if (b.mixer == NcMixerKind::Gdp) {
+                if (v.gdp_wqkv.valid()) {
+                    add(v.gdp_wqkv, D.gdp_conv_channels_local(t), dim, false, mp);
+                } else {
+                    add(v.gdp_wq, D.gdp_q_dim_local(t), dim, false, mp, &v.q[kNcLinGdpWq]);
+                    add(v.gdp_wk, D.gdp_k_dim_local(t), dim, false, mp, &v.q[kNcLinGdpWk]);
+                    add(v.gdp_wv, D.gdp_v_dim_local(t), dim, false, mp, &v.q[kNcLinGdpWv]);
+                }
+                add(v.gdp_wo_gate, D.gdp_o_dim_local(t), dim, false, mp, &v.q[kNcLinGdpWoGate]);
+                add(v.gdp_w_decay, D.gdp_heads_local(t), dim, false, mp);
+                add(v.gdp_w_beta, D.gdp_heads_local(t) * D.gdp_householder, dim, false, mp);
+                add(v.gdp_wo, dim, D.gdp_o_dim_local(t), false, mp, &v.q[kNcLinGdpWo]);
+            } else {
+                add(v.dsa_wq, D.dsa_heads_local(t) * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWq]);
+                add(v.dsa_wk, D.dsa_kv_heads * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWk]);
+                add(v.idx_wq_b, D.index_heads * D.index_head_dim, dim, false, mp, &v.q[kNcLinIdxWqB]);
+                add(v.idx_wk, D.index_head_dim, dim, false, mp, &v.q[kNcLinIdxWk]);
+                add(v.idx_weights_proj, D.index_heads, dim, false, mp);
+                add(v.dsa_wo, dim, D.dsa_heads_local(t) * D.dsa_head_dim, false, mp, &v.q[kNcLinDsaWo]);
+            }
+            if (b.ffn == NcFfnKind::Dense) {
+                add(v.ffn_w1, D.hidden_local(t), dim, false, mp, &v.q[kNcLinFfnW1]);
+                add(v.ffn_w2, dim, D.hidden_local(t), false, mp, &v.q[kNcLinFfnW2]);
+            } else if (b.ffn == NcFfnKind::Moe) {
+                add(v.moe_gate, D.num_experts, dim, true, mp);
+                add(v.moe_down_proj, D.expert_latent_dim, dim, false, mp, &v.q[kNcLinMoeDown]);
+                add(v.moe_up_proj, dim, D.expert_latent_dim, false, mp, &v.q[kNcLinMoeUp]);
+                add(v.shared_w1, D.shared_hidden_local(t), dim, false, mp, &v.q[kNcLinSharedW1]);
+                add(v.shared_w2, dim, D.shared_hidden_local(t), false, mp, &v.q[kNcLinSharedW2]);
+            }
+        }
+        // An FP8 lm_head always runs the GEMV (no hipBLASLt shape to pin).
+        if (!rv.output_q.valid()) add(rv.output, D.vocab_local(t), dim, true, rows_capp);
+        // MTP layer (prefill catch-up runs the trunk-sized hipBLASLt shapes, plus mtp_linear's [dim, dim] halves).
+        if (mtp_on) {
+            const NcMtpViews&   m = rv.mtp;
+            const NcBlockViews& v = m.blk;
+            for (uint32_t h = 0; h < (t == 1u ? 2u : 1u); ++h) add(m.lin[h], dim, dim, false, mp, &m.lin_q[h]);
+            add(v.dsa_wq, D.dsa_heads_local(t) * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWq]);
+            add(v.dsa_wk, D.dsa_kv_heads * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWk]);
+            add(v.dsa_wv, D.dsa_kv_heads * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWv]);
+            add(v.idx_wq_b, D.index_heads * D.index_head_dim, dim, false, mp, &v.q[kNcLinIdxWqB]);
+            add(v.idx_wk, D.index_head_dim, dim, false, mp, &v.q[kNcLinIdxWk]);
+            add(v.idx_weights_proj, D.index_heads, dim, false, mp);
+            add(v.dsa_wo, dim, D.dsa_heads_local(t) * D.dsa_head_dim, false, mp, &v.q[kNcLinDsaWo]);
+            add(v.moe_gate, D.num_experts, dim, true, mp);
+            add(v.moe_down_proj, D.expert_latent_dim, dim, false, mp, &v.q[kNcLinMoeDown]);
+            add(v.moe_up_proj, dim, D.expert_latent_dim, false, mp, &v.q[kNcLinMoeUp]);
+            add(v.shared_w1, D.shared_hidden_local(t), dim, false, mp, &v.q[kNcLinSharedW1]);
+            add(v.shared_w2, dim, D.shared_hidden_local(t), false, mp, &v.q[kNcLinSharedW2]);
+        }
+        std::stable_sort(sites.begin(), sites.end(), [](const Site& x, const Site& y) { return x.s < y.s; });
+        sites.erase(std::unique(sites.begin(), sites.end(), [](const Site& x, const Site& y) { return x.s == y.s; }),
+                    sites.end());
+
+        uint64_t a_bytes = 0, c_bytes = 0;
+        for (const Site& x : sites) {
+            a_bytes = std::max<uint64_t>(a_bytes, uint64_t(x.s.max_m) * x.s.k * kBf16);
+            c_bytes = std::max<uint64_t>(c_bytes, uint64_t(x.s.max_m) * x.s.n * kF32);
+        }
+        HipDevice& dev = *g.devices_[r];
+        NC_TRY(dev.set_current());
+        DeviceBuffer a, c;   // startup-only scratch (freed before the state pool is sized)
+        NC_TRY(dev.alloc_device(align256(a_bytes), &a));
+        NC_TRY(dev.alloc_device(align256(c_bytes), &c));
+        NC_TRY(stream(r).memset_async(a.view(), 0u, a.size()));
+        DeviceBuffer sa;   // W8A8 activation scales (zeros; startup only)
+        if (trunk_fp8_w4) {
+            NC_TRY(dev.alloc_device(align256(uint64_t(mp) * kF32), &sa));
+            NC_TRY(stream(r).memset_async(sa.view(), 0u, sa.size()));
+        }
+        for (const Site& x : sites) {
+            if (x.s.fp8 && !trunk_fp8_w4) continue;   // an earlier W8A8 shape was rejected: dequant path only
+            // exactly the M values gemm_rows() / the head can produce: 1..16 (only when the GEMV is off), then
+            // multiples of 64
+            for (uint32_t m = gemv_on ? 64u : 1u; m <= x.s.max_m;) {
+                if (x.s.fp8) {
+                    HipBlasLtContext& bl = dev.blaslt();
+                    const Status      fs = bl.gemm_fp8_to_bf16(stream(r), a.view().slice(0, uint64_t(m) * x.s.k), x.w,
+                                                               sa.view().slice(0, uint64_t(m) * kF32), x.w_scale,
+                                                               c.view(), m, x.s.n, x.s.k, false, true, 1.0f, 0.0f);
+                    if (!fs.ok()) {
+                        std::fprintf(stderr,
+                                     "nemochonk_graph: W8A8 hipBLASLt GEMM unavailable (M=%u N=%u K=%u: %s); "
+                                     "MAGNETO_NC_TRUNK_FP8_W4 off (FP8 -> BF16 dequant + BF16 GEMM)\n",
+                                     m, x.s.n, x.s.k, fs.message.c_str());
+                        trunk_fp8_w4 = false;
+                        break;
+                    }
+                } else {
+                    NC_TRY(gemm(r, a.view(), x.w, c.view(), m, x.s.n, x.s.k, x.s.f32));
+                }
+                ++prepinned;
+                m = m < 16u ? m + 1u : (m < 64u ? 64u : m + 64u);
+            }
+        }
+        NC_TRY(stream(r).synchronize());
+    }
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// One block (mixer + optional FFN). Every `each` enqueues one segment on rank 0 then rank 1; every AllReduce sits
+// between two segments, so both ranks always issue identical P2P call sequences.
+// =====================================================================================================================
+// The reads the NEXT consumer of the streams needs: block `next`'s mixer input (+ its shortcut-MoE input, taken from
+// the same PRE-mixer streams), or the head readout (`head_read`), or nothing.
+uint32_t NemoChonkGraph::Impl::next_reads(uint32_t r, const NcBlock* next, bool head_read, NcWideRead* out) {
+    Workspace&                w  = ws[r];
+    const NemoChonkRankViews& rv = g.views_[r];
+    if (next != nullptr) {
+        const NcBlockViews& v = rv.blocks[next->block_idx];
+        out[0]                = NcWideRead{v.attn_wr.read_logits, v.attention_norm, w.xn};
+        if (!next->is_moe()) return 1u;
+        out[1] = NcWideRead{v.moe_reader_logits, v.moe_pre_norm, w.sc};
+        return 2u;
+    }
+    // Last block: the head readout (xr) and, with MTP, the trunk hidden rows normed by mtp_norm_h for EVERY row, in the
+    // same pass over the streams. Default (the checkpoint wiring, MAGNETO_NC_MTP_POST_NORM_H=1): hn =
+    // mtp_norm_h(xr = final_norm(readout)) as a chained second read; opt-out (=0): hn = rmsnorm(readout mix) * mtp_norm_h.
+    uint32_t n = 0;
+    if (head_read || (mtp_on && mtp_post_norm_h)) out[n++] = NcWideRead{rv.readout_logits, rv.final_norm, w.xr};
+    if (mtp_on) out[n++] = NcWideRead{rv.readout_logits, rv.mtp.norm_h, w.mtp_hn, /*chain_prev=*/mtp_post_norm_h};
+    return n;
+}
+
+Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepDesc> dsc, uint32_t T,
+                                       const NcBlock* next, bool head_read) {
+    const NemoChonkDims& D   = d();
+    const uint32_t       t   = tp();
+    const uint32_t       dim = D.dim;
+    const uint32_t       M   = gemm_rows(T);
+    const float          eps = D.rms_eps;
+    const float          mf  = D.max_forget;
+    const bool           sm  = small(T);
+    auto V = [&](uint32_t r) -> const NcBlockViews& { return g.views_[r].blocks[b.block_idx]; };
+    // The block's inputs (xn, and sc for a shortcut-MoE block, both from the PRE-mixer streams) were produced by the
+    // previous fused wide-residual step (run_body for block 0).
+
+    // MoE geometry (shortcut MoE: the routed branch depends only on sc, so it runs BEFORE the mixer AllReduce and its
+    // latent partial is reduced in the SAME P2P call: [moe_y | mix_out] is one contiguous buffer).
+    const uint32_t lat = b.is_moe() ? D.expert_latent_dim : 0u;
+    (void)M;
+
+    // ---- 1. mixer (the small-T GEMV group also carries the MoE router + down-projection) ----
+    if (b.mixer == NcMixerKind::Gdp) {
+        const uint32_t qd = D.gdp_q_dim_local(t), kd = D.gdp_k_dim_local(t), vd = D.gdp_v_dim_local(t);
+        const uint32_t C  = qd + kd + vd;
+        const uint32_t od = D.gdp_o_dim_local(t);
+        const uint32_t nh = D.gdp_heads_local(t);
+        const uint32_t hr = D.gdp_householder;
+        const bool     gdp_wmma =
+            gdp_wmma_w4 && T > kNcGemvMaxRows && gdp_householder_prefill_wmma_supported(hr, kNcGdpDk, kNcGdpDv);
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w  = ws[r];
+            const NcBlockViews& v  = V(r);
+            HipStream&          s  = stream(r);
+            const NcRecordView  cs = g.pool_->gdp_conv(r, b.mixer_ordinal);
+            const NcRecordView  ss = g.pool_->gdp_state(r, b.mixer_ordinal);
+            const NcLinW        lq{v.gdp_wq, v.q[kNcLinGdpWq]}, lk{v.gdp_wk, v.q[kNcLinGdpWk]};
+            const NcLinW        lv{v.gdp_wv, v.q[kNcLinGdpWv]}, lg{v.gdp_wo_gate, v.q[kNcLinGdpWoGate]};
+            if (sm) {
+                // ONE grouped GEMV: q | k | v straight into the packed qkv rows (no pack_qkv), gate, decay, beta
+                // (+ MoE router gate and latent down-projection over sc).
+                std::array<NcGemvSeg, kNcGemvMaxSegs> sg{};
+                uint32_t                              n = 0;
+                if (v.gdp_wqkv.valid()) {
+                    sg[n++] = nc_seg(NcLinW{v.gdp_wqkv, {}}, w.qkv, C);
+                } else {
+                    sg[n++] = nc_seg(lq, w.qkv, qd, C);
+                    sg[n++] = nc_seg(lk, tail(w.qkv, uint64_t(qd) * kBf16), kd, C);
+                    sg[n++] = nc_seg(lv, tail(w.qkv, uint64_t(qd + kd) * kBf16), vd, C);
+                }
+                sg[n++] = nc_seg(lg, w.gate, od);
+                sg[n++] = nc_seg(NcLinW{v.gdp_w_decay, {}}, w.dec, nh);
+                sg[n++] = nc_seg(NcLinW{v.gdp_w_beta, {}}, w.beta, nh * hr);
+                if (b.is_moe()) n += moe_gemv_segs(r, V(r), sg.data() + n);
+                NC_TRY(gemv(s, w.xn, T, dim, sg.data(), n));
+            } else {
+                // Back-to-back projections of xn (nothing writes xn in between): the W8A8 path quantizes xn once.
+                if (v.gdp_wqkv.valid()) {
+                    NC_TRY(gemm(r, w.xn, v.gdp_wqkv, w.qkv, M, C, dim, false));
+                    NC_TRY(mm(r, w.xn, lg, w.gate, T, od, dim, false));
+                } else {
+                    NC_TRY(mm(r, w.xn, lq, w.gq, T, qd, dim, false));
+                    NC_TRY(mm(r, w.xn, lk, w.gk, T, kd, dim, false, /*reuse_x=*/true));
+                    NC_TRY(mm(r, w.xn, lv, w.gv, T, vd, dim, false, /*reuse_x=*/true));
+                    NC_TRY(mm(r, w.xn, lg, w.gate, T, od, dim, false, /*reuse_x=*/true));
+                    NC_TRY(nck::pack_qkv(s, w.gq, w.gk, w.gv, w.qkv, T, qd, kd, vd));
+                }
+                NC_TRY(gemm(r, w.xn, v.gdp_w_decay, w.dec, M, nh, dim, false));
+                NC_TRY(gemm(r, w.xn, v.gdp_w_beta, w.beta, M, nh * hr, dim, false));
+            }
+            // conv1d + SiLU writes q / k / v straight into the Householder layouts (no split_qkv copy).
+            NC_TRY(nck::gdp_conv1d_silu_split(s, w.qkv, v, cs, dsc[r], w.gq, w.gk, w.gv, qd, kd, vd, D.gdp_conv_kernel));
+            // Prefill (never rows-exact): chunked WY recurrence on BF16 WMMA (falls back to the exact step when the
+            // launcher rejects the geometry / alignment before enqueuing anything).
+            bool wy = false;
+            if (gdp_wmma && !sm && !exact) {
+                const Status gst = nck::gdp_householder_wmma(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o, nh, hr);
+                if (!gst.ok() && gst.code != ErrorCode::InvalidArgument && gst.code != ErrorCode::Unsupported) return gst;
+                wy = gst.ok();
+            }
+            if (!wy) NC_TRY(nck::gdp_householder(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o, nh, hr));
+            NC_TRY(nck::gdp_gated_rmsnorm(s, w.o, w.gate, v.gdp_o_norm, w.y, T, nh, D.gdp_v_head_dim, eps));
+            return mm(r, w.y, NcLinW{v.gdp_wo, v.q[kNcLinGdpWo]}, w.mix_out, T, dim, od, false);
+        }));
+    } else {
+        const uint32_t nq     = D.dsa_heads_local(t);
+        (void)nq;
+        NC_TRY(each([&](uint32_t r) {
+            std::array<NcGemvSeg, 2> extra{};
+            const uint32_t           ne = (b.is_moe() && sm) ? moe_gemv_segs(r, V(r), extra.data()) : 0u;
+            return dsa_mixer(r, V(r), b.mixer_ordinal, dsc[r], T, extra.data(), ne);
+        }));
+    }
+    // ---- 2. routed shortcut MoE (sc only): router + experts -> moe_y, BEFORE the mixer AllReduce ----
+    if (b.is_moe()) {
+        NC_TRY(each([&](uint32_t r) { return moe_routed(r, V(r), T, /*gemv_done=*/sm, moe_y_at(r, T)); }));
+    }
+
+    // ---- 3. MoE blocks: mixer AllReduce (fused with the routed latent [moe_y | mix_out]) ----
+    // (Dense / no-FFN blocks: the mix_out AllReduce directly feeds the step-4 write, see wide_write_ar.)
+    if (b.is_moe() && fuse_mix_moe) {
+        std::array<DeviceView, kNcMaxTpRanks> v{};
+        for (uint32_t r = 0; r < t; ++r) v[r] = mixmoe_at(r, T);
+        NC_TRY(allreduce_shaped(v, T, lat + dim));
+    } else if (b.is_moe()) {
+        NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
+        std::array<DeviceView, kNcMaxTpRanks> v{};
+        for (uint32_t r = 0; r < t; ++r) v[r] = moe_y_at(r, T);
+        NC_TRY(allreduce_shaped(v, T, lat));
+    }
+
+    // ---- 4. mixer write, fused with the FFN read (or, without an FFN, with the next consumer's reads); for
+    //      non-MoE blocks preceded by the mix_out AllReduce (TP = 2 decode: one fused P2P launch) ----
+    NC_TRY(wide_write_ar(b.is_moe() ? nullptr : &Workspace::mix_out, T,
+                         [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
+                             Workspace&          w = ws[r];
+                             const NcBlockViews& v = V(r);
+                             *wr = NcWideWrite{w.mix_out, DeviceView{}, v.attn_wr.write_logits,
+                                               v.attn_wr.retention_logits, mf};
+                             if (b.has_ffn()) {
+                                 rd[0] = NcWideRead{v.ffn_wr.read_logits, v.ffn_norm, w.xf};
+                                 return 1u;
+                             }
+                             return next_reads(r, next, head_read, rd);
+                         }));
+    if (!b.has_ffn()) return Status::Ok();
+
+    // ---- 5. FFN ----
+    if (b.ffn == NcFfnKind::Dense) {
+        const uint32_t hl = D.hidden_local(t);
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = V(r);
+            HipStream&          s = stream(r);
+            NC_TRY(mm(r, w.xf, NcLinW{v.ffn_w1, v.q[kNcLinFfnW1]}, w.ffn_h, T, hl, dim, false));
+            NC_TRY(nck::clamped_relu2(s, w.ffn_h, w.ffn_a, uint64_t(T) * hl, D.tanh_clamp));
+            return mm(r, w.ffn_a, NcLinW{v.ffn_w2, v.q[kNcLinFfnW2]}, w.ffn_out, T, dim, hl, false);
+        }));
+    } else {
+        // routed up-projection (replicated) + shared expert on the POST-mixer streams (xf).
+        NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, V(r), T, moe_y_at(r, T)); }));
+    }
+
+    // ---- 6. FFN AllReduce (dense: ffn_out; MoE: the shared-expert partial -- `routed` is replicated) + FFN write,
+    //      fused with the next consumer's reads (next block's xn [+ sc], or the head readout) ----
+    const bool moe = b.ffn == NcFfnKind::Moe;
+    return wide_write_ar(moe ? &Workspace::shared_out : &Workspace::ffn_out, T,
+                         [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
+                             Workspace&          w = ws[r];
+                             const NcBlockViews& v = V(r);
+                             *wr = NcWideWrite{moe ? w.routed : w.ffn_out, moe ? w.shared_out : DeviceView{},
+                                               v.ffn_wr.write_logits, v.ffn_wr.retention_logits, mf};
+                             return next_reads(r, next, head_read, rd);
+                         });
+}
+
+// =====================================================================================================================
+// Shared mixer / MoE pieces (trunk blocks and the MTP layer)
+// =====================================================================================================================
+// Router gate (F32 logits) + latent down-projection over sc, as two GEMV segments.
+uint32_t NemoChonkGraph::Impl::moe_gemv_segs(uint32_t r, const NcBlockViews& v, NcGemvSeg* sg) {
+    Workspace&           w = ws[r];
+    const NemoChonkDims& D = d();
+    sg[0]   = nc_seg(NcLinW{v.moe_gate, {}}, w.router_logits, D.num_experts, 0u, true);
+    sg[1]   = nc_seg(NcLinW{v.moe_down_proj, v.q[kNcLinMoeDown]}, w.z, D.expert_latent_dim);
+    sg[0].x = sg[1].x = w.sc;
+    sg[0].k = sg[1].k = D.dim;
+    return 2u;
+}
+
+// DSA mixer xn -> mix_out (pre-AllReduce partial) on cache layer `layer`; `extra` GEMV segments ride along the
+// small-T projection launch.
+Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd,
+                                       uint32_t T, const NcGemvSeg* extra, uint32_t n_extra) {
+    const NemoChonkDims& D      = d();
+    const uint32_t       t      = tp();
+    const uint32_t       dim    = D.dim;
+    const uint32_t       nq     = D.dsa_heads_local(t);
+    const uint32_t       nkv    = D.dsa_kv_heads;
+    const uint32_t       hd     = D.dsa_head_dim;
+    const uint32_t       ih     = D.index_heads;
+    const uint32_t       ihd    = D.index_head_dim;
+    const uint32_t       topk   = D.index_topk;
+    const float          wscale = 1.0f / std::sqrt(float(ih * ihd));
+    Workspace&           w      = ws[r];
+    HipStream&           s      = stream(r);
+    const NcDsaCacheView cache  = dsa_cache(r, layer);
+    const NcLinW lq{v.dsa_wq, v.q[kNcLinDsaWq]}, lk{v.dsa_wk, v.q[kNcLinDsaWk]}, lv{v.dsa_wv, v.q[kNcLinDsaWv]};
+    const NcLinW lik{v.idx_wk, v.q[kNcLinIdxWk]}, liq{v.idx_wq_b, v.q[kNcLinIdxWqB]};
+    const NcLinW liw{v.idx_weights_proj, {}};
+    if (sd.sparse) {
+        NC_TRY(nck::layernorm_bf16(s, w.xn, v.idx_q_norm_w, v.idx_q_norm_b, w.qi_in, T, dim, D.indexer_eps));
+    }
+    if (small(T)) {
+        // ONE grouped GEMV: q, k, v, indexer k over xn (+ indexer weights over xn and indexer q over qi_in when the
+        // indexer runs, + the caller's extra segments, e.g. the MoE router gate and latent down-projection over sc).
+        std::array<NcGemvSeg, kNcGemvMaxSegs> sg{};
+        uint32_t                              n = 0;
+        sg[n++] = nc_seg(lq, w.dq, nq * hd);
+        sg[n++] = nc_seg(lk, w.dk, nkv * hd);
+        sg[n++] = nc_seg(lv, w.dv, nkv * hd);
+        sg[n++] = nc_seg(lik, w.ki_raw, ihd);
+        if (sd.sparse) {
+            sg[n++] = nc_seg(liw, w.wi, ih);
+            sg[n]   = nc_seg(liq, w.qi, ih * ihd);
+            sg[n].x = w.qi_in;
+            sg[n].k = dim;
+            ++n;
+        }
+        for (uint32_t i = 0; i < n_extra && n < kNcGemvMaxSegs; ++i) sg[n++] = extra[i];
+        NC_TRY(gemv(s, w.xn, T, dim, sg.data(), n));
+    } else {
+        // Back-to-back projections of xn (qi_in was written by the layernorm above, before any of them): the W8A8
+        // path quantizes xn once.
+        NC_TRY(mm(r, w.xn, lq, w.dq, T, nq * hd, dim, false));
+        NC_TRY(mm(r, w.xn, lk, w.dk, T, nkv * hd, dim, false, /*reuse_x=*/true));
+        NC_TRY(mm(r, w.xn, lv, w.dv, T, nkv * hd, dim, false, /*reuse_x=*/true));
+        NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+        if (sd.sparse) {
+            NC_TRY(mm(r, w.xn, liw, w.wi, T, ih, dim, false, /*reuse_x=*/true));
+            NC_TRY(mm(r, w.qi_in, liq, w.qi, T, ih * ihd, dim, false));
+        }
+    }
+    // Indexer keys are cached for every position (replicated on every rank: identical inputs -> identical top-k on
+    // both ranks).
+    NC_TRY(nck::layernorm_bf16(s, w.ki_raw, v.idx_k_norm_w, v.idx_k_norm_b, w.ki, T, ihd, D.indexer_eps));
+    NC_TRY(nck::dsa_kv_cache_write(s, w.dk, w.dv, w.ki, cache, sd, hd, ihd));
+    DeviceView sel;   // empty => exact dense attention (every row has pos + 1 <= topk)
+    if (sd.sparse) {
+        // scores_stride >= max_ctx keeps every causal position (the kernel clamps L to the stride); rows are chunked
+        // so [rows, stride] F32 fits the fixed scratch. Graph-sized steps use a power-of-two bucket.
+        const uint32_t stride = sd.idx_stride;
+        const uint32_t rows =
+            std::max<uint32_t>(1u, uint32_t(std::min<uint64_t>(T, score_bytes / (uint64_t(stride) * kF32))));
+        for (uint32_t r0 = 0; r0 < T; r0 += rows) {
+            const uint32_t n = std::min(rows, T - r0);
+            NC_TRY(nck::dsa_indexer_topk(
+                s, w.qi.slice(uint64_t(r0) * ih * ihd * kBf16, uint64_t(n) * ih * ihd * kBf16),
+                w.wi.slice(uint64_t(r0) * ih * kBf16, uint64_t(n) * ih * kBf16), cache,
+                sd.tok_slot.slice(uint64_t(r0) * kI32, uint64_t(n) * kI32),
+                sd.tok_pos.slice(uint64_t(r0) * kI32, uint64_t(n) * kI32), w.scores, stride,
+                w.topk_pos.slice(uint64_t(r0) * topk * kI32, uint64_t(n) * topk * kI32), n, ih, ihd, topk, wscale));
+        }
+        sel = w.topk_pos.slice(0, uint64_t(T) * topk * kI32);
+    }
+    // Prefill (never rows-exact): BF16-WMMA MQA (falls back to the SIMT kernel when the launcher rejects the shape /
+    // alignment before enqueuing anything).
+    bool wm = false;
+    if (mqa_wmma_w4 && !small(T) && !exact && T > kNcGemvMaxRows && dsa_mqa_prefill_wmma_supported(nq, hd)) {
+        const Status mst = nck::dsa_mqa_wmma(s, w.dq, cache, sd, sel, w.attn_o, nq, hd, topk);
+        if (!mst.ok() && mst.code != ErrorCode::InvalidArgument && mst.code != ErrorCode::Unsupported) return mst;
+        wm = mst.ok();
+    }
+    if (!wm) NC_TRY(nck::dsa_sparse_mqa(s, w.dq, cache, sd, sel, w.attn_o, nq, hd, topk));
+    return mm(r, w.attn_o, NcLinW{v.dsa_wo, v.q[kNcLinDsaWo]}, w.mix_out, T, dim, nq * hd, false);
+}
+
+// Routed shortcut MoE over sc -> `my` (pre-AllReduce latent partial). `gemv_done`: the router logits and z were
+// produced by a preceding grouped GEMV.
+Status NemoChonkGraph::Impl::moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done,
+                                        const DeviceView& my) {
+    const NemoChonkDims& D   = d();
+    const uint32_t       E   = D.num_experts, kk = D.moe_topk, lat = D.expert_latent_dim;
+    const uint32_t       il  = D.expert_hidden_local(tp()), dim = D.dim;
+    Workspace&           w   = ws[r];
+    HipStream&           s   = stream(r);
+    if (!gemv_done) {
+        if (small(T)) {
+            std::array<NcGemvSeg, 2> sg{};
+            moe_gemv_segs(r, v, sg.data());
+            NC_TRY(gemv(s, w.sc, T, dim, sg.data(), 2u));
+        } else {
+            NC_TRY(gemm(r, w.sc, v.moe_gate, w.router_logits, gemm_rows(T), E, dim, true));
+            NC_TRY(mm(r, w.sc, NcLinW{v.moe_down_proj, v.q[kNcLinMoeDown]}, w.z, T, lat, dim, false));
+        }
+    }
+    NC_TRY(nck::moe_router_topk(s, w.router_logits, v.moe_router_bias, w.topk_ids, w.topk_w, T, E, kk, D.routed_scale,
+                                D.router_bias_on_logits));
+    // Row chunks bound the MoE scratch. Large chunks run the grouped-expert WMMA path (expert weights read once per
+    // 32-pair tile instead of once per pair); small ones and every rows-exact step the SIMT path (T-invariant rows).
+    for (uint32_t r0 = 0; r0 < T; r0 += moe_rows) {
+        const uint32_t   n   = std::min(moe_rows, T - r0);
+        const DeviceView zr  = w.z.slice(uint64_t(r0) * lat * kBf16, uint64_t(n) * lat * kBf16);
+        const DeviceView idr = w.topk_ids.slice(uint64_t(r0) * kk * kI32, uint64_t(n) * kk * kI32);
+        const DeviceView wtr = w.topk_w.slice(uint64_t(r0) * kk * kF32, uint64_t(n) * kk * kF32);
+        const DeviceView yr  = my.slice(uint64_t(r0) * lat * kBf16, uint64_t(n) * lat * kBf16);
+        if (moe_grouped && !exact && moe_min_t > 0u && n >= moe_min_t) {
+            // Same workspace carve / geometry predicate for both grouped flavours (moe_ws sized by
+            // mxfp4_moe_grouped_workspace_bytes); MAGNETO_NC_MOE_FP8_W4=0 keeps the BF16-WMMA kernel.
+            if (moe_fp8_w4) {
+                NC_TRY(nck::mxfp4_moe_forward_grouped_fp8(s, zr, idr, wtr, v, w.moe_ws, yr, n, E, kk, lat, il,
+                                                          D.tanh_clamp));
+            } else {
+                NC_TRY(nck::mxfp4_moe_forward_grouped(s, zr, idr, wtr, v, w.moe_ws, yr, n, E, kk, lat, il,
+                                                      D.tanh_clamp));
+            }
+            if (r == 0u) ++moe_grouped_launches;
+        } else {
+            NC_TRY(nck::mxfp4_moe_forward(s, zr, idr, wtr, v, w.moe_ws, yr, n, E, kk, lat, il, D.tanh_clamp));
+        }
+    }
+    return Status::Ok();
+}
+
+// Routed up-projection (my -> rmsnorm -> routed) + shared expert over xf -> shared_out (pre-AllReduce partial).
+Status NemoChonkGraph::Impl::moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my) {
+    const NemoChonkDims& D   = d();
+    const uint32_t       dim = D.dim, lat = D.expert_latent_dim, sl = D.shared_hidden_local(tp());
+    Workspace&           w   = ws[r];
+    HipStream&           s   = stream(r);
+    const NcLinW         lu{v.moe_up_proj, v.q[kNcLinMoeUp]}, l1{v.shared_w1, v.q[kNcLinSharedW1]};
+    NC_TRY(nck::rmsnorm_bf16(s, my, v.moe_expert_norm, w.moe_yn, T, lat, D.rms_eps));
+    if (small(T)) {
+        // ONE GEMV launch: up-projection (x = moe_yn, K = latent) + shared w1 (x = xf, K = dim).
+        std::array<NcGemvSeg, 2> sg{nc_seg(lu, w.routed, dim), nc_seg(l1, w.ffn_h, sl)};
+        sg[0].x = w.moe_yn, sg[0].k = lat;
+        sg[1].x = w.xf, sg[1].k = dim;
+        NC_TRY(gemv(s, DeviceView{}, T, dim, sg.data(), 2u));
+    } else {
+        NC_TRY(mm(r, w.moe_yn, lu, w.routed, T, dim, lat, false));
+        NC_TRY(mm(r, w.xf, l1, w.ffn_h, T, sl, dim, false));
+    }
+    NC_TRY(nck::clamped_relu2(s, w.ffn_h, w.ffn_a, uint64_t(T) * sl, D.tanh_clamp));
+    return mm(r, w.ffn_a, NcLinW{v.shared_w2, v.q[kNcLinSharedW2]}, w.shared_out, T, dim, sl, false);
+}
+
+// =====================================================================================================================
+// Body (embedding -> blocks -> lm_head rows): device work only, identical eager and under capture.
+// =====================================================================================================================
+Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t T) {
+    const NemoChonkDims& D    = d();
+    const uint32_t       dim  = D.dim;
+    const uint32_t       nres = D.num_residuals;
+
+    // ---- embedding (vocab-sharded gather + AllReduce) -> wide residual streams ----
+    NC_TRY(each([&](uint32_t r) {
+        const NemoChonkRankViews& rv = g.views_[r];
+        return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
+                                    rv.vocab_end);
+    }));
+    NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    NC_TRY(each([&](uint32_t r) {
+        NC_TRY(nck::wide_init(stream(r), ws[r].x_embed, ws[r].streams, T, nres, dim));
+        // Block 0's inputs (xn [+ sc]) in one pass over the fresh streams.
+        std::array<NcWideRead, kNcWideMaxReads> rd{};
+        const uint32_t nr = next_reads(r, &D.blocks[0], false, rd.data());
+        return launch_wide_residual_fused(stream(r), ws[r].streams, nullptr, rd.data(), nr, T, nres, dim, D.rms_eps);
+    }));
+
+    // ---- blocks: each block's last streams write is fused with the next block's reads (the last one with the head
+    //      readout -> xr when logits rows are requested) ----
+    const size_t nb = D.blocks.size();
+    for (size_t i = 0; i < nb; ++i) {
+        NC_TRY(run_block(D.blocks[i], dsc, T, i + 1u < nb ? &D.blocks[i + 1u] : nullptr, num_rows > 0u));
+    }
+
+    // ---- head: (readout -> final norm already in xr) -> requested rows -> lm_head (F32, vocab shard) ----
+    if (num_rows == 0u) return Status::Ok();
+    bool identity = num_rows <= T;
+    for (uint32_t i = 0; i < num_rows && identity; ++i) identity = row_tok[i] == i;
+    return each([&](uint32_t r) {
+        Workspace&                w  = ws[r];
+        HipStream&                s  = stream(r);
+        const NemoChonkRankViews& rv = g.views_[r];
+        // The GEMV head reads the normed rows in place when they are already rows 0..n-1 (every pure decode step).
+        const bool gemv_head = rv.output_q.valid() || small(num_rows);
+        if (gemv_head && identity) return head(r, w.xr, num_rows);
+        const uint64_t rb = uint64_t(dim) * kBf16;
+        for (uint32_t i = 0; i < num_rows;) {   // contiguous runs of token rows -> one d2d copy each
+            uint32_t j = i + 1u;
+            while (j < num_rows && row_tok[j] == row_tok[j - 1u] + 1u) ++j;
+            const uint64_t n = uint64_t(j - i) * rb;
+            NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(row_tok[i]) * rb, n), w.lg_in.slice(uint64_t(i) * rb, n), n));
+            i = j;
+        }
+        return head(r, w.lg_in, num_rows);
+    });
+}
+
+// =====================================================================================================================
+// MTP layer body over T rows (mtp_hin = normed h rows already gathered; tokens / positions in the step blob).
+// Ends with xr = rmsnorm(h2, mtp_norm) (draft head input) and mtp_hnext = the next depth's normed h for every row.
+// =====================================================================================================================
+Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows) {
+    (void)n_logit_rows;
+    const NemoChonkDims& D   = d();
+    const uint32_t       t   = tp();
+    const uint32_t       dim = D.dim;
+    const uint32_t       lat = D.expert_latent_dim;
+    const float          eps = D.rms_eps;
+    auto M = [&](uint32_t r) -> const NcMtpViews& { return g.views_[r].mtp; };
+
+    // 1. en = rmsnorm(embed(next token), mtp_norm_e) (vocab-sharded gather + AllReduce, like the trunk embedding).
+    NC_TRY(each([&](uint32_t r) {
+        const NemoChonkRankViews& rv = g.views_[r];
+        return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
+                                    rv.vocab_end);
+    }));
+    NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    // 2. x0 = mtp_linear @ [first | second] (first / second = en / hn, swapped by MAGNETO_NC_MTP_SWAP_EH): TP = 2
+    //    rank r multiplies its column half with its half of the concatenation, the partials meet in ONE AllReduce;
+    //    TP = 1 sums the two half products (each rounded to BF16, like the TP = 2 wire).
+    NC_TRY(each([&](uint32_t r) {
+        Workspace& w = ws[r];
+        HipStream& s = stream(r);
+        NC_TRY(nck::rmsnorm_bf16(s, w.x_embed, M(r).norm_e, w.mtp_en, T, dim, eps));
+        const DeviceView& first  = mtp_swap_eh ? w.mtp_hin : w.mtp_en;
+        const DeviceView& second = mtp_swap_eh ? w.mtp_en : w.mtp_hin;
+        if (t == 2u) {
+            return mm(r, r == 0u ? first : second, NcLinW{M(r).lin[0], M(r).lin_q[0]}, w.mtp_x0, T, dim, dim, false);
+        }
+        NC_TRY(mm(r, first, NcLinW{M(r).lin[0], M(r).lin_q[0]}, w.mtp_x0, T, dim, dim, false));
+        NC_TRY(mm(r, second, NcLinW{M(r).lin[1], M(r).lin_q[1]}, w.mtp_p, T, dim, dim, false));
+        return launch_nc_add_bf16(s, w.mtp_x0, w.mtp_p, DeviceView{}, w.mtp_x0, uint64_t(T) * dim);
+    }));
+    NC_TRY(allreduce_shaped(&Workspace::mtp_x0, T, dim));
+    // 3. h1 = x0 + DSA(rmsnorm(x0, attention_norm)); shortcut MoE input from x0 (default) or h1.
+    NC_TRY(each([&](uint32_t r) {
+        Workspace&          w = ws[r];
+        const NcBlockViews& v = M(r).blk;
+        NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
+        if (!mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
+        return dsa_mixer(r, v, mtp_layer, dsc[r], T, nullptr, 0u);
+    }));
+    NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
+    NC_TRY(each([&](uint32_t r) {
+        Workspace&          w = ws[r];
+        const NcBlockViews& v = M(r).blk;
+        HipStream&          s = stream(r);
+        NC_TRY(launch_nc_add_bf16(s, w.mtp_x0, w.mix_out, DeviceView{}, w.mtp_h1, uint64_t(T) * dim));
+        if (mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.moe_pre_norm, w.sc, T, dim, eps));
+        NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.ffn_norm, w.xf, T, dim, eps));
+        return moe_routed(r, v, T, /*gemv_done=*/false, moe_y_at(r, T));
+    }));
+    {
+        std::array<DeviceView, kNcMaxTpRanks> yv{};
+        for (uint32_t r = 0; r < t; ++r) yv[r] = moe_y_at(r, T);
+        NC_TRY(allreduce_shaped(yv, T, lat));
+    }
+    // 4. h2 = h1 + (routed + shared); draft head input and next-depth h.
+    NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, M(r).blk, T, moe_y_at(r, T)); }));
+    NC_TRY(allreduce_shaped(&Workspace::shared_out, T, dim));
+    return each([&](uint32_t r) {
+        Workspace& w = ws[r];
+        HipStream& s = stream(r);
+        NC_TRY(launch_nc_add_bf16(s, w.mtp_h1, w.routed, w.shared_out, w.mtp_h2, uint64_t(T) * dim));
+        NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h2, M(r).norm, w.xr, T, dim, eps));
+        return nck::rmsnorm_bf16(s, mtp_post_norm_h ? w.xr : w.mtp_h2, M(r).norm_h, w.mtp_hnext, T, dim, eps);
+    });
+}
+
+Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts) {
+    if (!mtp_on) return bad("mtp_forward: MTP is not enabled (mtp_depth == 0 or no MTP weights)");
+    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    NemoChonkStatePool&  pool = *g.pool_;
+    const NemoChonkDims& D    = d();
+    const uint32_t       S    = uint32_t(req.seqs.size());
+    if (S == 0u || S > max_seqs) return bad("mtp_forward: seqs must be in [1, max_slots]");
+    uint32_t T = 0, max_ctx = 0, nd = 0;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcMtpSeq& q = req.seqs[i];
+        if (!pool.slot_active(q.slot) || q.tokens.empty()) return bad("mtp_forward: inactive slot / empty tokens");
+        if (q.h_row < 0 && (q.tokens.size() != 1u || q.prev_seq >= mtp_prev_last.size())) {
+            return bad("mtp_forward: a chained draft row needs exactly 1 token and a valid prev_seq");
+        }
+        if (q.h_row >= 0 && uint64_t(q.h_row) + q.tokens.size() > last_tokens) {
+            return bad("mtp_forward: h rows outside the last trunk forward");
+        }
+        const uint64_t end = uint64_t(q.pos0) + q.tokens.size();
+        if (end > g.opts_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "nemochonk_graph: MTP max_model_len");
+        T += uint32_t(q.tokens.size());
+        if (T > g.opts_.max_tokens) return bad("mtp_forward: step exceeds max_tokens");
+        max_ctx = std::max<uint32_t>(max_ctx, uint32_t(end));
+        nd += q.want_draft ? 1u : 0u;
+    }
+    if (out_drafts.size() < nd) return bad("mtp_forward: out_drafts too small");
+    if (nd > rows_cap) return bad("mtp_forward: drafts exceed logits_rows capacity");
+    for (uint32_t i = 0; i < S; ++i) {
+        NC_TRY(pool.ensure_capacity(req.seqs[i].slot, req.seqs[i].pos0 + uint32_t(req.seqs[i].tokens.size())));
+    }
+
+    // Step descriptor (no recurrent state: seq_state_in = tok_state_out = -1).
+    std::vector<uint32_t> last(S), drow;
+    drow.reserve(nd);
+    uint32_t tok = 0;
+    blob_host[off_cu] = 0;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcMtpSeq& q = req.seqs[i];
+        for (uint32_t j = 0; j < q.tokens.size(); ++j, ++tok) {
+            const int32_t id = q.tokens[j];
+            if (id < 0 || uint32_t(id) >= D.vocab_size) return bad("mtp_forward: token id out of range");
+            blob_host[off_tok + tok]  = id;
+            blob_host[off_pos + tok]  = int32_t(q.pos0 + j);
+            blob_host[off_slot + tok] = int32_t(q.slot);
+            blob_host[off_seq + tok]  = int32_t(i);
+            blob_host[off_tso + tok]  = -1;
+        }
+        last[i] = tok - 1u;
+        if (q.want_draft) drow.push_back(tok - 1u);
+        blob_host[off_cu + i + 1u] = int32_t(tok);
+        blob_host[off_sslot + i]   = int32_t(q.slot);
+        blob_host[off_sin + i]     = -1;
+    }
+
+#define NC_TRY_P(expr)                          \
+    do {                                        \
+        ::magneto::Status _ncp_st = (expr);     \
+        if (!_ncp_st.ok()) {                    \
+            poisoned = poisoned || tp() > 1u;   \
+            return _ncp_st;                     \
+        }                                       \
+    } while (0)
+    exact                 = false;   // drafts only steer speed: any kernel path is fine
+    const bool     sparse = max_ctx > D.index_topk;
+    const uint32_t stride = idx_stride(max_ctx, T);
+    std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
+    const uint64_t blob_bytes = uint64_t(blob_ints) * kI32;
+    const uint64_t rb         = uint64_t(D.dim) * kBf16;
+    NC_TRY_P(each([&](uint32_t r) {
+        Workspace& w = ws[r];
+        HipStream& s = stream(r);
+        std::memcpy(w.stage.host_ptr(), blob_host.data(), blob_bytes);
+        dsc[r] = desc(r, T, S, max_ctx, sparse, stride);
+        NC_TRY(s.upload_async(w.stage.view(), w.blob, blob_bytes));
+        // Gather the h inputs: trunk rows (contiguous per sequence) or the previous MTP step's last rows.
+        uint32_t t0 = 0;
+        for (uint32_t i = 0; i < S; ++i) {
+            const NcMtpSeq& q = req.seqs[i];
+            const uint64_t  n = uint64_t(q.tokens.size()) * rb;
+            if (q.h_row >= 0) {
+                NC_TRY(s.copy_d2d_async(w.mtp_hn.slice(uint64_t(q.h_row) * rb, n), w.mtp_hin.slice(uint64_t(t0) * rb, n), n));
+            } else {
+                NC_TRY(s.copy_d2d_async(w.mtp_hnext.slice(uint64_t(mtp_prev_last[q.prev_seq]) * rb, rb),
+                                        w.mtp_hin.slice(uint64_t(t0) * rb, rb), rb));
+            }
+            t0 += uint32_t(q.tokens.size());
+        }
+        return Status::Ok();
+    }));
+    const std::span<const NcStepDesc> dspan(dsc.data(), tp());
+
+    // Body (device-only, capturable): MTP layer + draft head (rows of each want_draft sequence's last token -> lm_head
+    // GEMV -> device argmax). Uniform steps -- every sequence n <= 4 rows, all drafting (every chained draft step and
+    // every single-sequence catch-up) -- run as paired HipGraphs keyed (T, n, sparse, stride) + the MTP tag bit; the
+    // h-row gathers / blob upload above and the 8 B / row argmax D2H below stay eager.
+    const uint32_t Vl      = D.vocab_local(tp());
+    const uint32_t n0      = uint32_t(req.seqs[0].tokens.size());
+    bool           uniform = nd == S && n0 <= kNcExactMaxRows && T <= kNcGraphMaxRows;
+    for (uint32_t i = 1; i < S && uniform; ++i) uniform = req.seqs[i].tokens.size() == n0;
+    NcPairedGraph* pg = nullptr;
+    if (graphs_on && uniform) {
+        pg = &graphs[nc_graph_key(T, n0, sparse, stride) | kNcGraphKeyMtp];
+        if (pg->g[0] && launcher) launcher->prewake();
+    }
+    const uint64_t ab   = uint64_t(rows_capp) * kI32;
+    auto           body = [&]() -> Status {
+        NC_TRY(mtp_body(dspan, T, nd));
+        if (nd == 0u) return Status::Ok();
+        return each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            HipStream& s = stream(r);
+            if (n0 == 1u && uniform) {
+                NC_TRY(head(r, w.xr, nd));   // one row per sequence: the rows already are 0 .. nd - 1
+            } else {
+                for (uint32_t k = 0; k < nd; ++k) {
+                    NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(drow[k]) * rb, rb), w.lg_in.slice(uint64_t(k) * rb, rb),
+                                            rb));
+                }
+                NC_TRY(head(r, w.lg_in, nd));
+            }
+            return launch_nc_argmax_f32(s, w.logits, nd, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
+        });
+    };
+    NC_TRY(run_graphed(pg, body, "mtp_forward"));
+    if (nd > 0u) {
+        NC_TRY_P(each([&](uint32_t r) {
+            return stream(r).download_async(ws[r].am.slice(0, 2u * ab), ws[r].am_host.view(0, 2u * ab), 2u * ab);
+        }));
+    }
+    NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
+#undef NC_TRY_P
+    // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers).
+    num_rows       = 0;
+    logits_on_host = false;
+    am_on_host     = false;
+    rows.clear();
+    row_tok.clear();
+    mtp_prev_last = std::move(last);
+    ++mtp_steps;
+    mtp_rows += T;
+    if (pg != nullptr) ++mtp_graph_steps;
+    for (uint32_t k = 0; k < nd; ++k) {
+        float   best = 0.0f;
+        int32_t arg  = 0;
+        for (uint32_t r = 0; r < tp(); ++r) {
+            const auto* base = static_cast<const uint8_t*>(ws[r].am_host.host_ptr());
+            int32_t     id   = 0;
+            float       v    = 0.0f;
+            std::memcpy(&id, base + uint64_t(k) * 4u, 4u);
+            std::memcpy(&v, base + ab + uint64_t(k) * 4u, 4u);
+            if (r == 0u || v > best) {
+                best = v;
+                arg  = int32_t(g.views_[r].vocab_begin) + id;
+            }
+        }
+        out_drafts[k] = arg;
+    }
+    return Status::Ok();
+}
+
+// [nc-w4-mtp-chain] catch-up + (K - 1) chained one-row draft steps entirely on device (nemochonk_mtp_ops.hpp wiring):
+// one H2D blob upload, one D2H of the K * S drafts, one sync. Every per-depth body / head / argmax is the exact kernel
+// sequence of the equivalent mtp_forward call (same descriptors, sparse / stride, head path and row count), so the
+// drafts are bit-identical to mtp_forward(req) + (K - 1) chained mtp_forward(h_row = -1, prev_seq = i) calls.
+Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t K, std::span<int32_t> out) {
+    if (!mtp_on) return bad("mtp_forward_chain: MTP is not enabled (mtp_depth == 0 or no MTP weights)");
+    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    NemoChonkStatePool&  pool = *g.pool_;
+    const NemoChonkDims& D    = d();
+    const uint32_t       S    = uint32_t(req.seqs.size());
+    auto unsup = [](const char* m) {
+        return Status::Err(ErrorCode::Unsupported, std::string("nemochonk_graph: mtp_forward_chain: ") + m);
+    };
+    // ---- validation: NOTHING below touches state before every check passed ----
+    if (S == 0u || S > max_seqs) return bad("mtp_forward_chain: seqs must be in [1, max_slots]");
+    if (K == 0u) return bad("mtp_forward_chain: chain_depth must be >= 1");
+    if (uint64_t(out.size()) < uint64_t(K) * S) return bad("mtp_forward_chain: out_drafts_col_major < chain_depth * S");
+    if (K > kNcMtpMaxDepth) return unsup("chain_depth > kNcMtpMaxDepth");
+    if (S > kNcMtpChainMaxSeqs || S > rows_cap || S > kNcP2PArgmaxMaxRows) return unsup("too many sequences");
+    if (!ws[0].chain_out.valid() || !ws[0].chain_host.valid()) return unsup("no chain scratch");
+    uint32_t T = 0, max_ctx0 = 0;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcMtpSeq& q = req.seqs[i];
+        if (!pool.slot_active(q.slot) || q.tokens.empty()) return bad("mtp_forward_chain: inactive slot / empty tokens");
+        if (q.h_row < 0 || !q.want_draft) return bad("mtp_forward_chain: every sequence needs h_row >= 0 and want_draft");
+        if (uint64_t(q.h_row) + q.tokens.size() > last_tokens) {
+            return bad("mtp_forward_chain: h rows outside the last trunk forward");
+        }
+        const uint64_t last_pos = uint64_t(q.pos0) + q.tokens.size() - 1u;
+        if (last_pos + K > g.opts_.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "nemochonk_graph: MTP chain max_model_len");
+        }
+        if (uint64_t(T) + q.tokens.size() > g.opts_.max_tokens) return bad("mtp_forward_chain: step exceeds max_tokens");
+        for (const int32_t id : q.tokens) {
+            if (id < 0 || uint32_t(id) >= D.vocab_size) return bad("mtp_forward_chain: token id out of range");
+        }
+        T += uint32_t(q.tokens.size());
+        max_ctx0 = std::max<uint32_t>(max_ctx0, uint32_t(last_pos + 1u));
+    }
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcMtpSeq& q = req.seqs[i];
+        NC_TRY(pool.ensure_capacity(q.slot, q.pos0 + uint32_t(q.tokens.size()) - 1u + K));
+    }
+
+    // ---- host blob: catch-up descriptor (T rows, exactly mtp_forward's) + chained-step descriptor (S rows; token_ids /
+    //      tok_pos written on device by chain_advance) + catch-up h-row codes + catch-up last-row codes ----
+    const NcBlobOffs&     c  = chain_off;
+    const uint32_t        n0 = uint32_t(req.seqs[0].tokens.size());
+    bool                  uniform = true;
+    std::vector<uint32_t> last(S);
+    uint32_t              tok = 0;
+    blob_host[off_cu] = 0;
+    blob_host[c.cu]   = 0;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcMtpSeq& q = req.seqs[i];
+        uniform           = uniform && q.tokens.size() == n0;
+        for (uint32_t j = 0; j < q.tokens.size(); ++j, ++tok) {
+            blob_host[off_tok + tok]    = q.tokens[j];
+            blob_host[off_pos + tok]    = int32_t(q.pos0 + j);
+            blob_host[off_slot + tok]   = int32_t(q.slot);
+            blob_host[off_seq + tok]    = int32_t(i);
+            blob_host[off_tso + tok]    = -1;
+            blob_host[off_hcodes + tok] = nc_mtp_src_hn(uint32_t(q.h_row) + j);
+        }
+        last[i]                    = tok - 1u;
+        blob_host[off_lcodes + i]  = nc_mtp_src_hn(tok - 1u);
+        blob_host[off_cu + i + 1u] = int32_t(tok);
+        blob_host[off_sslot + i]   = int32_t(q.slot);
+        blob_host[off_sin + i]     = -1;
+        blob_host[c.tok + i]       = 0;
+        blob_host[c.pos + i]       = 0;
+        blob_host[c.slot + i]      = int32_t(q.slot);
+        blob_host[c.seq + i]       = int32_t(i);
+        blob_host[c.tso + i]       = -1;
+        blob_host[c.cu + i + 1u]   = int32_t(i + 1u);
+        blob_host[c.sslot + i]     = int32_t(q.slot);
+        blob_host[c.sin + i]       = -1;
+    }
+
+#define NC_TRY_P(expr)                          \
+    do {                                        \
+        ::magneto::Status _ncp_st = (expr);     \
+        if (!_ncp_st.ok()) {                    \
+            poisoned = poisoned || tp() > 1u;   \
+            return _ncp_st;                     \
+        }                                       \
+    } while (0)
+    exact = false;   // drafts only steer speed (same as mtp_forward)
+    // Per-depth shape, exactly as the equivalent mtp_forward call computes it: depth d's max_ctx = max_ctx0 + d.
+    std::array<bool, kNcMtpMaxDepth>     sparse{};
+    std::array<uint32_t, kNcMtpMaxDepth> stride{};
+    for (uint32_t dd = 0; dd < K; ++dd) {
+        const uint32_t mc = max_ctx0 + dd;
+        sparse[dd]        = mc > D.index_topk;
+        stride[dd]        = idx_stride(mc, dd == 0u ? T : S);
+    }
+    std::array<NcStepDesc, kNcMaxTpRanks>                                   dsc0{};
+    std::array<std::array<NcStepDesc, kNcMaxTpRanks>, kNcMtpMaxDepth>       dscc{};
+    const uint64_t blob_bytes = uint64_t(blob_ints_all) * kI32;
+    NC_TRY_P(each([&](uint32_t r) {
+        Workspace& w = ws[r];
+        std::memcpy(w.stage.host_ptr(), blob_host.data(), blob_bytes);
+        dsc0[r] = desc(r, T, S, max_ctx0, sparse[0], stride[0]);
+        for (uint32_t dd = 1; dd < K; ++dd) dscc[dd][r] = desc_at(r, c, S, S, max_ctx0 + dd, sparse[dd], stride[dd]);
+        return stream(r).upload_async(w.stage.view(), w.blob, blob_bytes);
+    }));
+
+    const uint32_t Vl  = D.vocab_local(tp());
+    const uint32_t dim = D.dim;
+    const uint64_t rb  = uint64_t(dim) * kBf16;
+    const uint64_t ab  = uint64_t(rows_capp) * kI32;
+    const uint64_t sb  = uint64_t(S) * kI32;
+    // mtp_forward's head: one row per sequence (n0 == 1, uniform) reads xr in place, else the last rows are gathered.
+    const bool head_direct = n0 == 1u && uniform;
+    // Draft depth `depth` from the step just run (`prev` rows): head (S rows) -> argmax -> [TP = 2 2-rank exchange on
+    // the main P2P channel, global ids in place] -> chain_advance (draft store + next step's ids / positions / h rows).
+    auto draft = [&](uint32_t depth, uint32_t prev) -> Status {
+        NC_TRY(each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            HipStream& s = stream(r);
+            if (depth > 0u || head_direct) {
+                NC_TRY(head(r, w.xr, S));
+            } else {
+                NC_TRY(launch_nc_mtp_gather_h(s, w.xr, mp, DeviceView{}, 0u, w.blob.slice(uint64_t(off_lcodes) * kI32, sb),
+                                              w.lg_in, S, dim));
+                NC_TRY(head(r, w.lg_in, S));
+            }
+            return launch_nc_argmax_f32(s, w.logits, S, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
+        }));
+        if (tp() == 2u) {
+            ++ar_calls;
+            NC_TRY(each([&](uint32_t r) {
+                const DeviceView ids = ws[r].am.slice(0, sb);
+                return launch_nc_p2p_argmax_2rank(stream(r), ws[r].ar, ids, ws[r].am.slice(ab, sb), ids, S, Vl);
+            }));
+        }
+        return each([&](uint32_t r) {
+            Workspace&     w = ws[r];
+            NcMtpChainArgs a;
+            a.am_ids       = w.am.slice(0, sb);
+            a.vocab_begin  = tp() == 2u ? 0u : g.views_[r].vocab_begin;   // TP = 2: ids are already global
+            a.n_ranks      = 1u;
+            a.out_drafts   = w.chain_out.slice(0, uint64_t(K) * sb);
+            a.tok_ids_next = w.blob.slice(uint64_t(c.tok) * kI32, sb);
+            a.tok_pos_next = w.blob.slice(uint64_t(c.pos) * kI32, sb);
+            a.tok_pos      = depth == 0u ? dsc0[r].tok_pos : DeviceView{};
+            a.cu_seqlens   = depth == 0u ? dsc0[r].cu_seqlens : DeviceView{};
+            a.hnext        = w.mtp_hnext.slice(0, uint64_t(prev) * rb);
+            a.hin          = w.mtp_hin.slice(0, uint64_t(S) * rb);
+            a.S            = S;
+            a.dim          = dim;
+            a.prev_rows    = prev;
+            a.depth        = depth;
+            a.chain_depth  = K;
+            return launch_nc_mtp_chain_advance(stream(r), a);
+        });
+    };
+    auto body = [&]() -> Status {
+        // depth 0: h rows of the trunk forward (one gather launch) -> catch-up MTP layer -> draft 0
+        NC_TRY(each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            return launch_nc_mtp_gather_h(stream(r), w.mtp_hn, mp, DeviceView{}, 0u,
+                                          w.blob.slice(uint64_t(off_hcodes) * kI32, uint64_t(T) * kI32), w.mtp_hin, T,
+                                          dim);
+        }));
+        NC_TRY(mtp_body(std::span<const NcStepDesc>(dsc0.data(), tp()), T, S));
+        NC_TRY(draft(0u, T));
+        // depth d >= 1: one row per sequence (token / position / h row written by the previous advance)
+        for (uint32_t dd = 1; dd < K; ++dd) {
+            NC_TRY(mtp_body(std::span<const NcStepDesc>(dscc[dd].data(), tp()), S, S));
+            NC_TRY(draft(dd, S));
+        }
+        return Status::Ok();
+    };
+
+    // Uniform catch-ups (every sequence n0 <= 4 rows) run the whole chain as ONE paired HipGraph keyed by every shape
+    // value it bakes in; ragged / long catch-ups run eagerly (same kernels).
+    NcPairedGraph* pg = nullptr;
+    if (graphs_on && uniform && n0 <= kNcExactMaxRows && T <= kNcGraphMaxRows) {
+        std::vector<uint32_t> key{T, n0, K, S};
+        for (uint32_t dd = 0; dd < K; ++dd) {
+            key.push_back(sparse[dd] ? 1u : 0u);
+            key.push_back(stride[dd]);
+        }
+        pg = &chain_graphs[key];
+        if (pg->g[0] && launcher) launcher->prewake();
+    }
+    NC_TRY(run_graphed(pg, body, "mtp_forward_chain"));
+    const uint64_t db = uint64_t(K) * sb;
+    NC_TRY_P(each([&](uint32_t r) {
+        if (r != 0u) return Status::Ok();   // both ranks hold the same drafts
+        return stream(0).download_async(ws[0].chain_out.slice(0, db), ws[0].chain_host.view(0, db), db);
+    }));
+    NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
+#undef NC_TRY_P
+    std::memcpy(out.data(), ws[0].chain_host.host_ptr(), db);
+    // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers); afterwards the graph behaves
+    // like after the last chained mtp_forward (one row per sequence), or after the catch-up itself when K == 1.
+    num_rows       = 0;
+    logits_on_host = false;
+    am_on_host     = false;
+    rows.clear();
+    row_tok.clear();
+    if (K == 1u) {
+        mtp_prev_last = std::move(last);
+    } else {
+        mtp_prev_last.resize(S);
+        std::iota(mtp_prev_last.begin(), mtp_prev_last.end(), 0u);
+    }
+    mtp_steps += K;
+    mtp_rows += T + uint64_t(K - 1u) * S;
+    if (pg != nullptr) mtp_graph_steps += K;
+    return Status::Ok();
+}
+
+// Replays a paired graph: TP = 2 submits g1 on the launcher worker concurrently with g0 (serial fallback without a
+// worker). Rank 1's device is current afterwards (the legacy `each` contract). A failure poisons the graph (TP = 2).
+Status NemoChonkGraph::Impl::replay(const NcPairedGraph& pg) {
+    Status s = Status::Ok();
+    if (tp() == 2u && launcher) {
+        NcLaunchJob j0{g.devices_[0], &stream(0), pg.g[0].get()};
+        NcLaunchJob j1{g.devices_[1], &stream(1), pg.g[1].get()};
+        Status      s0 = Status::Ok(), s1 = Status::Ok();
+        launcher->run_pair(nc_launch_job, &j0, nc_launch_job, &j1, &s0, &s1);
+        const Status sd = g.devices_[1]->set_current();
+        s               = !s0.ok() ? s0 : (!s1.ok() ? s1 : sd);
+    } else {
+        s = each([&](uint32_t r) { return stream(r).launch_graph(*pg.g[r]); });
+    }
+    if (!s.ok()) poisoned = poisoned || tp() > 1u;
+    return s;
+}
+
+// Runs `body` (device work only, identical eager and under capture) eagerly (pg == nullptr: ineligible shape), or
+// through the paired graph `pg`: warm-up executions first, then one paired capture (interleaved submission, nothing
+// executes, so P2P spin-waits cannot hang), then replays. Eager failures poison the graph (TP = 2); a failed capture
+// disables the key (it stays eager).
+Status NemoChonkGraph::Impl::run_graphed(NcPairedGraph* pg, const std::function<Status()>& body, const char* what) {
+    auto eager = [&]() -> Status {
+        Status s = body();
+        if (!s.ok()) poisoned = poisoned || tp() > 1u;
+        return s;
+    };
+    if (pg == nullptr) return eager();
+    if (pg->g[0]) {
+        NC_TRY(replay(*pg));   // replay() poisons on failure
+        ++graph_hits;
+        return Status::Ok();
+    }
+    if (pg->disabled || pg->seen < warmup) {
+        NC_TRY(eager());
+        if (!pg->disabled) ++pg->seen;
+        ++graph_misses;
+        return Status::Ok();
+    }
+    const bool was_poisoned = poisoned;
+    uint32_t   begun        = 0;
+    Status     cs           = Status::Ok();
+    for (uint32_t r = 0; r < tp() && cs.ok(); ++r) {
+        cs = g.devices_[r]->set_current();
+        if (cs.ok()) cs = stream(r).begin_capture();
+        if (cs.ok()) ++begun;
+    }
+    if (cs.ok()) cs = body();
+    for (uint32_t r = 0; r < begun; ++r) {
+        (void)g.devices_[r]->set_current();
+        const Status es = stream(r).end_capture(&pg->g[r]);
+        if (cs.ok() && !es.ok()) cs = es;
+        if (cs.ok() && (!pg->g[r] || !pg->g[r]->valid())) {
+            cs = Status::Err(ErrorCode::HipError, "nemochonk_graph: invalid graph exec");
+        }
+    }
+    poisoned = was_poisoned;
+    if (cs.ok()) {
+        ++graph_captures;
+        NC_TRY(replay(*pg));
+        ++graph_hits;
+        return Status::Ok();
+    }
+    std::fprintf(stderr, "nemochonk_graph: HipGraph capture failed (%s: %s); this shape stays eager\n", what,
+                 cs.message.c_str());
+    for (auto& e : pg->g) e.reset();
+    pg->disabled = true;
+    ++graph_capture_failures;
+    NC_TRY(eager());
+    ++graph_misses;
+    return Status::Ok();
+}
+
+// Downloads the device logits rows of the last forward when it only staged the argmax (greedy_only).
+Status NemoChonkGraph::Impl::ensure_host_logits() {
+    if (logits_on_host || num_rows == 0u) return Status::Ok();
+    const uint64_t lb = uint64_t(num_rows) * d().vocab_local(tp()) * kF32;
+    NC_TRY(each([&](uint32_t r) { return stream(r).download_sync(ws[r].logits.slice(0, lb), ws[r].logits_host.host_ptr(), lb); }));
+    logits_on_host = true;
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// forward
+// =====================================================================================================================
+Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResult* out) {
+    if (out == nullptr) return bad("forward: null out");
+    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    NemoChonkStatePool&  pool = *g.pool_;
+    const NemoChonkDims& D    = d();
+    const uint32_t       S    = uint32_t(req.seqs.size());
+    if (S == 0u || S > max_seqs) return bad("forward: seqs must be in [1, max_slots]");
+
+    rows.clear();
+    row_tok.clear();
+    num_rows       = 0;
+    logits_on_host = false;
+    am_on_host     = false;
+    uint32_t T = 0, max_ctx = 0, max_seq_tokens = 0, min_seq_tokens = ~0u;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcSeqInput& q = req.seqs[i];
+        if (!pool.slot_active(q.slot)) return bad("forward: slot " + std::to_string(q.slot) + " not allocated");
+        if (q.tokens.empty()) return bad("forward: empty token span");
+        if (q.verify && (!mtp_on || q.tokens.size() > uint64_t(pool.config().spec_records_per_slot) + 1u ||
+                         !pool.state_valid(q.slot))) {
+            return bad("forward: verify needs MTP, <= 1 + mtp_depth tokens and a committed recurrent state");
+        }
+        max_seq_tokens = std::max<uint32_t>(max_seq_tokens, uint32_t(q.tokens.size()));
+        min_seq_tokens = std::min<uint32_t>(min_seq_tokens, uint32_t(q.tokens.size()));
+        for (uint32_t j = 0; j < i; ++j) {
+            if (req.seqs[j].slot == q.slot) return bad("forward: duplicate slot in one step");
+        }
+        const uint32_t base = pool.seq_len(q.slot);
+        const uint64_t end  = uint64_t(base) + q.tokens.size();
+        if (end > g.opts_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "nemochonk_graph: max_model_len");
+        if (uint64_t(T) + q.tokens.size() > g.opts_.max_tokens) return bad("forward: step exceeds max_tokens");
+        T       = T + uint32_t(q.tokens.size());
+        max_ctx = std::max<uint32_t>(max_ctx, uint32_t(end));
+        const uint32_t nrow = q.all_logits ? uint32_t(q.tokens.size()) : (q.want_logits ? 1u : 0u);
+        if (num_rows + nrow > rows_cap) return bad("forward: logits rows exceed logits_rows capacity");
+        num_rows += nrow;
+    }
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcSeqInput& q = req.seqs[i];
+        NC_TRY(pool.ensure_capacity(q.slot, pool.seq_len(q.slot) + uint32_t(q.tokens.size())));
+    }
+
+    // ---- host step descriptor ----
+    // Every forward commits its tokens: the recurrent state after the LAST token of each sequence is written to the
+    // slot's current record (in place when the slot's state is already valid), no other token writes a record.
+    uint32_t tok = 0;
+    blob_host[off_cu] = 0;
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcSeqInput& q    = req.seqs[i];
+        const uint32_t    base = pool.seq_len(q.slot);
+        const uint32_t    n    = uint32_t(q.tokens.size());
+        const int32_t     rec  = pool.current_record(q.slot);
+        for (uint32_t j = 0; j < n; ++j, ++tok) {
+            const int32_t id = q.tokens[j];
+            if (id < 0 || uint32_t(id) >= D.vocab_size) return bad("forward: token id out of range");
+            blob_host[off_tok + tok]  = id;
+            blob_host[off_pos + tok]  = int32_t(base + j);
+            blob_host[off_slot + tok] = int32_t(q.slot);
+            blob_host[off_seq + tok]  = int32_t(i);
+            // verify: row 0 -> current record (the anchor is always accepted), row j >= 1 -> spec record j - 1.
+            blob_host[off_tso + tok]  = q.verify ? (j == 0u ? rec : pool.spec_record(q.slot, j - 1u))
+                                                 : (j + 1u == n ? rec : -1);
+            if (q.all_logits || (q.want_logits && j + 1u == n)) {
+                NcLogitRow lr;
+                lr.seq   = i;
+                lr.token = j;
+                rows.push_back(lr);
+                row_tok.push_back(tok);
+            }
+        }
+        blob_host[off_cu + i + 1u] = int32_t(tok);
+        blob_host[off_sslot + i]   = int32_t(q.slot);
+        blob_host[off_sin + i]     = pool.state_in_record(q.slot);
+    }
+
+    // From here on a failure may leave one rank spinning inside an AllReduce whose peer was never enqueued: the
+    // graph is POISONED (TP = 2) and refuses further work; the destructor then skips the stream drain.
+#define NC_TRY_P(expr)                          \
+    do {                                        \
+        ::magneto::Status _ncp_st = (expr);     \
+        if (!_ncp_st.ok()) {                    \
+            poisoned = poisoned || tp() > 1u;   \
+            return _ncp_st;                     \
+        }                                       \
+    } while (0)
+
+    // ---- step shape: indexer mode + stride, HipGraph eligibility ----
+    // Rows-exact step (decode / MTP verify): row-invariant kernels only (see kNcExactMaxRows).
+    exact = max_seq_tokens <= kNcExactMaxRows;
+    if (exact) ++exact_steps;
+    const bool     sparse = (D.num_dsa_layers() > 0u || mtp_on) && max_ctx > D.index_topk;
+    const uint32_t stride = idx_stride(max_ctx, T);
+    // Uniform decode / verify: every sequence has R tokens, every token a logits row (num_rows == T, rows = tokens
+    // 0..T-1 in order). Everything a captured graph bakes in (T, S, view slices, grids, the indexer branch + stride,
+    // the head row map) is then a function of (T, R, sparse, stride) alone (records / positions are device data).
+    const uint32_t R           = max_seq_tokens;
+    const bool     pure_decode = exact && min_seq_tokens == R && num_rows == T && T <= kNcGraphMaxRows;
+    const bool     eligible    = graphs_on && pure_decode;
+    const bool     greedy_dev  = req.greedy_only && dev_argmax && num_rows > 0u;
+    NcPairedGraph* pg          = nullptr;
+    if (eligible) {
+        pg = &graphs[nc_graph_key(T, R, sparse, stride)];
+        if (pg->g[0] && launcher) launcher->prewake();  // overlaps the worker's wake-up with the H2D staging
+    }
+
+    std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
+    const uint64_t blob_bytes = uint64_t(blob_ints) * kI32;
+    NC_TRY_P(each([&](uint32_t r) {
+        std::memcpy(ws[r].stage.host_ptr(), blob_host.data(), blob_bytes);
+        dsc[r] = desc(r, T, S, max_ctx, sparse, stride);
+        return stream(r).upload_async(ws[r].stage.view(), ws[r].blob, blob_bytes);
+    }));
+    const std::span<const NcStepDesc> dspan(dsc.data(), tp());
+
+    // ---- body: eager, captured (paired single-device graphs) or replayed ----
+    if (!eligible) {
+        NC_TRY_P(run_body(dspan, T));
+        ++eager_ineligible;
+    } else if (pg->g[0]) {
+        NC_TRY(replay(*pg));   // replay() poisons on failure
+        ++graph_hits;
+    } else if (pg->disabled || pg->seen < warmup) {
+        // At least one eager execution of the shape first (hipBLASLt / allocator warm-up never meets a capture).
+        NC_TRY_P(run_body(dspan, T));
+        if (!pg->disabled) ++pg->seen;
+        ++graph_misses;
+    } else {
+        // Paired capture with interleaved submission: nothing executes, so the P2P spin-waits cannot hang and a
+        // capture-time failure can never unbalance the ranks.
+        const bool was_poisoned = poisoned;
+        uint32_t   begun        = 0;
+        Status     cs           = Status::Ok();
+        for (uint32_t r = 0; r < tp() && cs.ok(); ++r) {
+            cs = g.devices_[r]->set_current();
+            if (cs.ok()) cs = stream(r).begin_capture();
+            if (cs.ok()) ++begun;
+        }
+        if (cs.ok()) cs = run_body(dspan, T);
+        for (uint32_t r = 0; r < begun; ++r) {
+            (void)g.devices_[r]->set_current();
+            const Status es = stream(r).end_capture(&pg->g[r]);
+            if (cs.ok() && !es.ok()) cs = es;
+            if (cs.ok() && (!pg->g[r] || !pg->g[r]->valid())) {
+                cs = Status::Err(ErrorCode::HipError, "nemochonk_graph: invalid graph exec");
+            }
+        }
+        poisoned = was_poisoned;
+        if (cs.ok()) {
+            ++graph_captures;
+            NC_TRY(replay(*pg));
+            ++graph_hits;
+        } else {
+            std::fprintf(stderr, "nemochonk_graph: HipGraph capture failed for T=%u sparse=%d stride=%u (%s); this "
+                                 "shape stays eager\n",
+                         T, int(sparse), stride, cs.message.c_str());
+            for (auto& e : pg->g) e.reset();
+            pg->disabled = true;
+            ++graph_capture_failures;
+            NC_TRY_P(run_body(dspan, T));
+            ++graph_misses;
+        }
+    }
+
+    // ---- tail (eager): greedy rows reduced on device (8 B / row / rank D2H) or the F32 logits shard rows ----
+    const uint32_t Vl = D.vocab_local(tp());
+    if (num_rows > 0u) {
+        NC_TRY_P(each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            HipStream& s = stream(r);
+            if (greedy_dev) {
+                const uint64_t ab = uint64_t(rows_capp) * kI32;
+                NC_TRY(launch_nc_argmax_f32(s, w.logits, num_rows, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab)));
+                return s.download_async(w.am.slice(0, 2u * ab), w.am_host.view(0, 2u * ab), 2u * ab);
+            }
+            const uint64_t lb = uint64_t(num_rows) * Vl * kF32;
+            return s.download_async(w.logits.slice(0, lb), w.logits_host.view(0, lb), lb);
+        }));
+    }
+    NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
+#undef NC_TRY_P
+    logits_on_host = num_rows > 0u && !greedy_dev;
+    am_on_host     = greedy_dev;
+    if (greedy_dev) ++greedy_dev_steps;
+
+    for (uint32_t i = 0; i < S; ++i) {
+        const NcSeqInput& q = req.seqs[i];
+        if (!q.verify) pool.commit_tokens(q.slot, pool.seq_len(q.slot) + uint32_t(q.tokens.size()));
+    }
+    ++steps;
+    tokens += T;
+    last_tokens         = T;
+    out->num_logit_rows = num_rows;
+    out->rows           = std::span<const NcLogitRow>(rows.data(), rows.size());
+    out->num_tokens     = T;
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// NemoChonkGraph
+// =====================================================================================================================
+NemoChonkGraph::~NemoChonkGraph() {
+    if (impl_ && !impl_->poisoned) {
+        for (uint32_t r = 0; r < uint32_t(devices_.size()); ++r) (void)devices_[r]->compute_stream().synchronize();
+    }
+}
+
+Status NemoChonkGraph::init() {
+    if (opts_.tp != 1u && opts_.tp != 2u) return bad("tp must be 1 or 2");
+    if (devices_.size() != opts_.tp || views_.size() != opts_.tp) return bad("devices / views must have tp entries");
+    for (HipDevice* dv : devices_) {
+        if (dv == nullptr) return bad("null device");
+    }
+    if (opts_.max_tokens == 0u || opts_.max_slots == 0u || opts_.max_slots > kNcMaxBatchSeqs) {
+        return bad("max_tokens must be > 0 and max_slots in [1, 64]");
+    }
+    if (opts_.max_model_len == 0u) return bad("max_model_len must be > 0");
+    NC_TRY(dims_.validate(opts_.tp));
+    const uint32_t Vl = dims_.vocab_local(opts_.tp);
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        NemoChonkRankViews& v = views_[r];
+        if (v.blocks.size() != dims_.blocks.size()) return bad("views: block count mismatch");
+        if (v.vocab_end == 0u) {
+            v.vocab_begin = r * Vl;
+            v.vocab_end   = (r + 1u) * Vl;
+        }
+        if (v.vocab_end - v.vocab_begin != Vl || v.vocab_end > dims_.vocab_size) {
+            return bad("views: rank " + std::to_string(r) + " vocab shard is not [r * V/tp, (r + 1) * V/tp)");
+        }
+    }
+
+    // Env overrides (A/B + bisection without a rebuild; a set variable wins over the option).
+    if (env_set("MAGNETO_NC_HIP_GRAPHS")) opts_.use_hip_graphs = env_flag("MAGNETO_NC_HIP_GRAPHS", true);
+    if (env_set("MAGNETO_NC_GEMV")) opts_.use_gemv = env_flag("MAGNETO_NC_GEMV", true);
+    if (env_set("MAGNETO_NC_MOE_WMMA_MIN_T")) opts_.moe_grouped_min_tokens = env_u32("MAGNETO_NC_MOE_WMMA_MIN_T", 64u);
+    if (env_flag("MAGNETO_NC_MOE_NO_WMMA", false)) opts_.moe_grouped_min_tokens = 0u;
+    if (env_set("MAGNETO_NC_DEVICE_ARGMAX")) opts_.device_argmax = env_flag("MAGNETO_NC_DEVICE_ARGMAX", true);
+    if (env_set("MAGNETO_NC_FUSE_AR")) opts_.fuse_mix_moe_ar = env_flag("MAGNETO_NC_FUSE_AR", true);
+    if (env_set("MAGNETO_NC_KV_FP8")) opts_.kv_fp8 = env_flag("MAGNETO_NC_KV_FP8", false);
+
+    // MTP: requested depth AND bound MTP weights on every rank.
+    bool mtp_views = !views_.empty();
+    for (const NemoChonkRankViews& v : views_) mtp_views = mtp_views && v.mtp.valid() && (opts_.tp == 2u || v.mtp.has_lin(1));
+    dims_.has_mtp   = mtp_views;
+    dims_.mtp_depth = (opts_.mtp_depth > 0u && mtp_views && dims_.index_topk > 0u)
+                          ? std::min<uint32_t>(opts_.mtp_depth, kNcMtpMaxDepth)
+                          : 0u;
+    if (opts_.mtp_depth > 0u && dims_.mtp_depth == 0u) {
+        std::fprintf(stderr, "nemochonk_graph: mtp_depth=%u requested but no MTP weights are bound: MTP off\n",
+                     opts_.mtp_depth);
+    }
+    // MTP verify rows: up to (1 + depth) logits rows per sequence.
+    if (dims_.mtp_depth > 0u) {
+        opts_.logits_rows = std::max<uint32_t>(opts_.logits_rows, opts_.max_slots * (1u + dims_.mtp_depth));
+    }
+
+    impl_             = std::make_unique<Impl>(*this);
+    impl_->mtp_on     = dims_.mtp_depth > 0u;
+    impl_->mtp_layer  = dims_.num_dsa_layers();
+    // Calibration toggles, read ONCE (captured graphs never see them change).
+    impl_->mtp_swap_eh       = env_flag("MAGNETO_NC_MTP_SWAP_EH", false);
+    impl_->mtp_post_norm_h   = env_flag("MAGNETO_NC_MTP_POST_NORM_H", true);   // live 95B calibration: 3.2-3.4 tok/step
+    impl_->mtp_moe_post_attn = env_flag("MAGNETO_NC_MTP_MOE_POST_ATTN", false);
+    // Phase 2 Wave 4 fast paths (read ONCE; default on, "0" = the Wave 3 path).
+    impl_->p2p_wide_w4  = env_flag("MAGNETO_NC_P2P_WIDE_W4", true);
+    impl_->p2p_bulk_w4  = env_flag("MAGNETO_NC_P2P_BULK_W4", true);
+    impl_->gdp_wmma_w4  = env_flag("MAGNETO_NC_GDP_WMMA_W4", false);
+    impl_->mqa_wmma_w4  = env_flag("MAGNETO_NC_MQA_WMMA_W4", true);
+    impl_->moe_fp8_w4   = env_flag("MAGNETO_NC_MOE_FP8_W4", true);
+    impl_->trunk_fp8_w4 = env_flag("MAGNETO_NC_TRUNK_FP8_W4", false);
+    impl_->gemv_on    = opts_.use_gemv;
+    impl_->graphs_on  = opts_.use_hip_graphs;
+    impl_->dev_argmax = opts_.device_argmax;
+    impl_->warmup     = std::max<uint32_t>(1u, opts_.graph_warmup_steps);
+    impl_->moe_min_t  = opts_.moe_grouped_min_tokens;
+    // [moe_y | mix_out] fusion needs a 16 B aligned latent head for every T: latent % 8 == 0.
+    impl_->fuse_mix_moe = opts_.fuse_mix_moe_ar && opts_.tp == 2u && dims_.num_moe_layers() > 0u &&
+                          dims_.expert_latent_dim % 8u == 0u;
+    impl_->moe_grouped =
+        dims_.num_moe_layers() > 0u && opts_.moe_grouped_min_tokens > 0u &&
+        mxfp4_moe_grouped_supported(dims_.num_experts, dims_.expert_latent_dim, dims_.expert_hidden_local(opts_.tp));
+    if (opts_.tp == 2u && impl_->graphs_on) {
+        impl_->launcher = std::make_unique<NcTp2Launcher>();
+        if (!impl_->launcher->start()) impl_->launcher.reset();   // serial paired launches
+    }
+    NC_TRY(impl_->init_workspace());
+    NC_TRY(impl_->init_allreduce());
+    NC_TRY(impl_->prepin());
+
+    NemoChonkStateConfig sc;
+    sc.tp                = opts_.tp;
+    sc.num_slots         = opts_.max_slots;
+    sc.max_model_len     = opts_.max_model_len;
+    sc.page_tokens       = opts_.page_tokens;
+    sc.num_pages         = opts_.num_kv_pages;
+    sc.kv_budget_bytes   = opts_.kv_budget_bytes;
+    sc.scratch_records   = opts_.scratch_records;
+    sc.enable_snapshots  = opts_.enable_snapshots;
+    sc.num_gdp_layers    = dims_.num_gdp_layers();
+    sc.gdp_heads_local   = dims_.num_gdp_layers() ? dims_.gdp_heads_local(opts_.tp) : 0u;
+    sc.gdp_conv_channels = dims_.num_gdp_layers() ? dims_.gdp_conv_channels_local(opts_.tp) : 0u;
+    sc.gdp_conv_kernel   = dims_.gdp_conv_kernel;
+    sc.num_dsa_layers    = dims_.num_dsa_layers() + (impl_->mtp_on ? 1u : 0u);   // + the MTP layer's KV
+    sc.spec_records_per_slot = impl_->mtp_on ? dims_.mtp_depth : 0u;
+    sc.dsa_kv_heads      = dims_.dsa_kv_heads;
+    sc.dsa_head_dim      = dims_.dsa_head_dim;
+    sc.index_head_dim    = dims_.index_head_dim;
+    sc.kv_fp8            = opts_.kv_fp8 && dims_.dsa_head_dim % 8u == 0u && dims_.index_head_dim % 8u == 0u;
+    return NemoChonkStatePool::create(sc, std::span<HipDevice* const>(devices_.data(), devices_.size()), &pool_);
+}
+
+Status NemoChonkGraph::create(const NemoChonkGraphOptions& opts, const NemoChonkDims& dims,
+                              std::span<HipDevice* const> devices, std::vector<NemoChonkRankViews> views,
+                              std::vector<std::shared_ptr<void>> keep_alive, std::unique_ptr<NemoChonkGraph>* out) {
+    if (out == nullptr) return bad("create: null out");
+    out->reset();
+    std::unique_ptr<NemoChonkGraph> g(new NemoChonkGraph());
+    g->opts_ = opts;
+    g->dims_ = dims;
+    g->devices_.assign(devices.begin(), devices.end());
+    g->views_      = std::move(views);
+    g->keep_alive_ = std::move(keep_alive);
+    NC_TRY(g->init());
+    *out = std::move(g);
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::create_from_checkpoint(const std::string& root, const NemoChonkGraphOptions& opts,
+                                              std::unique_ptr<NemoChonkGraph>* out) {
+    if (out == nullptr) return bad("create_from_checkpoint: null out");
+    out->reset();
+    if (opts.tp != 1u && opts.tp != 2u) return bad("tp must be 1 or 2");
+
+    NemoChonkConfig cfg;
+    NC_TRY(NemoChonkConfig::load_file(root, &cfg));
+    NC_TRY(cfg.validate_tp(opts.tp));
+
+    std::unique_ptr<NemoChonkGraph> g(new NemoChonkGraph());
+    g->opts_ = opts;
+    NC_TRY(dims_from_config(cfg, &g->dims_));
+    for (uint32_t r = 0; r < opts.tp; ++r) {
+        std::unique_ptr<HipDevice> dev;
+        NC_TRY(HipDevice::create(opts.device_ids[r], kDefaultPinnedCapBytes / opts.tp, &dev));
+        g->devices_.push_back(dev.get());
+        g->owned_devices_.push_back(std::move(dev));
+    }
+    const std::span<HipDevice* const> devs(g->devices_.data(), g->devices_.size());
+
+    // pread-streamed, TP-sharded weights straight into per-rank slots (no fused copies: GDP runs wq / wk / wv GEMMs
+    // + pack_qkv, so no weight is duplicated in VRAM).
+    NemoChonkLoadOptions lo;
+    lo.tp          = opts.tp;
+    lo.load_mtp    = opts.mtp_depth > 0u;   // built-in MTP: sharded like a trunk DSA + MoE block
+    lo.mtp_sharded = true;
+    lo.strict      = true;
+    auto weights = std::make_shared<std::vector<NemoChonkDeviceWeights>>();
+    NemoChonkLoadStats stats;
+    NC_TRY(load_nemochonk_checkpoint(root, cfg, lo, devs, weights.get(), &stats));
+    if (weights->size() != opts.tp) return fmt_err("weight loader returned the wrong rank count");
+
+    // shared_experts hidden width is not in params.json: take it from the loaded (TP-local) w1 rows.
+    for (const NemoChonkBlockWeights& bw : (*weights)[0].blocks) {
+        if (bw.spec.is_moe && bw.shared_w1.valid() && !bw.shared_w1.shape.empty()) {
+            g->dims_.shared_hidden_dim = uint32_t(bw.shared_w1.shape[0]) * opts.tp;
+            break;
+        }
+    }
+    g->views_.resize(opts.tp);
+    for (uint32_t r = 0; r < opts.tp; ++r) {
+        NC_TRY(bind_rank_views_from_weights(g->dims_, (*weights)[r], &g->views_[r]));
+    }
+    // MTP views (sharded layout). TP = 1: split mtp_linear [dim, 2 dim] into its two contiguous [dim, dim] column
+    // halves (row copies at load time; the original buffer is released); TP = 2: the loader's column split already
+    // gave rank r its half.
+    auto mtp_store = std::make_shared<std::vector<DeviceBuffer>>();
+    mtp_store->reserve(2u * opts.tp);
+    if (opts.mtp_depth > 0u && (*weights)[0].mtp_loaded) {
+        const uint64_t dm = g->dims_.dim, rb = dm * kBf16;
+        for (uint32_t r = 0; r < opts.tp; ++r) {
+            NemoChonkDeviceWeights& w = (*weights)[r];
+            HipDevice&              dev = *g->devices_[r];
+            NC_TRY(dev.set_current());
+            auto mtp_t = [&](std::string_view n) -> NemoChonkTensor* {
+                auto it = w.mtp.find(n);
+                return it == w.mtp.end() ? nullptr : &it->second;
+            };
+            std::array<DeviceView, 2> halves{};
+            NemoChonkTensor*          lin = mtp_t("mtp_linear.weight");
+            if (lin != nullptr && lin->valid()) {
+                if (opts.tp == 2u) {
+                    halves[0] = exact_view(lin);
+                } else if (lin->buf.size() >= dm * 2u * rb) {
+                    HipStream& st = dev.compute_stream();
+                    for (uint32_t h = 0; h < 2u; ++h) {
+                        DeviceBuffer hb;
+                        NC_TRY(dev.alloc_device(dm * rb, &hb));
+                        for (uint64_t row = 0; row < dm; ++row) {
+                            NC_TRY(st.copy_d2d_async(lin->buf.view((row * 2u + h) * rb, rb), hb.view(row * rb, rb), rb));
+                        }
+                        halves[h] = hb.view(0, dm * rb);
+                        mtp_store->push_back(std::move(hb));
+                    }
+                    NC_TRY(st.synchronize());
+                    lin->buf.reset();
+                }
+            }
+            auto get_blk = [&](NemoChonkSlot s, std::string_view rel) -> DeviceView {
+                if (s == NemoChonkSlot::BlockExtra) return exact_view(w.mtp_block.find_extra(rel));
+                return exact_view(w.mtp_block.slot(s));
+            };
+            auto get_glob = [&](std::string_view n) -> DeviceView {
+                if (n == "mtp_linear.half0") return halves[0];
+                if (n == "mtp_linear.half1") return halves[1];
+                return exact_view(mtp_t(n));
+            };
+            NC_TRY(bind_mtp_core(g->dims_, opts.tp, get_blk, get_glob, &g->views_[r].mtp));
+        }
+        std::fprintf(stderr, "nemochonk_graph: MTP module loaded (depth %u requested, checkpoint depth %u)\n",
+                     opts.mtp_depth, cfg.mtp_depth);
+    }
+    g->keep_alive_.push_back(mtp_store);
+    g->mtp_store_ = mtp_store;
+    for (uint32_t r = 0; r < opts.tp; ++r) {
+        const uint64_t vram = r < stats.rank_vram_bytes.size() ? stats.rank_vram_bytes[r] : 0u;
+        std::fprintf(stderr, "nemochonk_graph: rank %u weights %.2f GiB (%llu tensors)\n", r,
+                     double(vram) / double(1ULL << 30),
+                     static_cast<unsigned long long>(r < stats.rank_tensors_loaded.size() ? stats.rank_tensors_loaded[r]
+                                                                                          : 0u));
+    }
+    g->keep_alive_.push_back(weights);
+    if (opts.trunk_fp8) NC_TRY(g->quantize_trunk(weights.get()));
+    NC_TRY(g->init());
+    *out = std::move(g);
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::quantize_trunk(std::vector<NemoChonkDeviceWeights>* wv) {
+    if (wv == nullptr || wv->size() != opts_.tp || views_.size() != opts_.tp) return bad("quantize_trunk: rank count");
+    using S                 = NemoChonkSlot;
+    const NemoChonkDims& D  = dims_;
+    const uint32_t       t  = opts_.tp;
+    const uint32_t       dm = D.dim;
+    auto store              = std::make_shared<std::vector<DeviceBuffer>>();
+    uint64_t             n_quant = 0;
+    for (uint32_t r = 0; r < t; ++r) {
+        HipDevice& dev = *devices_[r];
+        HipStream& st  = dev.compute_stream();
+        NC_TRY(dev.set_current());
+        NemoChonkDeviceWeights& w = (*wv)[r];
+        // Quantizes one BF16 [n, k] projection; releases its BF16 buffer once the FP8 copy is complete.
+        // `owner` = the buffer backing `bf` (released after quantization; it must back nothing else).
+        auto quant_buf = [&](DeviceView& bf, DeviceBuffer* owner, uint32_t n, uint32_t k, NcQuantView* q) -> Status {
+            if (!bf.valid() || owner == nullptr || !owner->valid() || k % 16u != 0u) return Status::Ok();
+            if (bf.size != uint64_t(n) * k * kBf16) return Status::Ok();   // unexpected shape: stay BF16
+            const uint64_t qb = align256(uint64_t(n) * k), sb = align256(uint64_t(n) * kF32);
+            DeviceBuffer   buf;
+            NC_TRY(dev.alloc_device(qb + sb, &buf));
+            NcQuantView v{buf.view(0, uint64_t(n) * k), buf.view(qb, uint64_t(n) * kF32)};
+            NC_TRY(launch_nc_fp8_quantize_rows(st, bf, v.q, v.scale, n, k));
+            NC_TRY(st.synchronize());
+            if (r == 0u) {
+                fp8_bytes_ += buf.size();
+                bf16_freed_ += owner->size();
+            }
+            owner->reset();
+            bf = DeviceView{};
+            *q = v;
+            store->push_back(std::move(buf));
+            ++n_quant;
+            return Status::Ok();
+        };
+        auto quant = [&](DeviceView& bf, NemoChonkTensor* tensor, uint32_t n, uint32_t k, NcQuantView* q) -> Status {
+            return quant_buf(bf, tensor != nullptr ? &tensor->buf : nullptr, n, k, q);
+        };
+        auto extra = [&](NemoChonkBlockWeights& bw, std::string_view rel) -> NemoChonkTensor* {
+            auto it = bw.extras.find(rel);
+            return it == bw.extras.end() ? nullptr : &it->second;
+        };
+        for (const NcBlock& b : D.blocks) {
+            NcBlockViews&          v  = views_[r].blocks[b.block_idx];
+            NemoChonkBlockWeights& bw = w.blocks[b.block_idx];
+            if (b.mixer == NcMixerKind::Gdp) {
+                const uint32_t qd = D.gdp_q_dim_local(t), kd = D.gdp_k_dim_local(t), vd = D.gdp_v_dim_local(t);
+                const uint32_t od = D.gdp_o_dim_local(t);
+                NC_TRY(quant(v.gdp_wq, bw.slot(S::GdpWq), qd, dm, &v.q[kNcLinGdpWq]));
+                NC_TRY(quant(v.gdp_wk, bw.slot(S::GdpWk), kd, dm, &v.q[kNcLinGdpWk]));
+                NC_TRY(quant(v.gdp_wv, bw.slot(S::GdpWv), vd, dm, &v.q[kNcLinGdpWv]));
+                NC_TRY(quant(v.gdp_wo_gate, bw.slot(S::GdpWoGate), od, dm, &v.q[kNcLinGdpWoGate]));
+                NC_TRY(quant(v.gdp_wo, bw.slot(S::GdpWo), dm, od, &v.q[kNcLinGdpWo]));
+            } else {
+                const uint32_t qd = D.dsa_heads_local(t) * D.dsa_head_dim, hd = D.dsa_kv_heads * D.dsa_head_dim;
+                const uint32_t ih = D.index_heads, ihd = D.index_head_dim;
+                NC_TRY(quant(v.dsa_wq, bw.slot(S::DsaWq), qd, dm, &v.q[kNcLinDsaWq]));
+                NC_TRY(quant(v.dsa_wk, bw.slot(S::DsaWk), hd, dm, &v.q[kNcLinDsaWk]));
+                NC_TRY(quant(v.dsa_wv, bw.slot(S::DsaWv), hd, dm, &v.q[kNcLinDsaWv]));
+                NC_TRY(quant(v.dsa_wo, bw.slot(S::DsaWo), dm, qd, &v.q[kNcLinDsaWo]));
+                NC_TRY(quant(v.idx_wq_b, extra(bw, "attention.indexer.wq_b.weight"), ih * ihd, dm, &v.q[kNcLinIdxWqB]));
+                NC_TRY(quant(v.idx_wk, extra(bw, "attention.indexer.wk.weight"), ihd, dm, &v.q[kNcLinIdxWk]));
+            }
+            if (b.ffn == NcFfnKind::Dense) {
+                const uint32_t hl = D.hidden_local(t);
+                NC_TRY(quant(v.ffn_w1, bw.slot(S::DenseW1), hl, dm, &v.q[kNcLinFfnW1]));
+                NC_TRY(quant(v.ffn_w2, bw.slot(S::DenseW2), dm, hl, &v.q[kNcLinFfnW2]));
+            } else if (b.ffn == NcFfnKind::Moe) {
+                const uint32_t lat = D.expert_latent_dim, sl = D.shared_hidden_local(t);
+                NC_TRY(quant(v.moe_down_proj, bw.slot(S::RoutedExpertDownProj), lat, dm, &v.q[kNcLinMoeDown]));
+                NC_TRY(quant(v.moe_up_proj, bw.slot(S::RoutedExpertUpProj), dm, lat, &v.q[kNcLinMoeUp]));
+                NC_TRY(quant(v.shared_w1, bw.slot(S::SharedW1), sl, dm, &v.q[kNcLinSharedW1]));
+                NC_TRY(quant(v.shared_w2, bw.slot(S::SharedW2), dm, sl, &v.q[kNcLinSharedW2]));
+            }
+        }
+        if (opts_.lm_head_fp8) {
+            NC_TRY(quant(views_[r].output, w.global_slot(S::OutputWeight), D.vocab_local(t), dm, &views_[r].output_q));
+        }
+        // MTP module: the same projections as a trunk DSA + MoE block, plus the mtp_linear column half(s).
+        if (NcMtpViews& m = views_[r].mtp; m.valid()) {
+            NcBlockViews&          v  = m.blk;
+            NemoChonkBlockWeights& mb = w.mtp_block;
+            const uint32_t qd = D.dsa_heads_local(t) * D.dsa_head_dim, hd = D.dsa_kv_heads * D.dsa_head_dim;
+            const uint32_t ih = D.index_heads, ihd = D.index_head_dim;
+            const uint32_t lat = D.expert_latent_dim, sl = D.shared_hidden_local(t);
+            NC_TRY(quant(v.dsa_wq, mb.slot(S::DsaWq), qd, dm, &v.q[kNcLinDsaWq]));
+            NC_TRY(quant(v.dsa_wk, mb.slot(S::DsaWk), hd, dm, &v.q[kNcLinDsaWk]));
+            NC_TRY(quant(v.dsa_wv, mb.slot(S::DsaWv), hd, dm, &v.q[kNcLinDsaWv]));
+            NC_TRY(quant(v.dsa_wo, mb.slot(S::DsaWo), dm, qd, &v.q[kNcLinDsaWo]));
+            NC_TRY(quant(v.idx_wq_b, extra(mb, "attention.indexer.wq_b.weight"), ih * ihd, dm, &v.q[kNcLinIdxWqB]));
+            NC_TRY(quant(v.idx_wk, extra(mb, "attention.indexer.wk.weight"), ihd, dm, &v.q[kNcLinIdxWk]));
+            NC_TRY(quant(v.moe_down_proj, mb.slot(S::RoutedExpertDownProj), lat, dm, &v.q[kNcLinMoeDown]));
+            NC_TRY(quant(v.moe_up_proj, mb.slot(S::RoutedExpertUpProj), dm, lat, &v.q[kNcLinMoeUp]));
+            NC_TRY(quant(v.shared_w1, mb.slot(S::SharedW1), sl, dm, &v.q[kNcLinSharedW1]));
+            NC_TRY(quant(v.shared_w2, mb.slot(S::SharedW2), dm, sl, &v.q[kNcLinSharedW2]));
+            if (t == 2u) {
+                auto it = w.mtp.find(std::string_view("mtp_linear.weight"));
+                NC_TRY(quant(m.lin[0], it == w.mtp.end() ? nullptr : &it->second, dm, dm, &m.lin_q[0]));
+            } else if (mtp_store_ && mtp_store_->size() >= 2u) {
+                for (uint32_t h = 0; h < 2u; ++h) NC_TRY(quant_buf(m.lin[h], &(*mtp_store_)[h], dm, dm, &m.lin_q[h]));
+            }
+        }
+    }
+    keep_alive_.push_back(store);
+    trunk_fp8_ = n_quant > 0u;
+    head_fp8_  = views_[0].output_q.valid();
+    std::fprintf(stderr,
+                 "nemochonk_graph: FP8 E4M3FN per-row trunk%s: %llu tensors, rank 0 BF16 %.3f GiB -> FP8 %.3f GiB "
+                 "(saved %.3f GiB / rank)\n",
+                 head_fp8_ ? " + lm_head" : "", static_cast<unsigned long long>(n_quant),
+                 double(bf16_freed_) / double(1ULL << 30), double(fp8_bytes_) / double(1ULL << 30),
+                 double(int64_t(bf16_freed_) - int64_t(fp8_bytes_)) / double(1ULL << 30));
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::forward(const NcForwardRequest& req, NcForwardResult* out) {
+    if (!impl_) return bad("forward: graph not initialised");
+    return impl_->forward(req, out);
+}
+
+bool NemoChonkGraph::mtp_enabled() const noexcept { return impl_ && impl_->mtp_on; }
+
+Status NemoChonkGraph::accept(uint32_t slot, uint32_t new_len, uint32_t rows) {
+    if (!impl_ || !impl_->mtp_on) return bad("accept: MTP speculative decoding is not enabled");
+    if (!pool_->slot_active(slot)) return bad("accept: slot not allocated");
+    if (rows == 0u || rows > pool_->config().spec_records_per_slot + 1u) return bad("accept: rows out of range");
+    if (new_len < rows || new_len > opts_.max_model_len) return bad("accept: bad new_len");
+    pool_->accept_spec(slot, new_len, rows);
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts) {
+    if (!impl_) return bad("mtp_forward: graph not initialised");
+    return impl_->mtp_forward(req, out_drafts);
+}
+
+Status NemoChonkGraph::mtp_forward_chain(const NcMtpRequest& req, uint32_t chain_depth,
+                                         std::span<int32_t> out_drafts_col_major) {
+    if (!impl_) return bad("mtp_forward_chain: graph not initialised");
+    return impl_->mtp_forward_chain(req, chain_depth, out_drafts_col_major);
+}
+
+// =====================================================================================================================
+// Logits (host merge of the vocab shards)
+// =====================================================================================================================
+Status NemoChonkGraph::logits_row(uint32_t row, std::span<float> out) const {
+    if (!impl_ || row >= impl_->num_rows) return bad("logits_row: row out of range");
+    if (out.size() < dims_.vocab_size) return bad("logits_row: output span too small");
+    NC_TRY(impl_->ensure_host_logits());   // greedy_only forward: fetch the device rows on demand
+    const uint32_t Vl = dims_.vocab_local(opts_.tp);
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        const float* src = static_cast<const float*>(impl_->ws[r].logits_host.host_ptr()) + uint64_t(row) * Vl;
+        std::memcpy(out.data() + uint64_t(views_[r].vocab_begin), src, uint64_t(Vl) * sizeof(float));
+    }
+    return Status::Ok();
+}
+
+namespace {
+inline float sane_logit(float v) noexcept { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; }
+} // namespace
+
+Status NemoChonkGraph::greedy(std::span<int32_t> out_ids) const {
+    if (!impl_ || out_ids.size() < impl_->num_rows) return bad("greedy: output span too small");
+    if (impl_->am_on_host) {
+        // Per-rank device argmax rows (NaN -> -inf, lowest local id on ties); ranks ascend in vocab order, so a
+        // strictly greater value is the only way a later rank wins (lowest global id on cross-rank ties).
+        const uint64_t ab = uint64_t(impl_->rows_capp) * 4u;
+        for (uint32_t row = 0; row < impl_->num_rows; ++row) {
+            float   best = -std::numeric_limits<float>::infinity();
+            int32_t arg  = 0;
+            for (uint32_t r = 0; r < opts_.tp; ++r) {
+                const auto*   base = static_cast<const uint8_t*>(impl_->ws[r].am_host.host_ptr());
+                int32_t       id   = 0;
+                float         v    = 0.0f;
+                std::memcpy(&id, base + uint64_t(row) * 4u, 4u);
+                std::memcpy(&v, base + ab + uint64_t(row) * 4u, 4u);
+                const int32_t gid = int32_t(views_[r].vocab_begin) + id;
+                if (r == 0u || v > best) {
+                    best = v;
+                    arg  = gid;
+                }
+            }
+            out_ids[row] = arg;
+        }
+        return Status::Ok();
+    }
+    NC_TRY(impl_->ensure_host_logits());
+    const uint32_t Vl = dims_.vocab_local(opts_.tp);
+    for (uint32_t row = 0; row < impl_->num_rows; ++row) {
+        float   best = -std::numeric_limits<float>::infinity();
+        int32_t arg  = 0;
+        bool    any  = false;
+        for (uint32_t r = 0; r < opts_.tp; ++r) {
+            const float* src = static_cast<const float*>(impl_->ws[r].logits_host.host_ptr()) + uint64_t(row) * Vl;
+            for (uint32_t i = 0; i < Vl; ++i) {
+                const float v = sane_logit(src[i]);
+                if (!any || v > best) {   // strict >: lowest id wins ties (ranks / ids ascend)
+                    best = v;
+                    arg  = int32_t(views_[r].vocab_begin + i);
+                    any  = true;
+                }
+            }
+        }
+        out_ids[row] = arg;
+    }
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::topk_row(uint32_t row, uint32_t k, std::span<int32_t> ids, std::span<float> vals) const {
+    if (ids.size() < k || vals.size() < k) return bad("topk_row: output spans too small");
+    std::vector<float> lg(dims_.vocab_size);
+    NC_TRY(logits_row(row, lg));
+    k = std::min<uint32_t>(k, dims_.vocab_size);
+    std::vector<int32_t> idx(dims_.vocab_size);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t a, int32_t b) {
+        const float va = sane_logit(lg[size_t(a)]), vb = sane_logit(lg[size_t(b)]);
+        return va > vb || (va == vb && a < b);
+    });
+    for (uint32_t i = 0; i < k; ++i) {
+        ids[i]  = idx[i];
+        vals[i] = lg[size_t(idx[i])];
+    }
+    return Status::Ok();
+}
+
+Status NemoChonkGraph::sample_row(uint32_t row, const SamplingParams& p, uint64_t* rng_state, int32_t* out_id) const {
+    if (out_id == nullptr || rng_state == nullptr) return bad("sample_row: null args");
+    const uint32_t     V = dims_.vocab_size;
+    std::vector<float> lg(V);
+    NC_TRY(logits_row(row, lg));
+    for (const auto& [id, bias] : p.logit_bias) {
+        if (id >= 0 && uint32_t(id) < V) lg[size_t(id)] += bias;
+    }
+    auto argmax = [&]() {
+        int32_t a = 0;
+        for (uint32_t i = 1; i < V; ++i) {
+            if (sane_logit(lg[i]) > sane_logit(lg[size_t(a)])) a = int32_t(i);
+        }
+        return a;
+    };
+    if (!(p.temperature > 0.0f)) {
+        *out_id = argmax();
+        return Status::Ok();
+    }
+    uint32_t n = V;
+    if (p.top_k > 0) n = std::min<uint32_t>(n, uint32_t(p.top_k));
+    std::vector<int32_t> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + n, idx.end(), [&](int32_t a, int32_t b) {
+        const float va = sane_logit(lg[size_t(a)]), vb = sane_logit(lg[size_t(b)]);
+        return va > vb || (va == vb && a < b);
+    });
+    const double        inv_t = 1.0 / double(p.temperature);
+    const double        mx    = double(sane_logit(lg[size_t(idx[0])])) * inv_t;
+    std::vector<double> pr(n);
+    double              sum = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        pr[i] = std::exp(double(sane_logit(lg[size_t(idx[i])])) * inv_t - mx);
+        sum += pr[i];
+    }
+    if (!(sum > 0.0)) {
+        *out_id = idx[0];
+        return Status::Ok();
+    }
+    for (double& v : pr) v /= sum;
+    uint32_t keep = n;
+    if (p.min_p > 0.0f) {
+        const double thr = double(p.min_p) * pr[0];
+        keep             = 1;
+        while (keep < n && pr[keep] >= thr) ++keep;
+    }
+    if (p.top_p < 1.0f) {
+        double   c = 0.0;
+        uint32_t m = 0;
+        while (m < keep) {
+            c += pr[m++];
+            if (c >= double(p.top_p)) break;
+        }
+        keep = std::max<uint32_t>(1u, m);
+    }
+    double tot = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) tot += pr[i];
+    // splitmix64 -> uniform [0, 1)
+    uint64_t z = (*rng_state += 0x9E3779B97F4A7C15ULL);
+    z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z          = z ^ (z >> 31);
+    const double u = double(z >> 11) * (1.0 / 9007199254740992.0) * tot;
+    double       c = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        c += pr[i];
+        if (u < c) {
+            *out_id = idx[i];
+            return Status::Ok();
+        }
+    }
+    *out_id = idx[keep - 1u];
+    return Status::Ok();
+}
+
+NemoChonkGraphMetrics NemoChonkGraph::metrics() const noexcept {
+    NemoChonkGraphMetrics m;
+    if (impl_) {
+        m.steps                    = impl_->steps;
+        m.tokens                   = impl_->tokens;
+        m.allreduce_calls          = impl_->ar_calls;
+        m.blaslt_prepinned_shapes  = impl_->prepinned;
+        m.workspace_bytes_per_rank = impl_->ws_bytes;
+        m.hip_graphs_enabled       = impl_->graphs_on;
+        m.hip_graph_hits           = impl_->graph_hits;
+        m.hip_graph_misses         = impl_->graph_misses;
+        m.hip_graph_captures       = impl_->graph_captures;
+        m.hip_graph_capture_failures = impl_->graph_capture_failures;
+        m.steps_eager_ineligible   = impl_->eager_ineligible;
+        m.greedy_device_steps      = impl_->greedy_dev_steps;
+        m.moe_grouped_launches     = impl_->moe_grouped_launches;
+        m.mtp_enabled              = impl_->mtp_on;
+        m.mtp_steps                = impl_->mtp_steps;
+        m.mtp_rows                 = impl_->mtp_rows;
+        m.mtp_graph_steps          = impl_->mtp_graph_steps;
+        m.rows_exact_steps         = impl_->exact_steps;
+    }
+    m.trunk_fp8                        = trunk_fp8_;
+    m.lm_head_fp8                      = head_fp8_;
+    m.fp8_weight_bytes_per_rank        = fp8_bytes_;
+    m.bf16_weight_bytes_freed_per_rank = bf16_freed_;
+    if (pool_) m.state = pool_->metrics();
+    return m;
+}
+
+Status NemoChonkGraph::download_streams(std::vector<float>* out) const {
+    if (out == nullptr || !impl_) return bad("download_streams: invalid");
+    const uint64_t n = uint64_t(impl_->last_tokens) * dims_.num_residuals * dims_.dim;
+    out->resize(n);
+    if (n == 0u) return Status::Ok();
+    std::vector<uint16_t> bits(n);
+    NC_TRY(devices_[0]->compute_stream().download_sync(impl_->ws[0].streams.slice(0, n * kBf16), bits.data(),
+                                                       n * kBf16));
+    for (uint64_t i = 0; i < n; ++i) (*out)[i] = nc_bf16_to_f32(bits[i]);
+    return Status::Ok();
+}
+
+} // namespace magneto::nemochonk
+
+#undef NC_TRY

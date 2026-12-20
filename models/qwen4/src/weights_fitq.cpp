@@ -17,7 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
-#include <fcntl.h>
+#include <fcntl.h> // open, posix_fadvise, POSIX_FADV_SEQUENTIAL / POSIX_FADV_DONTNEED
 #include <memory>
 #include <string_view>
 #include <thread>
@@ -26,6 +26,10 @@
 #include <unordered_set>
 
 namespace magneto::qwen4 {
+
+// [P30] Defined in ple_host.cpp (MAGNETO_Q4_PLE_MADV_P30, default ON, exactly "0" off; read once per process). Declared
+// here because `qwen4/ple_host.hpp` is a frozen contract header in this phase.
+bool ple_madv_p30_enabled() noexcept;
 
 namespace {
 
@@ -972,6 +976,13 @@ Status load_qwen4_fitq_weights(const Qwen4Config& cfg, const FitqFile& file, con
         });
     }
     for (auto& t : threads) t.join();
+    // [P30] MAGNETO_Q4_PLE_MADV_P30 (default 1, exactly "0" off): every rank thread has joined, so every `pread` of the
+    // GPU-weight stream through `sfd.fd` has completed (the staged bytes already sit in pinned memory / VRAM). Drop the
+    // file's clean page cache NOW so the 20+ GiB of streamed GPU weights do not evict the host-RAM PLE tables (the only
+    // model data allowed to live in host RAM). Advisory only: data, Status and the success / failure path are unchanged.
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (ple_madv_p30_enabled()) (void)::posix_fadvise(sfd.fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     if (stats != nullptr) {
         stats->checkpoint_tensors  = plan.checkpoint_tensors;
         stats->visual_skipped      = plan.visual_skipped;

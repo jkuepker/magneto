@@ -281,9 +281,22 @@ void test_registry_and_engine_create(const fs::path& root) {
 
     CHECK(model_arch_name(ModelArch::Inkling2) == "inkling2");
     CHECK(model_arch_name(ModelArch::Qwen4) == "qwen4");
+    CHECK(model_arch_name(ModelArch::NemoChonk) == "nemochonk");
     ModelArch parsed{};
     CHECK(parse_model_arch("qwen4", &parsed) && parsed == ModelArch::Qwen4);
+    CHECK(parse_model_arch("nemochonk", &parsed) && parsed == ModelArch::NemoChonk);
     CHECK(!parse_model_arch("llama", &parsed));
+
+    // params.json (Mistral consolidated NemoChonk probe)
+    const fs::path nc_dir = root / "nemochonk_dir";
+    write_file(nc_dir / "params.json",
+               "{\"dim\": 3072, \"hybrid_layer_pattern\": \"M-M*E\", \"gdp\": {\"num_householder\": 3}}");
+    ModelProbe nc_probe;
+    const Status nc_st = probe_model(nc_dir.string(), &nc_probe);
+    CHECK(nc_st.ok());
+    CHECK(nc_probe.arch == ModelArch::NemoChonk);
+    CHECK(nc_probe.kind == CheckpointKind::HfSafetensors);
+    CHECK(nc_probe.model_type == "nemochonk");
 
     // Engine::create: probe + global registry.
     const fs::path dyn = root / "engine_model.dynamo";

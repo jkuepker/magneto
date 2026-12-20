@@ -21,6 +21,12 @@
 #include "exl3_head_screen.hpp"
 #include "exl3_mul1_launchers.hpp"
 #include "exl3_w4a8_launchers.hpp"
+#include "fitq_p30_decode.hpp"
+#include "fitq_p30w2_dense.hpp"
+#include "fitq_p30w2_moe.hpp"
+#include "fitq_p31_dense.hpp"
+#include "fitq_p31_moe.hpp"
+#include "fitq_wmma_p30.hpp"
 #include "magneto/safetensors.hpp"
 #include "qwen4/constants.hpp"
 #include "qwen4_dflash_q8.hpp"  // [P21-W4] declarations of the TP=2 paired-launch hooks defined below
@@ -569,6 +575,7 @@ struct HcSpState {
     uint32_t    T         = 0;        // full token count of the split
     bool        h_split   = false;    // true once a write_read_f_rows mutated rank-local `h` rows
     bool        inj_split = false;    // true once a read/write_read_f_rows mutated rank-local `inj` rows
+    bool        p30       = false;    // [P30] true when split was computed with q4_hc_sp_split_p30
 };
 
 struct HcFuseTls {
@@ -1453,6 +1460,7 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     if (Status s = g->init_weights(); !s.ok()) return s;
     if (Status s = g->init_p2p(); !s.ok()) return s;
     if (Status s = g->init_workspaces(); !s.ok()) return s;
+    g->init_fitq_p31_blaslt();
     if (Status s = g->init_state_pool(); !s.ok()) return s;  // last: KV auto-sizing sees the final free VRAM
 
     // ---- host scratch: every hot-path container is sized / reserved here ----
@@ -1815,6 +1823,85 @@ Status Qwen4Graph::init_weights_fitq() {
     }
     fitq_hs_on_ = fhs;
     return Status::Ok();
+}
+
+// [P31W3] Optional startup-only signed INT8 cache (`w_s8 = w_u8 ^ 0x80`) + 128 MiB workspace for
+// `MAGNETO_FITQ_P8_BLASLT_PF_P31` (`HIPBLAS_COMPUTE_32I`). Skips any rank without >= 4 GiB post-alloc headroom
+// (zero OOM risk on 1x; always fits on TP=2). Zero runtime allocations in `linear_fitq`.
+void Qwen4Graph::init_fitq_p31_blaslt() {
+    if (!cfg_.is_fitq || !kernels::fitq_p31_dense_blaslt_pf_enabled()) return;
+    constexpr uint64_t kSafetyBytes = 4ULL << 30;
+    const uint64_t     ws_bytes     = kernels::kFitqP31BlasltWsBytesDefault;
+    for (uint32_t r = 0; r < opts_.tp; ++r) {
+        if (!devices_[r]->set_current().ok()) continue;
+        std::vector<const Qwen4FitqLinear*> mats;
+        uint64_t                            need_bytes = ws_bytes;
+        auto consider = [&](const Qwen4FitqLinear& lw) {
+            if (!lw.valid()) return;
+            kernels::FitqDenseParams q{};
+            q.M       = kernels::kFitqP31BlasltMinM;
+            q.N       = lw.rows;
+            q.K       = lw.cols;
+            q.rot_out = lw.rot_out;
+            q.kind    = lw.kind;
+            if (!kernels::fitq_p31_dense_blaslt_pf_eligible(q)) return;
+            for (const Qwen4FitqLinear* prev : mats) {
+                if (prev->payload.dev_ptr == lw.payload.dev_ptr) return;
+            }
+            mats.push_back(&lw);
+            need_bytes += uint64_t(lw.rows) * lw.cols;
+        };
+        for (const Qwen4LayerViews& L : views_[r].layers) {
+            for (const Qwen4FitqLinear* lw : {&L.f_gdn_qkv, &L.f_gdn_z, &L.f_gdn_qkvz, &L.f_gdn_a, &L.f_gdn_b,
+                                              &L.f_gdn_out, &L.f_q, &L.f_k, &L.f_v, &L.f_o, &L.f_idx_qk,
+                                              &L.f_shared_gate, &L.f_shared_up, &L.f_shared_down}) {
+                consider(*lw);
+            }
+        }
+        if (mats.empty()) continue;
+        HipMemInfo mi{};
+        if (!devices_[r]->mem_info(&mi).ok() || mi.free_bytes < need_bytes + kSafetyBytes) {
+            std::fprintf(stderr,
+                         "[qwen4_graph] fitq_p31_blaslt rank=%u skipped (free=%.1f MiB need=%.1f MiB + 4096 MiB)\n",
+                         r, double(mi.free_bytes) / (1024.0 * 1024.0), double(need_bytes) / (1024.0 * 1024.0));
+            continue;
+        }
+        RankWs& ws = ws_[r];
+        if (!devices_[r]->alloc_device(ws_bytes, &ws.fitq_p31_ws).ok()) {
+            ws.fitq_p31_ws.reset();
+            continue;
+        }
+        void* st = stream(r).native_handle();
+        bool  ok = true;
+        std::vector<std::pair<uint32_t, uint32_t>> shapes;
+        for (const Qwen4FitqLinear* lw : mats) {
+            const uint64_t bytes = uint64_t(lw->rows) * lw->cols;
+            DeviceBuffer   buf;
+            if (!devices_[r]->alloc_device(bytes, &buf).ok()) {
+                ok = false;
+                break;
+            }
+            kernels::launch_fitq_p31_dense_p8_to_s8(st, lw->payload.dev_ptr, buf.dev_ptr(), bytes);
+            ws.fitq_p31_w_s8.emplace(lw->payload.dev_ptr, std::move(buf));
+            const std::pair<uint32_t, uint32_t> sh{lw->rows, lw->cols};
+            if (std::find(shapes.begin(), shapes.end(), sh) == shapes.end()) shapes.push_back(sh);
+        }
+        if (!ok || !stream(r).synchronize().ok()) {
+            ws.fitq_p31_w_s8.clear();
+            ws.fitq_p31_ws.reset();
+            std::fprintf(stderr, "[qwen4_graph] fitq_p31_blaslt rank=%u alloc/convert failed; falling back\n", r);
+            continue;
+        }
+        for (const auto& sh : shapes) {
+            for (const uint32_t mp : {256u, 512u, 1024u, 2048u}) {
+                (void)kernels::fitq_p31_dense_blaslt_prepare(st, mp, sh.first, sh.second, ws.fitq_p31_ws.size());
+            }
+        }
+        (void)stream(r).synchronize();
+        std::fprintf(stderr, "[qwen4_graph] fitq_p31_blaslt rank=%u mats=%zu bytes=%.1f MiB shapes=%zu algos=%llu\n",
+                     r, ws.fitq_p31_w_s8.size(), double(need_bytes) / (1024.0 * 1024.0), shapes.size(),
+                     static_cast<unsigned long long>(kernels::fitq_p31_dense_blaslt_cached_algos()));
+    }
 }
 
 // FITQ `exact` tensor as a BF16 view (BF16 used in place; F32 converted once, like `bf16_view`).
@@ -2431,7 +2518,71 @@ Status Qwen4Graph::init_p2p() {
     }
     if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_[0], stream(1), ar_[1]); !s.ok()) return s;
     if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_tiny_[0], stream(1), ar_tiny_[1]); !s.ok()) return s;
-    return k_p2p::p2p_allreduce_reset(stream(0), ar_large_[0], stream(1), ar_large_[1]);
+    if (Status s = k_p2p::p2p_allreduce_reset(stream(0), ar_large_[0], stream(1), ar_large_[1]); !s.ok()) return s;
+    if (exl3_hs_on_ || fitq_hs_on_) {
+        Q4_TRY(init_hs_p2p_seed_pair(hs_seed_tgt_bufs_));
+        Q4_TRY(init_hs_p2p_seed_pair(hs_seed_df_bufs_));
+        for (uint32_t r = 0; r < 2u; ++r) {
+            if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+            if (Status s = stream(r).synchronize(); !s.ok()) return s;
+        }
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Graph::init_hs_p2p_seed_pair(std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs) {
+    const uint64_t seed_bytes = uint64_t(2u) * kernels::kExl3HsMaxRows * sizeof(uint32_t);
+    const uint64_t flag_bytes = uint64_t(2u) * sizeof(uint64_t);
+    const uint64_t seq_bytes  = sizeof(uint64_t);
+    for (uint32_t r = 0; r < 2u; ++r) {
+        if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+        if (Status s = devices_[r]->alloc_finegrained(seed_bytes, &bufs[r].seed_buf); !s.ok()) {
+            return wrap(s, "hs_p2p_seed alloc seed_buf");
+        }
+        if (Status s = devices_[r]->alloc_finegrained(flag_bytes, &bufs[r].flag); !s.ok()) {
+            return wrap(s, "hs_p2p_seed alloc flag");
+        }
+        if (Status s = devices_[r]->alloc_device(seq_bytes, &bufs[r].seq); !s.ok()) {
+            return wrap(s, "hs_p2p_seed alloc seq");
+        }
+        if (Status s = stream(r).memset_async(bufs[r].seed_buf.view(), 0, seed_bytes); !s.ok()) return s;
+        if (Status s = stream(r).memset_async(bufs[r].flag.view(), 0, flag_bytes); !s.ok()) return s;
+        if (Status s = stream(r).memset_async(bufs[r].seq.view(), 0, seq_bytes); !s.ok()) return s;
+        bufs[r].ready = true;
+    }
+    return Status::Ok();
+}
+
+const kernels::Exl3HsP2PSeed* Qwen4Graph::hs_p2p_seed(const std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs, uint32_t r,
+                                                        kernels::Exl3HsP2PSeed* out) const noexcept {
+    if (opts_.tp != 2u || r >= 2u || out == nullptr) return nullptr;
+    const HsP2PSeedBufs& loc  = bufs[r];
+    const HsP2PSeedBufs& peer = bufs[1u - r];
+    if (!loc.ready || !peer.ready) return nullptr;
+    out->local_seed_buf = static_cast<uint32_t*>(loc.seed_buf.dev_ptr());
+    out->peer_seed_buf  = static_cast<uint32_t*>(peer.seed_buf.dev_ptr());
+    out->local_flag     = static_cast<uint64_t*>(loc.flag.dev_ptr());
+    out->peer_flag      = static_cast<uint64_t*>(peer.flag.dev_ptr());
+    out->seq_dev        = static_cast<uint64_t*>(loc.seq.dev_ptr());
+    out->rank           = r;
+    out->max_rows       = kernels::kExl3HsMaxRows;
+    out->spin_limit     = opts_.p2p_spin_limit;
+    return out;
+}
+
+const kernels::FitqHsP2PSeed* Qwen4Graph::hs_p2p_seed_fitq(const std::array<HsP2PSeedBufs, kQ4MaxTpRanks>& bufs,
+                                                            uint32_t r, kernels::FitqHsP2PSeed* out) const noexcept {
+    kernels::Exl3HsP2PSeed e{};
+    if (out == nullptr || hs_p2p_seed(bufs, r, &e) == nullptr) return nullptr;
+    out->local_seed_buf = e.local_seed_buf;
+    out->peer_seed_buf  = e.peer_seed_buf;
+    out->local_flag     = e.local_flag;
+    out->peer_flag      = e.peer_flag;
+    out->seq_dev        = e.seq_dev;
+    out->rank           = e.rank;
+    out->max_rows       = kernels::kFitqPlain8HsMaxRows;
+    out->spin_limit     = e.spin_limit;
+    return out;
 }
 
 const k_p2p::P2PAllReduceState& Qwen4Graph::p2p_state(uint32_t r, uint64_t num_elems) const noexcept {
@@ -2464,8 +2615,11 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
     w.hc_ws     = take(std::max({hc_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_),
                                  hc_class_f_workspace_bytes(uint32_t(std::max(MT, LR)), H_, hc_, lowrank_),
                                  hc_write_read_workspace_bytes(hc_fuse_rows, H_, hc_, lowrank_)}));
-    w.dense_sk_ws   = take(q4_linear_bm16_workspace_bytes());
-    w.router_w15_ws = take(q4_router_wmma_fused_w15_ws_bytes());
+    w.dense_sk_ws      = take(q4_linear_bm16_workspace_bytes());
+    w.router_w15_ws    = take(q4_router_wmma_fused_w15_ws_bytes());
+    w.hc_router_p28_ws  = take(q4_hc_router_p28_ws_bytes(8u));
+    w.hc_quant_p30w2_ws = take(q4_hc_quant1_p30w2_ws_bytes());
+    w.gdn_p28_ticket   = take(uint64_t(std::max<uint64_t>(MT, 64u)) * 4u);
     w.y_part        = take(MT * H * 4u);
     w.y         = take(MT * H * 4u);       // F32 (mixer AllReduce) / BF16 view (MoE output)
     w.hc_states = take(MT * C * 2u);
@@ -3019,8 +3173,13 @@ Status Qwen4Graph::run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerE
         const bool need_inj = tl_hc_fuse.sp.inj_split;
         const bool need_h   = tl_hc_fuse.sp.h_split;
         uint32_t off0 = 0, cnt0 = 0, off1 = 0, cnt1 = 0;
-        (void)q4_hc_sp_split(T_sp, 0u, &off0, &cnt0);
-        (void)q4_hc_sp_split(T_sp, 1u, &off1, &cnt1);
+        if (tl_hc_fuse.sp.p30) {
+            (void)q4_hc_sp_split_p30(T_sp, 0u, &off0, &cnt0);
+            (void)q4_hc_sp_split_p30(T_sp, 1u, &off1, &cnt1);
+        } else {
+            (void)q4_hc_sp_split(T_sp, 0u, &off0, &cnt0);
+            (void)q4_hc_sp_split(T_sp, 1u, &off1, &cnt1);
+        }
         const uint64_t C2 = uint64_t(C_) * 2u;
         const uint64_t I4 = uint64_t(hc_) * 4u;
         const uint64_t max_cnt = std::max(cnt0, cnt1);
@@ -3270,6 +3429,27 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
     }
 
     void* st = stream(r).native_handle();
+    const bool simt = m < fitq_wmma_min_m() || (rows_exact && !fitq_wmma_rows_exact_enabled() && m <= 16u);
+    // [P30] Fused Plain8 rot_in==128 decode: in-WG rot128 A8 quant + NT weight streaming (writes A8 scratch for reuse_quant).
+    if (simt && !reuse_quant && !split2 && w.kind == FitqStorageKind::Plain8 && w.rot_in == 128u &&
+        w.rot_out <= 1u && m <= 8u && (w.cols & 127u) == 0u && w.cols <= 4096u &&
+        kernels::fitq_t46_dec_opt_p30_enabled()) {
+        kernels::FitqDenseParams fp{};
+        fp.M                   = m;
+        fp.N                   = w.rows;
+        fp.K                   = w.cols;
+        fp.rot_in              = w.rot_in;
+        fp.rot_out             = w.rot_out;
+        fp.unit                = w.unit;
+        fp.kind                = w.kind;
+        fp.code                = w.code;
+        fp.out_is_f32          = out_is_f32;
+        fp.splitk_has_counters = (ws.fitq_splitk.size >= kernels::kFitqDenseSplitkScratchBytes);
+        kernels::launch_fitq_dense_p8_r128_dec_p30(
+            st, x.dev_ptr, w.sign_in.dev_ptr, ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr,
+            w.payload.dev_ptr, w.s_row.dev_ptr, nullptr, y.dev_ptr, fp, ws.fitq_splitk.dev_ptr);
+        return Status::Ok();
+    }
     if (!reuse_quant) {
         kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, w.rot_in > 1u ? w.sign_in.dev_ptr : nullptr,
                                              ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr, m,
@@ -3292,7 +3472,6 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
     }
 
     const void* out_signs = w.rot_out > 1u ? w.out_signs.dev_ptr : nullptr;
-    const bool  simt      = m < fitq_wmma_min_m() || (rows_exact && !fitq_wmma_rows_exact_enabled() && m <= 16u);
     if (!simt) {
         fp.M                     = m;
         const uint32_t sk_splits = (w.rows <= 4096u) ? 4u : 2u;
@@ -3300,8 +3479,16 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
                                     uint64_t(sk_splits) * m * w.rows * sizeof(int32_t) <= ws.fitq_splitk.size)
                                        ? ws.fitq_splitk.dev_ptr
                                        : nullptr;
-        kernels::launch_fitq_dense_a8_wmma(st, ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr,
-                                           w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, y.dev_ptr, fp, sk_ws);
+        kernels::FitqP31DenseBlasltArgs  bl{};
+        kernels::FitqP31DenseBlasltArgs* blp = nullptr;
+        if (m >= kernels::kFitqP31BlasltMinM && ws.fitq_p31_ws.size() != 0u && !ws.fitq_p31_w_s8.empty()) {
+            if (const auto it = ws.fitq_p31_w_s8.find(w.payload.dev_ptr); it != ws.fitq_p31_w_s8.end()) {
+                bl  = {it->second.dev_ptr(), ws.fitq_p31_ws.dev_ptr(), ws.fitq_p31_ws.size()};
+                blp = &bl;
+            }
+        }
+        kernels::launch_fitq_p31_dense_wmma(st, ws.fitq_a_i8.dev_ptr, ws.fitq_amax.dev_ptr, ws.fitq_suma.dev_ptr,
+                                            w.payload.dev_ptr, w.s_row.dev_ptr, out_signs, y.dev_ptr, fp, sk_ws, blp);
         return Status::Ok();
     }
     const uint32_t chunk = rows_exact ? kFitqSimtChunk : m;
@@ -3309,7 +3496,7 @@ Status Qwen4Graph::linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqL
         const uint32_t cm = std::min(chunk, m - c0);
         fp.M              = cm;
         if (split2) fp.y_out2 = static_cast<uint8_t*>(y2->dev_ptr) + uint64_t(c0) * (w.rows - split_n) * ob;
-        kernels::launch_fitq_dense_a8_simt(
+        kernels::launch_fitq_p31_dense_simt(
             st, static_cast<const int8_t*>(ws.fitq_a_i8.dev_ptr) + uint64_t(c0) * w.cols,
             static_cast<const float*>(ws.fitq_amax.dev_ptr) + c0, static_cast<const int32_t*>(ws.fitq_suma.dev_ptr) + c0,
             w.payload.dev_ptr, w.s_row.dev_ptr, out_signs,
@@ -3404,14 +3591,40 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
                 h.dev_ptr == h_w.dev_ptr && inj->dev_ptr == inj_w.dev_ptr) {
                 if (opts_.tp == 2u && !s.is_capturing() && x_out.dev_ptr == rows_of(w.x, T, uint64_t(H_) * 2u).dev_ptr) {
                     uint32_t off0 = 0, cnt0 = 0, off1 = 0, cnt1 = 0;
+                    const uint64_t H2 = uint64_t(H_) * 2u;
+                    const uint64_t C2 = uint64_t(C_) * 2u;
+                    const uint64_t I4 = uint64_t(hc_) * 4u;
+                    if (q4_pf_hc_sp_p30_enabled() && q4_hc_sp_split_p30(T, 0u, &off0, &cnt0) &&
+                        q4_hc_sp_split_p30(T, 1u, &off1, &cnt1)) {
+                        const uint32_t s_off = r == 0u ? off0 : off1;
+                        const uint32_t s_cnt = r == 0u ? cnt0 : cnt1;
+                        const uint32_t p_off = r == 0u ? off1 : off0;
+                        const uint32_t p_cnt = r == 0u ? cnt1 : cnt0;
+                        const uint64_t max_cnt = std::max(cnt0, cnt1);
+                        const k_p2p::P2PAllReduceState& st_x = p2p_state(r, uint64_t(T) * H_);
+                        const k_p2p::P2PAllReduceState& st_h = p2p_state(r, (max_cnt * C_ + 1u) / 2u);
+                        const DeviceView sp_ws = w.hc_ws.slice(0, hc_class_f_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
+                        if (hc_write_read_f_sp_p30_supported(hw, h, pend.y, pend.y_dtype, *inj, x_out, sp_ws, T, s_off, s_cnt) &&
+                            hc_write_read_f_sp_p30_supported(hw, h, pend.y, pend.y_dtype, *inj, x_out, sp_ws, T, p_off, p_cnt) &&
+                            k_p2p::p2p_rows_exchange_supported(s, st_x, uint64_t(s_cnt) * H2, uint64_t(p_cnt) * H2) &&
+                            k_p2p::p2p_rows_exchange_supported(s, st_h, max_cnt * I4, max_cnt * I4) &&
+                            k_p2p::p2p_rows_exchange_supported(s, st_h, max_cnt * C2, max_cnt * C2)) {
+                            Q4_TRY(launch_hc_write_read_f_sp_p30(s, hw, h, pend.y, pend.y_dtype, *inj, x_out, sp_ws,
+                                                                 T, s_off, s_cnt, eps));
+                            k_p2p::P2PRowExchangeArgs ex_a;
+                            ex_a.send       = x_out.slice(uint64_t(s_off) * H2, uint64_t(s_cnt) * H2);
+                            ex_a.recv_dst   = x_out.slice(uint64_t(p_off) * H2, uint64_t(p_cnt) * H2);
+                            ex_a.send_bytes = uint64_t(s_cnt) * H2;
+                            ex_a.recv_bytes = uint64_t(p_cnt) * H2;
+                            tl_hc_fuse.sp = HcSpState{this, T, true, true, true};
+                            return k_p2p::launch_p2p_exchange_rows_bf16(s, st_x, ex_a);
+                        }
+                    }
                     if (q4_hc_sp_split(T, 0u, &off0, &cnt0) && q4_hc_sp_split(T, 1u, &off1, &cnt1)) {
                         const uint32_t s_off = r == 0u ? off0 : off1;
                         const uint32_t s_cnt = r == 0u ? cnt0 : cnt1;
                         const uint32_t p_off = r == 0u ? off1 : off0;
                         const uint32_t p_cnt = r == 0u ? cnt1 : cnt0;
-                        const uint64_t H2 = uint64_t(H_) * 2u;
-                        const uint64_t C2 = uint64_t(C_) * 2u;
-                        const uint64_t I4 = uint64_t(hc_) * 4u;
                         const uint64_t max_cnt = std::max(cnt0, cnt1);
                         const k_p2p::P2PAllReduceState& st_x = p2p_state(r, uint64_t(T) * H_);
                         const k_p2p::P2PAllReduceState& st_h = p2p_state(r, (max_cnt * C_ + 1u) / 2u);
@@ -3453,14 +3666,40 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
             inj->dev_ptr == rows_of(w.inj, T, uint64_t(hc_) * 4u).dev_ptr &&
             x_out.dev_ptr == rows_of(w.x, T, uint64_t(H_) * 2u).dev_ptr) {
             uint32_t off0 = 0, cnt0 = 0, off1 = 0, cnt1 = 0;
+            const uint64_t H2 = uint64_t(H_) * 2u;
+            const uint64_t C2 = uint64_t(C_) * 2u;
+            const uint64_t I4 = uint64_t(hc_) * 4u;
+            if (q4_pf_hc_sp_p30_enabled() && q4_hc_sp_split_p30(T, 0u, &off0, &cnt0) &&
+                q4_hc_sp_split_p30(T, 1u, &off1, &cnt1)) {
+                const uint32_t s_off = r == 0u ? off0 : off1;
+                const uint32_t s_cnt = r == 0u ? cnt0 : cnt1;
+                const uint32_t p_off = r == 0u ? off1 : off0;
+                const uint32_t p_cnt = r == 0u ? cnt1 : cnt0;
+                const uint64_t max_cnt = std::max(cnt0, cnt1);
+                const k_p2p::P2PAllReduceState& st_x = p2p_state(r, uint64_t(T) * H_);
+                const k_p2p::P2PAllReduceState& st_h = p2p_state(r, (max_cnt * C_ + 1u) / 2u);
+                const DeviceView sp_ws = w.hc_ws.slice(0, hc_class_f_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
+                if (hc_read_f_sp_p30_supported(hw, h, x_out, inj, sp_ws, T, s_off, s_cnt) &&
+                    hc_read_f_sp_p30_supported(hw, h, x_out, inj, sp_ws, T, p_off, p_cnt) &&
+                    k_p2p::p2p_rows_exchange_supported(s, st_x, uint64_t(s_cnt) * H2, uint64_t(p_cnt) * H2) &&
+                    k_p2p::p2p_rows_exchange_supported(s, st_h, max_cnt * I4, max_cnt * I4) &&
+                    k_p2p::p2p_rows_exchange_supported(s, st_h, max_cnt * C2, max_cnt * C2)) {
+                    Q4_TRY(launch_hc_read_f_sp_p30(s, hw, h, x_out, inj, sp_ws, T, s_off, s_cnt, eps));
+                    k_p2p::P2PRowExchangeArgs ex_a;
+                    ex_a.send       = x_out.slice(uint64_t(s_off) * H2, uint64_t(s_cnt) * H2);
+                    ex_a.recv_dst   = x_out.slice(uint64_t(p_off) * H2, uint64_t(p_cnt) * H2);
+                    ex_a.send_bytes = uint64_t(s_cnt) * H2;
+                    ex_a.recv_bytes = uint64_t(p_cnt) * H2;
+                    const bool prev_h_split = tl_hc_fuse.sp.owner == this && tl_hc_fuse.sp.h_split;
+                    tl_hc_fuse.sp           = HcSpState{this, T, prev_h_split, true, true};
+                    return k_p2p::launch_p2p_exchange_rows_bf16(s, st_x, ex_a);
+                }
+            }
             if (q4_hc_sp_split(T, 0u, &off0, &cnt0) && q4_hc_sp_split(T, 1u, &off1, &cnt1)) {
                 const uint32_t s_off = r == 0u ? off0 : off1;
                 const uint32_t s_cnt = r == 0u ? cnt0 : cnt1;
                 const uint32_t p_off = r == 0u ? off1 : off0;
                 const uint32_t p_cnt = r == 0u ? cnt1 : cnt0;
-                const uint64_t H2 = uint64_t(H_) * 2u;
-                const uint64_t C2 = uint64_t(C_) * 2u;
-                const uint64_t I4 = uint64_t(hc_) * 4u;
                 const uint64_t max_cnt = std::max(cnt0, cnt1);
                 const k_p2p::P2PAllReduceState& st_x = p2p_state(r, uint64_t(T) * H_);
                 const k_p2p::P2PAllReduceState& st_h = p2p_state(r, (max_cnt * C_ + 1u) / 2u);
@@ -3557,7 +3796,34 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
     const DeviceView  inj = rows_of(w.inj, T, uint64_t(hc_) * 4u);
     const DeviceView  yp = rows_of(w.y_part, T, uint64_t(H_) * 4u);
 
-    Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, d_exact));
+    // [P30W2] Fuse FITQ rot_in in {1, 2048} input quantization into attention hc_collapse for T <= 16.
+    Q4HcQuant1P30W2Tail aq_p30w2;
+    if (cfg_.is_fitq && d_exact && T <= 16u) {
+        const Qwen4FitqLinear* q0 = nullptr;
+        if (!L.full) {
+            const uint32_t cc = gdn_dims_.conv_channels(), vd = gdn_dims_.v_dim();
+            q0 = (L.f_gdn_qkvz.valid() && L.f_gdn_qkvz.rows == cc + vd && (cc & 127u) == 0u) ? &L.f_gdn_qkvz
+                                                                                              : &L.f_gdn_qkv;
+        } else {
+            q0 = &L.f_q;
+        }
+        if (q0 != nullptr && (q0->kind == FitqStorageKind::Plain8 || q0->kind == FitqStorageKind::Packed) &&
+            q0->cols == H_) {
+            aq_p30w2.rq.enabled  = true;
+            aq_p30w2.rq.rot_in   = q0->rot_in;
+            aq_p30w2.rq.sign_in  = q0->rot_in > 1u ? q0->sign_in : DeviceView{};
+            aq_p30w2.rq.a_i8     = w.fitq_a_i8;
+            aq_p30w2.rq.amax     = w.fitq_amax;
+            aq_p30w2.rq.suma     = w.fitq_suma;
+            aq_p30w2.rq.ws_p30w2 = w.hc_quant_p30w2_ws;
+            aq_p30w2.x           = x;
+            aq_p30w2.num_tokens  = T;
+        }
+    }
+    {
+        const Q4HcQuant1P30W2Scope aq_scope(aq_p30w2);
+        Q4_TRY(hc_collapse(r, L.attn_hc, h, x, &inj, T, eps, d_exact));
+    }
 
     // DFlash2 taps on the attn-collapsed activations (rank 0, main trunk only): AttnCur = layer l itself,
     // AttnNext = the collapse of layer l + 1 (== the collapsed residual after tap layer l).
@@ -3596,10 +3862,10 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
             return q4_gdn_fuse_conv_mt_enabled() && gdn_ab_mt_step_p18_supported(w.batch, d, x, wa, wb, H_);
         };
         if (cfg_.is_fitq) {
-            bool        have_q    = false;
-            const void* q_sign    = nullptr;
-            uint32_t    q_rot     = 0;
-            uint32_t    q_cols    = 0;
+            bool        have_q    = aq_p30w2.fused;
+            const void* q_sign    = have_q ? (aq_p30w2.rq.rot_in > 1u ? aq_p30w2.rq.sign_in.dev_ptr : nullptr) : nullptr;
+            uint32_t    q_rot     = have_q ? aq_p30w2.rq.rot_in : 0u;
+            uint32_t    q_cols    = have_q ? H_ : 0u;
             // reuse_quant: the rotate+A8 quantize of `x` (fitq_a_i8 / fitq_amax / fitq_suma) is shared by every
             // quantized projection with the same sign_in / rot_in / K; both the SIMT and the WMMA launches read it.
             auto        fitq_proj = [&](const Qwen4FitqLinear& wlin, const DeviceView& dst, bool exact) {
@@ -3615,10 +3881,11 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                 return linear_fitq(r, x, wlin, dst, T, false, exact, reuse);
             };
             if (L.f_gdn_qkvz.valid() && L.f_gdn_qkvz.rows == cc + vd && (cc & 127u) == 0u) {
-                Q4_TRY(linear_fitq(r, x, L.f_gdn_qkvz, qkv, T, /*out_is_f32=*/false, d_exact, /*reuse_quant=*/false,
-                                   &z, cc));
+                const void* sg     = L.f_gdn_qkvz.rot_in > 1u ? L.f_gdn_qkvz.sign_in.dev_ptr : nullptr;
+                const bool  reuse0 = have_q && sg == q_sign && L.f_gdn_qkvz.rot_in == q_rot && L.f_gdn_qkvz.cols == q_cols;
+                Q4_TRY(linear_fitq(r, x, L.f_gdn_qkvz, qkv, T, /*out_is_f32=*/false, d_exact, reuse0, &z, cc));
                 have_q = true;
-                q_sign = L.f_gdn_qkvz.rot_in > 1u ? L.f_gdn_qkvz.sign_in.dev_ptr : nullptr;
+                q_sign = sg;
                 q_rot  = L.f_gdn_qkvz.rot_in;
                 q_cols = L.f_gdn_qkvz.cols;
             } else {
@@ -3722,6 +3989,15 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
             ab_pending = false;
             return launch_q4_gdn_ab_bf16(s, x, ab_wa, ab_wb, a, b, T, nv, H_);
         };
+        const bool w14_exl3_eligible =
+            cfg_.is_exl3 && q4_gated_rms_hadq_w14_enabled() && exl3_w4a8_enabled() && !L.e_gdn_out.exact &&
+            L.e_gdn_out.valid() && L.e_gdn_out.codebook == 3u &&
+            (L.e_gdn_out.k_bits == 4u || L.e_gdn_out.k_bits == 5u || L.e_gdn_out.k_bits == 6u ||
+             L.e_gdn_out.k_bits == 8u) &&
+            T <= exl3_w4a8_dense_max_m() && (nv == 16u || nv == 32u) && L.e_gdn_out.K == vd &&
+            L.e_gdn_out.N == H_ && (H_ & 127u) == 0u;
+        void* const w4ws_out = w14_exl3_eligible ? exl3_w4a8_ws_for(w.exl3_w4a8_ws, w.exl3_w_f16, T, vd, H_) : nullptr;
+        bool        gdn_preq_done = false;
         if (ex.tree) {
             // [P25] tree step: ONE tree-capable fused conv + qk-norm + recurrent launch whatever the T1 / W12 / conv-MT knobs say
             // (row i starts from parent[i]'s conv / S record; the per-row FP32 body is k_gdn_fused_mt_step's).
@@ -3736,26 +4012,83 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                                                    pool_->gdn_conv(r, lo), st, o));
             }
         } else if (ex.recurrent && T == ex.num_seqs && q4_gdn_fused_t1_enabled()) {
+            Q4GdnPreqOut preq{};
+            if (w4ws_out != nullptr && qwen4_gdn_p28_enabled() && w.gdn_p28_ticket.valid() &&
+                w.gdn_p28_ticket.size >= uint64_t(T) * 4u) {
+                uint64_t done_off = 0u, a_i8_off = 0u, a_scale_off = 0u, done_bytes = 0u;
+                kernels::exl3_w4a8_dense_ws_a_offsets(T, vd, &done_off, &a_i8_off, &a_scale_off, &done_bytes);
+                preq.z           = z;
+                preq.norm_w      = L.gdn_norm_w;
+                preq.suh_f16     = L.e_gdn_out.suh;
+                preq.dense_ws    = DeviceView{w4ws_out, kernels::exl3_w4a8_dense_ws_bytes(T, vd, H_)};
+                preq.a_i8_off    = a_i8_off;
+                preq.a_scale_off = a_scale_off;
+                preq.done_off    = done_off;
+                preq.done_bytes  = done_bytes;
+                preq.eps         = eps;
+                preq.ticket      = w.gdn_p28_ticket.slice(0, uint64_t(T) * 4u);
+            }
             if (ab_pending && gdn_ab_t1_step_p18_supported(w.batch, d, x, ab_wa, ab_wb, H_)) {
-                Q4_TRY(launch_gdn_ab_t1_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
-                                                 L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o));
+                if (preq.valid()) {
+                    Q4_TRY(launch_gdn_ab_t1_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
+                                                     L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o, preq));
+                    gdn_preq_done = true;
+                } else {
+                    Q4_TRY(launch_gdn_ab_t1_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
+                                                     L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o));
+                }
             } else {
                 Q4_TRY(flush_ab());
-                Q4_TRY(launch_gdn_fused_t1_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
-                                                pool_->gdn_conv(r, lo), st, o));
+                if (preq.valid()) {
+                    Q4_TRY(launch_gdn_fused_t1_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                                    pool_->gdn_conv(r, lo), st, o, preq));
+                    gdn_preq_done = true;
+                } else {
+                    Q4_TRY(launch_gdn_fused_t1_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                                    pool_->gdn_conv(r, lo), st, o));
+                }
             }
         } else if (ex.recurrent && q4_gdn_fuse_conv_mt_enabled() && gdn_fused_mt_step_supported(w.batch, d)) {
             // [P15-W2] decode / verify / MTP with 1 <= T <= 16 total tokens (nv / nk in {1, 2}) not on the T=1-per-seq
             // kernel: conv1d + qk-norm + recurrent step in ONE launch (0-bit-diff vs the conv-only + from_conv pair below;
             // the conv scratch is unused when fused). Everything else keeps the separate-launch chains below.
+            Q4GdnPreqOut mt_preq{};
+            if (w4ws_out != nullptr && qwen4_gdn_mt_preq_p29_enabled() && w.gdn_p28_ticket.valid() &&
+                w.gdn_p28_ticket.size >= uint64_t(T) * 4u) {
+                uint64_t done_off = 0u, a_i8_off = 0u, a_scale_off = 0u, done_bytes = 0u;
+                kernels::exl3_w4a8_dense_ws_a_offsets(T, vd, &done_off, &a_i8_off, &a_scale_off, &done_bytes);
+                mt_preq.z           = z;
+                mt_preq.norm_w      = L.gdn_norm_w;
+                mt_preq.suh_f16     = L.e_gdn_out.suh;
+                mt_preq.dense_ws    = DeviceView{w4ws_out, kernels::exl3_w4a8_dense_ws_bytes(T, vd, H_)};
+                mt_preq.a_i8_off    = a_i8_off;
+                mt_preq.a_scale_off = a_scale_off;
+                mt_preq.done_off    = done_off;
+                mt_preq.done_bytes  = done_bytes;
+                mt_preq.eps         = eps;
+                mt_preq.ticket      = w.gdn_p28_ticket.slice(0, uint64_t(T) * 4u);
+            }
             if (ab_pending && gdn_ab_mt_step_p18_supported(w.batch, d, x, ab_wa, ab_wb, H_)) {
-                Q4_TRY(launch_gdn_ab_mt_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
-                                                 L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o));
+                if (mt_preq.valid()) {
+                    Q4_TRY(launch_gdn_ab_mt_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
+                                                     L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o, mt_preq));
+                    gdn_preq_done = true;
+                } else {
+                    Q4_TRY(launch_gdn_ab_mt_step_p18(s, w.batch, d, x, ab_wa, ab_wb, H_, qkv, L.gdn_conv_w, L.gdn_A_log,
+                                                     L.gdn_dt_bias, pool_->gdn_conv(r, lo), st, o));
+                }
             } else {
                 Q4_TRY(flush_ab());
-                Q4_TRY(launch_gdn_fused_mt_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
-                                                pool_->gdn_conv(r, lo), st, o,
-                                                w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d))));
+                if (mt_preq.valid()) {
+                    Q4_TRY(launch_gdn_fused_mt_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                                    pool_->gdn_conv(r, lo), st, o,
+                                                    w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d)), mt_preq));
+                    gdn_preq_done = true;
+                } else {
+                    Q4_TRY(launch_gdn_fused_mt_step(s, w.batch, d, qkv, a, b, L.gdn_conv_w, L.gdn_A_log, L.gdn_dt_bias,
+                                                    pool_->gdn_conv(r, lo), st, o,
+                                                    w.g_ws.slice(0, gdn_conv_workspace_bytes(T, d))));
+                }
             }
         } else if (ex.recurrent && q4_gdn_fuse_qknorm_enabled()) {
             Q4_TRY(flush_ab());
@@ -3779,23 +4112,24 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                                                   w.g_chunk_ws.slice(0, gdn_chunk64_workspace_bytes(T, d))));
             }
         }
-        if (cfg_.is_exl3 && q4_gated_rms_hadq_w14_enabled() && exl3_w4a8_enabled() && !L.e_gdn_out.exact &&
-            L.e_gdn_out.valid() && L.e_gdn_out.codebook == 3u &&
-            (L.e_gdn_out.k_bits == 4u || L.e_gdn_out.k_bits == 5u || L.e_gdn_out.k_bits == 6u ||
-             L.e_gdn_out.k_bits == 8u) &&
-            T <= exl3_w4a8_dense_max_m() && (nv == 16u || nv == 32u) && L.e_gdn_out.K == vd &&
-            L.e_gdn_out.N == H_ && (H_ & 127u) == 0u) {
-            if (void* const w4ws = exl3_w4a8_ws_for(w.exl3_w4a8_ws, w.exl3_w_f16, T, vd, H_)) {
+        if (w4ws_out != nullptr) {
+            if (!gdn_preq_done) {
+                if (kernels::launch_exl3_w4a8_gdn_out_fused_p29w3(
+                        s.native_handle(), exl3_view(L.e_gdn_out), o.dev_ptr, z.dev_ptr, L.gdn_norm_w.dev_ptr,
+                        yp.dev_ptr, w4ws_out, T, nv, eps, /*out_is_f32=*/true, exl3_w4a8_wmma_min_m(),
+                        /*force_simt=*/false)) {
+                    return Status::Ok();
+                }
                 uint64_t done_off = 0u, a_i8_off = 0u, a_scale_off = 0u, done_bytes = 0u;
                 kernels::exl3_w4a8_dense_ws_a_offsets(T, vd, &done_off, &a_i8_off, &a_scale_off, &done_bytes);
-                const DeviceView ws_view{w4ws, kernels::exl3_w4a8_dense_ws_bytes(T, vd, H_)};
+                const DeviceView ws_view{w4ws_out, kernels::exl3_w4a8_dense_ws_bytes(T, vd, H_)};
                 Q4_TRY(launch_gated_rmsnorm_had_quant_w14(s, o, z, L.gdn_norm_w, L.e_gdn_out.suh, ws_view, T, nv, eps,
                                                           a_i8_off, a_scale_off, done_off, done_bytes));
-                kernels::launch_exl3_w4a8_dense_preq(s.native_handle(), exl3_view(L.e_gdn_out), yp.dev_ptr, w4ws, T,
-                                                     /*out_is_f32=*/true, exl3_w4a8_wmma_min_m(),
-                                                     /*force_simt=*/false);
-                return Status::Ok();
             }
+            kernels::launch_exl3_w4a8_dense_preq(s.native_handle(), exl3_view(L.e_gdn_out), yp.dev_ptr, w4ws_out, T,
+                                                 /*out_is_f32=*/true, exl3_w4a8_wmma_min_m(),
+                                                 /*force_simt=*/false);
+            return Status::Ok();
         }
         if (cfg_.is_fitq && q4_gdn_rms_fitq_p17_enabled() && L.f_gdn_out.valid() &&
             (L.f_gdn_out.kind == FitqStorageKind::Plain8 || L.f_gdn_out.kind == FitqStorageKind::Packed) &&
@@ -3826,10 +4160,10 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
     const uint32_t    iqk_dim  = (kQ4QsaHeads + 1u) * kQ4QsaHeadDim;
     const DeviceView  iqk      = qsa ? rows_of(w.a_iqk, T, uint64_t(iqk_dim) * 2u) : DeviceView{};
     if (cfg_.is_fitq) {
-        bool        have_q    = false;
-        const void* q_sign    = nullptr;
-        uint32_t    q_rot     = 0;
-        uint32_t    q_cols    = 0;
+        bool        have_q    = aq_p30w2.fused;
+        const void* q_sign    = have_q ? (aq_p30w2.rq.rot_in > 1u ? aq_p30w2.rq.sign_in.dev_ptr : nullptr) : nullptr;
+        uint32_t    q_rot     = have_q ? aq_p30w2.rq.rot_in : 0u;
+        uint32_t    q_cols    = have_q ? H_ : 0u;
         auto        fitq_proj = [&](const Qwen4FitqLinear& wlin, const DeviceView& dst) {
             const bool quantized = wlin.kind == FitqStorageKind::Plain8 || wlin.kind == FitqStorageKind::Packed;
             const void* sg       = wlin.rot_in > 1u ? wlin.sign_in.dev_ptr : nullptr;
@@ -4012,10 +4346,24 @@ Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
                 ba.num_tokens = T;
                 ba.hidden     = H_;
                 ba.round_bf16 = false;
-                if (!wht6 && !q4_pf_hc_sp_p17_enabled() &&
+                if (!wht6 && !q4_pf_hc_sp_p17_enabled() && !(q4_pf_hc_sp_p30_enabled() && T < 8192u) &&
                     k_p2p::p2p_bulk_i8_pipe_supported(s, p2p_state(r, ne), T, H_, wire_bf16)) {
                     hc_defer_write(this, r, yp, Q4DType::F32, T, /*p2p=*/false, /*round_bf16=*/false, wire_bf16,
                                    &p2p_state(r, ne), /*p2p_pipe=*/true, yp);
+                    return Status::Ok();
+                }
+                if (!wht6 && k_p2p::p2p_pull_sdma_p30_supported(s, p2p_state(r, ne), T, H_)) {
+                    DeviceView y_dst = rows_of(w.y, T, H4);
+                    k_p2p::P2PPullSdmaArgs pa;
+                    pa.input      = yp;
+                    pa.peer_input = rows_of(ws_[1u - r].y_part, T, H4);
+                    pa.y_out      = y_dst;
+                    pa.num_tokens = T;
+                    pa.hidden     = H_;
+                    pa.in_dtype   = k_p2p::P2PDType::F32;
+                    pa.out_bf16   = false;
+                    Q4_TRY(k_p2p::launch_p2p_allreduce_pull_sdma_bf16_p30(s, p2p_state(r, ne), pa));
+                    hc_defer_write(this, r, y_dst, Q4DType::F32, T);
                     return Status::Ok();
                 }
                 Q4_TRY(wht6 ? k_p2p::launch_p2p_allreduce_wht6_out(s, p2p_state(r, ne), ba)
@@ -4215,14 +4563,16 @@ Status Qwen4Graph::exl3_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
         dg.K != Iloc || dg.N != H_) {
         return bad("exl3_moe_compute: EXL3 MoE group shape mismatch vs config");
     }
-    // MoE kernels only decode 3 / 4 / 5-bit trellis experts (dense linears also allow 8).
-    const bool uniform_kb3_mul24 =
-        gg.k_bits == 3u && ug.k_bits == 3u && dg.k_bits == 3u &&
-        gg.codebook == 3u && ug.codebook == 3u && dg.codebook == 3u;
-    if (!uniform_kb3_mul24) {
+    // MoE kernels only decode 3 / 4 / 5-bit trellis experts (dense linears also allow 8). k_bits 3 (`mul24` only) comes as the uniform
+    // 3bpw layer (3, 3, 3) or ([P27-C]) the projection-mixed layer (gate, up, down) = (3, 3, 4): the W4A8 MoE (every route: SIMT /
+    // dedup / co-dispatch / grouped WMMA / BM128 / fused combine; `w4_kb_moe3_ok`) and the FP16 SIMT w13 / w2 pair decode each group
+    // at its own width; the FP16 grouped WMMA forward has no k_bits 3 decode (rejected below).
+    const bool all_mul24 = gg.codebook == 3u && ug.codebook == 3u && dg.codebook == 3u;
+    const bool kb3_mul24 = all_mul24 && gg.k_bits == 3u && ug.k_bits == 3u && (dg.k_bits == 3u || dg.k_bits == 4u);
+    if (!kb3_mul24) {
         for (const Qwen4Exl3MoeGroup* g : {&gg, &ug, &dg}) {
             if (g->k_bits != 4u && g->k_bits != 5u) {
-                return bad("exl3_moe_compute: routed-expert k_bits must be 4 or 5 (or uniform 3 with mul24)");
+                return bad("exl3_moe_compute: routed-expert k_bits must be 4 or 5 (or mul24 (3, 3, 3) / (3, 3, 4))");
             }
         }
     }
@@ -4257,14 +4607,45 @@ Status Qwen4Graph::exl3_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
         w.exl3_w4a8_ws.size >= kernels::exl3_w4a8_shared_mlp_ws_bytes(T, H_, Is, H_);
 
     const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
-    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
     const uint32_t moe_dedup_tile =
         (exl3_moe_w4a8_enabled() && shared_mlp_w4 && d_exact && T >= 2u && T <= 16u && w.exl3_w4a8_moe_ws.valid())
             ? kernels::exl3_w4a8_moe_dedup_tile_p22(T, K, gv, uv, dv)
             : 0u;
-    bool dedup_precomputed = false;
-    Q4_TRY(router_and_topk(r, x, L.router_w, lg, ids, wt, T, E, K, d_exact, cfg_.norm_topk_prob, moe_dedup_tile,
-                           &dedup_precomputed));
+    bool              dedup_precomputed = false;
+    Q4HcRouterP28Tail p28_tail;
+    Q4HcRouterP28Args& a = p28_tail.args;
+    a.x          = x;
+    a.w_router   = L.router_w;
+    a.logits     = lg;
+    a.ids        = ids;
+    a.wts        = wt;
+    a.ws         = w.hc_router_p28_ws;
+    a.num_tokens = T;
+    a.topk       = K;
+    a.renorm     = cfg_.norm_topk_prob;
+    if (moe_dedup_tile != 0u && q4_router_dedup_fuse_p22_enabled() && w.exl3_w4a8_moe_ws.valid()) {
+        a.moe = Q4RouterDedupP22Moe{w.exl3_w4a8_moe_ws, H_, moe_dedup_tile};
+    }
+    p28_tail.want_dedup = true;
+    const bool p28_router =
+        qwen4_hc_router_fuse_p28_enabled() && q4_router_wmma_fused_w15_enabled() && d_exact && q4_topk_fast_enabled() &&
+        !q4_router_wmma_enabled() && !q4_router_fast_enabled() && E == kQ4MoeMaxExperts && H_ == kQ4Hidden &&
+        K >= 1u && K <= 8u && T <= 16u && q4_hc_router_p28_supported(a);
+    if (p28_router) {
+        {
+            const Q4HcRouterP28Scope scope(p28_tail);
+            Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
+        }
+        if (p28_tail.fused) {
+            dedup_precomputed = p28_tail.dedup_done;
+        } else {
+            Q4_TRY(launch_q4_hc_router_shared_p28(s, a, &dedup_precomputed));
+        }
+    } else {
+        Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
+        Q4_TRY(router_and_topk(r, x, L.router_w, lg, ids, wt, T, E, K, d_exact, cfg_.norm_topk_prob, moe_dedup_tile,
+                               &dedup_precomputed));
+    }
 
     // ---- routed trellis experts -> rt (F32 [T, H]) ----
     void*                           st  = s.native_handle();
@@ -4358,7 +4739,8 @@ Status Qwen4Graph::exl3_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
                                              w.exl3_moe_ws.dev_ptr, cm, K, /*out_is_f32=*/true);
         }
     } else {
-        if (uniform_kb3_mul24) return bad("exl3_moe_compute: KB=3 requires W4A8 MoE or SIMT path");
+        // Any k_bits 3 group ((3, 3, 3) or [P27-C] (3, 3, 4)): the FP16 grouped WMMA launcher would silently no-op (stale `rt`).
+        if (kb3_mul24) return bad("exl3_moe_compute: KB=3 requires W4A8 MoE or SIMT path");
         // [P19-W4] grouped WMMA: the atomic-w2 launcher zeroes `y_out` itself, the non-atomic one ends in the deterministic combine
         // that writes every element -- the caller-side zero-fill (a 64 MiB byte-granular fill at T = 8192) is dead work.
         if (!moe_fills_rt) Q4_TRY(s.memset_async(rt, 0u, rt.size));  // routed kernels may accumulate; capture-safe, tiny
@@ -4406,11 +4788,6 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
     const uint32_t   Is  = shared_inter_local_;
     const DeviceView sws = w.m_shared_ws.slice(0, moe_shared_workspace_bytes(T, Is, H_));
 
-    const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
-    Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
-    Q4_TRY(router_and_topk(r, x, L.router_w, lg, ids, wt, T, E, K, d_exact, cfg_.norm_topk_prob));
-
-    // ---- routed FITQ experts -> rt (F32 [T, H]) ----
     const FitqMoeGroup& gu = L.fitq_moe->gate_up;
     const FitqMoeGroup& dn = L.fitq_moe->down;
     if (!gu.shared_sign_in && gu.rot_in > 1u) return unsupported("fitq_moe_dispatch: gate_up needs a shared sign_in");
@@ -4421,9 +4798,46 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
     void*          st   = s.native_handle();
     const uint32_t P    = T * K;
     const uint32_t Iloc = moe_inter_local_;
-    kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, gu.rot_in > 1u ? gu.sign_in.dev_ptr : nullptr,
-                                         w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, T, H_,
-                                         gu.rot_in);
+    const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
+    Q4HcRouterP28Tail p30_tail;
+    Q4HcRouterP28Args& ra = p30_tail.args;
+    ra.x          = x;
+    ra.w_router   = L.router_w;
+    ra.logits     = lg;
+    ra.ids        = ids;
+    ra.wts        = wt;
+    ra.ws         = w.hc_router_p28_ws;
+    ra.num_tokens = T;
+    ra.topk       = K;
+    ra.renorm     = cfg_.norm_topk_prob;
+    p30_tail.want_dedup = false;
+    const bool p30_fitq_router =
+        qwen4_fitq_hc_router_p30_enabled() && qwen4_hc_router_fuse_p28_enabled() && q4_router_wmma_fused_w15_enabled() &&
+        d_exact && q4_topk_fast_enabled() && !q4_router_wmma_enabled() && !q4_router_fast_enabled() &&
+        E == kQ4MoeMaxExperts && H_ == kQ4Hidden && K >= 1u && K <= 8u && T <= 16u &&
+        q4_hc_router_p28_supported(ra);
+    if (p30_fitq_router) {
+        Q4FitqRotQuantP30 rq;
+        rq.enabled  = true;
+        rq.sign_in  = gu.rot_in > 1u ? gu.sign_in : DeviceView{};
+        rq.a_i8     = w.fitq_a_i8;
+        rq.amax     = w.fitq_amax;
+        rq.suma     = w.fitq_suma;
+        rq.rot_in   = gu.rot_in;
+        rq.ws_p30w2 = w.hc_quant_p30w2_ws;  // [P30W2] fuse rot_in in {1, 2048} into router kernel
+        p30_tail.quant_p30w2 = &rq;
+        {
+            const Q4HcRouterP28Scope scope(p30_tail);
+            Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
+        }
+        Q4_TRY(launch_q4_fitq_router_finish_p30(s, p30_tail, &rq));
+    } else {
+        Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
+        Q4_TRY(router_and_topk(r, x, L.router_w, lg, ids, wt, T, E, K, d_exact, cfg_.norm_topk_prob));
+        kernels::launch_fitq_rotate_quant_a8(st, x.dev_ptr, gu.rot_in > 1u ? gu.sign_in.dev_ptr : nullptr,
+                                             w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, T, H_,
+                                             gu.rot_in);
+    }
 
     kernels::FitqMoeParams mp13{};
     mp13.num_rows    = T;
@@ -4477,15 +4891,15 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
         if (K != 8u || dn.rot_out != 128u || w2_osigns == nullptr) {
             return unsupported("fitq_moe_dispatch: SIMT combine needs topk 8 and down rot_out 128");
         }
-        kernels::launch_fitq_moe_w13_het_a8_simt(
+        kernels::launch_fitq_moe_w13_t46_p30(
             st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, ids.dev_ptr, wt.dev_ptr,
             gu.streams.dev_ptr, d13, gu.code_mask, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in,
             w.fitq_moe_mid_bf16.dev_ptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr,
-            w.fitq_moe_mid_suma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr, sh_ptr);
-        kernels::launch_fitq_moe_w2_het_a8_simt_combine(
+            w.fitq_moe_mid_suma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sh_ptr);
+        kernels::launch_fitq_moe_w2_t46_combine_p30(
             st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, ids.dev_ptr,
             dn.streams.dev_ptr, d2, dn.code_mask, dn.s_row.dev_ptr, w2_osigns, w.fitq_moe_splitk.dev_ptr,
-            rt.dev_ptr, mp2, /*out_is_f32=*/true, sh_ptr);
+            w.fitq_moe_splitk.size, rt.dev_ptr, mp2, /*out_is_f32=*/true, sh_ptr);
     } else {
         // Prefill / large verify: deterministic grouped INT8 WMMA (sorted by expert), scatter-combine to F32 `rt`.
         const bool tiled_moe  = tiled_moe_early;
@@ -4501,24 +4915,41 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
         if (tiled_moe) {
             if (e256_tiles) mp13.reuse_tiles = true;
             mp2.reuse_tiles = true;
-            kernels::launch_fitq_moe_w13_het_a8_wmma_tiled_gather(
+            kernels::launch_fitq_moe_w13_p31(
                 st, w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, wt.dev_ptr, w.fitq_moe_src_pair.dev_ptr,
                 w.fitq_moe_a_sorted.dev_ptr, w.fitq_moe_amax_sorted.dev_ptr, w.fitq_moe_suma_sorted.dev_ptr,
                 w.fitq_moe_wts_sorted.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
                 w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
                 w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr, P, T, mp13,
                 /*active_pairs_i32=*/nullptr, sh_ptr);
+            bool p31_comb_done = false;
+            if (!atomic_w2) {
+                p31_comb_done = kernels::launch_fitq_moe_w2_comb_p31(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                    ids.dev_ptr, w.fitq_moe_pair_pos.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    rt.dev_ptr, /*out_is_f32=*/true, P, mp2, sh_ptr);
+            }
+            bool p30w2_atomic_done = false;
+            if (!atomic_w2 && !p31_comb_done) {
+                p30w2_atomic_done = kernels::launch_fitq_moe_w2_atomic_sh_p31(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_splitk.dev_ptr, rt.dev_ptr, P, T, mp2, sh_ptr,
+                    /*dst_pre_seeded=*/false);
+            }
             if (atomic_w2) {
                 Q4_TRY(s.memset_async(rt, 0u, rt.size));
                 kernels::launch_fitq_moe_w2_het_a8_wmma_atomic_tiled(
                     st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
                     w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
                     w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_splitk.dev_ptr, rt.dev_ptr, P, T, mp2);
-            } else {
-                kernels::launch_fitq_moe_w2_het_a8_wmma_tiled(
+            } else if (!p31_comb_done && !p30w2_atomic_done) {
+                kernels::launch_fitq_moe_w2_p31(
                     st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
                     w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
                     w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+                kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                              rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, sh_ptr);
             }
         } else {
             kernels::launch_fitq_moe_gather_a8(
@@ -4540,8 +4971,6 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
                 st, w.fitq_moe_mid_i8.dev_ptr, w.fitq_moe_mid_amax.dev_ptr, w.fitq_moe_mid_suma.dev_ptr,
                 w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.bucket_counts, b2, dn.s_row.dev_ptr, w2_osigns,
                 w.fitq_moe_ypair.dev_ptr, T, mp2);
-        }
-        if (!atomic_w2) {
             kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
                                                           rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, sh_ptr);
         }
@@ -4549,23 +4978,62 @@ Status Qwen4Graph::fitq_moe_compute(uint32_t r, const Qwen4LayerViews& L, const 
 
     // ---- shared expert (BF16 or Launch80 plain8/packed) ----
     if (L.f_shared_gate.valid()) {
-        const uint64_t   TI4  = uint64_t(T) * Is * 4u;
-        const DeviceView gate = sws.slice(moe_shared_ws_off_gate_f32(T, Is), TI4);
-        const DeviceView up   = sws.slice(moe_shared_ws_off_up_f32(T, Is), TI4);
-        const DeviceView dnv  = sws.slice(moe_shared_ws_off_down_f32(T, Is), uint64_t(T) * H_ * 4u);
-        const DeviceView mid  = sws.slice(0, uint64_t(T) * Is * 2u);
-        const DeviceView sg   = sws.slice(q4_align256(uint64_t(T) * Is * 2u), uint64_t(T) * 4u);
-        Q4_TRY(linear_fitq(r, x, L.f_shared_gate, gate, T, /*out_is_f32=*/true, d_exact));
-        const bool reuse_su = L.f_shared_gate.kind != FitqStorageKind::Exact &&
-                              L.f_shared_up.kind != FitqStorageKind::Exact &&
-                              L.f_shared_up.rot_in == L.f_shared_gate.rot_in &&
-                              L.f_shared_up.cols == L.f_shared_gate.cols &&
-                              (L.f_shared_up.rot_in <= 1u ||
-                               L.f_shared_up.sign_in.dev_ptr == L.f_shared_gate.sign_in.dev_ptr);
-        Q4_TRY(linear_fitq(r, x, L.f_shared_up, up, T, /*out_is_f32=*/true, d_exact, reuse_su));
-        Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
-        Q4_TRY(linear_fitq(r, mid, L.f_shared_down, dnv, T, /*out_is_f32=*/true, d_exact));
-        Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
+        const DeviceView mid = sws.slice(0, uint64_t(T) * Is * 2u);
+        const DeviceView sg  = sws.slice(q4_align256(uint64_t(T) * Is * 2u), uint64_t(T) * 4u);
+        // [P30] 2-launch fused Plain8 shared expert for Launch80 v1.0.3 (0-bit-diff rows_exact).
+        bool p8_sh_done = false;
+        if (ex.recurrent && d_exact && L.f_shared_up.valid() && L.f_shared_down.valid()) {
+            const bool share_x = (gu.rot_in == L.f_shared_gate.rot_in &&
+                                  (gu.rot_in <= 1u || gu.sign_in.dev_ptr == L.f_shared_gate.sign_in.dev_ptr));
+            kernels::FitqP8SharedP30Args sp{};
+            sp.x_bf16        = x.dev_ptr;
+            sp.a_i8          = share_x ? w.fitq_a_i8.dev_ptr : nullptr;
+            sp.amax_f32      = share_x ? w.fitq_amax.dev_ptr : nullptr;
+            sp.suma_i32      = share_x ? w.fitq_suma.dev_ptr : nullptr;
+            sp.gate_u8       = L.f_shared_gate.payload.dev_ptr;
+            sp.gate_srow_f16 = L.f_shared_gate.s_row.dev_ptr;
+            sp.gate_sign_in  = L.f_shared_gate.rot_in > 1u ? L.f_shared_gate.sign_in.dev_ptr : nullptr;
+            sp.up_u8         = L.f_shared_up.payload.dev_ptr;
+            sp.up_srow_f16   = L.f_shared_up.s_row.dev_ptr;
+            sp.up_sign_in    = L.f_shared_up.rot_in > 1u ? L.f_shared_up.sign_in.dev_ptr : nullptr;
+            sp.down_u8       = L.f_shared_down.payload.dev_ptr;
+            sp.down_srow_f16 = L.f_shared_down.s_row.dev_ptr;
+            sp.down_sign_in  = L.f_shared_down.rot_in > 1u ? L.f_shared_down.sign_in.dev_ptr : nullptr;
+            sp.gate_inp_bf16 = L.shared.gate_inp.dev_ptr;
+            sp.mid_bf16      = mid.dev_ptr;
+            sp.sg_f32        = sg.dev_ptr;
+            sp.rt_f32        = rt.dev_ptr;
+            sp.out           = sh_out.dev_ptr;
+            sp.gate_kind     = L.f_shared_gate.kind;
+            sp.up_kind       = L.f_shared_up.kind;
+            sp.down_kind     = L.f_shared_down.kind;
+            sp.gate_rot_in   = L.f_shared_gate.rot_in;
+            sp.gate_rot_out  = L.f_shared_gate.rot_out;
+            sp.up_rot_in     = L.f_shared_up.rot_in;
+            sp.up_rot_out    = L.f_shared_up.rot_out;
+            sp.down_rot_in   = L.f_shared_down.rot_in;
+            sp.down_rot_out  = L.f_shared_down.rot_out;
+            sp.Is            = Is;
+            sp.out_is_f32    = tp2_early;
+            p8_sh_done = kernels::launch_fitq_shared_plain8_mlp_add_p30(st, sp, T, H_);
+        }
+        if (!p8_sh_done) {
+            const uint64_t   TI4  = uint64_t(T) * Is * 4u;
+            const DeviceView gate = sws.slice(moe_shared_ws_off_gate_f32(T, Is), TI4);
+            const DeviceView up   = sws.slice(moe_shared_ws_off_up_f32(T, Is), TI4);
+            const DeviceView dnv  = sws.slice(moe_shared_ws_off_down_f32(T, Is), uint64_t(T) * H_ * 4u);
+            Q4_TRY(linear_fitq(r, x, L.f_shared_gate, gate, T, /*out_is_f32=*/true, d_exact));
+            const bool reuse_su = L.f_shared_gate.kind != FitqStorageKind::Exact &&
+                                  L.f_shared_up.kind != FitqStorageKind::Exact &&
+                                  L.f_shared_up.rot_in == L.f_shared_gate.rot_in &&
+                                  L.f_shared_up.cols == L.f_shared_gate.cols &&
+                                  (L.f_shared_up.rot_in <= 1u ||
+                                   L.f_shared_up.sign_in.dev_ptr == L.f_shared_gate.sign_in.dev_ptr);
+            Q4_TRY(linear_fitq(r, x, L.f_shared_up, up, T, /*out_is_f32=*/true, d_exact, reuse_su));
+            Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
+            Q4_TRY(linear_fitq(r, mid, L.f_shared_down, dnv, T, /*out_is_f32=*/true, d_exact));
+            Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
+        }
     } else if (ex.recurrent) {
         if (!sh_fused) Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, d_exact));
     } else {
@@ -4695,10 +5163,24 @@ Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
                 ba.num_tokens = T;
                 ba.hidden     = H_;
                 ba.round_bf16 = true;
-                if (!wht6 && !q4_pf_hc_sp_p17_enabled() &&
+                if (!wht6 && !q4_pf_hc_sp_p17_enabled() && !(q4_pf_hc_sp_p30_enabled() && T < 8192u) &&
                     k_p2p::p2p_bulk_i8_pipe_supported(s, p2p_state(r, ne), T, H_, wire_bf16)) {
                     hc_defer_write(this, r, y, Q4DType::BF16, T, /*p2p=*/false, /*round_bf16=*/true, wire_bf16,
                                    &p2p_state(r, ne), /*p2p_pipe=*/true, rt);
+                    return Status::Ok();
+                }
+                if (!wht6 && k_p2p::p2p_pull_sdma_p30_supported(s, p2p_state(r, ne), T, H_)) {
+                    k_p2p::P2PPullSdmaArgs pa;
+                    pa.input      = rt;
+                    pa.peer_input = rows_of(ws_[1u - r].m_routed, T, uint64_t(H_) * 4u);
+                    pa.landing    = rows_of(w.y_part, T, uint64_t(H_) * 4u);
+                    pa.y_out      = y;
+                    pa.num_tokens = T;
+                    pa.hidden     = H_;
+                    pa.in_dtype   = k_p2p::P2PDType::F32;
+                    pa.out_bf16   = true;
+                    Q4_TRY(k_p2p::launch_p2p_allreduce_pull_sdma_bf16_p30(s, p2p_state(r, ne), pa));
+                    hc_defer_write(this, r, y, Q4DType::BF16, T);
                     return Status::Ok();
                 }
                 Q4_TRY(wht6 ? k_p2p::launch_p2p_allreduce_wht6_out(s, p2p_state(r, ne), ba)
@@ -4767,7 +5249,9 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
             return bad("head_rank: greedy HeadScreen not eligible for this head");
         }
         if (fitq_hs_on_) {
-            const auto& lm = views_[r].f_lm_head;
+            const auto&                   lm           = views_[r].f_lm_head;
+            kernels::FitqHsP2PSeed        p2p_seed{};
+            const kernels::FitqHsP2PSeed* p2p_seed_ptr = hs_p2p_seed_fitq(hs_seed_tgt_bufs_, r, &p2p_seed);
             kernels::launch_fitq_rotate_quant_a8(
                 s.native_handle(), xf.dev_ptr, lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr,
                 w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, n, H_, lm.rot_in);
@@ -4776,18 +5260,20 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
                 lm.payload.dev_ptr, lm.s_row.dev_ptr, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr,
                 w.fhs_ws.dev_ptr, w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
                 w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, H_,
-                n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr);
+                n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr);
             return Status::Ok();
         }
         if (exl3_hs_on_) {
             const kernels::Exl3LinearView lm = exl3_view(views_[r].e_lm_head);
+            kernels::Exl3HsP2PSeed        p2p_seed{};
+            const kernels::Exl3HsP2PSeed*  p2p_seed_ptr = hs_p2p_seed(hs_seed_tgt_bufs_, r, &p2p_seed);
+            const bool                     use_2bit     = exl3_hs_2bit_enabled_for_vocab(vocab_local_);
             kernels::launch_exl3_hs_pipeline(
                 s.native_handle(), xf.dev_ptr, lm, w.ehs_q4.dev_ptr, w.ehs_gscale.dev_ptr, w.ehs_beta.dev_ptr,
                 w.ehs_srow.dev_ptr, w.ehs_wl2.dev_ptr, w.ehs_ws.dev_ptr, w.exl3_x_rot.dev_ptr,
                 w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
                 w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n,
-                exl3_hs_2bit_enabled_for_vocab(vocab_local_) ? w.ehs_q2.dev_ptr : nullptr,
-                exl3_hs_2bit_enabled_for_vocab(vocab_local_) ? w.ehs_beta2.dev_ptr : nullptr, nullptr);
+                use_2bit ? w.ehs_q2.dev_ptr : nullptr, use_2bit ? w.ehs_beta2.dev_ptr : nullptr, nullptr, p2p_seed_ptr);
             return Status::Ok();
         }
         const DeviceView& lm = views_[r].lm_head;
@@ -5465,6 +5951,37 @@ Status Qwen4Graph::project_lm_head_top16_fitq_rank(uint32_t r, const DeviceView&
     return Status::Ok();
 }
 
+// [P30] Rank-local FITQ Plain8 exact argmax: rank r's vocab shard on its own compute stream (hidden already on rank r),
+// `[k]` rank-local I32 ids + `[k]` raw F32 logits, graph-capturable, optional TP = 2 cross-rank P2P seed exchange.
+Status Qwen4Graph::project_lm_head_argmax_fitq_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                                    const DeviceView& out_ids, const DeviceView& out_vals) {
+    if (poisoned_) return poisoned_err();
+    if (r >= opts_.tp) return bad("project_lm_head_argmax_fitq_rank: rank out of range");
+    if (!fitq_head_screen_top16_ready()) return bad("project_lm_head_argmax_fitq_rank: FITQ HeadScreen not built");
+    if (!kernels::fitq_plain8_hs_argmax_supported(k, vocab_local_, H_)) {
+        return bad("project_lm_head_argmax_fitq_rank: unsupported k/V/H shape");
+    }
+    const uint64_t hb = uint64_t(k) * H_ * 2u;
+    const uint64_t ob = uint64_t(k) * 4u;
+    if (hidden_bf16_r.size < hb) return bad("project_lm_head_argmax_fitq_rank: hidden too small");
+    if (out_ids.size < ob || out_vals.size < ob) return bad("project_lm_head_argmax_fitq_rank: out view too small");
+    Q4_TRY(devices_[r]->set_current());
+    RankWs&                       w            = ws_[r];
+    HipStream&                    s            = stream(r);
+    const auto&                   lm           = views_[r].f_lm_head;
+    kernels::FitqHsP2PSeed        p2p_seed{};
+    const kernels::FitqHsP2PSeed* p2p_seed_ptr = hs_p2p_seed_fitq(hs_seed_df_bufs_, r, &p2p_seed);
+    kernels::launch_fitq_rotate_quant_a8(s.native_handle(), hidden_bf16_r.dev_ptr,
+                                         lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
+                                         w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, k, H_, lm.rot_in);
+    kernels::launch_fitq_plain8_hs_pipeline(
+        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq_amax.dev_ptr, w.fitq_suma.dev_ptr, lm.payload.dev_ptr,
+        lm.s_row.dev_ptr, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
+        out_ids.dev_ptr, out_vals.dev_ptr, k, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+        k == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr);
+    return Status::Ok();
+}
+
 Status Qwen4Graph::project_lm_head_top16_exl3(const DeviceView& hidden_bf16_rank0, uint32_t k,
                                               std::array<DeviceView, kQ4MaxTpRanks> out_ids,
                                               std::array<DeviceView, kQ4MaxTpRanks> out_vals) {
@@ -5520,6 +6037,34 @@ Status Qwen4Graph::project_lm_head_top16_exl3_rank(uint32_t r, const DeviceView&
                                        exl3_view(views_[r].e_lm_head), w.ehs_q4.dev_ptr, w.ehs_gscale.dev_ptr,
                                        w.ehs_srow.dev_ptr, w.ehs_ws.dev_ptr, w.exl3_x_rot.dev_ptr, out_ids.dev_ptr,
                                        out_vals.dev_ptr, k, w.ehs_q2.dev_ptr);
+    return Status::Ok();
+}
+
+// [P29-W2] Rank-local EXL3 exact argmax: rank r's vocab shard on its own compute stream (hidden already on rank r),
+// `[k]` rank-local I32 ids + `[k]` raw F32 logits, graph-capturable, optional TP = 2 cross-rank P2P seed exchange.
+Status Qwen4Graph::project_lm_head_argmax_exl3_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
+                                                    const DeviceView& out_ids, const DeviceView& out_vals) {
+    if (poisoned_) return poisoned_err();
+    if (r >= opts_.tp) return bad("project_lm_head_argmax_exl3_rank: rank out of range");
+    if (!exl3_head_screen_top16_ready()) return bad("project_lm_head_argmax_exl3_rank: EXL3 HeadScreen not built");
+    if (!kernels::exl3_hs_top16_supported(k, vocab_local_, H_)) {
+        return bad("project_lm_head_argmax_exl3_rank: unsupported k/V/H shape");
+    }
+    const uint64_t hb = uint64_t(k) * H_ * 2u;
+    const uint64_t ob = uint64_t(k) * 4u;
+    if (hidden_bf16_r.size < hb) return bad("project_lm_head_argmax_exl3_rank: hidden too small");
+    if (out_ids.size < ob || out_vals.size < ob) return bad("project_lm_head_argmax_exl3_rank: out view too small");
+    Q4_TRY(devices_[r]->set_current());
+    RankWs&                        w  = ws_[r];
+    const kernels::Exl3LinearView  lm = exl3_view(views_[r].e_lm_head);
+    kernels::Exl3HsP2PSeed        p2p_seed{};
+    const kernels::Exl3HsP2PSeed*  p2p_seed_ptr = hs_p2p_seed(hs_seed_df_bufs_, r, &p2p_seed);
+    const bool                     use_2bit     = exl3_hs_2bit_enabled_for_vocab(vocab_local_);
+    kernels::launch_exl3_hs_pipeline(stream(r).native_handle(), hidden_bf16_r.dev_ptr, lm, w.ehs_q4.dev_ptr,
+                                     w.ehs_gscale.dev_ptr, w.ehs_beta.dev_ptr, w.ehs_srow.dev_ptr, w.ehs_wl2.dev_ptr,
+                                     w.ehs_ws.dev_ptr, w.exl3_x_rot.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr, k,
+                                     use_2bit ? w.ehs_q2.dev_ptr : nullptr,
+                                     use_2bit ? w.ehs_beta2.dev_ptr : nullptr, nullptr, p2p_seed_ptr);
     return Status::Ok();
 }
 

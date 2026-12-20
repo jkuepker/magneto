@@ -1,6 +1,8 @@
 #include "qwen4/ple_host.hpp"
 
+#include <fcntl.h>   // [P30] open / posix_fadvise (POSIX_FADV_DONTNEED)
 #include <sys/mman.h>
+#include <unistd.h>  // [P30] close
 
 #include <algorithm>
 #include <array>
@@ -132,6 +134,30 @@ bool ple_xlayer_p18_enabled() noexcept {
 }
 void ple_set_xlayer_p18_override_for_test(int mode) noexcept {
     g_ple_xlayer_override.store(mode < 0 ? -1 : (mode == 0 ? 0 : 1), std::memory_order_relaxed);
+}
+
+// ---- [P30] MAGNETO_Q4_PLE_MADV_P30 (default 1; exactly "0" off) ---------------------------------------------------------
+// (a) `alloc_arenas`: MADV_RANDOM on BOTH the row arena and the FP16 scale arena (n-gram hashed rows are uniformly random:
+//     no swap-in readahead / fault-around waste); MADV_HUGEPAGE stays as before (independent VMA flags).
+// (b) `load_fitq`: POSIX_FADV_DONTNEED on the exact PLE shard byte ranges once they sit in the anonymous arenas.
+// (c) `load_qwen4_fitq_weights` (weights_fitq.cpp): POSIX_FADV_DONTNEED on the whole container after the GPU stream.
+// Advisory only (no data / Status / layout change). External linkage, no header declaration (`qwen4/ple_host.hpp` is frozen in
+// P30): weights_fitq.cpp and the P30 test declare it themselves. Test override: -1 = env, 0 = off, else on.
+namespace {
+std::atomic<int> g_ple_madv_p30_override{-1};
+} // namespace
+
+bool ple_madv_p30_enabled() noexcept {
+    const int ov = g_ple_madv_p30_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* v = std::getenv("MAGNETO_Q4_PLE_MADV_P30");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';  // [P30] pruned to opt-in default 0
+    }();
+    return enabled;
+}
+void ple_set_madv_p30_override_for_test(int mode) noexcept {
+    g_ple_madv_p30_override.store(mode < 0 ? -1 : (mode == 0 ? 0 : 1), std::memory_order_relaxed);
 }
 
 void ple_dequant_int8row_bf16(const uint8_t* u8, uint16_t scale_f16, uint32_t d, uint16_t* out) noexcept {
@@ -277,6 +303,9 @@ Status PleHostTables::load(const SafetensorsIndex& index, const Qwen4Config& cfg
 #ifdef MADV_HUGEPAGE
     (void)madvise(mem, t->arena_bytes_, MADV_HUGEPAGE);
 #endif
+#if defined(__linux__) && defined(MADV_RANDOM)
+    if (ple_madv_p30_enabled()) (void)madvise(mem, t->arena_bytes_, MADV_RANDOM);  // [P30] same as alloc_arenas
+#endif
     uint64_t off = 0;
     for (const auto* s : shards) {
         if (auto st = index.pread_tensor(*s, t->arena_ + off, s->nbytes()); !st.ok()) return st;
@@ -332,6 +361,10 @@ Status PleHostTables::alloc_arenas(uint64_t rows, uint32_t scales_per_row, uint3
 #ifdef MADV_HUGEPAGE
     (void)madvise(mem, arena_bytes_, MADV_HUGEPAGE);
 #endif
+#if defined(__linux__) && defined(MADV_RANDOM)
+    // [P30] hashed n-gram rows are random access: no readahead / fault-around (VM_RAND_READ is independent of VM_HUGEPAGE).
+    if (ple_madv_p30_enabled()) (void)madvise(mem, arena_bytes_, MADV_RANDOM);
+#endif
     if (scales_per_row != 0) {
         scale_bytes_ = rows * scales_per_row * sizeof(uint16_t);
         void* sm = mmap(nullptr, scale_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -340,6 +373,9 @@ Status PleHostTables::alloc_arenas(uint64_t rows, uint32_t scales_per_row, uint3
             return err(ErrorCode::OutOfMemory, "anonymous scale arena mmap failed");
         }
         scales_ = static_cast<uint16_t*>(sm);
+#if defined(__linux__) && defined(MADV_RANDOM)
+        if (ple_madv_p30_enabled()) (void)madvise(sm, scale_bytes_, MADV_RANDOM);  // [P30] same random per-row access
+#endif
     }
     return Status::Ok();
 }
@@ -448,6 +484,28 @@ Status PleHostTables::load_fitq(const FitqFile& file, const Qwen4Config& cfg, ui
     for (uint32_t i = 0; i < nthreads; ++i) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
     if (failed.load()) return first_err;
+
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    // [P30] The shard bytes now live in the anonymous arenas: drop exactly THIS layer's shard ranges (payload + scale parts) from
+    // the page cache so the PLE file pages never double the host footprint. `FitqFile` keeps its fd private (contract unchanged),
+    // so a second read-only fd on the same inode is used (the page cache is per inode). Only these byte ranges are advised: other
+    // loaders may still be streaming other regions of the container. Advisory only: every failure is ignored.
+    if (ple_madv_p30_enabled()) {
+        const int fd = ::open(file.file_path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            const uint64_t base = file.payload_offset();
+            for (const FitqTensorRecord* s : shards) {
+                for (const char* part : {payload_part, "scale"}) {
+                    const auto it = s->parts.find(part);
+                    if (it == s->parts.end() || it->second.nbytes == 0) continue;
+                    (void)::posix_fadvise(fd, static_cast<off_t>(base + it->second.offset),
+                                          static_cast<off_t>(it->second.nbytes), POSIX_FADV_DONTNEED);
+                }
+            }
+            (void)::close(fd);
+        }
+    }
+#endif
 
     *out = std::move(t);
     return Status::Ok();

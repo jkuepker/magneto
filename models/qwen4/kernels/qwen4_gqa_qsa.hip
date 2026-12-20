@@ -31,6 +31,7 @@
 
 #include "qwen4_gdn.hpp"  // [P25] tree descriptor layout (kQ4TreeOff*) + tree launcher declarations
 #include "qwen4_gqa_internal.hpp"
+#include "qwen4_gqa_qsa.hpp"  // [P29-W6] MAGNETO_Q4_GQA_QSA_T16_P29W6 hooks
 
 #include "common.cuh"
 
@@ -1482,7 +1483,8 @@ constexpr uint32_t kW12Tok     = 32u;              // tokens per tile (gridDim.y
 constexpr uint32_t kW12Grp     = 64u;              // groups per LDS chunk
 constexpr uint32_t kW12KStride = kQsaHd + 8u;      // 136 bf16 = 272 B rows: 16 B aligned, conflict-free b128 reads
 constexpr uint32_t kW12KSteps  = kQsaHd / 16u;     // 8 WMMA K-steps over head_dim 128
-constexpr uint32_t kW12MinT    = 16u;              // dispatch threshold (decode / verify keep k_qsa_score_opt)
+constexpr uint32_t kW12MinT    = 16u;              // dispatch threshold (decode / verify keep k_qsa_score_opt); [P29-W6] 17 in effect
+                                                   // while MAGNETO_Q4_GQA_QSA_T16_P29W6 + the fused P22 tail apply (T == 16 fused)
 static_assert(kQsaHd == 128u && kQsaHd % 16u == 0u, "k_qsa_score_w12 sized for indexer head_dim 128");
 static_assert(kW12Grp * (kQsaHd / 8u) == 4u * 256u, "4 uint4 staging loads per thread");
 static_assert((kW12KStride * 2u) % 16u == 0u, "s_k rows must stay 16 B aligned");
@@ -1981,6 +1983,33 @@ bool qsa_w12_enabled() noexcept {
         return !(e != nullptr && std::string_view(e) == "0");
     }();
     return enabled;
+}
+
+// [P29-W6] MAGNETO_Q4_GQA_QSA_T16_P29W6 (default 0, opt-in: non-empty and != "0" enables; pruned after A/B #19894; public hooks in
+// qwen4_gqa_qsa.hpp). Read ONCE per process
+// (HipGraph-invariant). Test override: -1 = env / default, 0 = off, else on (stored 1). Counter: k_qsa_score_select_fused_p22 enqueues at
+// T >= kW12MinT taken through the P29W6 slot (knob on; host enqueues / captures, not replays). The P22 QSA counter counts them too.
+std::atomic<int>      g_qsa_t16_p29w6_override{-1};
+std::atomic<uint64_t> g_qsa_t16_p29w6_launches{0};
+
+// Knob value (override / env), no yield rule.
+bool qsa_t16_p29w6_knob() noexcept {
+    const int ov = g_qsa_t16_p29w6_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_GQA_QSA_T16_P29W6");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0"; // [P29-W6 pruned to opt-in 0 after A/B (#19894)]
+    }();
+    return enabled;
+}
+
+// Dispatch: an override >= 0 is final; at -1 the knob yields to an explicitly pinned W12 override (the P16-W12 / P22-W2 suites keep
+// their exact pre-P29W6 routes).
+bool qsa_t16_p29w6_dispatch() noexcept {
+    const int ov = g_qsa_t16_p29w6_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (g_qsa_w12_override.load(std::memory_order_relaxed) >= 0) return false;
+    return qsa_t16_p29w6_knob();
 }
 
 // [P16-W16] MAGNETO_Q4_QSA_FUSE_W16 (default 1, "0" disables): k_qsa_update_fused_w16 (norm_rope + compress + pending in
@@ -2637,7 +2666,14 @@ static Status qsa_score_select_tail(hipStream_t st, const Q4Batch& batch, const 
     if (ctx > kSelCap) {
         const uint64_t gb     = (ctx + kCmp - 1u) / kCmp;
         const uint32_t gbound = static_cast<uint32_t>(gb < bufs.max_groups ? gb : bufs.max_groups);
-        if (use_7b && batch.num_tokens >= kW12MinT && qsa_w12_enabled()) {
+        // [P29-W6] MAGNETO_Q4_GQA_QSA_T16_P29W6: a T == 16 verify window (<= kGqaDecodeFuseP22MaxTokens) whose fused P22 tail applies
+        // skips the W12 prefill pair (k_qsa_score_w12 + k_qsa_select_opt: 2 launches) for the 1-launch k_qsa_score_select_fused_p22 of
+        // the `use_7b` branch below. Row-local, T-agnostic (stall-padded grid.y, g_q4_qsa_arrive_p22[16], s_keys[kSelLdsCap] per row);
+        // scores are k_qsa_score_opt's exact bits (SIMT FMA): 0-bit-diff vs score_opt + select_opt and rows_exact across T = 1..16, but
+        // rel_l2 <= 1e-5 vs the W12 route (k_qsa_score_w12 is BF16 WMMA, not bit-identical). Effectively kW12MinT = 17 while it applies.
+        const bool t16_fused = use_7b && batch.num_tokens >= kW12MinT && q4_gqa_decode_fuse_p22_enabled() &&
+                               detail::gqa_decode_fuse_p22_qsa_geometry_ok(batch.num_tokens) && qsa_t16_p29w6_dispatch();
+        if (use_7b && batch.num_tokens >= kW12MinT && qsa_w12_enabled() && !t16_fused) {
             // 32-token x 64-group WMMA tiles; padded tile rows (t0 >= T) exit uniformly at block entry.
             const uint32_t gx      = std::min<uint32_t>((gbound + kW12Grp - 1u) / kW12Grp, kScoreMaxBlocksX);
             const uint32_t t_tiles = (batch.num_tokens + kW12Tok - 1u) / kW12Tok;
@@ -2659,6 +2695,7 @@ static Status qsa_score_select_tail(hipStream_t st, const Q4Batch& batch, const 
                                    static_cast<int32_t*>(sel_count.dev_ptr));
                 s = hip_err(hipGetLastError(), "launch_qsa_index_and_select(score_select_fused_p22)");
                 if (s.ok()) g_gqa_decode_fuse_p22_qsa_launches.fetch_add(1u, std::memory_order_relaxed);
+                if (s.ok() && t16_fused) g_qsa_t16_p29w6_launches.fetch_add(1u, std::memory_order_relaxed);
                 return s;
             }
             hipLaunchKernelGGL(k_qsa_score_opt, dim3(gx, gy), dim3(256), 0, st, pos, slot, iq, grp,
@@ -2942,6 +2979,25 @@ void qsa_set_7b_opt_override_for_test(int mode) {
 void qsa_set_w12_override_for_test(int mode);
 void qsa_set_w12_override_for_test(int mode) {
     g_qsa_w12_override.store(mode, std::memory_order_relaxed);
+}
+
+// ---- [P29-W6] MAGNETO_Q4_GQA_QSA_T16_P29W6 hooks (declared in qwen4_gqa_qsa.hpp) ----------------------------------------------------
+void qwen4_gqa_set_qsa_t16_p29w6_override_for_test(int mode) noexcept {
+    g_qsa_t16_p29w6_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int qwen4_gqa_get_qsa_t16_p29w6_override_for_test() noexcept {
+    return g_qsa_t16_p29w6_override.load(std::memory_order_relaxed);
+}
+
+bool qwen4_gqa_qsa_t16_p29w6_enabled() noexcept { return qsa_t16_p29w6_knob(); }
+
+uint64_t qwen4_gqa_qsa_t16_p29w6_launches_for_test() noexcept {
+    return g_qsa_t16_p29w6_launches.load(std::memory_order_relaxed);
+}
+
+void qwen4_gqa_reset_qsa_t16_p29w6_launches_for_test() noexcept {
+    g_qsa_t16_p29w6_launches.store(0u, std::memory_order_relaxed);
 }
 
 // ---- [P22-W2] MAGNETO_Q4_GQA_DECODE_FUSE_P22 hooks (declared in qwen4_gqa_internal.hpp) ----------------------------------------

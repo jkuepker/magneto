@@ -5414,6 +5414,15 @@ void test_exl3_hs_top16_dedup_p16_w10() {
 #include "test_p23_w1_exl3.inc"
 #include "test_p24_w3_exl3.inc"
 #include "test_p25_w4_exl3_kb3.inc"
+#include "test_p27b_exl3_pf.inc"
+#define MAGNETO_P27C_MOE34_GPU_SECTION 1
+#include "test_p27c_moe34.inc"
+#undef MAGNETO_P27C_MOE34_GPU_SECTION
+#include "test_p28_exl3_gudn_wide.inc"
+#include "test_p29_dedup_w13.inc"
+#include "test_p29w2_exl3_w10.inc"
+#include "test_p29w5_exl3_hot.inc"
+#include "test_p29w6_exl3_noinv.inc"
 
 } // namespace
 
@@ -5459,6 +5468,18 @@ int main() {
     exl3_w4a8_moe_set_dedup_w13_nb4_p24_override_for_test(0);
     exl3_w4a8_set_pf_dense_u4_p24_override_for_test(0);
     exl3_w4a8_set_dense_bm16_p24_override_for_test(0);
+    exl3_w4a8_set_dense_pf_p27_override_for_test(0);
+    exl3_w4a8_moe_set_moe_pf_p27_override_for_test(0);
+    exl3_w4a8_moe_set_gudn_p28_override_for_test(0);
+    exl3_w4a8_set_wide_pf_p28_override_for_test(0);
+    exl3_hs_set_mall_p28_override_for_test(0);
+    exl3_w4a8_moe_set_dedup_w13_p29_override_for_test(0);
+    exl3_w4a8_moe_set_dedup_tile4_m16_p29_override_for_test(0);
+    exl3_w4a8_moe_set_w10_p29w2_override_for_test(0);
+    exl3_w4a8_set_single_fq_p29w5_override_for_test(0);
+    exl3_w4a8_set_w13_t16_p29w5_override_for_test(0);
+    exl3_w4a8_set_multi_fq_p29w3_override_for_test(0);
+    exl3_w4a8_set_gdn_out_fuse_p29w3_override_for_test(0);
 
     test_mul1_codebook_8a1();
     test_had128_and_algebra_8a2();
@@ -5530,6 +5551,25 @@ int main() {
     exl3_w4a8_set_dense_bm16_p24_override_for_test(-1);
     run_p24_w3_exl3_tests();
     run_p25_w4_exl3_kb3_tests();
+    exl3_w4a8_set_dense_pf_p27_override_for_test(-1);
+    exl3_w4a8_moe_set_moe_pf_p27_override_for_test(-1);
+    p27b_exl3_pf_gpu_test();
+    p27c_moe34_gpu_test();
+    exl3_w4a8_moe_set_gudn_p28_override_for_test(-1);
+    exl3_w4a8_set_wide_pf_p28_override_for_test(-1);
+    exl3_hs_set_mall_p28_override_for_test(-1);
+    (void)qwen4_p28_exl3_gudn_wide_gpu_test();
+    exl3_w4a8_moe_set_dedup_w13_p29_override_for_test(-1);
+    exl3_w4a8_moe_set_dedup_tile4_m16_p29_override_for_test(-1);
+    p29_dedup_w13_gpu_test();
+    exl3_w4a8_moe_set_w10_p29w2_override_for_test(-1);
+    p29w2_exl3_w10_gpu_test();
+    exl3_w4a8_set_single_fq_p29w5_override_for_test(-1);
+    exl3_w4a8_set_w13_t16_p29w5_override_for_test(-1);
+    p29w5_exl3_hot_gpu_test();
+    exl3_w4a8_set_w13_noinv_p29w6_override_for_test(-1);
+    exl3_w4a8_set_w2_noinv_p29w6_override_for_test(-1);
+    p29w6_exl3_noinv_gpu_test();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

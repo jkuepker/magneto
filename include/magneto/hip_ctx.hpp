@@ -339,6 +339,13 @@ public:
     virtual Status record_event(const HipEvent& ev) = 0;
     virtual Status wait_event(const HipEvent& ev) = 0;
     virtual Status synchronize() = 0;
+    // [P28] Low-latency wait for SHORT tails (small D2H readbacks): polls stream completion for up to `max_spin_us`
+    // microseconds before falling back to the blocking `synchronize()`; 0 => `synchronize()` directly. Same error
+    // contract as `synchronize()`. Test doubles / other backends inherit the plain-synchronize fallback.
+    virtual Status synchronize_spin(uint32_t max_spin_us = 2000u) {
+        (void)max_spin_us;
+        return synchronize();
+    }
 
     // HIP Graph stream capture & replay
     virtual Status begin_capture() = 0;

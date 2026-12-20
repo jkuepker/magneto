@@ -209,4 +209,20 @@ uint64_t qwen4_gqa_pf_qsa_bq4_p24_launches_for_test();
 uint64_t qwen4_gqa_pf_qsa_bq4_p24_mode_launches_for_test(int mode);
 void     qwen4_gqa_reset_pf_qsa_bq4_p24_launches_for_test();
 
+// [P27] MAGNETO_Q4_PF_QSA_P27 hooks (defined in qwen4_gqa_wmma.hip; used by models/qwen4/tests/test_p27b_nonmoe_pf.inc).
+// Default 1 (exactly "0" disables, env read once and cached). In the W15 / W17 / P23 slot of the grouped sparse QSA prefill (reached
+// when P20 / P21 / BQ4_P24 do not take it), with nq == 8 * nkv and sel / sel_count != nullptr, P27 issues TWO launches:
+// k_gqa_sparse_wmma_grouped_p23<.., kDenseOnly = true> (exact-dense 16-token blocks, bit-identical to P23 -- the QSA exact-dense
+// <= 2051 output is unchanged) and k_gqa_sparse_wmma_bq8_p27 (sparse chunks as two 8-token union blocks, 4 head pairs x 2 key halves
+// per 256-thread block, per-key-half online softmax merged once per block; FP32 rounding differences vs P23 only).
+// override: -1 = env / default (unpinned production dispatch only: yields to any pinned 7b / W10 / W12 / W15 / W17 / P20 / P21 / P23 /
+// BQ4_P24 test override), 0 = off (P23 / W15 / W17 exactly as before), > 0 = on wherever the slot is reached and the geometry fits.
+// Host-side only: must not flip while a graph of the attention is alive. The counter counts enqueue pairs / captures, never replays;
+// the W15 (and W17) slot counters keep counting the slot.
+void     qwen4_gqa_set_pf_qsa_p27_override_for_test(int mode);
+int      qwen4_gqa_get_pf_qsa_p27_override_for_test();
+bool     qwen4_gqa_pf_qsa_p27_env_enabled_for_test();
+uint64_t qwen4_gqa_pf_qsa_p27_launches_for_test();
+void     qwen4_gqa_reset_pf_qsa_p27_launches_for_test();
+
 } // namespace magneto::qwen4

@@ -37,7 +37,7 @@ endif()
 
 option(MAGNETO_ENABLE_HIP "Enable ROCm/HIP device compilation targeting gfx1201" ${_MAGNETO_DEFAULT_HIP})
 option(MAGNETO_BUILD_TESTS "Build CTest unit & GPU test targets" ON)
-set(MAGNETO_MODEL_ARCHS "inkling2;qwen4" CACHE STRING "Model modules under models/<arch>/ to build")
+set(MAGNETO_MODEL_ARCHS "inkling2;qwen4;nemochonk" CACHE STRING "Model modules under models/<arch>/ to build")
 
 if(MAGNETO_ENABLE_HIP)
     set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform")
@@ -357,7 +357,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/magneto-bench.cpp")
         _magneto_existing_targets(_bench_extra magneto_server magneto::fmt)
         add_executable(magneto-bench apps/magneto-bench.cpp)
         target_link_libraries(magneto-bench PRIVATE magneto_core_runtime ${MAGNETO_MODEL_TARGETS} ${_bench_extra})
-        target_include_directories(magneto-bench PRIVATE "${_core}/kernels" "${_models}/qwen4/kernels" "${_models}/qwen4/src")
+        target_include_directories(magneto-bench PRIVATE "${_core}/kernels" "${_models}/qwen4/kernels" "${_models}/qwen4/src"
+                                                         "${_models}/nemochonk/kernels" "${_models}/nemochonk/src")
     else()
         message(STATUS "Magneto: apps/magneto-bench.cpp present but magneto_core_runtime has no sources yet; skipping")
     endif()

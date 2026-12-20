@@ -12,8 +12,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace magneto::k_p2p {
@@ -574,11 +577,114 @@ std::atomic<int> g_p2p_1wg_wide_p20_override{-1};   // [P20-W4] MAGNETO_Q4_P2P_1
 std::atomic<int> g_p2p_8k_bulk_p20_override{-1};    // [P20-W4] MAGNETO_Q4_P2P_8K_BULK_P20 test override (-1 env / default on)
 std::atomic<int>      g_p2p_hc_norm_p25_override{-1};   // [P25] MAGNETO_P2P_HC_NORM_P25 test override (-1 env / default on)
 std::atomic<uint64_t> g_p2p_hc_norm_p25_launches{0u};   // [P25] k_p2p_allreduce_hc_write_norm_1wg_p25 enqueues
+std::atomic<int>      g_p2p_1wg_opt_p29_override{-1};   // [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 test override (-1 env / default on)
+std::atomic<uint64_t> g_p2p_1wg_opt_p29_launches{0u};   // [P29] k_p2p_allreduce_hc_write_norm_1wg_shard_p29 enqueues
+std::atomic<int>      g_p2p_1wg_g1_p29w2_override{-1};  // [P29-W2] MAGNETO_Q4_P2P_1WG_G1_P29W2 test override (-1 env / default on)
+std::atomic<uint64_t> g_p2p_1wg_g1_p29w2_launches{0u};  // [P29-W2] k_p2p_allreduce_hc_write_norm_1wg_opt_p29w2 enqueues
+std::atomic<int>      g_p2p_vec8_fast_p32_override{-1};   // [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32 test override (-1 env / default on)
+std::atomic<uint64_t> g_p2p_vec8_fast_p32_launches{0u};   // [P32] k_p2p_allreduce_hc_write_1wg_p32 enqueues
+std::atomic<uint64_t> g_p2p_vec8_fast_p32_reroutes{0u};   // [P32] vec8 calls rerouted to BulkF32 / Vec8Chunked
+std::atomic<int>      g_p2p_1wg_opt_p32_override{-1};     // [P32] MAGNETO_Q4_P2P_1WG_OPT_P32 test override (-1 env / opt-in default off)
+std::atomic<uint64_t> g_p2p_1wg_opt_p32_launches{0u};     // [P32] k_p2p_allreduce_hc_write_norm_1wg<..., kP32> enqueues
+// [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31 (-1 env / default 1, 0 off, 1 exact wire, 2 compact INT8 wire) + enqueue counters.
+std::atomic<int>      g_p2p_pf_bulk_all_p31_override{-1};
+std::atomic<uint64_t> g_p2p_pf_bulk_all_p31_launches{0u};
+std::atomic<uint64_t> g_p2p_pf_bulk_all_p31_f32_launches{0u};
+std::atomic<uint64_t> g_p2p_pf_bulk_all_p31_bf16_launches{0u};
+std::atomic<uint64_t> g_p2p_pf_bulk_all_p31_i8_launches{0u};
+// [P31] MAGNETO_Q4_DEC_P2P_MWG_P31 (-1 env / default on, 0 off, 1 forced) + min-T override (<= 0 env / default) + enqueue counter.
+std::atomic<int>      g_p2p_dec_mwg_p31_override{-1};
+std::atomic<int>      g_p2p_dec_mwg_p31_min_t_override{-1};
+std::atomic<uint64_t> g_p2p_dec_mwg_p31_launches{0u};
+
+// [P31W1 pruned] opt-in default 0 (Slot 1 A/B neutral on PF): "1" -> 1, "2" -> 2, else 0. Read once.
+int p2p_pf_bulk_all_p31_env() noexcept {
+    static const int mode = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_P2P_BULK_ALL_P31");
+        if (e == nullptr || *e == '\0') return 0;
+        const std::string_view v(e);
+        if (v == "0") return 0;
+        if (v == "2") return 2;
+        return 1;
+    }();
+    return mode;
+}
+
+// [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_MIN_T_P31 (default kP2PPrefillMinTokens; clamped to >= kP2PChunks). Read once.
+uint32_t p2p_pf_bulk_all_p31_min_t_env() noexcept {
+    static const uint32_t t = []() -> uint32_t {
+        const char* e = std::getenv("MAGNETO_Q4_PF_P2P_BULK_ALL_MIN_T_P31");
+        if (e == nullptr || *e == '\0') return kP2PPrefillMinTokens;
+        char*                    end = nullptr;
+        const unsigned long long v   = std::strtoull(e, &end, 10);
+        if (end == e) return kP2PPrefillMinTokens;
+        return v < kP2PChunks ? kP2PChunks : (v > 65536ULL ? 65536u : static_cast<uint32_t>(v));
+    }();
+    return t;
+}
+
+// [P31] MAGNETO_Q4_DEC_P2P_MWG_P31 env value (default ON; exactly "0" disables). Read once.
+// [P31W1 pruned] opt-in default 0 (Slot 1 A/B: mwg 62% slower than 1wg, -12.8 b4 / -15.9 df lru).
+bool p2p_dec_mwg_p31_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_DEC_P2P_MWG_P31");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";
+    }();
+    return on;
+}
+
+// [P31] MAGNETO_Q4_DEC_P2P_MWG_MIN_T_P31 env value (default kP2PMwgDefaultMinTokens, clamped 1..kP2PMwgMaxTokens). Read once.
+uint32_t p2p_dec_mwg_p31_min_t_env() noexcept {
+    static const uint32_t t = []() -> uint32_t {
+        const char* e = std::getenv("MAGNETO_Q4_DEC_P2P_MWG_MIN_T_P31");
+        if (e == nullptr || *e == '\0') return kP2PMwgDefaultMinTokens;
+        char*                    end = nullptr;
+        const unsigned long long v   = std::strtoull(e, &end, 10);
+        if (end == e) return kP2PMwgDefaultMinTokens;
+        return v < 1ULL ? 1u : (v > kP2PMwgMaxTokens ? kP2PMwgMaxTokens : static_cast<uint32_t>(v));
+    }();
+    return t;
+}
 
 bool p2p_hc_norm_p25_env() noexcept {
     static const bool on = []() {
         const char* e = std::getenv("MAGNETO_P2P_HC_NORM_P25");
         return e != nullptr && !std::string_view(e).empty() && std::string_view(e) != "0";
+    }();
+    return on;
+}
+
+// [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 env value (default ON: unset / empty / anything but exactly "0"). Read once and cached.
+bool p2p_1wg_opt_p29_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_1WG_OPT_P29");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return on;
+}
+
+// [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32 (default ON: anything but exactly "0") / MAGNETO_Q4_P2P_1WG_OPT_P32 (opt-in default OFF after P32 Slot 1: only "1").
+bool p2p_vec8_fast_p32_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_VEC8_FAST_P32");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return on;
+}
+
+bool p2p_1wg_opt_p32_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_1WG_OPT_P32");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return on;
+}
+
+// [P29-W2] MAGNETO_Q4_P2P_1WG_G1_P29W2 env value (opt-in default OFF after P29-W2 A/B: exactly "1" enables). Read once and cached.
+bool p2p_1wg_g1_p29w2_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_1WG_G1_P29W2");
+        return e != nullptr && std::string_view(e) == "1";
     }();
     return on;
 }
@@ -614,9 +720,19 @@ bool has_1wg_channel(const P2PAllReduceState& s) noexcept {
            s.peer_flags.size >= kP2PFlagsBytes && s.ctrl.size() >= kP2PCtrlBytes;
 }
 
+// [P31] the mwg sub-channel on BOTH ranks (`mwg_connected` is set by connect only when both allocated it: symmetric decision).
+bool has_mwg_channel(const P2PAllReduceState& s) noexcept {
+    return s.mwg_connected && s.mwg.valid() && s.mwg.size() >= kP2PMwgBytes && s.peer_mwg.valid() &&
+           s.peer_mwg.size >= kP2PMwgBytes;
+}
+
 Status zero_sync_state(HipStream& stream, P2PAllReduceState& s) {
     if (Status st = stream.memset_async(s.flags.view(), 0u, s.flags.size()); !st.ok()) return st;
     if (Status st = stream.memset_async(s.ctrl.view(), 0u, s.ctrl.size()); !st.ok()) return st;
+    // [P31] mwg sub-channel: flag + seq words (the data slots need no reset: every read is behind a flag of the same epoch).
+    if (s.mwg.valid() && s.mwg.size() >= kP2PMwgDataOffset) {
+        if (Status st = stream.memset_async(s.mwg.view(0, kP2PMwgDataOffset), 0u, kP2PMwgDataOffset); !st.ok()) return st;
+    }
     return Status::Ok();
 }
 
@@ -2463,10 +2579,15 @@ __global__ __launch_bounds__(kP2PMaxThreads) void k_p2p_allreduce_hc_write_norm(
 // or main-channel calls are interleaved on the state, with NO `p2p_allreduce_reset` needed.
 // Reuse safety: a peer block can only start its call e + 1 after BOTH our flags of e + 1 were posted, and those are posted after
 // our call e (kernel boundary) finished reading region t of parity e.
-template <bool kRoundBf16, bool kWireBf16, uint32_t kWgPerTok, bool kShard = false>
+// [P32] kP32 (MAGNETO_Q4_P2P_1WG_OPT_P32, non-shard only): waves 1..7 ALWAYS prefetch h / norm_w (as the P16-W4 prefetch knob) AND the
+// per-token `inj` scalars and, F32 wire, this rank's partial of the 8 owned elements, all before the flag-poll barrier (plain loads of
+// bytes no peer writes, pinned ahead of the barrier); wave 0 (the poller) keeps its post-acquire loads. Wire protocol, LDS barriers and
+// every arithmetic expression are unchanged -> h' / hn 0-bit-diff, interleaves freely with legacy calls.
+template <bool kRoundBf16, bool kWireBf16, uint32_t kWgPerTok, bool kShard = false, bool kP32 = false>
 __global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_1wg(P2PHcNormParams p) {
     static_assert(kWgPerTok == 1u || kWgPerTok == 2u || kWgPerTok == 4u, "1wg kernel: 1, 2 or 4 workgroups per token");
     static_assert(!kShard || kWgPerTok == 2u, "1wg shard: exactly 2 workgroups per token");
+    static_assert(!(kShard && kP32), "P32 1wg opt: non-shard kernels only");
     constexpr uint32_t kSpw    = kP2PNormHc / kWgPerTok;  // streams per WG: 4 | 2 | 1
     constexpr uint32_t kWaves1 = kP2P1wgThreads / 32u;    // 8
     __shared__ uint4    s_h[kSpw * kP2P1wgThreads];  // kSpw * 4 KiB: h'[t, s0 + s, :] BF16, s-major
@@ -2526,13 +2647,16 @@ __global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_
         reinterpret_cast<uint4*>(p.h + uint64_t(t) * (kP2PNormHc * kP2PNormHidden)) + uint64_t(s0) * 256u + tid;
     const uint4* const nwp = reinterpret_cast<const uint4*>(p.norm_w) + uint64_t(s0) * 256u + tid;
     // [P18-W4] kShard always prefetches (the sharded wait covers two PCIe flags, so waves 1..7 have the longest idle window).
-    const bool         pre = (kShard || p.prefetch != 0u) && (wave != 0u);  // wave-uniform
+    const bool         pre = (kShard || kP32 || p.prefetch != 0u) && (wave != 0u);  // wave-uniform
+    [[maybe_unused]] const bool pre32 = kP32 && pre;  // [P32] also prefetch inj (waves 1..7)
     uint4 hpre[kSpw];
     uint4 nwpre[kSpw];
+    [[maybe_unused]] float gpre[kSpw];  // [P32] inj[t, s0 + s]
 #pragma unroll
     for (uint32_t s = 0u; s < kSpw; ++s) {
         hpre[s]  = make_uint4(0u, 0u, 0u, 0u);
         nwpre[s] = make_uint4(0u, 0u, 0u, 0u);
+        gpre[s]  = 0.0f;
     }
     if (pre) {
 #pragma unroll
@@ -2540,10 +2664,18 @@ __global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_
             hpre[s]  = hrow[s * 256u];
             nwpre[s] = nwp[s * 256u];
         }
+        if constexpr (kP32) {
+#pragma unroll
+            for (uint32_t s = 0u; s < kSpw; ++s) gpre[s] = p.inj[uint64_t(t) * kP2PNormHc + s0 + s];
+        }
 #pragma unroll
         for (uint32_t s = 0u; s < kSpw; ++s) {
             p2p_pin_u4(hpre[s]);
             p2p_pin_u4(nwpre[s]);
+        }
+        if constexpr (kP32) {
+#pragma unroll
+            for (uint32_t s = 0u; s < kSpw; ++s) asm volatile("" : "+v"(gpre[s]));
         }
     }
 
@@ -2576,12 +2708,17 @@ __global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_
     if constexpr (kWireBf16) {
         p2p_reduce8_wire<kRoundBf16>(r0, lx, recvl[tid], y);
     } else {
-        p2p_reduce8_f32<kRoundBf16>(r0, inl[2u * tid], inl[2u * tid + 1u], recvl[2u * tid], recvl[2u * tid + 1u], y);
+        const uint4 la = inl[2u * tid];
+        const uint4 lb = inl[2u * tid + 1u];
+        p2p_reduce8_f32<kRoundBf16>(r0, la, lb, recvl[2u * tid], recvl[2u * tid + 1u], y);
     }
 
     // ---- 6. h' = bf16(h + inj[t, s] * y) for the kSpw owned streams (registers) -> h, LDS ----
     float g[kSpw];
-    if constexpr (kSpw == 4u) {
+    if (pre32) {
+#pragma unroll
+        for (uint32_t s = 0u; s < kSpw; ++s) g[s] = gpre[s];
+    } else if constexpr (kSpw == 4u) {
         const float4 g4 = *reinterpret_cast<const float4*>(p.inj + uint64_t(t) * kP2PNormHc);
         g[0] = g4.x;
         g[1] = g4.y;
@@ -2650,6 +2787,304 @@ __global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_
         *reinterpret_cast<float4*>(xp)      = x0;
         *reinterpret_cast<float4*>(xp + 4u) = x1;
     }
+}
+
+// ==== [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32: 1 WG / token F32-wire hc_write on the MAIN channel (T = 1..16, H = 2048, hc = 4) ===========
+// Replaces k_p2p_allreduce_hc_write_vec8 for small T (route Vec8FastP32). Grid: T workgroups x kP2P1wgThreads (256). Workgroup t owns
+// token t: thread tid pushes uint4 tid and tid + 256 of x_local[t, :] (2 x 512 B-contiguous stores per wave) and later reduces +
+// hc_writes the 8 contiguous elements 8 tid .. 8 tid + 7 of the 4 streams.
+// LOCKSTEP (main-channel protocol of vec8, unchanged): vec8 / chunked / wbf16 / norm kernels launch s.num_blocks blocks, so EVERY
+// seq[b], b < num_blocks, advances once per call and all indices share one parity (that alternation is what keeps the peer's call e + 1
+// off the recv[parity] region this call still reads). This kernel launches only T <= num_blocks workgroups, so workgroup t takes over
+// the indices b = t + j T < num_blocks (thread j, one per index): after the release barrier it posts the peer flag
+// flags[parity(b)][b] = seq[b] + 1 (RELEASE, SYSTEM) and advances seq[b]. Only index t carries data (token t at byte t * hidden * 4 of
+// recv[parity]); the other indices are pure epoch advances (no reader waits for them; flags are monotone, waits use `>=`).
+// Every wave reads seq[t] (and its owned seq) BEFORE the barrier; seq words are written only after it. The set of seq words each
+// workgroup reads / writes is disjoint from every other workgroup's.
+// Wait: every thread polls flag t (relaxed SYSTEM loads) then each wave issues ONE SYSTEM acquire (vec8's p2p_wait_flag); h rows, `inj`
+// and this rank's partial are prefetched before the poll (bytes no peer writes). Timeout: error word set, thread returns (no barrier follows).
+// Numerics: p2p_reduce8_f32 (== vec8 red4, the fixed rank order) + hc_update_bf16x8 on the same elements -> 0-bit-diff vs vec8.
+// PRIV = 0 (constant-indexed registers), LDS-only barrier (release_system_then_lds_barrier), no extra global_inv.
+struct P2PHcWrite1wgP32Params {
+    P2PHcWriteParams base;
+    uint32_t         num_blocks;  // the state's block count (indices owned: every b < num_blocks)
+};
+
+template <bool kRoundBf16>
+__global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_1wg_p32(P2PHcWrite1wgP32Params q) {
+    static_assert(kP2P1wgThreads == 256u, "1wg p32: 256 threads x 8 elements = H 2048");
+    const P2PHcWriteParams& p = q.base;
+    constexpr uint32_t      H = 2048u;
+    const uint32_t          t = blockIdx.x;  // token == main-channel index t
+    const uint32_t          T = gridDim.x;
+    const uint32_t          tid = threadIdx.x;
+    const uint64_t          epoch  = p.seq[t] + 1u;
+    const uint64_t          parity = epoch & 1u;
+    const uint32_t          ob     = t + tid * T;  // owned index of this thread (tid * T <= 255 * 16: no overflow)
+    const bool              own    = ob < q.num_blocks;
+    const uint64_t          epoch_o = own ? (p.seq[ob] + 1u) : 0u;
+
+    // ---- 1. push x_local[t, :] -> peer.recv[parity] token region t ----
+    const uint4* const inl = reinterpret_cast<const uint4*>(p.in) + uint64_t(t) * 512u;
+    {
+        uint4* const dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes + uint64_t(t) * (H * 4u));
+        dst[tid]        = inl[tid];
+        dst[tid + 256u] = inl[tid + 256u];
+    }
+
+    // ---- 2. release (system scope) + LDS-only barrier ----
+    release_system_then_lds_barrier();
+
+    // ---- 3. signal peer + advance every owned seq word (index t included: thread 0 owns b = t) ----
+    if (own) {
+        __hip_atomic_store(p.peer_flags + ((epoch_o & 1u) * kP2PMaxBlocks + ob) * kP2PFlagStrideU64, epoch_o, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[ob] = epoch_o;
+    }
+
+    // ---- 4. prefetch (bytes no peer writes), then wait on flag t ----
+    uint4* const hrow = reinterpret_cast<uint4*>(p.h + uint64_t(t) * 4u * H) + tid;  // stream s at + s * 256 uint4
+    const uint4  l0   = inl[2u * tid];
+    const uint4  l1   = inl[2u * tid + 1u];
+    const uint4  h0   = hrow[0u];
+    const uint4  h1   = hrow[256u];
+    const uint4  h2   = hrow[512u];
+    const uint4  h3   = hrow[768u];
+    const float4 inj4 = *reinterpret_cast<const float4*>(p.inj + uint64_t(t) * 4u);
+    asm volatile("" ::: "memory");  // compiler-only: the prefetch loads stay ahead of the poll loop
+    uint64_t* const lflag = p.local_flags + (parity * kP2PMaxBlocks + t) * kP2PFlagStrideU64;
+    if (!p2p_wait_flag(lflag, epoch, p.spin_limit, p.spin_sleep, p.err)) return;
+
+    // ---- 5. fixed-order FP32 reduction of the 8 owned elements ----
+    const uint4* const recvl = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes + uint64_t(t) * (H * 4u));
+    float              y[8];
+    p2p_reduce8_f32<kRoundBf16>(p.rank == 0u, l0, l1, recvl[2u * tid], recvl[2u * tid + 1u], y);
+
+    // ---- 6. h' = bf16(h + inj[t, s] * y) for the 4 streams (16 B RMW) ----
+    hrow[0u]   = hc_update_bf16x8(h0, inj4.x, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    hrow[256u] = hc_update_bf16x8(h1, inj4.y, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    hrow[512u] = hc_update_bf16x8(h2, inj4.z, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    hrow[768u] = hc_update_bf16x8(h3, inj4.w, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+}
+
+void launch_hc_write_1wg_p32_dispatch(hipStream_t stream, uint32_t num_tokens, const P2PHcWrite1wgP32Params& q, bool round_bf16) {
+    if (round_bf16) {
+        hipLaunchKernelGGL((k_p2p_allreduce_hc_write_1wg_p32<true>), dim3(num_tokens), dim3(kP2P1wgThreads), 0, stream, q);
+    } else {
+        hipLaunchKernelGGL((k_p2p_allreduce_hc_write_1wg_p32<false>), dim3(num_tokens), dim3(kP2P1wgThreads), 0, stream, q);
+    }
+}
+
+// ==== [P31] MAGNETO_Q4_DEC_P2P_MWG_P31: 4 WGs / token (one mHC stream each) fused AllReduce + hc_write + RMSNorm =================
+// See the header block in p2p_allreduce.hpp. `P2PHcNormParams` is pre-offset by the host onto the state's `mwg` buffer:
+// local_flags / peer_flags = flag words [kP2PMwgIndices] (64 B stride, no parity), seq = local seq words, local_recv / peer_recv =
+// the data slots (slot_bytes = kP2PMwgSlotBytes per parity, token region t at t * kP2P1wgTokenBytes).
+// Grid: num_tokens * 4 channel blocks (+ kP2PL2WarmBlocks trailing warm-up blocks), Block: kP2P1wgThreads (256).
+// Steps 5..8 are the kWgPerTok == 4 (kSpw == 1) body of k_p2p_allreduce_hc_write_norm_1wg VERBATIM (same thread -> element map,
+// same expressions, same LDS-staged sum-of-squares order) -> h' / hn 0-bit-diff vs every legacy 1wg / multi-block kernel.
+// 4 LDS-only barriers (release, ok publish, h' staged, wave sums), zero global atomics on the success path, no global_inv barrier.
+template <bool kRoundBf16, bool kWireBf16>
+__global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_mwg_p31(P2PHcNormParams p) {
+    constexpr uint32_t kWaves1 = kP2P1wgThreads / 32u;  // 8
+    __shared__ uint4    s_h[kP2P1wgThreads];             // h'[t, j, :] BF16 (4 KiB)
+    __shared__ float    s_rms[kWaves1];
+    __shared__ uint32_t s_ok;
+
+    // [P23] trailing L2 warm-up blocks: block-uniform exit before any channel / h access and before every barrier.
+    if (blockIdx.x >= p.num_tokens * kP2PMwgWgPerTok) {
+        p2p_l2_warm(p, blockIdx.x - p.num_tokens * kP2PMwgWgPerTok, threadIdx.x);
+        return;
+    }
+
+    const uint32_t idx    = blockIdx.x;   // mwg channel index (flag / seq word) = 4 t + j
+    const uint32_t t      = idx >> 2;     // token
+    const uint32_t j      = idx & 3u;     // owned stream == pushed quarter
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint64_t epoch  = p.seq[idx] + 1u;  // every wave reads seq[idx] before the first barrier
+    const uint64_t parity = epoch & 1u;       // == the parity of the 3 sibling WGs (lockstep seq words)
+
+    // ---- 0. optional: zero the caller's 256 B done[] slice (first, so a later spin timeout cannot skip it) ----
+    if (p.done != nullptr && idx == 0u && tid < 64u) p.done[tid] = 0u;
+
+    // ---- 1. push quarter j of y_local[t, :] -> the peer's token region t (parity slot) ----
+    const uint4* const inl = reinterpret_cast<const uint4*>(p.in) + uint64_t(t) * 512u;  // F32 [2048] = 512 uint4
+    uint4* const       dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes + uint64_t(t) * kP2P1wgTokenBytes);
+    [[maybe_unused]] uint4 lx = make_uint4(0u, 0u, 0u, 0u);  // BF16 wire: this rank's RNE-rounded partial (reused in 5.)
+    if constexpr (kWireBf16) {
+        lx = pack_f32x8_to_bf16(inl[2u * tid], inl[2u * tid + 1u]);
+        if ((tid >> 6) == j) dst[tid] = lx;  // threads [64 j, 64 j + 64): 1 KiB of the 4 KiB BF16 token
+    } else if (tid < 128u) {
+        const uint32_t u = j * 128u + tid;   // uint4 [128 j, 128 j + 128): 2 KiB of the 8 KiB F32 token
+        dst[u]           = inl[u];
+    }
+
+    // ---- 2. release (system scope) + LDS-only barrier ----
+    release_system_then_lds_barrier();
+
+    // ---- 2b. waves 1..7 prefetch h[t, j, 8 tid ..] and norm_w[j, 8 tid ..] while thread 0 signals + polls (valid before the flag:
+    //          only this block ever touches h[t, j, :] in this kernel; norm_w is a constant weight) ----
+    uint4* const       hrow = reinterpret_cast<uint4*>(p.h + uint64_t(t) * (kP2PNormHc * kP2PNormHidden)) + uint64_t(j) * 256u + tid;
+    const uint4* const nwp  = reinterpret_cast<const uint4*>(p.norm_w) + uint64_t(j) * 256u + tid;
+    const bool         pre  = (wave != 0u);  // wave-uniform
+    uint4              hpre  = make_uint4(0u, 0u, 0u, 0u);
+    uint4              nwpre = make_uint4(0u, 0u, 0u, 0u);
+    if (pre) {
+        hpre  = *hrow;
+        nwpre = *nwp;
+        p2p_pin_u4(hpre);
+        p2p_pin_u4(nwpre);
+    }
+
+    // ---- 3. signal peer flag[idx] + advance seq[idx]; 4. thread 0 polls the 4 flags of token t ----
+    uint64_t* const lf = p.local_flags + uint64_t(4u * t) * kP2PFlagStrideU64;
+    if (tid == 0u) {
+        __hip_atomic_store(p.peer_flags + uint64_t(idx) * kP2PFlagStrideU64, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[idx] = epoch;
+        bool ok = true;
+#pragma unroll
+        for (uint32_t qq = 0u; qq < kP2PMwgWgPerTok; ++qq) {
+            ok = ok && p2p_spin_flag(lf + uint64_t(qq) * kP2PFlagStrideU64, epoch, p.spin_limit, p.spin_sleep, p.err);
+        }
+        s_ok = ok ? 1u : 0u;
+    }
+    p2p_lds_barrier();
+    if (s_ok == 0u) return;  // block-uniform: timed out (error word set), skip h / hn
+    if (wave != 0u) {        // waves 1..7 observe the 4 monotone flags themselves (each loop exits on its first poll)
+#pragma unroll
+        for (uint32_t qq = 0u; qq < kP2PMwgWgPerTok; ++qq) {
+            while (__hip_atomic_load(lf + uint64_t(qq) * kP2PFlagStrideU64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < epoch) {
+            }
+        }
+    }
+    p2p_acquire_system();  // every wave: one SYSTEM acquire
+
+    // ---- 5. fixed-order FP32 reduction of the 8 owned elements (full token region t) ----
+    const bool   r0    = (p.rank == 0u);
+    const uint4* recvl = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes + uint64_t(t) * kP2P1wgTokenBytes);
+    float        y[8];
+    if constexpr (kWireBf16) {
+        p2p_reduce8_wire<kRoundBf16>(r0, lx, recvl[tid], y);
+    } else {
+        p2p_reduce8_f32<kRoundBf16>(r0, inl[2u * tid], inl[2u * tid + 1u], recvl[2u * tid], recvl[2u * tid + 1u], y);
+    }
+
+    // ---- 6. h' = bf16(h + inj[t, j] * y) -> h, LDS ----
+    const float g = p.inj[uint64_t(t) * kP2PNormHc + j];
+    if (!pre) hpre = *hrow;  // wave 0: post-acquire load
+    const uint4 hv = hc_update_bf16x8(hpre, g, y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    *hrow          = hv;
+    s_h[tid]       = hv;
+    p2p_lds_barrier();
+
+    // ---- 7. exact zero-centered RMSNorm statistics (k_hc_norm_w32_x / k_rmsnorm<256> order) ----
+    const uint16_t* const hs = reinterpret_cast<const uint16_t*>(&s_h[0]);
+    float                 a  = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const float v = bf16_bits_to_f32(hs[k * 256u + tid]);
+        a             = fmaf(v, v, a);
+    }
+    const float ss = p2p_wave32_sum(a);
+    if (lane == 0u) s_rms[wave] = ss;
+    p2p_lds_barrier();
+
+    // ---- 8. hn = (h' * inv_rms) * (1 + norm_w[j]) -> F32 ----
+    if (!pre) nwpre = *nwp;
+    float sum = s_rms[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kWaves1; ++w) sum += s_rms[w];
+    const float inv_r = 1.0f / sqrtf(sum / 2048.0f + p.eps);
+    float4      x0, x1;
+    p2p_hn8(hv, nwpre, inv_r, x0, x1);
+    float* const xp = p.hn + uint64_t(t) * (kP2PNormHc * kP2PNormHidden) + uint64_t(j) * kP2PNormHidden + tid * 8u;
+    *reinterpret_cast<float4*>(xp)      = x0;
+    *reinterpret_cast<float4*>(xp + 4u) = x1;
+}
+
+// ==== [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31: device side of the 4-chunk pipelined hc_write (mode-4 protocol, F32 / BF16 wire) ======
+// Writer-side gate of one chunk: the gate block of `k_p2p_bulk_pack_i8` VERBATIM (one thread; peer's ack of every quarter of the chunk
+// for call n - 1, then the peer's mode-2 / 3 ack; SYSTEM acquire on success; the error word on a timeout).
+__device__ __forceinline__ void p31_bulk_pipe_gate(const P2PBulkPipeGate& g) {
+    const uint64_t n = __hip_atomic_load(const_cast<uint64_t*>(g.pipe_seq), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    bool           ok = true;
+    for (uint32_t i = 0u; ok && i < g.nq; ++i) {
+        ok = p2p_spin_flag(g.ack_flags + uint64_t(g.q0 + i) * kP2PFlagStrideU64, n - 1u, g.spin_limit, g.spin_sleep, g.err);
+    }
+    if (ok) {
+        const uint64_t mn = __hip_atomic_load(const_cast<uint64_t*>(g.m3_seq), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        ok                = p2p_spin_flag(const_cast<uint64_t*>(g.m3_ack), mn, g.spin_limit, g.spin_sleep, g.err);
+    }
+    if (ok) p2p_acquire_system();
+}
+
+// BF16 wire: k_p2p_bulk_pack's F32 -> BF16 loop (pack_f32x8_to_bf16, the wbf16 kernels' wire bytes) + the chunk gate (block 0 thread 0,
+// after its own share; nothing in the block depends on it).
+__global__ __launch_bounds__(kBulkThreads) void k_p2p_bulk_pack_bf16_gated_p31(P2PBulkPackParams p) {
+    const uint4*   inl    = reinterpret_cast<const uint4*>(p.in);
+    uint4*         dst    = reinterpret_cast<uint4*>(p.send);
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t v = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.n_vec2; v += stride) {
+        dst[v] = pack_f32x8_to_bf16(inl[2u * v], inl[2u * v + 1u]);
+    }
+    if (p.gate.enable != 0u && blockIdx.x == 0u && threadIdx.x == 0u) p31_bulk_pipe_gate(p.gate);
+}
+
+// F32 wire: no pack (the copy engine reads `in` itself) -> a 1-wave gate-only kernel.
+__global__ __launch_bounds__(32) void k_p2p_bulk_gate_p31(P2PBulkPackParams p) {
+    if (p.gate.enable != 0u && threadIdx.x == 0u) p31_bulk_pipe_gate(p.gate);
+}
+
+// The ack / counter / relay tail of `k_p2p_bulk_pipe_i8_hc_write` VERBATIM (call after release_system_then_lds_barrier()).
+__device__ __forceinline__ void p31_pipe_ack_relay(const P2PPipeReduceParams& q) {
+    const P2PHcWriteParams& p = q.bulk.base;
+    if (threadIdx.x != 0u) return;
+    const uint32_t old = __hip_atomic_fetch_add(q.arrive, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (old != gridDim.x - 1u) return;
+    __hip_atomic_store(q.arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint64_t n = __hip_atomic_load(q.seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    for (uint32_t i = 0u; i < q.ack_nq; ++i) {
+        __hip_atomic_store(q.peer_flags + uint64_t(kP2PChunks + q.ack_q0 + i) * kP2PFlagStrideU64, n, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (q.advance != 0u) __hip_atomic_store(q.seq, n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (q.has_next != 0u && __hip_atomic_load(p.err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+        if (p2p_spin_flag(q.local_flags + uint64_t(q.next_chunk) * kP2PFlagStrideU64, n, p.spin_limit, p.spin_sleep, p.err)) {
+            p2p_acquire_system();
+        }
+    }
+}
+
+// Per chunk (grid kPipeBlocks x kPipeThreads): y + h update, then the mode-4 relay tail.
+//   kWireBf16: hcw_wbf16_vec8 on (own BF16 pack, peer's BF16 pack) == k_p2p_bulk_hc_write / k_p2p_allreduce_hc_write_wbf16 step 5;
+//   F32 wire : p2p_reduce8_f32 on (own F32 partial `in`, peer's F32 partial) + hcw_apply_y == k_p2p_bulk_f32_hc_write / the vec8 kernel.
+// Every block arrives (an earlier timeout only skips the reduce work), so the arrival counter always returns to 0.
+template <bool kWireBf16, bool kRoundBf16, bool kHc4, bool kHidden2048>
+__global__ __launch_bounds__(kPipeThreads) void k_p2p_bulk_pipe_p31_hc_write(P2PPipeReduceParams q) {
+    const P2PHcWriteParams& p = q.bulk.base;
+    p2p_acquire_system();
+    if (__hip_atomic_load(p.err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+        const bool     r0     = (p.rank == 0u);
+        const uint64_t n_vec2 = p.n_vec >> 1;
+        const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+        const uint4*   recvl  = reinterpret_cast<const uint4*>(p.local_recv);
+        if constexpr (kWireBf16) {
+            const uint4* sendl = reinterpret_cast<const uint4*>(q.bulk.send);
+            for (uint64_t v = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < n_vec2; v += stride) {
+                hcw_wbf16_vec8<kRoundBf16, kHc4, kHidden2048>(p, r0, v, sendl[v], recvl[v]);
+            }
+        } else {
+            const uint4* inl = reinterpret_cast<const uint4*>(p.in);
+            for (uint64_t v = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < n_vec2; v += stride) {
+                float y[8];
+                p2p_reduce8_f32<kRoundBf16>(r0, inl[2u * v], inl[2u * v + 1u], recvl[2u * v], recvl[2u * v + 1u], y);
+                hcw_apply_y<kHc4, kHidden2048>(p, v, y);
+            }
+        }
+    }
+    release_system_then_lds_barrier();  // uniform: every wave of every block gets here
+    p31_pipe_ack_relay(q);
 }
 
 // [P20-W4] Per-wave acquire after thread 0 observed flag f0 >= e0 (and, kTwo, f1 >= e1) and published it through an LDS-only
@@ -3057,6 +3492,424 @@ void launch_hc_norm_1wg_p25_dispatch(hipStream_t stream, uint32_t num_tokens, co
 #undef Q4_P2P_HNP25
 }
 
+// [P29] Wave-private LDS hand-off: a region written and read by ONE wave only (DS ops of one wave execute in order). Wavefront-scope
+// compiler fences on both sides + wave_barrier: no s_barrier, no global_inv (the qwen4_mhc.hip `q4_wave_lds_fence` pattern).
+__device__ __forceinline__ void p2p_wave_lds_fence() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#endif
+}
+
+// =====================================================================================================================
+// [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 (default 1; exactly "0" = the legacy k_p2p_allreduce_hc_write_norm_1wg<R, W, 2, true>): a
+// barrier-lean twin of the [P18-W4] 1wg SHARD kernel (2 WGs / token x 256 threads, T = 1..16, H = 2048, hc = 4; same grid incl. the
+// [P23] trailing L2 warm-up blocks; `P2PHcNormParams` pre-offset to the shard sub-channel by the host exactly as for legacy).
+// WIRE PROTOCOL == legacy shard, byte for byte: same sub-channel (shard data slots, flag bank 5, seq line), same half pushed by the
+// same threads with the same 16 B stores, same flag index / epoch / parity, same seq advance, SYSTEM release before the signal and
+// SYSTEM acquire after the wait. So a P29 rank interoperates with a legacy rank call by call, and P29 / legacy calls interleave on
+// one live state with no reset (the knob is still meant to be identical on both ranks: same process env).
+// Workgroup barriers: 2 (legacy: 4).
+//   B1 release_system_then_lds_barrier(): KEPT (protocol: every wave's posted writes complete before thread 0 signals).
+//   -- thread-0 poll + s_ok publish barrier: REMOVED. Every wave polls BOTH local flags itself (relaxed SYSTEM loads, p2p_spin_flag:
+//      identical spin_limit / spin_sleep semantics) and issues its own SYSTEM acquire (== p2p_wait_flag, as the multi-block kernel).
+//      The flags are monotone, so a value >= epoch seen by one wave is seen by every later poll (coherence): in production
+//      (spin_limit = 0) all waves succeed. A bounded-spin timeout of ANY wave (error word set by that wave) is published at B2
+//      (s_wok) and the whole block then skips its h / hn stores (block-uniform, every wave still reaches B2: no divergent return
+//      before a barrier). The h' global store is therefore issued after B2 (h is read-modify-written by this block only).
+//   -- s_h staging barrier: REMOVED by a thread -> data PERMUTATION. The k_rmsnorm<256> / k_hc_norm_w32_x order needs, per stream,
+//      virtual thread v = 32 w + l to run the fmaf chain over elements 256 k + v (k = 0..7 ascending), the wave32 xor 1, 2, 4, 8, 16
+//      butterfly over l, then the 8 wave sums added in ascending w. Legacy thread tid owns elements 8 tid .. 8 tid + 7, so element
+//      256 k + v lives in PHYSICAL wave k: every chain crosses all 8 waves (=> LDS transpose + barrier). Here wave w, lane
+//      L = 4 kq + jq owns the 16 B vector u = 32 kq + 4 w + jq, i.e. elements 8 u + i = 256 kq + 32 w + 8 jq + i (i < 8): wave w
+//      owns exactly the 256 elements of VIRTUAL wave w (all 8 k), so the transpose is WAVE-PRIVATE: lane L stores its h' vector at
+//      uint4 slot L of its wave's LDS row (BF16 index 8 L + i = 32 kq + 8 jq + i), p2p_wave_lds_fence orders the wave's own DS ops,
+//      and lane l' reads BF16 index 32 k + l' == element 256 k + 32 w + l' == legacy virtual thread v = 32 w + l' at chain step k.
+//      Same element set, same fmaf order, same butterfly lanes => the same per-wave sums, bit for bit.
+//   B2 p2p_lds_barrier(): publishes s_rms (+ s_wok); the 8 wave sums are added ascending from s_rms[s][0] (== legacy); inv_rms and
+//      hn verbatim.
+// Element-wise math = the legacy expressions on the same elements (p2p_reduce8_f32 / p2p_reduce8_wire in the fixed rank order,
+// hc_update_bf16x8, p2p_hn8) => h' / hn are 0-bit-diff vs legacy and rank0 == rank1 bit-exact. Every wave prefetches its h rows,
+// norm_w and its local partial right after B1 (plain loads of bytes no peer writes; a compiler-only memory clobber keeps them ahead
+// of the poll loop), so only the recv loads follow the acquire. LDS 8 KiB + 96 B. PRIV = 0: every private array is indexed by
+// unrolled constants.
+template <bool kRoundBf16, bool kWireBf16>
+__global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_1wg_shard_p29(P2PHcNormParams p) {
+    static_assert(kP2P1wgThreads == 256u && kP2PNormHc == 4u && kP2PNormHidden == 8u * kP2P1wgThreads,
+                  "1wg shard p29: 8 waves x 32 lanes x 8 elements of H = 2048, 2 streams per WG");
+    constexpr uint32_t kSpw    = 2u;                    // streams per WG (shard: 2 WGs / token)
+    constexpr uint32_t kWaves1 = kP2P1wgThreads / 32u;  // 8
+    __shared__ uint4    s_t[kWaves1][kSpw][32];         // 8 KiB: wave-private h' rows (BF16), [wave][stream][lane]
+    __shared__ float    s_rms[kSpw][kWaves1];           // per (stream, wave) sum of squares
+    __shared__ uint32_t s_wok[kWaves1];                 // per-wave flag-wait outcome (1 = ok)
+
+    // [P23] trailing L2 warm-up blocks: block-uniform exit before any seq / flag / recv / h access and before every barrier.
+    if (blockIdx.x >= p.num_tokens * 2u) {
+        p2p_l2_warm(p, blockIdx.x - p.num_tokens * 2u, threadIdx.x);
+        return;
+    }
+
+    const uint32_t idx    = blockIdx.x;  // shard sub-channel index 2 t + sub (flag / seq word)
+    const uint32_t t      = idx >> 1;    // token
+    const uint32_t sub    = idx & 1u;    // pushed half + owned streams {2 sub, 2 sub + 1}
+    const uint32_t s0     = sub * kSpw;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t u      = 32u * (lane >> 2) + 4u * wave + (lane & 3u);  // owned 16 B vector: elements 8 u .. 8 u + 7
+    const uint64_t epoch  = p.seq[idx] + 1u;  // every wave reads seq_shard[idx] before B1 (thread 0 overwrites it after B1)
+    const uint64_t parity = epoch & 1u;
+
+    // ---- 0. optional: zero the caller's 256 B done[] slice (first, so a later spin timeout cannot skip it) ----
+    if (p.done != nullptr && idx == 0u && tid < 64u) p.done[tid] = 0u;
+
+    // ---- 1. push this WG's half of y_local[t, :] -> the peer's token region t (the legacy shard mapping, verbatim) ----
+    const uint4* const inl = reinterpret_cast<const uint4*>(p.in) + uint64_t(t) * 512u;  // F32 [2048] = 512 uint4
+    uint4* const dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes + uint64_t(t) * kP2P1wgTokenBytes);
+    if constexpr (kWireBf16) {
+        // threads [128 sub, 128 sub + 128): this WG's half (2 KiB)
+        if ((tid >> 7) == sub) dst[tid] = pack_f32x8_to_bf16(inl[2u * tid], inl[2u * tid + 1u]);
+    } else {
+        const uint32_t v = sub * kP2P1wgThreads + tid;  // uint4 [256 sub, 256 sub + 256): this WG's half (4 KiB)
+        dst[v]           = inl[v];
+    }
+
+    // ---- B1: release (system scope) + LDS-only barrier ----
+    release_system_then_lds_barrier();
+
+    // ---- 2. thread 0 signals ITS flag (index idx) + advances seq_shard[idx] ----
+    if (tid == 0u) {
+        __hip_atomic_store(p.peer_flags + (parity * kP2P1wgMaxIndices + idx) * kP2PFlagStrideU64, epoch, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[idx] = epoch;
+    }
+
+    // ---- 3. prefetch (every wave): h[t, s0 + s, 8 u ..], norm_w[s0 + s, 8 u ..] and this rank's partial of the 8 owned elements ----
+    uint4* const hrow =
+        reinterpret_cast<uint4*>(p.h + uint64_t(t) * (kP2PNormHc * kP2PNormHidden)) + uint64_t(s0) * 256u + u;
+    const uint4* const nwp = reinterpret_cast<const uint4*>(p.norm_w) + uint64_t(s0) * 256u + u;
+    uint4 hpre[kSpw];
+    uint4 nwpre[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hpre[s]  = hrow[s * 256u];
+        nwpre[s] = nwp[s * 256u];
+    }
+    const uint4 l0 = inl[2u * u];
+    const uint4 l1 = inl[2u * u + 1u];
+    asm volatile("" ::: "memory");  // compiler-only: the prefetch loads stay ahead of the poll loop (no wait is inserted here)
+
+    // ---- 4. per-wave wait on BOTH flags of token t (its own index + the sibling WG's), then ONE SYSTEM acquire per wave ----
+    uint64_t* const lf0 = p.local_flags + (parity * kP2P1wgMaxIndices + idx) * kP2PFlagStrideU64;
+    uint64_t* const lf1 = p.local_flags + (parity * kP2P1wgMaxIndices + (idx ^ 1u)) * kP2PFlagStrideU64;
+    bool ok = p2p_spin_flag(lf0, epoch, p.spin_limit, p.spin_sleep, p.err);
+    ok      = ok && p2p_spin_flag(lf1, epoch, p.spin_limit, p.spin_sleep, p.err);
+    p2p_acquire_system();  // unconditional (wave-uniform): harmless after a timed-out wait, whose results are never stored
+
+    // ---- 5. fixed-order FP32 reduction of the 8 owned elements (x_rank0 + x_rank1 on BOTH ranks) ----
+    const bool   r0    = (p.rank == 0u);
+    const uint4* recvl = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes + uint64_t(t) * kP2P1wgTokenBytes);
+    float        y[8];
+    if constexpr (kWireBf16) {
+        p2p_reduce8_wire<kRoundBf16>(r0, pack_f32x8_to_bf16(l0, l1), recvl[u], y);  // == legacy lx of vector u
+    } else {
+        p2p_reduce8_f32<kRoundBf16>(r0, l0, l1, recvl[2u * u], recvl[2u * u + 1u], y);
+    }
+
+    // ---- 6. h' = bf16(h + inj[t, s] * y) for the 2 owned streams (registers; the global store waits for B2) ----
+    const float2 g2       = *reinterpret_cast<const float2*>(p.inj + uint64_t(t) * kP2PNormHc + s0);  // s0 even: 8 B aligned
+    const float  g[kSpw]  = {g2.x, g2.y};
+    uint4        hv[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hv[s] = hc_update_bf16x8(hpre[s], g[s], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    }
+
+    // ---- 7. wave-private transpose + the exact k_rmsnorm<256> chain of virtual thread v = 32 wave + lane, per stream ----
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) s_t[wave][s][lane] = hv[s];
+    p2p_wave_lds_fence();
+    float ss[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        const uint16_t* const tr = reinterpret_cast<const uint16_t*>(&s_t[wave][s][0]);
+        float                 a  = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const float v = bf16_bits_to_f32(tr[k * 32u + lane]);  // element 256 k + 32 wave + lane
+            a             = fmaf(v, v, a);
+        }
+        ss[s] = p2p_wave32_sum(a);
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < kSpw; ++s) s_rms[s][wave] = ss[s];
+        s_wok[wave] = ok ? 1u : 0u;
+    }
+
+    // ---- B2: LDS-only barrier (publishes s_rms / s_wok) ----
+    p2p_lds_barrier();
+    bool all_ok = true;
+#pragma unroll
+    for (uint32_t w = 0u; w < kWaves1; ++w) all_ok = all_ok && (s_wok[w] != 0u);
+    if (!all_ok) return;  // block-uniform: a bounded wait timed out (error word set) -> h / hn untouched (no barrier follows)
+
+    // ---- 8. h' -> h, hn = (h' * inv_rms_s) * (1 + norm_w[s]) -> F32 (sum of the 8 wave sums in ascending order) ----
+    float* const hnrw =
+        p.hn + uint64_t(t) * (kP2PNormHc * kP2PNormHidden) + uint64_t(s0) * kP2PNormHidden + uint64_t(u) * 8u;
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hrow[s * 256u] = hv[s];
+        float sum      = s_rms[s][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves1; ++w) sum += s_rms[s][w];
+        const float inv_r = 1.0f / sqrtf(sum / 2048.0f + p.eps);
+        float4      x0, x1;
+        p2p_hn8(hv[s], nwpre[s], inv_r, x0, x1);
+        float* const xp                     = hnrw + s * kP2PNormHidden;
+        *reinterpret_cast<float4*>(xp)      = x0;
+        *reinterpret_cast<float4*>(xp + 4u) = x1;
+    }
+}
+
+// [P29] Grid = num_tokens * 2 (+ [P23] warm_blocks) x kP2P1wgThreads: the legacy shard grid exactly.
+void launch_hc_norm_1wg_shard_p29_dispatch(hipStream_t stream, uint32_t num_tokens, const P2PHcNormParams& prm, bool round_bf16,
+                                           bool wire_bf16, uint32_t warm_blocks) {
+#define Q4_P2P_HNS29(R, W)                                                                                        \
+    hipLaunchKernelGGL((k_p2p_allreduce_hc_write_norm_1wg_shard_p29<R, W>), dim3(num_tokens * 2u + warm_blocks), \
+                       dim3(kP2P1wgThreads), 0, stream, prm)
+    if (round_bf16) {
+        if (wire_bf16) Q4_P2P_HNS29(true, true);
+        else           Q4_P2P_HNS29(true, false);
+    } else {
+        if (wire_bf16) Q4_P2P_HNS29(false, true);
+        else           Q4_P2P_HNS29(false, false);
+    }
+#undef Q4_P2P_HNS29
+}
+
+// =====================================================================================================================
+// [P29-W2] MAGNETO_Q4_P2P_1WG_G1_P29W2 (default 1; exactly "0" = the legacy k_p2p_allreduce_hc_write_norm_1wg<R, W, kG, false>): a
+// barrier-lean twin of the NON-shard 1wg kernel for kG = 1 (one 256-thread WG owns all 4 streams of token t, kSpw = 4) and kG = 2 (WG
+// idx owns streams s0 = (idx % 2) * 2 + {0, 1} of token t = idx / 2, kSpw = 2). This is the production TP = 2 decode / verify slot
+// (P25 / WIDE_P20 / SHARD_P18 opt-in): T = 1..4 -> kG = 2 (1wg mode 2), T = 5..16 (and every mode-1 T) -> kG = 1. Same grid as legacy
+// (T * kG [+ the P23 trailing L2 warm-up blocks]) and `P2PHcNormParams` pre-offset to the legacy non-shard 1wg channel by the host.
+// WIRE PROTOCOL == legacy non-shard, byte for byte: block idx pushes the FULL token partial with the legacy thread -> 16 B store mapping
+// (F32: dst[tid], dst[tid + 256]; BF16: dst[tid] = bf16x8(src[2 tid], src[2 tid + 1])) into data region idx of parity(epoch), epoch =
+// seq1wg[idx] + 1 (read by every wave before B1), SYSTEM release before thread 0 posts peer flag[parity][idx] = epoch (RELEASE, SYSTEM)
+// and stores seq1wg[idx] = epoch (also on a later timeout, as legacy), SYSTEM acquire after the wait. So P29W2 and legacy calls (and
+// wide / mode-4 / main-channel calls) interleave on one live state with no reset, and a P29W2 rank interoperates with a legacy rank.
+// Workgroup barriers: 2 (legacy: 4).
+//   B1 release_system_then_lds_barrier(): KEPT (every wave's posted writes complete before thread 0 signals).
+//   -- thread-0 poll + s_ok publish barrier: REMOVED. Every wave polls local flag idx itself (relaxed SYSTEM loads, p2p_spin_flag: the
+//      same spin_limit / spin_sleep semantics) and issues its own SYSTEM acquire. The flag is monotone, so in production (spin_limit 0)
+//      every wave succeeds; a bounded-spin timeout of ANY wave (error word set by that wave) is published at B2 (s_wok) and the whole
+//      block skips its h / hn stores (block-uniform; every wave still reaches B2). The h' global store is issued after B2.
+//   -- s_h staging barrier: REMOVED by the [P29] thread -> vector PERMUTATION: wave w, lane L = 4 kq + jq owns the 16 B vector
+//      u = 32 kq + 4 w + jq (elements 256 kq + 32 w + 8 jq + i), i.e. exactly the 256 elements of VIRTUAL wave w of the
+//      k_rmsnorm<256> order (virtual thread v = 32 w + l runs the fmaf chain over elements 256 k + v, k = 0..7 ascending), so the
+//      transpose through s_t[wave][s][lane] is wave-private (p2p_wave_lds_fence, no s_barrier) and lane l' reads BF16 index 32 k + l'
+//      == element 256 k + 32 w + l' == legacy virtual thread v = 32 w + l' at chain step k: same element set, same fmaf order, same
+//      butterfly lanes => the same per-wave sums, bit for bit. NOTE: the legacy ownership tid -> elements 8 tid .. 8 tid + 7 would put
+//      element 256 k + v into PHYSICAL wave k, i.e. every chain would cross all 8 waves; keeping x in registers without this
+//      permutation would need either a cross-wave LDS transpose + barrier or a different summation order (not bit-exact).
+//   B2 p2p_lds_barrier(): publishes s_rms (+ s_wok); per stream the 8 wave sums are added ascending from s_rms[s][0] (== legacy);
+//      inv_rms and hn verbatim.
+// Element-wise math = the legacy expressions on the same elements (p2p_reduce8_f32 / p2p_reduce8_wire in the fixed rank order x_rank0 +
+// x_rank1 [+ 1x BF16 RNE], hc_update_bf16x8, p2p_hn8) => h' / hn 0-bit-diff vs legacy (and vs every other 1wg / multi-block kernel),
+// rank0 == rank1 bit-exact, rows_exact (the per-token tree does not depend on T or kG). Every wave prefetches its h rows, norm_w and
+// its local partial right after B1 (plain loads of bytes no peer writes; a compiler-only memory clobber keeps them ahead of the poll
+// loop), so only the recv loads follow the acquire. LDS: kSpw * 4 KiB + kSpw * 32 B + 32 B (kG = 1: 16.2 KiB, kG = 2: 8.1 KiB).
+// Registers: kG = 1 holds hpre / nwpre / hv (3 x 4 uint4 = 48 VGPRs), l0 / l1 (8), y (8), g (4) + addresses: ~90 VGPRs, under the
+// 256-VGPR ceiling of __launch_bounds__(256). PRIV = 0: every private array is indexed by unrolled constants.
+template <bool kRoundBf16, bool kWireBf16, uint32_t kG>
+__global__ __launch_bounds__(kP2P1wgThreads) void k_p2p_allreduce_hc_write_norm_1wg_opt_p29w2(P2PHcNormParams p) {
+    static_assert(kG == 1u || kG == 2u, "1wg opt p29w2: 1 or 2 workgroups per token (non-shard)");
+    static_assert(kP2P1wgThreads == 256u && kP2PNormHc == 4u && kP2PNormHidden == 8u * kP2P1wgThreads,
+                  "1wg opt p29w2: 8 waves x 32 lanes x 8 elements of H = 2048");
+    constexpr uint32_t kSpw    = kP2PNormHc / kG;        // streams per WG: 4 | 2
+    constexpr uint32_t kWaves1 = kP2P1wgThreads / 32u;  // 8
+    __shared__ uint4    s_t[kWaves1][kSpw][32];         // kSpw * 4 KiB: wave-private h' rows (BF16), [wave][stream][lane]
+    __shared__ float    s_rms[kSpw][kWaves1];           // per (stream, wave) sum of squares
+    __shared__ uint32_t s_wok[kWaves1];                 // per-wave flag-wait outcome (1 = ok)
+
+    // [P23] trailing L2 warm-up blocks: block-uniform exit before any seq / flag / recv / h access and before every barrier.
+    if (blockIdx.x >= p.num_tokens * kG) {
+        p2p_l2_warm(p, blockIdx.x - p.num_tokens * kG, threadIdx.x);
+        return;
+    }
+
+    const uint32_t idx    = blockIdx.x;          // 1wg channel index (data region / flag / seq1wg word)
+    const uint32_t t      = idx / kG;            // token
+    const uint32_t s0     = (idx % kG) * kSpw;   // first owned stream (0 when kG == 1)
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t u      = 32u * (lane >> 2) + 4u * wave + (lane & 3u);  // owned 16 B vector: elements 8 u .. 8 u + 7
+    const uint64_t epoch  = p.seq[idx] + 1u;  // every wave reads seq1wg[idx] before B1 (thread 0 overwrites it after B1)
+    const uint64_t parity = epoch & 1u;
+
+    // ---- 0. optional: zero the caller's 256 B done[] slice (first, so a later spin timeout cannot skip it) ----
+    if (p.done != nullptr && idx == 0u && tid < 64u) p.done[tid] = 0u;
+
+    // ---- 1. push y_local[t, :] (the FULL token, also when kG == 2) -> peer 1wg recv[parity][idx] (legacy mapping, verbatim) ----
+    const uint4* const inl = reinterpret_cast<const uint4*>(p.in) + uint64_t(t) * 512u;  // F32 [2048] = 512 uint4
+    uint4* const dst = reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes + uint64_t(idx) * kP2P1wgTokenBytes);
+    if constexpr (kWireBf16) {
+        dst[tid] = pack_f32x8_to_bf16(inl[2u * tid], inl[2u * tid + 1u]);
+    } else {
+        dst[tid]                  = inl[tid];
+        dst[tid + kP2P1wgThreads] = inl[tid + kP2P1wgThreads];
+    }
+
+    // ---- B1: release (system scope) + LDS-only barrier ----
+    release_system_then_lds_barrier();
+
+    // ---- 2. thread 0 signals flag idx + advances seq1wg[idx] ----
+    if (tid == 0u) {
+        __hip_atomic_store(p.peer_flags + (parity * kP2P1wgMaxIndices + idx) * kP2PFlagStrideU64, epoch, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[idx] = epoch;
+    }
+
+    // ---- 3. prefetch (every wave): h[t, s0 + s, 8 u ..], norm_w[s0 + s, 8 u ..] and this rank's partial of the 8 owned elements ----
+    uint4* const hrow =
+        reinterpret_cast<uint4*>(p.h + uint64_t(t) * (kP2PNormHc * kP2PNormHidden)) + uint64_t(s0) * 256u + u;
+    const uint4* const nwp = reinterpret_cast<const uint4*>(p.norm_w) + uint64_t(s0) * 256u + u;
+    uint4 hpre[kSpw];
+    uint4 nwpre[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hpre[s]  = hrow[s * 256u];
+        nwpre[s] = nwp[s * 256u];
+    }
+    const uint4 l0 = inl[2u * u];
+    const uint4 l1 = inl[2u * u + 1u];
+    asm volatile("" ::: "memory");  // compiler-only: the prefetch loads stay ahead of the poll loop (no wait is inserted here)
+
+    // ---- 4. per-wave wait on flag idx, then ONE SYSTEM acquire per wave ----
+    uint64_t* const lf = p.local_flags + (parity * kP2P1wgMaxIndices + idx) * kP2PFlagStrideU64;
+    const bool      ok = p2p_spin_flag(lf, epoch, p.spin_limit, p.spin_sleep, p.err);
+    p2p_acquire_system();  // unconditional (wave-uniform): harmless after a timed-out wait, whose results are never stored
+
+    // ---- 5. fixed-order FP32 reduction of the 8 owned elements (x_rank0 + x_rank1 on BOTH ranks) ----
+    const bool   r0    = (p.rank == 0u);
+    const uint4* recvl = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes + uint64_t(idx) * kP2P1wgTokenBytes);
+    float        y[8];
+    if constexpr (kWireBf16) {
+        p2p_reduce8_wire<kRoundBf16>(r0, pack_f32x8_to_bf16(l0, l1), recvl[u], y);  // == legacy lx of vector u
+    } else {
+        p2p_reduce8_f32<kRoundBf16>(r0, l0, l1, recvl[2u * u], recvl[2u * u + 1u], y);
+    }
+
+    // ---- 6. h' = bf16(h + inj[t, s] * y) for the kSpw owned streams (registers; the global store waits for B2) ----
+    float g[kSpw];
+    if constexpr (kSpw == 4u) {
+        const float4 g4 = *reinterpret_cast<const float4*>(p.inj + uint64_t(t) * kP2PNormHc);
+        g[0] = g4.x;
+        g[1] = g4.y;
+        g[2] = g4.z;
+        g[3] = g4.w;
+    } else {
+        const float2 g2 = *reinterpret_cast<const float2*>(p.inj + uint64_t(t) * kP2PNormHc + s0);  // s0 even: 8 B aligned
+        g[0] = g2.x;
+        g[1] = g2.y;
+    }
+    uint4 hv[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hv[s] = hc_update_bf16x8(hpre[s], g[s], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]);
+    }
+
+    // ---- 7. wave-private transpose + the exact k_rmsnorm<256> chain of virtual thread v = 32 wave + lane, per stream ----
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) s_t[wave][s][lane] = hv[s];
+    p2p_wave_lds_fence();
+    float ss[kSpw];
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        const uint16_t* const tr = reinterpret_cast<const uint16_t*>(&s_t[wave][s][0]);
+        float                 a  = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const float v = bf16_bits_to_f32(tr[k * 32u + lane]);  // element 256 k + 32 wave + lane
+            a             = fmaf(v, v, a);
+        }
+        ss[s] = p2p_wave32_sum(a);
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < kSpw; ++s) s_rms[s][wave] = ss[s];
+        s_wok[wave] = ok ? 1u : 0u;
+    }
+
+    // ---- B2: LDS-only barrier (publishes s_rms / s_wok) ----
+    p2p_lds_barrier();
+    bool all_ok = true;
+#pragma unroll
+    for (uint32_t w = 0u; w < kWaves1; ++w) all_ok = all_ok && (s_wok[w] != 0u);
+    if (!all_ok) return;  // block-uniform: a bounded wait timed out (error word set) -> h / hn untouched (no barrier follows)
+
+    // ---- 8. h' -> h, hn = (h' * inv_rms_s) * (1 + norm_w[s]) -> F32 (sum of the 8 wave sums in ascending order) ----
+    float* const hnrw =
+        p.hn + uint64_t(t) * (kP2PNormHc * kP2PNormHidden) + uint64_t(s0) * kP2PNormHidden + uint64_t(u) * 8u;
+#pragma unroll
+    for (uint32_t s = 0u; s < kSpw; ++s) {
+        hrow[s * 256u] = hv[s];
+        float sum      = s_rms[s][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves1; ++w) sum += s_rms[s][w];
+        const float inv_r = 1.0f / sqrtf(sum / 2048.0f + p.eps);
+        float4      x0, x1;
+        p2p_hn8(hv[s], nwpre[s], inv_r, x0, x1);
+        float* const xp                     = hnrw + s * kP2PNormHidden;
+        *reinterpret_cast<float4*>(xp)      = x0;
+        *reinterpret_cast<float4*>(xp + 4u) = x1;
+    }
+}
+
+// [P29-W2] Grid = num_tokens * wg_per_tok (+ [P23] warm_blocks) x kP2P1wgThreads: the legacy non-shard grid exactly (wg_per_tok 1 | 2).
+void launch_hc_norm_1wg_opt_p29w2_dispatch(hipStream_t stream, uint32_t num_tokens, uint32_t wg_per_tok, const P2PHcNormParams& prm,
+                                           bool round_bf16, bool wire_bf16, uint32_t warm_blocks) {
+#define Q4_P2P_HN29W2(R, W, G)                                                                                       \
+    hipLaunchKernelGGL((k_p2p_allreduce_hc_write_norm_1wg_opt_p29w2<R, W, G>), dim3(num_tokens * (G) + warm_blocks), \
+                       dim3(kP2P1wgThreads), 0, stream, prm)
+    if (wg_per_tok == 2u) {
+        if (round_bf16) {
+            if (wire_bf16) Q4_P2P_HN29W2(true, true, 2u);
+            else           Q4_P2P_HN29W2(true, false, 2u);
+        } else {
+            if (wire_bf16) Q4_P2P_HN29W2(false, true, 2u);
+            else           Q4_P2P_HN29W2(false, false, 2u);
+        }
+        return;
+    }
+    if (round_bf16) {
+        if (wire_bf16) Q4_P2P_HN29W2(true, true, 1u);
+        else           Q4_P2P_HN29W2(true, false, 1u);
+    } else {
+        if (wire_bf16) Q4_P2P_HN29W2(false, true, 1u);
+        else           Q4_P2P_HN29W2(false, false, 1u);
+    }
+#undef Q4_P2P_HN29W2
+}
+
+// [P25] / [P29] The P25 1wg kernel choice of launch_p2p_allreduce_hc_write_norm for a 1wg dispatch with the given shard / wide
+// decisions (moved here verbatim so the launcher and p2p_hc_write_norm_uses_1wg_opt_p29 share ONE expression).
+bool p2p_p25_1wg_selected(bool use_shard, bool use_wide) noexcept {
+    const int  ov_p25     = g_p2p_hc_norm_p25_override.load(std::memory_order_relaxed);
+    const bool legacy_pin = use_shard || use_wide || p2p_1wg_mode() != 2 || p2p_1wg_prefetch() ||
+                            p2p_dec_mhc_p2p_p23_enabled() ||
+                            g_p2p_1wg_override.load(std::memory_order_relaxed) >= 0 ||
+                            g_p2p_1wg_shard_override.load(std::memory_order_relaxed) >= 0 ||
+                            g_p2p_1wg_wide_p20_override.load(std::memory_order_relaxed) >= 0 ||
+                            g_p2p_dec_mhc_p2p_p23_override.load(std::memory_order_relaxed) >= 0 ||
+                            g_p2p_1wg_opt_p32_override.load(std::memory_order_relaxed) >= 0 ||
+                            g_p2p_1wg_prefetch_override.load(std::memory_order_relaxed) >= 0;
+    return (ov_p25 > 0) || (ov_p25 < 0 && p2p_hc_norm_p25_env() && !legacy_pin);
+}
+
 // Grid = num_tokens * wg_per_tok (wg_per_tok = 1 | 2 | 4, decided ONCE per launch by the caller).
 // `shard` ([P18-W4], wg_per_tok == 2 only): the half-push kernel (same grid).
 // [P23] warm_blocks (0 or kP2PL2WarmBlocks): trailing L2 warm-up blocks appended after the T * G channel blocks.
@@ -3107,6 +3960,90 @@ void launch_hc_norm_1wg_dispatch(hipStream_t stream, uint32_t num_tokens, uint32
     }
 #undef Q4_P2P_HN1S
 #undef Q4_P2P_HN1
+}
+
+// [P32] MAGNETO_Q4_P2P_1WG_OPT_P32: the kP32 instantiation of the legacy NON-shard kernel (same grid as launch_hc_norm_1wg_dispatch).
+void launch_hc_norm_1wg_p32_dispatch(hipStream_t stream, uint32_t num_tokens, uint32_t wg_per_tok, const P2PHcNormParams& prm,
+                                     bool round_bf16, bool wire_bf16, uint32_t warm_blocks) {
+#define Q4_P2P_HN32(R, W, G)                                                                                            \
+    hipLaunchKernelGGL((k_p2p_allreduce_hc_write_norm_1wg<R, W, G, false, true>), dim3(num_tokens * (G) + warm_blocks), \
+                       dim3(kP2P1wgThreads), 0, stream, prm)
+#define Q4_P2P_HN32G(G)                                      \
+    if (round_bf16) {                                        \
+        if (wire_bf16) Q4_P2P_HN32(true, true, G);           \
+        else           Q4_P2P_HN32(true, false, G);          \
+    } else {                                                 \
+        if (wire_bf16) Q4_P2P_HN32(false, true, G);          \
+        else           Q4_P2P_HN32(false, false, G);         \
+    }
+    if (wg_per_tok == 4u) {
+        Q4_P2P_HN32G(4u)
+    } else if (wg_per_tok == 2u) {
+        Q4_P2P_HN32G(2u)
+    } else {
+        Q4_P2P_HN32G(1u)
+    }
+#undef Q4_P2P_HN32G
+#undef Q4_P2P_HN32
+}
+
+// [P31] mwg kernel dispatch: grid = num_tokens * kP2PMwgWgPerTok channel blocks + warm_blocks (0 or kP2PL2WarmBlocks).
+void launch_hc_norm_mwg_p31_dispatch(hipStream_t stream, uint32_t num_tokens, const P2PHcNormParams& prm, bool round_bf16,
+                                     bool wire_bf16, uint32_t warm_blocks) {
+#define Q4_P2P_MWG31(R, W)                                                                                             \
+    hipLaunchKernelGGL((k_p2p_allreduce_hc_write_norm_mwg_p31<R, W>), dim3(num_tokens * kP2PMwgWgPerTok + warm_blocks), \
+                       dim3(kP2P1wgThreads), 0, stream, prm)
+    if (round_bf16) {
+        if (wire_bf16) Q4_P2P_MWG31(true, true);
+        else           Q4_P2P_MWG31(true, false);
+    } else {
+        if (wire_bf16) Q4_P2P_MWG31(false, true);
+        else           Q4_P2P_MWG31(false, false);
+    }
+#undef Q4_P2P_MWG31
+}
+
+// [P31] The mwg decision of ONE 1wg dispatch (inputs = the launcher's own wg_per_tok / shard / wide / P25 decisions, so the
+// launcher and p2p_hc_write_norm_uses_mwg_p31 share this expression). Identical on both ranks (knobs, T, symmetric channel).
+bool mwg_p31_selected(const P2PAllReduceState& s, uint32_t num_tokens, uint32_t wg_per_tok, bool use_shard, bool use_wide,
+                      bool use_p25) noexcept {
+    if (wg_per_tok == 0u || num_tokens == 0u || num_tokens > kP2PMwgMaxTokens) return false;
+    if (num_tokens < p2p_dec_mwg_p31_min_tokens() || !has_mwg_channel(s)) return false;
+    const int ov = g_p2p_dec_mwg_p31_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;  // forced: precedence over every 1wg kernel
+    if (!p2p_dec_mwg_p31_env()) return false;
+    // env / default: only the legacy NON-shard G = 1 / 2 production slot, and never while a 1wg-family test override is pinned.
+    if (use_shard || use_wide || use_p25 || (wg_per_tok != 1u && wg_per_tok != 2u)) return false;
+    if (p2p_1wg_g1_p29w2_enabled()) return false;
+    const bool pinned = g_p2p_1wg_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_shard_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_wide_p20_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_hc_norm_p25_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_opt_p29_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_g1_p29w2_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_opt_p32_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_1wg_prefetch_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_dec_mhc_p2p_p23_override.load(std::memory_order_relaxed) >= 0;
+    return !pinned;
+}
+
+// [P31] The [P23] warm-up setup of the 1wg launcher (same 128 B whole-line rule), for the mwg launch.
+uint32_t p31_setup_l2_warm(P2PHcNormParams& prm, const P2PHcWriteNormArgs& a) noexcept {
+    if (!p2p_dec_mhc_p2p_p23_enabled()) return 0u;
+    auto lines = [](const void* ptr, uint64_t bytes, const uint8_t*& base) -> uint64_t {
+        base = nullptr;
+        if (ptr == nullptr || bytes < 128u) return 0u;
+        const uintptr_t b0  = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t beg = (b0 + 127u) & ~uintptr_t(127u);
+        const uintptr_t end = b0 + bytes;
+        if (end <= beg) return 0u;
+        base = reinterpret_cast<const uint8_t*>(beg);
+        return uint64_t(end - beg) / 128u;
+    };
+    prm.warm0_lines = lines(a.l2_warm0, a.l2_warm0_bytes, prm.warm0);
+    prm.warm1_lines = lines(a.l2_warm1, a.l2_warm1_bytes, prm.warm1);
+    return (prm.warm0_lines + prm.warm1_lines != 0u) ? kP2PL2WarmBlocks : 0u;
 }
 
 void launch_hc_norm_dispatch(hipStream_t stream, uint32_t num_blocks, const P2PHcNormParams& prm, bool round_bf16,
@@ -3847,13 +4784,248 @@ Status launch_hc_write_bulk_f32(HipStream& stream, const P2PAllReduceState& s, P
     return hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(bulk f32 ack)");
 }
 
+// ---- [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31 host side (see the header block) ----------------------------------------------------
+constexpr int kP31WireF32  = 0;
+constexpr int kP31WireBf16 = 1;
+constexpr int kP31WireI8   = 2;
+
+// The mode of an UNPINNED dispatch: the test override when set, else the env / default unless a legacy prefill-route test override is
+// pinned (then 0: the pre-P31 suites keep their exact routes).
+int p31_bulk_mode_for_dispatch() noexcept {
+    const int ov = g_p2p_pf_bulk_all_p31_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    const bool pinned = g_p2p_prefill_mode_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_bulk_opt_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_sdma_bulk_p17_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_vec8_chunk_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_bulk_attn_p19_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_8k_bulk_p20_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_pipe_chunks_override.load(std::memory_order_relaxed) >= 0;
+    return pinned ? 0 : p2p_pf_bulk_all_p31_env();
+}
+
+uint64_t p31_wire_bytes64(int wire, uint64_t ne) noexcept {
+    return wire == kP31WireF32 ? ne * 4u : (wire == kP31WireBf16 ? ne * 2u : ne + ne / 32u);
+}
+
+// The P31 wire of this call (0 F32 / 1 BF16 / 2 INT8) or -1 when the P31 route is not taken. A pure function of (knobs, args, the
+// symmetric state, the stream's capture status / identity): identical on both ranks.
+int p31_route_wire(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a, bool capturing) noexcept {
+    const int mode = p31_bulk_mode_for_dispatch();
+    if (mode == 0 || capturing || a.recurrent || a.num_tokens == 0u) return -1;
+    if (a.num_tokens < p2p_pf_p2p_bulk_all_p31_min_tokens() || a.num_tokens < kP2PChunks) return -1;
+    if (a.hidden == 0u || (a.hidden & 7u) != 0u || a.hc == 0u) return -1;
+    if (!s.connected() || !has_bulk_channel(s) || !s.pipe_connected || !s.pipe_capable() || s.copy_stream == nullptr) return -1;
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) return -1;
+    if (stream.native_handle() == s.copy_stream->native_handle()) return -1;
+    int wire = kP31WireF32;
+    if (a.wire_bf16) wire = (mode >= 2 && (a.hidden & 63u) == 0u) ? kP31WireI8 : kP31WireBf16;
+    // Chunk 0 is the largest (ceil(T / 4) tokens) and must fit ONE fixed bulk quarter.
+    const uint64_t qstride = (s.slot_bytes / kP2PChunks) & ~uint64_t(255u);
+    const uint64_t nt0     = (uint64_t(a.num_tokens) + kP2PChunks - 1u) / kP2PChunks;
+    if (qstride == 0u || p31_wire_bytes64(wire, nt0 * a.hidden) > qstride) return -1;
+    return wire;
+}
+
+// [P31] fused per-chunk reduce + hc_write + ack (+ relay) dispatch for the F32 / BF16 wire (grid kPipeBlocks x kPipeThreads).
+void launch_pipe_p31_reduce_dispatch(hipStream_t stream, const P2PPipeReduceParams& prm, bool round_bf16, bool wire_bf16) {
+    const bool hc4   = (prm.bulk.base.hc == 4u);
+    const bool h2048 = (prm.bulk.base.hidden == 2048u);
+#define Q4_P2P_P31R(W, R, HC4, H2K)                                                                             \
+    hipLaunchKernelGGL((k_p2p_bulk_pipe_p31_hc_write<W, R, HC4, H2K>), dim3(kPipeBlocks), dim3(kPipeThreads), 0, \
+                       stream, prm)
+#define Q4_P2P_P31R_W(W)                                          \
+    do {                                                          \
+        if (round_bf16) {                                         \
+            if (hc4 && h2048) Q4_P2P_P31R(W, true, true, true);   \
+            else if (hc4)     Q4_P2P_P31R(W, true, true, false);  \
+            else              Q4_P2P_P31R(W, true, false, false); \
+        } else {                                                  \
+            if (hc4 && h2048) Q4_P2P_P31R(W, false, true, true);  \
+            else if (hc4)     Q4_P2P_P31R(W, false, true, false); \
+            else              Q4_P2P_P31R(W, false, false, false);\
+        }                                                         \
+    } while (0)
+    if (wire_bf16) {
+        Q4_P2P_P31R_W(true);
+    } else {
+        Q4_P2P_P31R_W(false);
+    }
+#undef Q4_P2P_P31R_W
+#undef Q4_P2P_P31R
+}
+
+// [P31] The mode-4 pipe sequence of `launch_hc_write_bulk_pipe` with C = kP2PChunks = 4 (QPC = 1: chunk c <-> quarter c) and a
+// selectable wire. Per call (eager only, `stream` != the copy stream; both validated by p31_route_wire):
+//   hs : per chunk c: gate (+ pack for BF16 / INT8) -> record pack_ev[c]          (ALL before any wait kernel: loopback-safe)
+//   cs : per chunk c: wait pack_ev[c] -> SDMA copy of chunk c into the peer's quarter c -> 1-thread post DATA[c] = n; copy_done_ev
+//        (the F32 wire copies straight from `input`; the copy stream never spins on the peer)
+//   hs : ONE 1-wave wait for DATA[0]; per chunk c: [last: wait copy_done_ev] fused reduce + hc_write + ACK[c] (+ relay wait DATA[c+1];
+//        the last chunk advances the pipe counter).
+// Deadlock-freedom is mode 4's (gate(c, n) waits only for the peer's ACK of call n - 1, posted by its reduces of call n - 1, which
+// need only our DATA of call n - 1, posted by our copy stream behind our pack events of call n - 1).
+Status launch_hc_write_bulk_pipe_p31(HipStream& stream, const P2PAllReduceState& s, P2PHcWriteParams prm, bool round_bf16,
+                                     uint32_t num_tokens, uint32_t hidden, int wire, const DeviceView& input) {
+    constexpr uint32_t C = kP2PChunks;
+    uint32_t           nt[C] = {};
+    uint32_t           t0[C] = {};
+    {
+        const uint32_t base = num_tokens / C;
+        const uint32_t rem  = num_tokens % C;
+        uint32_t       acc  = 0u;
+        for (uint32_t c = 0u; c < C; ++c) {
+            nt[c] = base + (c < rem ? 1u : 0u);
+            t0[c] = acc;
+            acc += nt[c];
+        }
+    }
+    const uint64_t qstride = (s.slot_bytes / kP2PChunks) & ~uint64_t(255u);
+    HipStream&     cs      = *s.copy_stream;
+
+    const hipStream_t hs        = static_cast<hipStream_t>(stream.native_handle());
+    const hipStream_t cs_h      = static_cast<hipStream_t>(cs.native_handle());
+    const uint64_t    bulk_off  = 2u * s.slot_bytes + kP2P1wgRecvBytes;
+    uint8_t* const    send_base = static_cast<uint8_t*>(s.local_send.dev_ptr());
+    const uint8_t*    bulk_base = static_cast<const uint8_t*>(s.recv.dev_ptr()) + bulk_off;
+    uint64_t* const   peer_pipe  = static_cast<uint64_t*>(s.peer_flags.dev_ptr) + kP2PBulkPipeFlagsOffsetU64;
+    uint64_t* const   local_pipe = static_cast<uint64_t*>(s.flags.dev_ptr()) + kP2PBulkPipeFlagsOffsetU64;
+    uint8_t* const    pipe_ctrl  = static_cast<uint8_t*>(s.ctrl.dev_ptr()) + kP2PCtrlBulkPipeOffset;
+    uint64_t* const   pipe_seq   = reinterpret_cast<uint64_t*>(pipe_ctrl);
+    uint32_t* const   arrive     = reinterpret_cast<uint32_t*>(pipe_ctrl + kP2PPipeArriveOffset);
+
+    P2PBulkPipeCtlParams cp{};
+    cp.peer_flags  = peer_pipe;
+    cp.local_flags = local_pipe;
+    cp.seq         = pipe_seq;
+    cp.err         = prm.err;
+    cp.spin_limit  = prm.spin_limit;
+    cp.spin_sleep  = prm.spin_sleep;
+
+    // 1. per chunk: gate (+ pack) on the launch stream, then its "packed" event
+    for (uint32_t c = 0u; c < C; ++c) {
+        const uint64_t ne_c = uint64_t(nt[c]) * hidden;
+        P2PBulkPackParams pk{};
+        pk.in              = prm.in + uint64_t(t0[c]) * hidden;
+        pk.send            = send_base + uint64_t(c) * qstride;
+        pk.n_vec2          = ne_c / 8u;
+        pk.gate.enable     = 1u;
+        pk.gate.q0         = c;
+        pk.gate.nq         = 1u;
+        pk.gate.spin_sleep = prm.spin_sleep;
+        pk.gate.ack_flags  = local_pipe + uint64_t(kP2PChunks) * kP2PFlagStrideU64;
+        pk.gate.pipe_seq   = pipe_seq;
+        pk.gate.m3_ack     = static_cast<const uint64_t*>(s.flags.dev_ptr()) + kP2PBulkFlagsOffsetU64 + kP2PFlagStrideU64;
+        pk.gate.m3_seq     = reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(s.ctrl.dev_ptr()) + kP2PCtrlBulkOffset);
+        pk.gate.err        = prm.err;
+        pk.gate.spin_limit = prm.spin_limit;
+        if (wire == kP31WireI8) {
+            hipLaunchKernelGGL(k_p2p_bulk_pack_i8, dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, pk);
+        } else if (wire == kP31WireBf16) {
+            hipLaunchKernelGGL(k_p2p_bulk_pack_bf16_gated_p31, dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, pk);
+        } else {
+            hipLaunchKernelGGL(k_p2p_bulk_gate_p31, dim3(1), dim3(32), 0, hs, pk);
+        }
+        if (Status st = hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(p31 gate / pack)"); !st.ok()) return st;
+        if (Status st = stream.record_event(*s.pack_ev[c]); !st.ok()) return st;
+    }
+    // 2. copy stream: wait the same-device pack event -> SDMA copy -> post DATA[c]; then "all copies done"
+    for (uint32_t c = 0u; c < C; ++c) {
+        const uint64_t ne_c   = uint64_t(nt[c]) * hidden;
+        const uint64_t wire_c = p31_wire_bytes64(wire, ne_c);
+        const uint64_t off_c  = uint64_t(c) * qstride;
+        if (Status st = cs.wait_event(*s.pack_ev[c]); !st.ok()) return st;
+        const DeviceView src = (wire == kP31WireF32) ? input.slice(uint64_t(t0[c]) * hidden * 4u, wire_c)
+                                                     : s.local_send.view(off_c, wire_c);
+        if (Status st = cs.copy_peer_async(src, s.device_id, s.peer_recv.slice(bulk_off + off_c, wire_c), s.peer_device_id, wire_c);
+            !st.ok()) {
+            return st;
+        }
+        cp.chunk = c;
+        hipLaunchKernelGGL((k_p2p_bulk_pipe_ctl<1u>), dim3(1), dim3(32), 0, cs_h, cp);
+        if (Status st = hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(p31 post)"); !st.ok()) return st;
+    }
+    if (Status st = cs.record_event(*s.copy_done_ev); !st.ok()) return st;
+    // 3. launch stream: ONE 1-wave wait for chunk 0, then the fused reduce + ack kernels (each relays to the next chunk itself)
+    cp.chunk = 0u;
+    hipLaunchKernelGGL((k_p2p_bulk_pipe_ctl<2u>), dim3(1), dim3(32), 0, hs, cp);
+    if (Status st = hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(p31 wait)"); !st.ok()) return st;
+    for (uint32_t c = 0u; c < C; ++c) {
+        const uint64_t ne_c = uint64_t(nt[c]) * hidden;
+        if (c + 1u == C) {
+            // every copy-stream reader of this call (pipe seq, local_send / input) is done before the counter advances
+            if (Status st = stream.wait_event(*s.copy_done_ev); !st.ok()) return st;
+        }
+        P2PPipeReduceParams rp{};
+        rp.bulk.base            = prm;
+        rp.bulk.base.in         = prm.in + uint64_t(t0[c]) * hidden;
+        rp.bulk.base.h          = prm.h + uint64_t(t0[c]) * prm.hc * hidden;
+        rp.bulk.base.inj        = prm.inj + uint64_t(t0[c]) * prm.hc;
+        rp.bulk.base.n_vec      = ne_c / 4u;
+        rp.bulk.base.local_recv = bulk_base + uint64_t(c) * qstride;
+        rp.bulk.send            = send_base + uint64_t(c) * qstride;
+        rp.peer_flags           = peer_pipe;
+        rp.local_flags          = local_pipe;
+        rp.seq                  = pipe_seq;
+        rp.arrive               = arrive + c;
+        rp.ack_q0               = c;
+        rp.ack_nq               = 1u;
+        rp.next_chunk           = c + 1u;
+        rp.has_next             = (c + 1u < C) ? 1u : 0u;
+        rp.advance              = (c + 1u == C) ? 1u : 0u;
+        if (wire == kP31WireI8) {
+            launch_pipe_reduce_dispatch(hs, rp, round_bf16);  // the mode-4 INT8 kernel (h 0-bit-diff vs mode 3)
+        } else {
+            launch_pipe_p31_reduce_dispatch(hs, rp, round_bf16, wire == kP31WireBf16);
+        }
+        if (Status st = hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(p31 fused reduce)"); !st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+// [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32 as applied by the routing decision: the test override wins; the env / default value yields while any
+// legacy route test override is pinned (so the pre-P32 route suites keep their exact routes).
+bool p32_route_active() noexcept {
+    const int ov = g_p2p_vec8_fast_p32_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (!p2p_vec8_fast_p32_env()) return false;
+    const bool pinned = g_p2p_prefill_mode_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_bulk_opt_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_sdma_bulk_p17_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_vec8_chunk_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_bulk_attn_p19_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_8k_bulk_p20_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_pf_bulk_all_p31_override.load(std::memory_order_relaxed) >= 0 ||
+                        g_p2p_pipe_chunks_override.load(std::memory_order_relaxed) >= 0;
+    return !pinned;
+}
+
+constexpr uint32_t kP32BulkF32MinTokens = 256u;  // [P32] eager F32-wire calls from here on may take the copy-engine BulkF32 route
+
+// [P32] `p2p_hc_write_bulk_f32_supported` with the kP32BulkF32MinTokens floor (same checks, same order).
+bool p32_bulk_f32_ok(HipStream& stream, const P2PAllReduceState& s, uint32_t num_tokens, uint32_t hidden) noexcept {
+    if (!p2p_bulk_attn_p19() || num_tokens < kP32BulkF32MinTokens) return false;
+    if (hidden == 0u || (hidden & 7u) != 0u) return false;
+    if (!s.connected() || !has_bulk_channel(s)) return false;
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) return false;
+    return uint64_t(num_tokens) * hidden * 4u <= s.slot_bytes;  // the caller already established !capturing
+}
+
+// [P32] the 1wg main-channel kernel's shape gate (never reads the capture status: eager == captured). Needs a multi-block state
+// (single-block `ar_tiny_` states keep vec8) and T workgroups <= the state's blocks (every seq word is advanced by an owner).
+bool p32_1wg_eligible(const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a) noexcept {
+    return a.hidden == 2048u && a.hc == 4u && a.num_tokens >= 1u && a.num_tokens <= kP2P1wgMaxTokens && s.num_blocks > 1u &&
+           a.num_tokens <= s.num_blocks && uint64_t(a.num_tokens) * 2048u * 4u <= s.slot_bytes;
+}
+
 // [P20-W4] The ONE routing function of `launch_p2p_allreduce_hc_write` (the launch switches on its result; `p2p_hc_write_route`
 // exposes it). With `a.recurrent == false` and MAGNETO_Q4_P2P_8K_BULK_P20 = 0 it is the pre-P20 decision chain verbatim:
 // prefill modes (wire_bf16, T >= kP2PPrefillMinTokens) -> [P19-W2] bulk F32 -> [P18-W4] vec8 chunked -> legacy main-channel kernels.
 P2PHcWriteRoute hc_write_route_impl(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a,
-                                    bool capturing) noexcept {
+                                    bool capturing, bool allow_p32 = true) noexcept {
     using R = P2PHcWriteRoute;
     if (a.num_tokens == 0u) return R::None;
+    // [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31: every eligible eager prefill call (F32 or BF16 wire) takes the 4-chunk pipe first.
+    if (p31_route_wire(stream, s, a, capturing) >= 0) return R::BulkPipeP31;
     const uint64_t ne            = uint64_t(a.num_tokens) * a.hidden;
     const bool     h8            = (a.hidden & 7u) == 0u;
     const bool     use_wire_bf16 = a.wire_bf16 && h8;
@@ -3886,6 +5058,14 @@ P2PHcWriteRoute hc_write_route_impl(HipStream& stream, const P2PAllReduceState& 
         has_chunk_channel(s) && !capturing) {
         return R::Vec8Chunked;
     }
+    // [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32: take vec8's remaining F32-wire calls off the single-slice main-channel kernel.
+    if (allow_p32 && !use_wire_bf16 && h8 && p32_route_active()) {
+        if (!capturing && a.num_tokens >= kP2PVec8ChunkMinTokens) {
+            if (p32_bulk_f32_ok(stream, s, a.num_tokens, a.hidden)) return R::BulkF32;
+            if (has_chunk_channel(s)) return R::Vec8Chunked;
+        }
+        if (p32_1wg_eligible(s, a)) return R::Vec8FastP32;
+    }
     if (use_wire_bf16) return R::Wbf16;
     return h8 ? R::Vec8 : R::Scalar;
 }
@@ -3915,6 +5095,27 @@ bool route_log_p20_enabled() noexcept {
         return !(e != nullptr && std::string_view(e) == "0");
     }();
     return on;
+}
+
+// [P32] MAGNETO_Q4_P2P_ROUTE_LOG_P20=1 (exactly "1"; unlike the P20 line this one is OFF by default): ONE stderr line per distinct (T,
+// wire_bf16, recurrent, capturing, route) of every call that still reaches Vec8 / Vec8FastP32 (Slot 1 reads the exact T distribution).
+// Host side only, bounded (256 distinct keys), never perturbs the launch sequence.
+void log_vec8_p32_route_once(const P2PAllReduceHcWriteArgs& a, bool capturing, P2PHcWriteRoute r) noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_ROUTE_LOG_P20");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    if (!on) return;
+    static std::mutex                                       mu;
+    static std::set<std::tuple<uint32_t, int, int, int, int>> seen;
+    const std::tuple<uint32_t, int, int, int, int>          key(a.num_tokens, a.wire_bf16 ? 1 : 0, a.recurrent ? 1 : 0,
+                                                       capturing ? 1 : 0, static_cast<int>(r));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() >= 256u || !seen.insert(key).second) return;
+    }
+    std::fprintf(stderr, "[p2p_allreduce] route-log P32: T=%u wire_bf16=%d recurrent=%d capturing=%d route=%s\n", a.num_tokens,
+                 a.wire_bf16 ? 1 : 0, a.recurrent ? 1 : 0, capturing ? 1 : 0, p2p_hc_write_route_name(r));
 }
 
 // ONE stderr line per distinct (reason, vec8 flavour) per process; a pure host-side diagnostic (no device state, no enqueue), so it
@@ -4063,6 +5264,88 @@ Status pipe_mhc_chunk_seq(HipStream& stream, const P2PAllReduceState& s, void* y
     return hip_err(hipGetLastError(), "bulk_i8_pipe(reduce + ack)");
 }
 
+// ---- [P30] MAGNETO_Q4_P2P_SDMA_PULL_P30: lossless zero-CU PULL SDMA AllReduce (see the header block) --------------------------------
+// Own channel: flag bank 6 (READY, ACK; 64 B words written only by the peer) + the pull call counter in the error line
+// (ctrl + kP2PCtrlPullP30Offset). n = counter + 1 is the call number; every flag value is a monotone call number (waits are >= n).
+struct P2PPullCtlParams {
+    uint64_t* peer_flags;   // PEER bank 6: [0] = READY, [kP2PFlagStrideU64] = ACK
+    uint64_t* local_flags;  // own bank 6 (written by the peer)
+    uint64_t* seq;          // own pull call counter
+    uint32_t* err;          // own error word
+    uint64_t  spin_limit;
+};
+
+// One-thread flag kernels (grid 1 x 32; only thread 0 works, no barrier):
+//   kPhase 0 (K_ready, launch stream): SYSTEM release, then peer.READY = n ("my partial is complete in VRAM"). Post only.
+//   kPhase 1 (K_wait,  launch stream): wait own READY >= n (relaxed SYSTEM polls, s_sleep(1) per failed poll, one SYSTEM acquire).
+//   kPhase 2 (K_ack,   COPY stream)  : peer.ACK = n ("I finished reading your partial"; the copies precede it in stream order). Post
+//                                      only: the copy stream NEVER waits on the peer.
+//   kPhase 3 (K_fin,   launch stream): wait own ACK >= n (the peer finished reading OUR partial), then counter = n (also after a
+//                                      timeout, so both ranks stay in lockstep).
+template <uint32_t kPhase>
+__global__ __launch_bounds__(32) void k_p2p_pull_ctl_p30(P2PPullCtlParams p) {
+    static_assert(kPhase <= 3u, "pull ctl: 0 = ready, 1 = wait ready, 2 = ack (copy stream), 3 = wait ack + advance");
+    if (threadIdx.x != 0u) return;
+    const uint64_t n = __hip_atomic_load(p.seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    if constexpr (kPhase == 0u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // "" = system scope: earlier stores of the stream visible to the peer's SDMA
+#endif
+        __hip_atomic_store(p.peer_flags, n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if constexpr (kPhase == 1u) {
+        (void)p2p_wait_flag(p.local_flags, n, p.spin_limit, 1u, p.err);
+    } else if constexpr (kPhase == 2u) {
+        __hip_atomic_store(p.peer_flags + kP2PFlagStrideU64, n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+        (void)p2p_spin_flag(p.local_flags + kP2PFlagStrideU64, n, p.spin_limit, 1u, p.err);
+        __hip_atomic_store(p.seq, n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+struct P2PPullReduceParams {
+    const uint8_t* own;    // own partial, slice base
+    const uint8_t* peer;   // landing (the pulled peer partial), slice base; may equal y_out exactly (in-place, same element size)
+    uint8_t*       y_out;  // slice base
+    uint64_t       n_vec;  // 8-element vectors of the slice
+    uint32_t*      err;
+    uint32_t       rank;   // 0 | 1: y = x_rank0 + x_rank1 in this FIXED order on both ranks
+};
+
+// y = f32(x_rank0) + f32(x_rank1) (+ 1x RNE to BF16), 8 elements per thread, grid-stride. Same element -> same thread, so the
+// in-place form (peer == y_out) is race-free. Legacy-reduce contract: an earlier timeout (error word) skips everything (uniform);
+// every wave acquires (SYSTEM) before reading the SDMA-written landing buffer.
+template <bool kInBf16, bool kOutBf16>
+__global__ __launch_bounds__(kBulkThreads) void k_p2p_pull_reduce_p30(P2PPullReduceParams q) {
+    if (__hip_atomic_load(q.err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) return;
+    p2p_acquire_system();
+    const bool     r0     = (q.rank == 0u);
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t v = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < q.n_vec; v += stride) {
+        float a[8];
+        float b[8];
+        float y[8];
+        load_f32<kInBf16, 8u>(q.own, v, a);
+        load_f32<kInBf16, 8u>(q.peer, v, b);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) y[j] = (r0 ? a[j] : b[j]) + (r0 ? b[j] : a[j]);
+        store_f32<kOutBf16, 8u>(q.y_out, v, y);
+    }
+}
+
+std::atomic<int>      g_p2p_sdma_pull_p30_override{-1};  // MAGNETO_Q4_P2P_SDMA_PULL_P30 test override (-1 env / default on)
+std::atomic<uint64_t> g_p2p_sdma_pull_p30_launches{0u};  // successful pull calls (begin)
+
+P2PPullCtlParams pull_ctl_params(const P2PAllReduceState& s) {
+    auto* const      ctrl = static_cast<uint8_t*>(s.ctrl.dev_ptr());
+    P2PPullCtlParams p{};
+    p.peer_flags  = static_cast<uint64_t*>(s.peer_flags.dev_ptr) + kP2PPullFlagsOffsetU64;
+    p.local_flags = static_cast<uint64_t*>(s.flags.dev_ptr()) + kP2PPullFlagsOffsetU64;
+    p.seq         = reinterpret_cast<uint64_t*>(ctrl + kP2PCtrlPullP30Offset);
+    p.err         = reinterpret_cast<uint32_t*>(ctrl + kP2PCtrlSeqBytes);
+    p.spin_limit  = s.spin_limit;
+    return p;
+}
+
 } // namespace
 
 // ============================================================================
@@ -4108,6 +5391,12 @@ Status p2p_allreduce_create(HipDevice& dev, int32_t rank, uint64_t max_payload_b
     }
     if (Status st = dev.alloc_finegrained(kP2PFlagsBytes, &s.flags); !st.ok()) return st;
     if (Status st = dev.alloc_device(kP2PCtrlBytes, &s.ctrl); !st.ok()) return st;
+    // [P31] mwg sub-channel (fine-grained: its flag and data words are written by the peer). Non-fatal: a failure leaves the buffer
+    // empty, `mwg_connected` then stays false on BOTH ranks and the decode dispatch keeps the 1wg kernels.
+    if (!dev.alloc_finegrained(kP2PMwgBytes, &s.mwg).ok()) {
+        s.mwg.reset();
+        (void)hipGetLastError();
+    }
 
     HipStream& stream = dev.compute_stream();
     if (Status st = stream.memset_async(s.recv.view(), 0u, s.recv.size()); !st.ok()) return st;
@@ -4157,6 +5446,11 @@ Status p2p_allreduce_connect(P2PAllReduceState& a, P2PAllReduceState& b) {
     a.bulk_connected = b.bulk_connected = (a.bulk_capable() && b.bulk_capable());
     // Mode 4 additionally needs the copy stream + events on BOTH ranks (symmetric decision).
     a.pipe_connected = b.pipe_connected = (a.pipe_capable() && b.pipe_capable());
+    // [P31] mwg sub-channel on BOTH ranks (symmetric decision).
+    const bool mwg_ok = a.mwg.valid() && b.mwg.valid() && a.mwg.size() >= kP2PMwgBytes && b.mwg.size() >= kP2PMwgBytes;
+    a.peer_mwg        = mwg_ok ? b.mwg.view() : DeviceView{};
+    b.peer_mwg        = mwg_ok ? a.mwg.view() : DeviceView{};
+    a.mwg_connected = b.mwg_connected = mwg_ok;
     return Status::Ok();
 }
 
@@ -4167,6 +5461,9 @@ Status p2p_allreduce_connect_loopback(P2PAllReduceState& s) {
     s.peer_device_id = s.device_id;
     s.bulk_connected = s.bulk_capable();
     s.pipe_connected = s.pipe_capable();
+    // [P31] mwg sub-channel: the peer is this rank itself.
+    s.mwg_connected = s.mwg.valid() && s.mwg.size() >= kP2PMwgBytes;
+    s.peer_mwg      = s.mwg_connected ? s.mwg.view() : DeviceView{};
     return Status::Ok();
 }
 
@@ -4319,15 +5616,35 @@ Status launch_p2p_allreduce_hc_write(HipStream& stream, const P2PAllReduceState&
     //   chunk flag bank 2); else the legacy wbf16 / vec8 / scalar main-channel kernel.
     const bool            capturing = stream_capturing(stream);
     const P2PHcWriteRoute route     = hc_write_route_impl(stream, s, a, capturing);
+    if ((route == P2PHcWriteRoute::BulkF32 || route == P2PHcWriteRoute::Vec8Chunked) && p32_route_active() &&
+        hc_write_route_impl(stream, s, a, capturing, /*allow_p32=*/false) == P2PHcWriteRoute::Vec8) {
+        g_p2p_vec8_fast_p32_reroutes.fetch_add(1u, std::memory_order_relaxed);  // [P32] a vec8 call this knob rerouted (host enqueue)
+    }
     if (!use_wire_bf16 && a.num_tokens >= kP2PBulkF32MinTokens &&
         (route == P2PHcWriteRoute::Vec8 || route == P2PHcWriteRoute::Vec8Chunked)) {
         log_f32_vec8_route_once(stream, s, a, route);  // [P20-W4] diagnostic only (host side, once per reason)
+    }
+    if (route == P2PHcWriteRoute::Vec8 || route == P2PHcWriteRoute::Vec8FastP32) {
+        log_vec8_p32_route_once(a, capturing, route);  // [P32] exact (T, wire, recurrent, capturing, route), MAGNETO_Q4_P2P_ROUTE_LOG_P20=1
     }
     const hipStream_t hs      = static_cast<hipStream_t>(stream.native_handle());
     const uint64_t    wire_i8 = ne + (ne / 32u);
     switch (route) {
         case P2PHcWriteRoute::None:
             return Status::Ok();
+        case P2PHcWriteRoute::BulkPipeP31: {
+            const int wire = p31_route_wire(stream, s, a, capturing);  // same pure inputs as the routing decision
+            if (wire < 0) return bad("launch_hc_write: P31 route without a P31 wire (internal)");
+            Status st = launch_hc_write_bulk_pipe_p31(stream, s, prm, a.round_bf16, a.num_tokens, a.hidden, wire, a.input);
+            if (st.ok()) {
+                g_p2p_pf_bulk_all_p31_launches.fetch_add(1u, std::memory_order_relaxed);
+                (wire == kP31WireF32    ? g_p2p_pf_bulk_all_p31_f32_launches
+                 : wire == kP31WireBf16 ? g_p2p_pf_bulk_all_p31_bf16_launches
+                                        : g_p2p_pf_bulk_all_p31_i8_launches)
+                    .fetch_add(1u, std::memory_order_relaxed);
+            }
+            return st;
+        }
         case P2PHcWriteRoute::Wi8: {
             P2PHcWi8Params wp{};
             wp.base = prm;
@@ -4359,6 +5676,15 @@ Status launch_p2p_allreduce_hc_write(HipStream& stream, const P2PAllReduceState&
             launch_hc_write_vec8_chunked_dispatch(hs, s.num_blocks, cprm, a.round_bf16);
             return hip_err(hipGetLastError(), "launch_p2p_allreduce_hc_write(vec8 chunked, hipLaunchKernelGGL)");
         }
+        case P2PHcWriteRoute::Vec8FastP32: {
+            P2PHcWrite1wgP32Params q{};
+            q.base       = prm;
+            q.num_blocks = s.num_blocks;
+            launch_hc_write_1wg_p32_dispatch(hs, a.num_tokens, q, a.round_bf16);
+            const hipError_t e32 = hipGetLastError();
+            if (e32 == hipSuccess) g_p2p_vec8_fast_p32_launches.fetch_add(1u, std::memory_order_relaxed);
+            return hip_err(e32, "launch_p2p_allreduce_hc_write(vec8 fast p32, hipLaunchKernelGGL)");
+        }
         case P2PHcWriteRoute::Scalar:
         case P2PHcWriteRoute::Vec8:
         case P2PHcWriteRoute::Wbf16:
@@ -4385,6 +5711,8 @@ const char* p2p_hc_write_route_name(P2PHcWriteRoute r) noexcept {
         case P2PHcWriteRoute::BulkI8: return "bulk_i8";
         case P2PHcWriteRoute::BulkPipeI8: return "bulk_pipe_i8";
         case P2PHcWriteRoute::Wi8: return "wi8";
+        case P2PHcWriteRoute::BulkPipeP31: return "bulk_pipe_p31";
+        case P2PHcWriteRoute::Vec8FastP32: return "k_p2p_allreduce_hc_write_1wg_p32";
     }
     return "?";
 }
@@ -4476,15 +5804,28 @@ Status launch_p2p_allreduce_hc_write_norm(HipStream& stream, const P2PAllReduceS
         const bool use_wide = !use_shard && (wg_per_tok == 1u || wg_per_tok == 2u) && p2p_1wg_wide_p20();
         // [P25] MAGNETO_P2P_HC_NORM_P25 (default 1): 2-WG/token x 512-thread single-copy push / single-flag wait on the shard
         // sub-channel (0-bit-diff). With override == -1, yields when an explicit legacy 1wg test override or opt-in mode is pinned.
-        const int  ov_p25      = g_p2p_hc_norm_p25_override.load(std::memory_order_relaxed);
-        const bool legacy_pin  = use_shard || use_wide || p2p_1wg_mode() != 2 || p2p_1wg_prefetch() ||
-                                p2p_dec_mhc_p2p_p23_enabled() ||
-                                g_p2p_1wg_override.load(std::memory_order_relaxed) >= 0 ||
-                                g_p2p_1wg_shard_override.load(std::memory_order_relaxed) >= 0 ||
-                                g_p2p_1wg_wide_p20_override.load(std::memory_order_relaxed) >= 0 ||
-                                g_p2p_dec_mhc_p2p_p23_override.load(std::memory_order_relaxed) >= 0 ||
-                                g_p2p_1wg_prefetch_override.load(std::memory_order_relaxed) >= 0;
-        const bool use_p25_1wg = (ov_p25 > 0) || (ov_p25 < 0 && p2p_hc_norm_p25_env() && !legacy_pin);
+        const bool use_p25_1wg = p2p_p25_1wg_selected(use_shard, use_wide);
+        // [P31] MAGNETO_Q4_DEC_P2P_MWG_P31: 4 WGs / token on the state's own mwg sub-channel (h' / hn 0-bit-diff vs every 1wg kernel).
+        if (mwg_p31_selected(s, a.num_tokens, wg_per_tok, use_shard, use_wide, use_p25_1wg)) {
+            P2PHcNormParams mp = prm;
+            uint8_t* const  lm = static_cast<uint8_t*>(s.mwg.dev_ptr());
+            uint8_t* const  pm = static_cast<uint8_t*>(s.peer_mwg.dev_ptr);
+            mp.peer_recv       = pm + kP2PMwgDataOffset;
+            mp.local_recv      = lm + kP2PMwgDataOffset;
+            mp.peer_flags      = reinterpret_cast<uint64_t*>(pm);
+            mp.local_flags     = reinterpret_cast<uint64_t*>(lm);
+            mp.seq             = reinterpret_cast<uint64_t*>(lm + kP2PMwgSeqOffset);
+            mp.slot_bytes      = kP2PMwgSlotBytes;
+            const uint32_t wb  = p31_setup_l2_warm(mp, a);
+            launch_hc_norm_mwg_p31_dispatch(static_cast<hipStream_t>(stream.native_handle()), a.num_tokens, mp, a.round_bf16,
+                                            a.wire_bf16, wb);
+            const hipError_t e31 = hipGetLastError();
+            if (e31 == hipSuccess) {
+                g_p2p_dec_mwg_p31_launches.fetch_add(1u, std::memory_order_relaxed);
+                if (wb != 0u) g_p2p_dec_mhc_p2p_p23_warm_launches.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return hip_err(e31, "launch_p2p_allreduce_hc_write_norm(mwg p31, hipLaunchKernelGGL)");
+        }
         if (use_p25_1wg) {
             prm.peer_recv   = static_cast<uint8_t*>(s.peer_recv.dev_ptr) + 2u * s.slot_bytes + kP2P1wgShardRecvOffset;
             prm.local_recv  = static_cast<const uint8_t*>(s.recv.dev_ptr()) + 2u * s.slot_bytes + kP2P1wgShardRecvOffset;
@@ -4534,6 +5875,43 @@ Status launch_p2p_allreduce_hc_write_norm(HipStream& stream, const P2PAllReduceS
             prm.warm0_lines = lines(a.l2_warm0, a.l2_warm0_bytes, prm.warm0);
             prm.warm1_lines = lines(a.l2_warm1, a.l2_warm1_bytes, prm.warm1);
             if (prm.warm0_lines + prm.warm1_lines != 0u) warm_blocks = kP2PL2WarmBlocks;
+        }
+        // [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 (default 1): the barrier-lean shard kernel (same sub-channel, wire protocol and grid as
+        // the legacy shard instantiation below; h' / hn 0-bit-diff). Non-shard 1wg dispatches are unaffected.
+        if (use_shard && p2p_1wg_opt_p29_enabled()) {
+            launch_hc_norm_1wg_shard_p29_dispatch(static_cast<hipStream_t>(stream.native_handle()), a.num_tokens, prm,
+                                                  a.round_bf16, a.wire_bf16, warm_blocks);
+            const hipError_t e29 = hipGetLastError();
+            if (e29 == hipSuccess) {
+                g_p2p_1wg_opt_p29_launches.fetch_add(1u, std::memory_order_relaxed);
+                if (warm_blocks != 0u) g_p2p_dec_mhc_p2p_p23_warm_launches.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return hip_err(e29, "launch_p2p_allreduce_hc_write_norm(1wg shard p29, hipLaunchKernelGGL)");
+        }
+        // [P29-W2] MAGNETO_Q4_P2P_1WG_G1_P29W2 (default 1): the barrier-lean NON-shard kernel (same 1wg channel, wire protocol and grid
+        // as the legacy G = 1 / 2 instantiation below; h' / hn 0-bit-diff). P25 / wide / shard keep precedence (already returned or
+        // excluded above); G = 4 (1wg mode 4, T <= kP2P1wg4MaxTokens) keeps the legacy kernel.
+        if (!use_shard && (wg_per_tok == 1u || wg_per_tok == 2u) && p2p_1wg_g1_p29w2_enabled()) {
+            launch_hc_norm_1wg_opt_p29w2_dispatch(static_cast<hipStream_t>(stream.native_handle()), a.num_tokens, wg_per_tok, prm,
+                                                  a.round_bf16, a.wire_bf16, warm_blocks);
+            const hipError_t e29w2 = hipGetLastError();
+            if (e29w2 == hipSuccess) {
+                g_p2p_1wg_g1_p29w2_launches.fetch_add(1u, std::memory_order_relaxed);
+                if (warm_blocks != 0u) g_p2p_dec_mhc_p2p_p23_warm_launches.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return hip_err(e29w2, "launch_p2p_allreduce_hc_write_norm(1wg opt p29w2, hipLaunchKernelGGL)");
+        }
+        // [P32] MAGNETO_Q4_P2P_1WG_OPT_P32 (opt-in default 0 after P32 Slot 1 showed +2.7 us regression): prefetch-lean instantiation of the legacy NON-shard kernel (same channel / wire
+        // protocol / grid; h' / hn 0-bit-diff). Shard (P29 off) keeps the legacy kernel.
+        if (!use_shard && p2p_1wg_opt_p32_enabled()) {
+            launch_hc_norm_1wg_p32_dispatch(static_cast<hipStream_t>(stream.native_handle()), a.num_tokens, wg_per_tok, prm,
+                                            a.round_bf16, a.wire_bf16, warm_blocks);
+            const hipError_t e32 = hipGetLastError();
+            if (e32 == hipSuccess) {
+                g_p2p_1wg_opt_p32_launches.fetch_add(1u, std::memory_order_relaxed);
+                if (warm_blocks != 0u) g_p2p_dec_mhc_p2p_p23_warm_launches.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return hip_err(e32, "launch_p2p_allreduce_hc_write_norm(1wg opt p32, hipLaunchKernelGGL)");
         }
         launch_hc_norm_1wg_dispatch(static_cast<hipStream_t>(stream.native_handle()), a.num_tokens, wg_per_tok, prm,
                                     a.round_bf16, a.wire_bf16, use_shard, warm_blocks);
@@ -4803,6 +6181,128 @@ uint64_t p2p_hc_norm_p25_launches_for_test() noexcept {
 
 void p2p_reset_hc_norm_p25_launches_for_test() noexcept {
     g_p2p_hc_norm_p25_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 (default 1; exactly "0" disables; p2p_allreduce.hpp) ----
+bool p2p_1wg_opt_p29_enabled() noexcept {
+    const int ov = g_p2p_1wg_opt_p29_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return p2p_1wg_opt_p29_env();
+}
+
+void p2p_set_1wg_opt_p29_override_for_test(int mode) noexcept {
+    g_p2p_1wg_opt_p29_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int p2p_get_1wg_opt_p29_override_for_test() noexcept {
+    return g_p2p_1wg_opt_p29_override.load(std::memory_order_relaxed);
+}
+
+uint64_t p2p_1wg_opt_p29_launches_for_test() noexcept {
+    return g_p2p_1wg_opt_p29_launches.load(std::memory_order_relaxed);
+}
+
+void p2p_reset_1wg_opt_p29_launches_for_test() noexcept {
+    g_p2p_1wg_opt_p29_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool p2p_hc_write_norm_uses_1wg_opt_p29(const P2PAllReduceState& s, uint32_t num_tokens) noexcept {
+    // Mirrors launch_p2p_allreduce_hc_write_norm: 1wg channel, effective G == 2 via the shard decision, P25 precedence, knob.
+    if (!has_1wg_channel(s)) return false;
+    if (p2p_hc_write_norm_1wg_effective_blocks_per_token(num_tokens) != 2u) return false;
+    if (!(p2p_1wg_mode() == 2 && p2p_1wg_shard_p18())) return false;  // use_shard (=> use_wide == false)
+    if (p2p_p25_1wg_selected(/*use_shard=*/true, /*use_wide=*/false)) return false;
+    return p2p_1wg_opt_p29_enabled();
+}
+
+// ---- [P29-W2] MAGNETO_Q4_P2P_1WG_G1_P29W2 (default 1; exactly "0" disables; p2p_allreduce.hpp) ----
+// ---- [P32] MAGNETO_Q4_P2P_VEC8_FAST_P32 (default 1; "0" disables) / MAGNETO_Q4_P2P_1WG_OPT_P32 (opt-in default 0; "1" enables; p2p_allreduce.hpp) ----
+bool p2p_vec8_fast_p32() noexcept {
+    const int ov = g_p2p_vec8_fast_p32_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return p2p_vec8_fast_p32_env();
+}
+
+void p2p_set_vec8_fast_p32_override_for_test(int mode) noexcept {
+    g_p2p_vec8_fast_p32_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int p2p_get_vec8_fast_p32_override_for_test() noexcept {
+    return g_p2p_vec8_fast_p32_override.load(std::memory_order_relaxed);
+}
+
+uint64_t p2p_vec8_fast_p32_launches_for_test() noexcept {
+    return g_p2p_vec8_fast_p32_launches.load(std::memory_order_relaxed);
+}
+
+void p2p_reset_vec8_fast_p32_launches_for_test() noexcept {
+    g_p2p_vec8_fast_p32_launches.store(0u, std::memory_order_relaxed);
+}
+
+uint64_t p2p_vec8_fast_p32_reroutes_for_test() noexcept {
+    return g_p2p_vec8_fast_p32_reroutes.load(std::memory_order_relaxed);
+}
+
+void p2p_reset_vec8_fast_p32_reroutes_for_test() noexcept {
+    g_p2p_vec8_fast_p32_reroutes.store(0u, std::memory_order_relaxed);
+}
+
+bool p2p_1wg_opt_p32_enabled() noexcept {
+    const int ov = g_p2p_1wg_opt_p32_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return p2p_1wg_opt_p32_env();
+}
+
+void p2p_set_1wg_opt_p32_override_for_test(int mode) noexcept {
+    g_p2p_1wg_opt_p32_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int p2p_get_1wg_opt_p32_override_for_test() noexcept {
+    return g_p2p_1wg_opt_p32_override.load(std::memory_order_relaxed);
+}
+
+uint64_t p2p_1wg_opt_p32_launches_for_test() noexcept {
+    return g_p2p_1wg_opt_p32_launches.load(std::memory_order_relaxed);
+}
+
+void p2p_reset_1wg_opt_p32_launches_for_test() noexcept {
+    g_p2p_1wg_opt_p32_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool p2p_1wg_g1_p29w2_enabled() noexcept {
+    const int ov = g_p2p_1wg_g1_p29w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return p2p_1wg_g1_p29w2_env();
+}
+
+void set_p2p_1wg_g1_p29w2_override_for_test(int mode) noexcept {
+    g_p2p_1wg_g1_p29w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int get_p2p_1wg_g1_p29w2_override_for_test() noexcept {
+    return g_p2p_1wg_g1_p29w2_override.load(std::memory_order_relaxed);
+}
+
+uint64_t p2p_1wg_g1_p29w2_launches_for_test() noexcept {
+    return g_p2p_1wg_g1_p29w2_launches.load(std::memory_order_relaxed);
+}
+
+void reset_p2p_1wg_g1_p29w2_launches_for_test() noexcept {
+    g_p2p_1wg_g1_p29w2_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool p2p_hc_write_norm_uses_1wg_g1_p29w2(const P2PAllReduceState& s, uint32_t num_tokens) noexcept {
+    // Mirrors launch_p2p_allreduce_hc_write_norm: 1wg channel, effective G in {1, 2}, not shard, not wide, P25 precedence, knob.
+    // (num_tokens == 0 / > kP2P1wgMaxTokens: effective G == 0 -> false, as the launcher's no-op / main-channel paths.)
+    if (!has_1wg_channel(s)) return false;
+    const uint32_t g = p2p_hc_write_norm_1wg_effective_blocks_per_token(num_tokens);
+    if (g != 1u && g != 2u) return false;
+    const bool use_shard = (g == 2u) && p2p_1wg_mode() == 2 && p2p_1wg_shard_p18();
+    if (use_shard) return false;
+    const bool use_wide = p2p_1wg_wide_p20();  // (g == 1 || g == 2) && !use_shard already hold
+    if (use_wide) return false;
+    if (p2p_p25_1wg_selected(/*use_shard=*/false, /*use_wide=*/false)) return false;
+    return p2p_1wg_g1_p29w2_enabled();
 }
 
 bool p2p_sdma_bulk_p17() noexcept {
@@ -5142,6 +6642,264 @@ Status launch_p2p_bulk_i8_pipe_finish(HipStream& stream, const P2PAllReduceState
     }
     h.active = false;
     return Status::Ok();
+}
+
+// ---- [P30] MAGNETO_Q4_P2P_SDMA_PULL_P30 ------------------------------------------------------------------------------------------
+
+bool p2p_sdma_pull_p30_enabled() noexcept {
+    const int ov = g_p2p_sdma_pull_p30_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_SDMA_PULL_P30");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';  // [P30] pruned to opt-in default 0
+    }();
+    return on;
+}
+void p2p_set_sdma_pull_p30_override_for_test(int mode) noexcept {
+    g_p2p_sdma_pull_p30_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      p2p_get_sdma_pull_p30_override_for_test() noexcept { return g_p2p_sdma_pull_p30_override.load(std::memory_order_relaxed); }
+uint64_t p2p_sdma_pull_p30_launches_for_test() noexcept { return g_p2p_sdma_pull_p30_launches.load(std::memory_order_relaxed); }
+void     p2p_reset_sdma_pull_p30_launches_for_test() noexcept { g_p2p_sdma_pull_p30_launches.store(0u, std::memory_order_relaxed); }
+
+bool p2p_pull_sdma_p30_supported(HipStream& stream, const P2PAllReduceState& s, uint32_t num_tokens, uint32_t hidden) noexcept {
+    if (!p2p_sdma_pull_p30_enabled()) return false;
+    if (num_tokens == 0u || hidden == 0u || (hidden & 7u) != 0u) return false;
+    if (!s.connected() || !has_chunk_channel(s)) return false;  // flag bank 6 + ctrl on BOTH ranks (kP2PFlagsBytes / kP2PCtrlBytes)
+    if (!s.pipe_connected || !s.pipe_capable() || s.copy_stream == nullptr) return false;  // private copy stream + same-device events
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) return false;
+    if (stream_capturing(stream)) return false;  // eager only: the copies / events are never captured
+    return s.copy_stream->native_handle() != stream.native_handle();
+}
+
+Status launch_p2p_pull_sdma_p30_begin(HipStream& stream, const P2PAllReduceState& s, const P2PPullSdmaArgs& a,
+                                      P2PPullSdmaHandle* handle) {
+    if (handle == nullptr) return bad("pull_sdma_p30: handle is null");
+    *handle = P2PPullSdmaHandle{};
+    if (!s.connected()) return bad("pull_sdma_p30: state is not created + connected");
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) return bad("pull_sdma_p30: stream device != state device");
+    if (a.num_tokens == 0u) return Status::Ok();  // symmetric no-op (no launch, no counter advance; the handle stays inactive)
+    if (a.hidden == 0u || (a.hidden & 7u) != 0u) return bad("pull_sdma_p30: hidden must be a non-zero multiple of 8");
+    const bool     in_bf16  = (a.in_dtype == P2PDType::BF16);
+    const uint64_t ne       = uint64_t(a.num_tokens) * a.hidden;
+    const uint64_t in_size  = ne * (in_bf16 ? 2u : 4u);
+    const uint64_t out_size = ne * (a.out_bf16 ? 2u : 4u);
+    if (!a.input.valid() || a.input.size < in_size || !aligned16(a.input.dev_ptr)) return bad("pull_sdma_p30: input too small / unaligned");
+    if (!a.peer_input.valid() || a.peer_input.size < in_size || !aligned16(a.peer_input.dev_ptr)) {
+        return bad("pull_sdma_p30: peer_input too small / unaligned");
+    }
+    if (!a.y_out.valid() || a.y_out.size < out_size || !aligned16(a.y_out.dev_ptr)) return bad("pull_sdma_p30: y_out too small / unaligned");
+    DeviceView landing = a.landing;
+    if (!landing.valid()) {
+        if (in_bf16 != a.out_bf16) return bad("pull_sdma_p30: a null landing view needs in / out of the same element size");
+        landing = a.y_out;
+    } else {
+        if (landing.size < in_size || !aligned16(landing.dev_ptr)) return bad("pull_sdma_p30: landing too small / unaligned");
+        const bool exact_inplace = landing.dev_ptr == a.y_out.dev_ptr && in_bf16 == a.out_bf16;
+        if (!exact_inplace && overlaps(landing.dev_ptr, in_size, a.y_out.dev_ptr, out_size)) {
+            return bad("pull_sdma_p30: landing partially overlaps y_out");
+        }
+    }
+    // The peer may read `input` until K_fin, i.e. after our reduces stored y_out: input must not overlap y_out / landing.
+    if (overlaps(a.input.dev_ptr, in_size, a.y_out.dev_ptr, out_size) || overlaps(a.input.dev_ptr, in_size, landing.dev_ptr, in_size)) {
+        return bad("pull_sdma_p30: input overlaps y_out / landing");
+    }
+    if (overlaps(landing.dev_ptr, in_size, s.recv.dev_ptr(), s.recv.size()) ||
+        overlaps(landing.dev_ptr, in_size, s.local_send.dev_ptr(), s.local_send.size()) ||
+        overlaps(a.y_out.dev_ptr, out_size, s.recv.dev_ptr(), s.recv.size()) ||
+        overlaps(a.y_out.dev_ptr, out_size, s.local_send.dev_ptr(), s.local_send.size())) {
+        return bad("pull_sdma_p30: landing / y_out overlap the state's wire buffers");
+    }
+    if (!p2p_pull_sdma_p30_supported(stream, s, a.num_tokens, a.hidden)) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "p2p_allreduce: pull_sdma_p30: call not eligible (knob off, capturing, no private copy stream / events, "
+                           "stream == copy stream, or bad hidden); nothing was enqueued");
+    }
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs   = static_cast<hipStream_t>(stream.native_handle());
+    HipStream&        cs   = *s.copy_stream;
+    const hipStream_t cs_h = static_cast<hipStream_t>(cs.native_handle());
+    const P2PPullCtlParams cp = pull_ctl_params(s);
+
+    // hs: K_ready (post, never waits) -> K_wait (one sleeping wave) -> record pack_ev[0]
+    hipLaunchKernelGGL((k_p2p_pull_ctl_p30<0u>), dim3(1), dim3(32), 0, hs, cp);
+    if (Status st = hip_err(hipGetLastError(), "pull_sdma_p30(ready)"); !st.ok()) return st;
+    hipLaunchKernelGGL((k_p2p_pull_ctl_p30<1u>), dim3(1), dim3(32), 0, hs, cp);
+    if (Status st = hip_err(hipGetLastError(), "pull_sdma_p30(wait ready)"); !st.ok()) return st;
+    if (Status st = stream.record_event(*s.pack_ev[0]); !st.ok()) return st;
+
+    // cs: wait pack_ev[0] (same device) -> pull slice 0 -> record pack_ev[1] -> pull slice 1 -> K_ack (post only) -> copy_done_ev
+    P2PPullSdmaHandle h;
+    h.state      = &s;
+    h.stream     = stream.native_handle();
+    h.input      = a.input.dev_ptr;
+    h.landing    = landing.dev_ptr;
+    h.y_out      = a.y_out.dev_ptr;
+    h.num_tokens = a.num_tokens;
+    h.hidden     = a.hidden;
+    h.in_bf16    = in_bf16;
+    h.out_bf16   = a.out_bf16;
+    h.tok_off[0] = 0u;
+    h.tok_cnt[0] = (a.num_tokens + 1u) / 2u;
+    h.tok_off[1] = h.tok_cnt[0];
+    h.tok_cnt[1] = a.num_tokens - h.tok_cnt[0];
+    const uint64_t row_bytes = uint64_t(a.hidden) * (in_bf16 ? 2u : 4u);
+    if (Status st = cs.wait_event(*s.pack_ev[0]); !st.ok()) return st;
+    for (uint32_t q = 0u; q < kP2PPullSlices; ++q) {
+        const uint64_t off   = uint64_t(h.tok_off[q]) * row_bytes;
+        const uint64_t bytes = uint64_t(h.tok_cnt[q]) * row_bytes;
+        if (bytes != 0u) {
+            if (Status st = cs.copy_peer_async(a.peer_input.slice(off, bytes), s.peer_device_id, landing.slice(off, bytes), s.device_id,
+                                               bytes);
+                !st.ok()) {
+                return st;
+            }
+        }
+        if (q == 0u) {
+            if (Status st = cs.record_event(*s.pack_ev[1]); !st.ok()) return st;
+        }
+    }
+    hipLaunchKernelGGL((k_p2p_pull_ctl_p30<2u>), dim3(1), dim3(32), 0, cs_h, cp);
+    if (Status st = hip_err(hipGetLastError(), "pull_sdma_p30(ack)"); !st.ok()) return st;
+    if (Status st = cs.record_event(*s.copy_done_ev); !st.ok()) return st;
+
+    h.next   = 0u;
+    h.active = true;
+    *handle  = h;
+    g_p2p_sdma_pull_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+Status launch_p2p_pull_sdma_p30_slice(HipStream& stream, const P2PAllReduceState& s, P2PPullSdmaHandle& h, uint32_t q) {
+    if (!h.active) return Status::Ok();  // T == 0 no-op handle
+    if (h.state != &s) return bad("pull_sdma_p30: slice on a different state");
+    if (h.stream != stream.native_handle()) return bad("pull_sdma_p30: slice must use the begin stream");
+    if (q >= kP2PPullSlices || q != h.next) return bad("pull_sdma_p30: slices must be reduced in order 0, 1");
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    // Same-device events only: slice 0 landed (pack_ev[1]) / every copy + the ACK post done (copy_done_ev).
+    if (Status st = stream.wait_event(q == 0u ? *s.pack_ev[1] : *s.copy_done_ev); !st.ok()) return st;
+    if (h.tok_cnt[q] != 0u) {
+        const uint64_t      e0 = uint64_t(h.tok_off[q]) * h.hidden;
+        const uint64_t      ib = h.in_bf16 ? 2u : 4u;
+        const uint64_t      ob = h.out_bf16 ? 2u : 4u;
+        P2PPullReduceParams rp{};
+        rp.own   = static_cast<const uint8_t*>(h.input) + e0 * ib;
+        rp.peer  = static_cast<const uint8_t*>(h.landing) + e0 * ib;
+        rp.y_out = static_cast<uint8_t*>(h.y_out) + e0 * ob;
+        rp.n_vec = (uint64_t(h.tok_cnt[q]) * h.hidden) / 8u;
+        rp.err   = pull_ctl_params(s).err;
+        rp.rank  = static_cast<uint32_t>(s.rank);
+        if (h.in_bf16 && h.out_bf16) {
+            hipLaunchKernelGGL((k_p2p_pull_reduce_p30<true, true>), dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, rp);
+        } else if (h.in_bf16) {
+            hipLaunchKernelGGL((k_p2p_pull_reduce_p30<true, false>), dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, rp);
+        } else if (h.out_bf16) {
+            hipLaunchKernelGGL((k_p2p_pull_reduce_p30<false, true>), dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, rp);
+        } else {
+            hipLaunchKernelGGL((k_p2p_pull_reduce_p30<false, false>), dim3(kBulkBlocks), dim3(kBulkThreads), 0, hs, rp);
+        }
+        if (Status st = hip_err(hipGetLastError(), "pull_sdma_p30(reduce)"); !st.ok()) return st;
+    }
+    h.next = q + 1u;
+    return Status::Ok();
+}
+
+Status launch_p2p_pull_sdma_p30_finish(HipStream& stream, const P2PAllReduceState& s, P2PPullSdmaHandle& h) {
+    if (!h.active) return Status::Ok();
+    if (h.state != &s) return bad("pull_sdma_p30: finish on a different state");
+    if (h.stream != stream.native_handle()) return bad("pull_sdma_p30: finish must use the begin stream");
+    Status first = Status::Ok();
+    for (uint32_t q = h.next; q < kP2PPullSlices; ++q) {
+        Status sr = launch_p2p_pull_sdma_p30_slice(stream, s, h, q);
+        if (!sr.ok()) {
+            if (first.ok()) first = sr;
+            h.next = q + 1u;  // keep going: K_fin below must still be enqueued (channel lockstep)
+        }
+    }
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    // The copy stream's work of this call (landing writes, the ACK post, its reads of the counter) precedes K_fin's counter advance and
+    // the caller's next use of `landing` (idempotent if slice 1 already waited it).
+    if (Status st = stream.wait_event(*s.copy_done_ev); !st.ok() && first.ok()) first = st;
+    const P2PPullCtlParams cp = pull_ctl_params(s);
+    hipLaunchKernelGGL((k_p2p_pull_ctl_p30<3u>), dim3(1), dim3(32), 0, hs, cp);
+    if (Status st = hip_err(hipGetLastError(), "pull_sdma_p30(wait ack + advance)"); !st.ok() && first.ok()) first = st;
+    h.active = false;
+    return first;
+}
+
+Status launch_p2p_allreduce_pull_sdma_bf16_p30(HipStream& stream, const P2PAllReduceState& s, const P2PPullSdmaArgs& args) {
+    P2PPullSdmaHandle h;
+    if (Status st = launch_p2p_pull_sdma_p30_begin(stream, s, args, &h); !st.ok()) return st;
+    Status first = Status::Ok();
+    for (uint32_t q = 0u; q < kP2PPullSlices; ++q) {
+        Status sr = launch_p2p_pull_sdma_p30_slice(stream, s, h, q);
+        if (!sr.ok()) {
+            first = sr;
+            break;
+        }
+    }
+    Status sf = launch_p2p_pull_sdma_p30_finish(stream, s, h);
+    return first.ok() ? sf : first;
+}
+
+// ---- [P31] public knobs / counters / predicates ----------------------------------------------------------------------------------
+int p2p_pf_p2p_bulk_all_p31_mode() noexcept { return p31_bulk_mode_for_dispatch(); }
+
+void p2p_set_pf_p2p_bulk_all_p31_override_for_test(int mode) noexcept {
+    g_p2p_pf_bulk_all_p31_override.store(mode < 0 ? -1 : (mode == 0 ? 0 : (mode == 1 ? 1 : 2)), std::memory_order_relaxed);
+}
+int p2p_get_pf_p2p_bulk_all_p31_override_for_test() noexcept {
+    return g_p2p_pf_bulk_all_p31_override.load(std::memory_order_relaxed);
+}
+uint32_t p2p_pf_p2p_bulk_all_p31_min_tokens() noexcept { return p2p_pf_bulk_all_p31_min_t_env(); }
+uint64_t p2p_pf_p2p_bulk_all_p31_launches_for_test() noexcept {
+    return g_p2p_pf_bulk_all_p31_launches.load(std::memory_order_relaxed);
+}
+uint64_t p2p_pf_p2p_bulk_all_p31_wire_launches_for_test(uint32_t wire) noexcept {
+    if (wire == 0u) return g_p2p_pf_bulk_all_p31_f32_launches.load(std::memory_order_relaxed);
+    if (wire == 1u) return g_p2p_pf_bulk_all_p31_bf16_launches.load(std::memory_order_relaxed);
+    if (wire == 2u) return g_p2p_pf_bulk_all_p31_i8_launches.load(std::memory_order_relaxed);
+    return 0u;
+}
+void p2p_reset_pf_p2p_bulk_all_p31_launches_for_test() noexcept {
+    g_p2p_pf_bulk_all_p31_launches.store(0u, std::memory_order_relaxed);
+    g_p2p_pf_bulk_all_p31_f32_launches.store(0u, std::memory_order_relaxed);
+    g_p2p_pf_bulk_all_p31_bf16_launches.store(0u, std::memory_order_relaxed);
+    g_p2p_pf_bulk_all_p31_i8_launches.store(0u, std::memory_order_relaxed);
+}
+int p2p_hc_write_p31_wire(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a) noexcept {
+    return p31_route_wire(stream, s, a, stream_capturing(stream));
+}
+
+bool p2p_dec_mwg_p31_enabled() noexcept {
+    const int ov = g_p2p_dec_mwg_p31_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return p2p_dec_mwg_p31_env();
+}
+void p2p_set_dec_mwg_p31_override_for_test(int mode) noexcept {
+    g_p2p_dec_mwg_p31_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int p2p_get_dec_mwg_p31_override_for_test() noexcept { return g_p2p_dec_mwg_p31_override.load(std::memory_order_relaxed); }
+uint32_t p2p_dec_mwg_p31_min_tokens() noexcept {
+    const int ov = g_p2p_dec_mwg_p31_min_t_override.load(std::memory_order_relaxed);
+    if (ov > 0) return ov > int(kP2PMwgMaxTokens) ? kP2PMwgMaxTokens : static_cast<uint32_t>(ov);
+    return p2p_dec_mwg_p31_min_t_env();
+}
+void p2p_set_dec_mwg_p31_min_tokens_for_test(int t) noexcept {
+    g_p2p_dec_mwg_p31_min_t_override.store(t <= 0 ? -1 : t, std::memory_order_relaxed);
+}
+uint64_t p2p_dec_mwg_p31_launches_for_test() noexcept { return g_p2p_dec_mwg_p31_launches.load(std::memory_order_relaxed); }
+void     p2p_reset_dec_mwg_p31_launches_for_test() noexcept { g_p2p_dec_mwg_p31_launches.store(0u, std::memory_order_relaxed); }
+
+bool p2p_hc_write_norm_uses_mwg_p31(const P2PAllReduceState& s, uint32_t num_tokens) noexcept {
+    // Mirrors launch_p2p_allreduce_hc_write_norm: the 1wg dispatch decision, then the shard / wide / P25 decisions, then mwg.
+    const uint32_t wg_per_tok = has_1wg_channel(s) ? p2p_hc_write_norm_1wg_effective_blocks_per_token(num_tokens) : 0u;
+    if (wg_per_tok == 0u) return false;
+    const bool use_shard = (wg_per_tok == 2u) && p2p_1wg_mode() == 2 && p2p_1wg_shard_p18();
+    const bool use_wide  = !use_shard && (wg_per_tok == 1u || wg_per_tok == 2u) && p2p_1wg_wide_p20();
+    return mwg_p31_selected(s, num_tokens, wg_per_tok, use_shard, use_wide, p2p_p25_1wg_selected(use_shard, use_wide));
 }
 
 } // namespace magneto::k_p2p

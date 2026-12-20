@@ -1,0 +1,927 @@
+// models/nemochonk/src/nemochonk_engine.cpp — NemoChonkEngine: the `magneto::Engine` facade for NemoChonk-Nano
+// (TP = 1 / TP = 2) on top of `NemoChonkGraph`.
+//
+// One worker thread owns the GPU. Every step runs (1) ONE rows-exact decode / verify forward over every decoding slot
+// (1 token, or with `--spec mtp` 1 + K draft tokens per greedy slot) and then (2) at most one chunked-prefill forward
+// (the oldest admitted prompt, bounded by `max_tokens`). Keeping decode rows out of prefill forwards makes every
+// generated token's logits independent of scheduling (rows-exact kernels), which is what makes `--spec mtp`
+// bit-identical to `--spec off` at T = 0. Sampling is host-side over the merged vocab shards (greedy: lowest id on
+// ties, reduced on device when every row is greedy; T > 0: temperature / top-k / top-p / min-p / logit_bias with a
+// per-request splitmix64 stream). `/v1/completions` prompt_logprobs is a teacher-forced prefill with all-row logits on
+// a scratch slot. `/v1/chat/completions` arrives as already-rendered prompt tokens (the engine is chat-agnostic).
+//
+// `--spec mtp` (built-in MTP, depth K = --spec-k, 1..3): greedy slots verify [anchor, d_0 .. d_{K-1}] in one forward
+// (recurrent state of row j kept in a private record, accepted prefix committed in O(1)), accept a = 1 + #matching
+// drafts and emit the trunk's greedy tokens g_0 .. g_{a-1}; then ONE MTP forward catches the MTP KV up on the accepted
+// rows (tokens g_0 .. g_{a-1} paired with the verify rows' hidden states) and drafts d'_0, and K - 1 chained one-row
+// MTP steps draft d'_1 .. d'_{K-1} ([nc-w4-mtp-chain], MAGNETO_NC_MTP_CHAIN_W4=1 default: when every job drafts and stays
+// inside max_model_len, the catch-up + chained drafts run as ONE device-chained `mtp_forward_chain` call; mixed /
+// boundary steps keep the per-depth loop). Sampled (T > 0) slots decode one token per step. Prefill chunks also run the MTP
+// catch-up (tokens shifted by one, the last one being the first sampled token). `metrics_snapshot().spec_enabled` is
+// true only with `--spec mtp` (the server then emits `vllm:spec_decode_*`).
+//
+// Pure C++20 host TU (zero HIP headers).
+
+#include "nemochonk_graph.hpp"
+
+#include "nemochonk/constants.hpp"
+#include "nemochonk/nemochonk_tokenizer.hpp"
+
+#include "magneto/engine.hpp"
+#include "magneto/hip_ctx.hpp"
+#include "magneto/model.hpp"
+#include "magneto/types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <filesystem>
+#include <system_error>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#define NCE_TRY(expr)                              \
+    do {                                           \
+        ::magneto::Status _nce_st = (expr);        \
+        if (!_nce_st.ok()) return _nce_st;         \
+    } while (0)
+
+namespace magneto::nemochonk {
+
+// Engine factory registered by `register_model()` (declared for the registry in the module's register_model TU).
+Status create_nemochonk_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out);
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "nemochonk_engine: " + m); }
+Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsupported, "nemochonk_engine: " + m); }
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+// EOS ids: MAGNETO_NC_EOS="id[,id...]" overrides; else the checkpoint's `tekken.json` (TekkenTokenizer::eos_token_ids)
+// when present and loadable; else the Tekken v15 `</s>` id (kTokEos = 2).
+std::vector<int32_t> default_eos_ids(const std::string& root) {
+    std::vector<int32_t> ids;
+    if (const char* e = std::getenv("MAGNETO_NC_EOS"); e != nullptr && e[0] != '\0') {
+        std::string s(e);
+        size_t      p = 0;
+        while (p < s.size()) {
+            const size_t q = s.find(',', p);
+            const std::string tok = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+            if (!tok.empty()) ids.push_back(int32_t(std::strtol(tok.c_str(), nullptr, 10)));
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+    }
+    if (ids.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(root) / "tekken.json", ec)) {
+            std::unique_ptr<TekkenTokenizer> tok;
+            if (const Status s = TekkenTokenizer::load(root, &tok); s.ok() && tok) {
+                for (int32_t id : tok->eos_token_ids()) {
+                    if (id >= 0) ids.push_back(id);
+                }
+            } else {
+                std::fprintf(stderr, "nemochonk_engine: tekken.json not loadable (%s); EOS falls back to </s>=%d\n",
+                             s.message.c_str(), kTokEos);
+            }
+        }
+    }
+    if (ids.empty()) ids.push_back(kTokEos);
+    return ids;
+}
+
+// Boolean env knob: unset / empty -> `def`; "0" / "false" / "off" / "no" -> false; anything else -> true.
+bool env_on(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return def;
+    const std::string v(e);
+    return !(v == "0" || v == "false" || v == "off" || v == "no" || v == "FALSE" || v == "OFF" || v == "NO");
+}
+
+uint64_t splitmix_seed(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// Top-K log-softmax entries (+ the actual token when outside top-K), ties -> lower id, NaN treated as -inf.
+void append_logprob_entries(std::span<const float> lg, uint32_t top_k, int32_t target, std::vector<LogprobEntry>* out) {
+    auto sane = [](float v) { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; };
+    const size_t V  = lg.size();
+    double       mx = -std::numeric_limits<double>::infinity();
+    for (float v : lg) mx = std::max(mx, double(sane(v)));
+    double s = 0.0;
+    for (float v : lg) s += std::exp(double(sane(v)) - mx);
+    const double lse = mx + std::log(s);
+    const uint32_t k = uint32_t(std::min<size_t>(top_k, V));
+    std::vector<int32_t> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t a, int32_t b) {
+        const float va = sane(lg[size_t(a)]), vb = sane(lg[size_t(b)]);
+        return va > vb || (va == vb && a < b);
+    });
+    bool have_target = false;
+    for (uint32_t i = 0; i < k; ++i) {
+        LogprobEntry e;
+        e.token_id = idx[i];
+        e.logprob  = float(double(sane(lg[size_t(idx[i])])) - lse);
+        e.rank     = int32_t(i + 1u);
+        have_target = have_target || idx[i] == target;
+        out->push_back(e);
+    }
+    if (!have_target && target >= 0 && size_t(target) < V) {
+        const float vt   = sane(lg[size_t(target)]);
+        int32_t     rank = 1;
+        for (size_t i = 0; i < V; ++i) {
+            const float v = sane(lg[i]);
+            if (v > vt || (v == vt && int32_t(i) < target)) ++rank;
+        }
+        LogprobEntry e;
+        e.token_id = target;
+        e.logprob  = float(double(vt) - lse);
+        e.rank     = rank;
+        out->push_back(e);
+    }
+}
+
+struct PendingRequest {
+    GenerationRequest req;
+    TokenCallback     cb;
+};
+
+struct PlpJob {
+    const std::vector<int32_t>* tokens = nullptr;
+    uint32_t                    top_k  = 20;
+    PromptLogprobsResult*       out    = nullptr;
+    std::promise<Status>        done;
+};
+
+struct Seq {
+    bool              active      = false;
+    uint32_t          slot        = 0;
+    uint64_t          order       = 0;
+    GenerationRequest req;
+    TokenCallback     cb;
+    bool              prefilling  = true;
+    uint32_t          prefill_pos = 0;
+    uint32_t          completion  = 0;
+    int32_t           anchor      = 0;   // last sampled token, not yet fed to the model
+    // --spec mtp: anchor + K pending MTP drafts (verify input; ndraft == 0 => plain one-token decode).
+    std::array<int32_t, 1u + kNcMtpMaxDepth> vin{};
+    uint32_t          ndraft      = 0;
+    uint64_t          rng         = 0;
+    bool              first_done  = false;
+    RequestMetrics    m;
+    Clock::time_point t_admit;
+    Clock::time_point t_first;
+};
+
+class NemoChonkEngine final : public Engine {
+public:
+    explicit NemoChonkEngine(const EngineConfig& cfg) : cfg_(cfg) {}
+    ~NemoChonkEngine() override { stop(); }
+
+    Status init(const ModelProbe& probe) {
+        probe_ = probe;
+        if (cfg_.spec.mode != SpecMode::Off && cfg_.spec.mode != SpecMode::SuffixOnly &&
+            cfg_.spec.mode != SpecMode::Mtp) {
+            return unsupported("nemochonk supports --spec off | mtp");
+        }
+        NemoChonkGraphOptions o = NemoChonkGraphOptions::from_engine(cfg_);
+        NCE_TRY(NemoChonkGraph::create_from_checkpoint(probe.root, o, &graph_));
+        if (cfg_.spec.mode == SpecMode::Mtp && !graph_->mtp_enabled()) {
+            return unsupported("--spec mtp: the checkpoint has no loadable MTP module (mtp_layers.0.* / mtp_linear)");
+        }
+        spec_k_ = graph_->mtp_enabled() ? graph_->dims().mtp_depth : 0u;
+        runtime_spec_.store(spec_k_ > 0u, std::memory_order_relaxed);
+        mtp_chain_w4_ = env_on("MAGNETO_NC_MTP_CHAIN_W4", true);
+        eos_ = default_eos_ids(probe.root);
+        seqs_.resize(graph_->options().max_slots);
+        slot_view_.resize(seqs_.size());
+        logits_buf_.resize(graph_->vocab_size());
+
+        const NemoChonkStateMetrics sm = graph_->state_pool().metrics();
+        kv_pages_total_.store(sm.num_pages, std::memory_order_relaxed);
+        kv_pages_free_.store(sm.free_pages, std::memory_order_relaxed);
+
+        server_info_.model_id           = cfg_.served_model_name;
+        server_info_.model_root         = probe.root;
+        server_info_.system_fingerprint = "magneto-nemochonk-tp" + std::to_string(graph_->tp());
+        server_info_.device_name        = graph_->device(0).caps().name;
+        server_info_.gcn_arch           = graph_->device(0).caps().gcn_arch_name;
+        const NemoChonkGraphMetrics gm0 = graph_->metrics();
+        server_info_.weight_tier        = gm0.trunk_fp8 ? (gm0.lm_head_fp8 ? "fp8+mxfp4" : "fp8+mxfp4 (bf16 lm_head)")
+                                                        : "bf16+mxfp4";
+        server_info_.draft_tier         = "none";
+        server_info_.kv_dtype           = graph_->state_pool().config().kv_fp8 ? "fp8_e4m3" : "bf16";
+        server_info_.spec_mode          = spec_k_ > 0u ? "mtp" : "off";
+        server_info_.draft_tier         = spec_k_ > 0u ? (gm0.trunk_fp8 ? "mtp(fp8)" : "mtp(bf16)") : "none";
+        server_info_.max_model_len      = cfg_.max_model_len;
+        server_info_.max_num_seqs       = graph_->options().max_slots;
+        server_info_.prefill_chunk      = graph_->max_tokens();
+        server_info_.busy_chunk         = graph_->max_tokens();
+        server_info_.spec_max_k         = spec_k_;
+        server_info_.device_id          = cfg_.device_id;
+        server_info_.hip_graphs_enabled = gm0.hip_graphs_enabled;
+        server_info_.ssd_cache_on       = false;
+        server_info_.model_arch         = std::string(model_arch_name(ModelArch::NemoChonk));
+        server_info_.model_type         = probe.model_type;
+        server_info_.tp_size            = graph_->tp();
+        publish_slots();
+        ready_.store(true, std::memory_order_release);
+        return Status::Ok();
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    Status start() override {
+        std::lock_guard<std::mutex> life(life_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_) return Status::Ok();
+            stop_req_ = false;
+            running_  = true;
+        }
+        worker_ = std::thread(&NemoChonkEngine::worker_loop, this);
+        return Status::Ok();
+    }
+
+    void stop() override {
+        std::lock_guard<std::mutex> life(life_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_) return;
+            stop_req_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        std::deque<PendingRequest>          queued;
+        std::deque<std::shared_ptr<PlpJob>> jobs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queued.swap(queue_);
+            jobs.swap(plp_);
+            running_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> g(gpu_mu_);
+            for (Seq& s : seqs_) {
+                if (s.active) finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "engine stopped");
+            }
+            publish_slots();
+        }
+        for (PendingRequest& p : queued) fire_terminal(p.cb, FinishReason::Cancelled, p.req, "engine stopped");
+        for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::Cancelled, "Engine stopped"));
+    }
+
+    bool is_ready() const noexcept override { return ready_.load(std::memory_order_acquire); }
+
+    Status submit(GenerationRequest req, TokenCallback on_event) override {
+        if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
+        if (req.prompt_tokens.empty()) return bad("submit: prompt_tokens cannot be empty");
+        if (req.prompt_tokens.size() >= cfg_.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "nemochonk_engine: prompt exceeds max_model_len");
+        }
+        const uint32_t vocab = graph_->vocab_size();
+        for (int32_t t : req.prompt_tokens) {
+            if (t < 0 || uint32_t(t) >= vocab) return bad("submit: prompt token id out of range");
+        }
+        if (!req.json_schema.empty()) return unsupported("json_schema constrained decoding is not implemented for nemochonk");
+        if (req.request_id == 0) req.request_id = next_id_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(PendingRequest{std::move(req), std::move(on_event)});
+        }
+        cv_.notify_one();
+        return Status::Ok();
+    }
+
+    Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
+                                PromptLogprobsResult* out) override {
+        if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
+        if (out == nullptr || prompt_tokens.empty()) return bad("eval_prompt_logprobs: invalid args");
+        std::shared_ptr<PlpJob> job;
+        std::future<Status>     fut;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_ && !stop_req_) {
+                job         = std::make_shared<PlpJob>();
+                job->tokens = &prompt_tokens;
+                job->top_k  = top_k;
+                job->out    = out;
+                fut         = job->done.get_future();
+                plp_.push_back(job);
+            }
+        }
+        if (job) {
+            cv_.notify_one();
+            return fut.get();
+        }
+        std::lock_guard<std::mutex> g(gpu_mu_);
+        return run_plp(prompt_tokens, top_k, out);
+    }
+
+    // magneto-bench A/B (qwen4 semantics): spec_enabled=false runs plain one-token decoding (no drafts, no MTP
+    // catch-up); true re-enables MTP only if the engine was created with --spec mtp. No head screen / cut for nemochonk.
+    Status set_runtime_ab_flags(bool spec_enabled, bool /*head_screen_enabled*/, float /*cut_override*/) override {
+        runtime_spec_.store(spec_enabled && spec_k_ > 0u, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+
+    PrometheusSnapshot metrics_snapshot() const override {
+        PrometheusSnapshot s;
+        s.requests_running = active_.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            s.requests_waiting = queue_.size();
+        }
+        s.prompt_tokens_total     = prompt_tokens_total_.load(std::memory_order_relaxed);
+        s.generation_tokens_total = generation_tokens_total_.load(std::memory_order_relaxed);
+        s.spec_enabled            = runtime_spec_.load(std::memory_order_relaxed);
+        if (s.spec_enabled) {
+            s.spec_draft_tokens_total = spec_draft_tokens_.load(std::memory_order_relaxed);
+            s.spec_accepted_total     = spec_accepted_.load(std::memory_order_relaxed);
+            s.spec_drafts_total       = spec_drafts_.load(std::memory_order_relaxed);
+        }
+        const uint64_t total      = kv_pages_total_.load(std::memory_order_relaxed);
+        const uint64_t freep      = kv_pages_free_.load(std::memory_order_relaxed);
+        s.kv_pages_total          = total;
+        s.kv_pages_used           = total >= freep ? total - freep : 0u;
+        s.gpu_step_seconds_sum    = double(gpu_step_ns_.load(std::memory_order_relaxed)) * 1e-9;
+        s.gpu_step_count          = gpu_steps_.load(std::memory_order_relaxed);
+        s.model_arch              = std::string(model_arch_name(ModelArch::NemoChonk));
+        s.tp_size                 = graph_ ? graph_->tp() : 1u;
+        s.hip_graph_hits_total    = graph_hits_.load(std::memory_order_relaxed);
+        s.hip_graph_misses_total  = graph_misses_.load(std::memory_order_relaxed);
+        if (graph_) {
+            HipMemInfo mi{};
+            if (graph_->device(0).mem_info(&mi).ok()) {
+                s.vram_total_bytes = mi.total_bytes;
+                s.vram_used_bytes  = mi.total_bytes >= mi.free_bytes ? mi.total_bytes - mi.free_bytes
+                                                                     : mi.allocated_by_engine_bytes;
+            }
+        }
+        return s;
+    }
+
+    std::vector<SlotStatus> slots_status() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return slot_view_;
+    }
+
+    ServerInfo server_info() const override { return server_info_; }
+
+private:
+    // ------------------------------------------------------------------------------------------------
+    static void fire_terminal(const TokenCallback& cb, FinishReason r, const GenerationRequest& req,
+                              const std::string& err) {
+        if (!cb) return;
+        TokenStreamEvent ev;
+        ev.finish_reason         = r;
+        ev.error_message         = err;
+        ev.metrics.prompt_tokens = uint32_t(req.prompt_tokens.size());
+        cb(ev);
+    }
+
+    void finish_seq(Seq& s, FinishReason r, const int32_t* toks, uint32_t n, const std::string& err) {
+        TokenStreamEvent ev;
+        if (toks != nullptr) ev.token_ids.assign(toks, toks + n);
+        ev.finish_reason      = r;
+        ev.error_message      = err;
+        s.m.completion_tokens = s.completion;
+        if (s.first_done) s.m.decode_ms = ms_since(s.t_first);
+        else s.m.prompt_ms = ms_since(s.t_admit);
+        ev.metrics = s.m;
+        TokenCallback cb = std::move(s.cb);
+        graph_->state_pool().free_slot(s.slot);
+        s.active = false;
+        s.req    = GenerationRequest{};
+        active_.fetch_sub(1u, std::memory_order_relaxed);
+        if (cb) cb(ev);
+    }
+
+    void publish_slots() {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint32_t i = 0; i < seqs_.size(); ++i) {
+            const Seq&  s = seqs_[i];
+            SlotStatus& v = slot_view_[i];
+            v.id             = i;
+            v.is_processing  = s.active;
+            v.n_ctx          = cfg_.max_model_len;
+            v.prompt_tokens  = s.active ? s.m.prompt_tokens : 0u;
+            v.cached_tokens  = 0u;
+            v.decoded_tokens = s.active ? s.completion : 0u;
+        }
+        const NemoChonkStateMetrics sm = graph_->state_pool().metrics();
+        kv_pages_free_.store(sm.free_pages, std::memory_order_relaxed);
+    }
+
+    bool cancelled(const Seq& s) const {
+        return s.req.cancel_flag && s.req.cancel_flag->load(std::memory_order_relaxed);
+    }
+
+    bool is_stop_token(const Seq& s, int32_t t) const {
+        if (!s.req.sampling.ignore_eos && s.completion >= s.req.sampling.min_tokens) {
+            for (int32_t e : eos_) {
+                if (e == t) return true;
+            }
+        }
+        for (int32_t e : s.req.sampling.stop_token_ids) {
+            if (e == t) return true;
+        }
+        return false;
+    }
+
+    // Accept one sampled token for `s`: emits it (or finishes the request). `committed_len` = the slot length after
+    // the token's input row was committed (defaults to the pool's length; a verify step passes base + j + 1 for its
+    // j-th emitted token so the Length checks match one-token decoding exactly).
+    void accept_token(Seq& s, int32_t tok, uint32_t committed_len = ~0u) {
+        if (!s.first_done) {
+            s.first_done  = true;
+            s.t_first     = Clock::now();
+            s.m.prompt_ms = std::chrono::duration<double, std::milli>(s.t_first - s.t_admit).count();
+        }
+        if (is_stop_token(s, tok)) {
+            finish_seq(s, FinishReason::Stop, nullptr, 0u, "");
+            return;
+        }
+        ++s.completion;
+        generation_tokens_total_.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t ctx_len = committed_len != ~0u ? committed_len : graph_->state_pool().seq_len(s.slot);
+        if (s.completion >= s.req.sampling.max_tokens) {
+            finish_seq(s, FinishReason::Length, &tok, 1u, "");
+            return;
+        }
+        if (ctx_len + 1u >= cfg_.max_model_len) {
+            finish_seq(s, FinishReason::Length, &tok, 1u, "");
+            return;
+        }
+        s.anchor = tok;
+        if (s.cb) {
+            TokenStreamEvent ev;
+            ev.token_ids.push_back(tok);
+            s.cb(ev);
+        }
+    }
+
+    void admit_locked(std::deque<PendingRequest>* admitted) {
+        NemoChonkStatePool& pool = graph_->state_pool();
+        while (!queue_.empty()) {
+            uint32_t slot = 0;
+            if (!pool.acquire_any_slot(&slot).ok()) break;
+            admitted->push_back(std::move(queue_.front()));
+            queue_.pop_front();
+            Seq& s        = seqs_[slot];
+            s             = Seq{};
+            s.active      = true;
+            s.slot        = slot;
+            s.order       = order_++;
+            s.req         = std::move(admitted->back().req);
+            s.cb          = std::move(admitted->back().cb);
+            s.t_admit     = Clock::now();
+            s.m.prompt_tokens = uint32_t(s.req.prompt_tokens.size());
+            s.rng         = splitmix_seed(s.req.sampling.has_seed ? s.req.sampling.seed : s.req.request_id ^ 0xC0FFEEULL);
+            active_.fetch_add(1u, std::memory_order_relaxed);
+            prompt_tokens_total_.fetch_add(s.req.prompt_tokens.size(), std::memory_order_relaxed);
+            admitted->pop_back();
+        }
+    }
+
+    // MTP drafting applies to greedy requests only (T = 0 and no logit_bias: verification is exact argmax matching).
+    bool spec_greedy(const Seq& s) const noexcept {
+        return spec_k_ > 0u && runtime_spec_.load(std::memory_order_relaxed) && !(s.req.sampling.temperature > 0.0f) &&
+               s.req.sampling.logit_bias.empty();
+    }
+
+    // One graph forward + bookkeeping. On success, greedy_only rows are in greedy_ids_; on failure every sequence of the
+    // step is finished with the error.
+    Status run_forward(const std::vector<NcSeqInput>& in, const std::vector<Seq*>& who, bool* greedy_only_out) {
+        // Every row greedy (T == 0, no logit_bias: sample_row would add it before its argmax) -> the graph reduces
+        // the rows on device and downloads 8 B / row / rank instead of the F32 vocab shard.
+        bool greedy_only = true;
+        for (uint32_t i = 0; i < in.size() && greedy_only; ++i) {
+            if (!in[i].want_logits && !in[i].all_logits) continue;
+            const SamplingParams& sp = who[i]->req.sampling;
+            greedy_only              = !(sp.temperature > 0.0f) && sp.logit_bias.empty();
+        }
+        const auto       t0 = Clock::now();
+        NcForwardRequest req;
+        req.seqs        = std::span<const NcSeqInput>(in.data(), in.size());
+        req.greedy_only = greedy_only;
+        NcForwardResult res;
+        Status          st = graph_->forward(req, &res);
+        gpu_step_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
+                               std::memory_order_relaxed);
+        gpu_steps_.fetch_add(1u, std::memory_order_relaxed);
+        {
+            const NemoChonkGraphMetrics gm = graph_->metrics();
+            graph_hits_.store(gm.hip_graph_hits, std::memory_order_relaxed);
+            graph_misses_.store(gm.hip_graph_misses, std::memory_order_relaxed);
+        }
+        if (st.ok() && greedy_only && res.num_logit_rows > 0u) {
+            greedy_ids_.resize(res.num_logit_rows);
+            st = graph_->greedy(greedy_ids_);
+        }
+        if (!st.ok()) {
+            for (Seq* s : who) {
+                if (s->active) finish_seq(*s, FinishReason::Error, nullptr, 0u, st.message);
+            }
+            return st;
+        }
+        *greedy_only_out = greedy_only;
+        return Status::Ok();
+    }
+
+    // Token of logits row `row` for `s` (device argmax when greedy_only, else host sampling).
+    bool pick(Seq& s, uint32_t row, bool greedy_only, int32_t* tok) {
+        if (greedy_only) {
+            *tok = greedy_ids_[row];
+            return true;
+        }
+        if (Status ss = graph_->sample_row(row, s.req.sampling, &s.rng, tok); !ss.ok()) {
+            finish_seq(s, FinishReason::Error, nullptr, 0u, ss.message);
+            return false;
+        }
+        return true;
+    }
+
+    // One MTP catch-up (+ first draft) job: MTP rows at positions pos0 .. pos0 + toks.size() - 1 pairing toks[j] (the
+    // token at trunk position pos0 + j + 1) with the last trunk forward's hidden row h_row + j.
+    struct MtpJob {
+        Seq*                 s     = nullptr;
+        uint32_t             pos0  = 0;
+        std::vector<int32_t> toks;
+        int32_t              h_row = 0;
+        bool                 want  = true;
+    };
+
+    // [nc-w4-mtp-chain] The whole catch-up + K - 1 chained drafts can run as ONE graph_->mtp_forward_chain call when
+    // every job drafts and every job's chain stays inside max_model_len. The guard `last_pos + K + 1 < max_model_len`
+    // is exactly the fallback loop's per-depth condition `p + 2 < max_model_len` (p = last_pos + depth) at its deepest
+    // depth K - 1, so the chain produces ndraft = K precisely when the loop would -- the drafts are identical.
+    bool chain_eligible(const std::vector<MtpJob>& jobs) const {
+        if (!mtp_chain_w4_ || spec_k_ <= 1u || jobs.empty()) return false;
+        for (const MtpJob& j : jobs) {
+            if (!j.want || j.toks.empty() || j.h_row < 0) return false;
+            const uint64_t last_pos = uint64_t(j.pos0) + j.toks.size() - 1u;
+            if (last_pos + spec_k_ + 1u >= cfg_.max_model_len) return false;
+        }
+        return true;
+    }
+
+    // Runs the catch-up forward and, for want-draft jobs, K - 1 chained one-row draft steps; stores the drafts in
+    // s.vin[1 ..] / s.ndraft. Must directly follow the trunk forward the jobs' h rows come from.
+    Status run_mtp(std::vector<MtpJob>& jobs) {
+        if (jobs.empty()) return Status::Ok();
+        std::vector<NcMtpSeq> q(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            q[i].slot       = jobs[i].s->slot;
+            q[i].pos0       = jobs[i].pos0;
+            q[i].tokens     = std::span<const int32_t>(jobs[i].toks.data(), jobs[i].toks.size());
+            q[i].h_row      = jobs[i].h_row;
+            q[i].want_draft = jobs[i].want;
+        }
+        NcMtpRequest req;
+        req.seqs = std::span<const NcMtpSeq>(q.data(), q.size());
+        // MAGNETO_NC_MTP_CHAIN_W4 (default 1): one device-chained call instead of K host round trips.
+        if (chain_eligible(jobs)) {
+            const size_t         S = jobs.size();
+            std::vector<int32_t> out(size_t(spec_k_) * S, 0);
+            const Status         cs = graph_->mtp_forward_chain(req, spec_k_, out);
+            if (cs.ok()) {
+                for (size_t i = 0; i < S; ++i) {
+                    Seq& s = *jobs[i].s;
+                    for (uint32_t depth = 0; depth < spec_k_; ++depth) s.vin[1u + depth] = out[size_t(depth) * S + i];
+                    s.ndraft = spec_k_;
+                }
+                return Status::Ok();
+            }
+            // Unsupported (a shape the chain does not handle, e.g. a long prefill catch-up) is returned before any state
+            // is touched: this call takes the multi-call loop; later eligible steps still try the chain.
+            if (cs.code != ErrorCode::Unsupported) return cs;
+            if (!mtp_chain_unsupported_logged_) {
+                mtp_chain_unsupported_logged_ = true;
+                std::fprintf(stderr, "[nemochonk_engine] MTP chain unsupported for this step (%s); per-depth fallback\n",
+                             cs.message.c_str());
+            }
+        }
+        std::vector<int32_t> d(jobs.size(), 0);
+        NCE_TRY(graph_->mtp_forward(req, d));
+        // Chain: only want-draft jobs continue (they are compacted in order; prev_seq = index in the previous call).
+        std::vector<Seq*>     live;
+        std::vector<uint32_t> prev, pos;
+        uint32_t              k = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (!jobs[i].want) continue;
+            Seq& s     = *jobs[i].s;
+            s.vin[1]   = d[k++];
+            s.ndraft   = 1u;
+            const uint32_t last_pos = jobs[i].pos0 + uint32_t(jobs[i].toks.size()) - 1u;
+            live.push_back(&s);
+            prev.push_back(uint32_t(i));
+            pos.push_back(last_pos);
+        }
+        std::vector<int32_t> one(live.size());
+        for (uint32_t depth = 1; depth < spec_k_ && !live.empty(); ++depth) {
+            std::vector<NcMtpSeq> c;
+            std::vector<Seq*>     next_live;
+            std::vector<uint32_t> next_prev, next_pos;
+            for (size_t i = 0; i < live.size(); ++i) {
+                const uint32_t p = pos[i] + 1u;
+                // The verify of the next step needs positions up to (committed + ndraft) < max_model_len.
+                if (p + 2u >= cfg_.max_model_len) continue;
+                one[i] = live[i]->vin[depth];
+                NcMtpSeq m;
+                m.slot       = live[i]->slot;
+                m.pos0       = p;
+                m.tokens     = std::span<const int32_t>(&one[i], 1u);
+                m.h_row      = -1;
+                m.prev_seq   = prev[i];
+                m.want_draft = true;
+                next_prev.push_back(uint32_t(c.size()));
+                c.push_back(m);
+                next_live.push_back(live[i]);
+                next_pos.push_back(p);
+            }
+            if (c.empty()) break;
+            std::vector<int32_t> dd(c.size(), 0);
+            req.seqs = std::span<const NcMtpSeq>(c.data(), c.size());
+            NCE_TRY(graph_->mtp_forward(req, dd));
+            for (size_t i = 0; i < next_live.size(); ++i) {
+                next_live[i]->vin[1u + depth] = dd[i];
+                next_live[i]->ndraft          = depth + 1u;
+            }
+            // `one` is indexed by the live list: compact it alongside.
+            std::vector<int32_t> next_one(next_live.size());
+            live = std::move(next_live);
+            prev = std::move(next_prev);
+            pos  = std::move(next_pos);
+            one  = std::move(next_one);
+        }
+        return Status::Ok();
+    }
+
+    // One engine step: (1) ONE rows-exact decode / verify forward over every decoding slot, accept + MTP drafts;
+    // (2) at most one prefill chunk (its own forward) of the oldest prefilling slot (+ its MTP catch-up).
+    Status step() {
+        const uint32_t budget  = graph_->max_tokens();
+        const uint32_t row_cap = graph_->logits_rows_capacity();
+        for (Seq& s : seqs_) {
+            if (s.active && cancelled(s)) finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "");
+        }
+
+        // ---- 1. decode / verify ----
+        {
+            std::vector<NcSeqInput> in;
+            std::vector<Seq*>       who;
+            std::vector<uint32_t>   base;
+            in.reserve(seqs_.size());
+            who.reserve(seqs_.size());
+            uint32_t used = 0, rows = 0;
+            for (Seq& s : seqs_) {
+                if (!s.active || s.prefilling) continue;
+                const uint32_t len = graph_->state_pool().seq_len(s.slot);
+                uint32_t       R   = 1u + (spec_greedy(s) ? s.ndraft : 0u);
+                R                  = std::min<uint32_t>(R, cfg_.max_model_len > len ? cfg_.max_model_len - len : 1u);
+                R                  = std::max<uint32_t>(R, 1u);
+                if (used + R > budget || rows + R > row_cap) continue;
+                s.vin[0] = s.anchor;
+                NcSeqInput q;
+                q.slot        = s.slot;
+                q.tokens      = std::span<const int32_t>(s.vin.data(), R);
+                q.verify      = R > 1u;
+                q.all_logits  = R > 1u;
+                q.want_logits = true;
+                in.push_back(q);
+                who.push_back(&s);
+                base.push_back(len);
+                used += R;
+                rows += R;
+            }
+            if (!in.empty()) {
+                bool greedy_only = false;
+                NCE_TRY(run_forward(in, who, &greedy_only));
+                std::vector<MtpJob> jobs;
+                uint32_t            row = 0, h_row = 0;
+                for (uint32_t i = 0; i < in.size(); ++i) {
+                    Seq&           s = *who[i];
+                    const uint32_t R = uint32_t(in[i].tokens.size());
+                    std::array<int32_t, 1u + kNcMtpMaxDepth> g{};
+                    bool ok = true;
+                    for (uint32_t j = 0; j < R && ok; ++j) ok = pick(s, row + j, greedy_only, &g[j]);
+                    row += R;
+                    const int32_t hr = int32_t(h_row);
+                    h_row += R;
+                    if (!ok) continue;
+                    uint32_t a = 1u;
+                    if (in[i].verify) {
+                        while (a < R && s.vin[a] == g[a - 1u]) ++a;
+                        if (Status as = graph_->accept(s.slot, base[i] + a, a); !as.ok()) {
+                            finish_seq(s, FinishReason::Error, nullptr, 0u, as.message);
+                            continue;
+                        }
+                        spec_drafts_.fetch_add(1u, std::memory_order_relaxed);
+                        spec_draft_tokens_.fetch_add(R - 1u, std::memory_order_relaxed);
+                        spec_accepted_.fetch_add(a - 1u, std::memory_order_relaxed);
+                        s.m.spec_steps += 1u;
+                        s.m.spec_proposed += R - 1u;
+                        s.m.spec_accepted += a - 1u;
+                    }
+                    s.ndraft = 0u;
+                    for (uint32_t j = 0; j < a && s.active; ++j) accept_token(s, g[j], base[i] + j + 1u);
+                    if (s.active && spec_greedy(s)) {
+                        MtpJob job;
+                        job.s     = &s;
+                        job.pos0  = base[i];
+                        job.toks.assign(g.begin(), g.begin() + a);
+                        job.h_row = hr;
+                        jobs.push_back(std::move(job));
+                    }
+                }
+                NCE_TRY(run_mtp(jobs));
+            }
+        }
+
+        // ---- 2. one prefill chunk of the oldest prefilling slot (own forward: prompt rows never share a forward with
+        //         decode rows, so both stay scheduling-independent) ----
+        Seq* pf = nullptr;
+        for (Seq& s : seqs_) {
+            if (s.active && s.prefilling && (pf == nullptr || s.order < pf->order)) pf = &s;
+        }
+        if (pf == nullptr) return Status::Ok();
+        const uint32_t L    = uint32_t(pf->req.prompt_tokens.size());
+        const uint32_t pos  = pf->prefill_pos;
+        const uint32_t n    = std::min<uint32_t>(L - pos, budget);
+        const bool     last = pos + n == L;
+        std::vector<NcSeqInput> in(1);
+        std::vector<Seq*>       who{pf};
+        in[0].slot        = pf->slot;
+        in[0].tokens      = std::span<const int32_t>(pf->req.prompt_tokens.data() + pos, n);
+        in[0].want_logits = last;
+        bool greedy_only  = false;
+        NCE_TRY(run_forward(in, who, &greedy_only));
+        pf->prefill_pos += n;
+        int32_t first = 0;
+        if (last) {
+            pf->prefilling = false;
+            if (!pick(*pf, 0u, greedy_only, &first)) return Status::Ok();
+            accept_token(*pf, first);
+        }
+        // MTP catch-up over the chunk: row j pairs the hidden state of position pos + j with token pos + j + 1 (the
+        // first sampled token after the prompt's last position); the last chunk also drafts.
+        if (spec_greedy(*pf) && pf->active) {
+            std::vector<MtpJob> jobs(1);
+            jobs[0].s     = pf;
+            jobs[0].pos0  = pos;
+            jobs[0].h_row = 0;
+            jobs[0].want  = last;
+            jobs[0].toks.resize(n);
+            for (uint32_t j = 0; j < n; ++j) jobs[0].toks[j] = pos + j + 1u < L ? pf->req.prompt_tokens[pos + j + 1u] : first;
+            NCE_TRY(run_mtp(jobs));
+        }
+        return Status::Ok();
+    }
+
+    Status run_plp(const std::vector<int32_t>& toks, uint32_t top_k, PromptLogprobsResult* out) {
+        const auto t0 = Clock::now();
+        if (toks.size() >= cfg_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "prompt exceeds max_model_len");
+        for (int32_t t : toks) {
+            if (t < 0 || uint32_t(t) >= graph_->vocab_size()) return bad("prompt_logprobs: token id out of range");
+        }
+        NemoChonkStatePool& pool = graph_->state_pool();
+        uint32_t            slot = 0;
+        if (Status s = pool.acquire_any_slot(&slot); !s.ok()) {
+            return Status::Err(ErrorCode::Busy, "nemochonk_engine: no free slot for prompt_logprobs");
+        }
+        out->prompt_token_ids = toks;
+        out->rows.assign(toks.size(), {});
+        const uint32_t chunk = std::max<uint32_t>(1u, std::min(graph_->max_tokens(), graph_->logits_rows_capacity()));
+        Status         st;
+        for (uint32_t pos = 0; pos < toks.size() && st.ok();) {
+            const uint32_t n = std::min<uint32_t>(chunk, uint32_t(toks.size()) - pos);
+            NcSeqInput     q;
+            q.slot       = slot;
+            q.tokens     = std::span<const int32_t>(toks.data() + pos, n);
+            q.all_logits = true;
+            NcForwardRequest req;
+            req.seqs = std::span<const NcSeqInput>(&q, 1u);
+            NcForwardResult res;
+            st = graph_->forward(req, &res);
+            if (!st.ok()) break;
+            // Row j (token pos + j) predicts token pos + j + 1.
+            for (uint32_t j = 0; j < n && pos + j + 1u < toks.size() && st.ok(); ++j) {
+                st = graph_->logits_row(j, logits_buf_);
+                if (st.ok()) append_logprob_entries(logits_buf_, top_k, toks[pos + j + 1u], &out->rows[pos + j + 1u]);
+            }
+            pos += n;
+        }
+        pool.free_slot(slot);
+        out->eval_ms = ms_since(t0);
+        prompt_tokens_total_.fetch_add(toks.size(), std::memory_order_relaxed);
+        return st;
+    }
+
+    void worker_loop() {
+        for (;;) {
+            std::deque<std::shared_ptr<PlpJob>> jobs;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] {
+                    if (stop_req_ || !plp_.empty()) return true;
+                    if (!queue_.empty()) return true;
+                    return active_.load(std::memory_order_relaxed) > 0u;
+                });
+                if (stop_req_) return;
+                jobs.swap(plp_);
+            }
+            std::lock_guard<std::mutex> g(gpu_mu_);
+            for (auto& j : jobs) j->done.set_value(run_plp(*j->tokens, j->top_k, j->out));
+            {
+                std::deque<PendingRequest> admitted;
+                std::lock_guard<std::mutex> lk(mu_);
+                admit_locked(&admitted);
+            }
+            const Status st = step();
+            if (!st.ok()) std::fprintf(stderr, "[nemochonk_engine] step failed: %s\n", st.message.c_str());
+            publish_slots();
+        }
+    }
+
+    EngineConfig                    cfg_;
+    ModelProbe                      probe_;
+    std::unique_ptr<NemoChonkGraph> graph_;
+    std::vector<int32_t>            eos_;
+    std::vector<Seq>                seqs_;
+    std::vector<float>              logits_buf_;
+    std::vector<int32_t>            greedy_ids_;
+    std::atomic<uint64_t>           graph_hits_{0}, graph_misses_{0};
+    uint32_t                        spec_k_ = 0;   // MTP drafts per verify (0 = --spec off)
+    std::atomic<bool>               runtime_spec_{false};   // spec_k_ > 0 && not disabled by set_runtime_ab_flags
+    bool                            mtp_chain_w4_ = true;   // MAGNETO_NC_MTP_CHAIN_W4 (read once in init)
+    bool                            mtp_chain_unsupported_logged_ = false;   // worker thread only
+    std::atomic<uint64_t>           spec_draft_tokens_{0}, spec_accepted_{0}, spec_drafts_{0};
+    ServerInfo                      server_info_;
+    uint64_t                        order_ = 0;
+
+    mutable std::mutex                  mu_;       // queue_, plp_, slot_view_, running_ / stop_req_
+    std::mutex                          gpu_mu_;   // graph + seqs_
+    std::mutex                          life_mu_;  // start / stop
+    std::condition_variable             cv_;
+    std::deque<PendingRequest>          queue_;
+    std::deque<std::shared_ptr<PlpJob>> plp_;
+    std::vector<SlotStatus>             slot_view_;
+    std::thread                         worker_;
+    bool                                running_  = false;
+    bool                                stop_req_ = false;
+
+    std::atomic<bool>     ready_{false};
+    std::atomic<uint64_t> next_id_{1};
+    std::atomic<uint64_t> active_{0};
+    std::atomic<uint64_t> prompt_tokens_total_{0};
+    std::atomic<uint64_t> generation_tokens_total_{0};
+    std::atomic<uint64_t> kv_pages_total_{0};
+    std::atomic<uint64_t> kv_pages_free_{0};
+    std::atomic<uint64_t> gpu_step_ns_{0};
+    std::atomic<uint64_t> gpu_steps_{0};
+};
+
+} // namespace
+
+Status create_nemochonk_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "create_nemochonk_engine: null out");
+    out->reset();
+    ModelProbe probe;
+    NCE_TRY(probe_model(cfg.model_path, &probe));
+    if (probe.arch != ModelArch::NemoChonk) {
+        return unsupported("checkpoint '" + cfg.model_path + "' is not a nemochonk model");
+    }
+    if (cfg.ep_size > 1u) return unsupported("nemochonk uses tensor parallelism (tp_size=2); ep_size must be 1");
+    if (cfg.tp_size != 1u && cfg.tp_size != 2u) return bad("tp_size must be 1 or 2");
+    auto eng = std::make_unique<NemoChonkEngine>(cfg);
+    NCE_TRY(eng->init(probe));
+    *out = std::move(eng);
+    return Status::Ok();
+}
+
+} // namespace magneto::nemochonk
+
+#undef NCE_TRY

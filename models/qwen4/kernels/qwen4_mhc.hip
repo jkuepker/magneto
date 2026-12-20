@@ -88,6 +88,7 @@
 #include "qwen4_mhc.hpp"
 
 #include "common.cuh"
+#include "fitq_launchers.hpp"  // [P30] launch_fitq_rotate_quant_a8 (FITQ HC + router entry; pure C++20 core header)
 
 #include <hip/hip_runtime.h>
 
@@ -3147,6 +3148,9 @@ __global__ __launch_bounds__(kUpThreads) void k_hc_up_mix_x_i8_rd16_vec16_w10(
 }
 
 // [P16-W12] One 4-token batch of k_hc_up_mix_x_i8_rd16_vec16_w10's loop body, verbatim (hn_val pre-loaded by the caller).
+// [P33] kPair (MAGNETO_Q4_MHC_UP_OPT_P33): the half-wave pair (column d even, d + 1) is stored as ONE 32-bit word by the even half
+// (partner value via an xor-16 shuffle, executed by every lane); same bits as the two scalar BF16 stores. Default false = pre-P33.
+template <bool kPair = false>
 __device__ __forceinline__ void hc_up_mix_w12_batch(const float* __restrict__ dws, uint16_t* __restrict__ x_out,
                                                     const uint4 w0, const uint4 w1, const uint4 w2, const uint4 w3,
                                                     const float ws_mine, const float hn_val, const bool active,
@@ -3207,7 +3211,15 @@ __device__ __forceinline__ void hc_up_mix_w12_batch(const float* __restrict__ dw
         const float hs = __shfl(hn_val, int(src_base + s), 32);
         acc            = fmaf(sg, hs, acc);
     }
-    if (sub < nm) x_out[uint64_t(tb + sub) * hidden + d] = f2bf_rne(acc / 4.0f);
+    if constexpr (kPair) {
+        const uint32_t mine  = static_cast<uint32_t>(f2bf_rne(acc / 4.0f)) & 0xFFFFu;
+        const uint32_t other = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mine), 16, 32)) & 0xFFFFu;
+        if ((lane & 16u) == 0u && sub < nm) {  // even column d = 2 * wid + 16 b (4 B aligned); partner = column d + 1
+            *reinterpret_cast<uint32_t*>(x_out + uint64_t(tb + sub) * hidden + d) = mine | (other << 16);
+        }
+    } else {
+        if (sub < nm) x_out[uint64_t(tb + sub) * hidden + d] = f2bf_rne(acc / 4.0f);
+    }
 }
 
 // [P16-W12] k_hc_up_mix_x_i8_rd16_vec16_w12<kFull, kLe8>: k_hc_up_mix_x_i8_rd16_vec16_w10<kFull> for T = 2..16 (the W10 kernel
@@ -3403,6 +3415,297 @@ __global__ __launch_bounds__(kThreads, 2) void k_hc_down_x_i8_wide_p18(
                 inj[uint64_t(tt) * hc + (bx - nb)] = 2.0f * sigmoid_f32(sum / float(hc));
             }
         }
+    }
+}
+
+// =====================================================================================================================
+// [P32] MAGNETO_Q4_MHC_DEC_OPT_P32 (opt-in default 0 after P32 Slot 1 pruning; only exact "1" enables; read once, the test override wins; contract: qwen4_mhc.hpp).
+// k_hc_down_x_i8_wide_p32<kTokMax>: k_hc_down_x_i8_wide_p18 with the NEXT token's hn tile (2 x 4 float4 = 32 VGPRs per lane) prefetched
+// into a second register set while the current token's dots / wave32_sums run (P18 serialises hn load -> dot -> hn load through
+// q4_w10_fence per k16 half), W_down register-resident exactly as in P18 (wv[4][2]). SAME 256-thread workgroup, SAME 4 W_down rows /
+// WG (or ONE W_inj row), SAME grid (lowrank / 4 [+ hc]) and __launch_bounds__(256, 2) as P18 (the 512-thread P31W2<16> lost to
+// occupancy). Per (row, token) every FP32 instruction is the P18 one (dot16_i8 k16 = 0 then 1 / dot8 j = 0..3 from 0.0f, wave32_sum,
+// ascending-wave LDS merge, identical epilogues) => dws / inj 0-bit-diff vs P18 / wide_vec16<4u> and rows_exact. kTokMax = 16 serves
+// the T = 9..16 slot in ONE 68-WG residency wave (W_down read once instead of twice on the 130-WG (65, 2) grid). One LDS-only barrier;
+// every early exit block-uniform and before it; no atomics, no fences beyond q4_lds_barrier.
+// Host contract: hc == 4, K = 8192, lowrank % 4 == 0, T <= kTokMax, lowrank / 4 + hc <= kP18CoresidentWgs, 16 B aligned views.
+// =====================================================================================================================
+std::atomic<int>      g_mhc_dec_opt_p32_override{-1};
+std::atomic<uint64_t> g_mhc_dec_opt_p32_launches{0u};
+
+bool mhc_dec_opt_p32_on() noexcept {
+    const int ov = g_mhc_dec_opt_p32_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_mhc_dec_opt_p32_parse(std::getenv("MAGNETO_Q4_MHC_DEC_OPT_P32"));
+    return enabled;
+}
+
+template <uint32_t kTokMax>
+__global__ __launch_bounds__(kThreads, 2) void k_hc_down_x_i8_wide_p32(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens,
+    uint32_t hc, uint32_t lowrank) {
+    static_assert(kTokMax == 8u || kTokMax == 16u, "8 or 16 tokens per workgroup");
+    constexpr uint32_t kR = 4u;  // W_down rows per workgroup
+    __shared__ float   s_part[kTokMax * kR * kWaves];  // [token][row][wave], 1 / 2 KiB
+    const uint32_t     nb      = lowrank / kR;
+    const uint32_t     bx      = blockIdx.x;
+    const bool         is_down = bx < nb;
+    if (!is_down && (inj == nullptr || bx >= nb + hc)) return;  // block-uniform, before the barrier
+    const uint32_t nt   = num_tokens < kTokMax ? num_tokens : kTokMax;  // 1..kTokMax
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    if (is_down) {
+        const uint32_t r0 = bx * kR;
+        uint4          wv[kR][2];
+#pragma unroll
+        for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                wv[q][k16] = *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r0 + q) * 8192u + k16 * 4096u + tid * 16u);
+            }
+        }
+        const float* const xt = hn + tid * 16u;
+        float4             xc[2][4];  // current token's hn tile
+        float4             xn[2][4] = {};  // next token's hn tile (in flight under the current dots)
+#pragma unroll
+        for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xc[k16][c] = *reinterpret_cast<const float4*>(xt + k16 * 4096u + c * 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+            if (t + 1u < nt) {  // wave-uniform
+                const float* xb = xt + uint64_t(t + 1u) * 8192u;
+#pragma unroll
+                for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                    for (uint32_t c = 0u; c < 4u; ++c) xn[k16][c] = *reinterpret_cast<const float4*>(xb + k16 * 4096u + c * 4u);
+                }
+            }
+            float acc[kR];
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = 0.0f;
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                for (uint32_t q = 0u; q < kR; ++q) {
+                    acc[q] = dot16_i8(wv[q][k16], xc[k16][0], xc[k16][1], xc[k16][2], xc[k16][3], acc[q]);
+                }
+            }
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const float a = wave32_sum(acc[q]);
+                if (lane == 0u) s_part[(t * kR + q) * kWaves + wave] = a;
+            }
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) xc[k16][c] = xn[k16][c];
+            }
+        }
+    } else {
+        const uint32_t ri = bx - nb;  // W_inj row (inj column)
+        uint4          wq[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            wq[j] = *reinterpret_cast<const uint4*>(w_inj + uint64_t(ri) * 8192u + (j * 256u + tid) * 8u);
+        }
+        float4 xc[4][2];
+        float4 xn[4][2] = {};
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = (j * 256u + tid) * 8u;
+            xc[j][0]         = *reinterpret_cast<const float4*>(hn + c);
+            xc[j][1]         = *reinterpret_cast<const float4*>(hn + c + 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+            if (t + 1u < nt) {  // wave-uniform
+                const float* xb = hn + uint64_t(t + 1u) * 8192u;
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t c = (j * 256u + tid) * 8u;
+                    xn[j][0]         = *reinterpret_cast<const float4*>(xb + c);
+                    xn[j][1]         = *reinterpret_cast<const float4*>(xb + c + 4u);
+                }
+            }
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) acc = dot8(wq[j], xc[j][0], xc[j][1], acc);
+            const float a = wave32_sum(acc);
+            if (lane == 0u) s_part[(t * kR) * kWaves + wave] = a;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                xc[j][0] = xn[j][0];
+                xc[j][1] = xn[j][1];
+            }
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kTokMax * kR) {
+        const uint32_t q  = tid / kTokMax;
+        const uint32_t tt = tid % kTokMax;
+        if (tt < nt && (is_down || q == 0u)) {
+            const float* sp  = &s_part[(tt * kR + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            if (is_down) {
+                const uint32_t r = bx * kR + q;
+                dws[uint64_t(tt) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            } else {
+                inj[uint64_t(tt) * hc + (bx - nb)] = 2.0f * sigmoid_f32(sum / float(hc));
+            }
+        }
+    }
+}
+
+// Geometry guard shared by both slots (the caller already checked hc == 4 / K == 8192 / 16 B aligned W views).
+bool q4_hc_down_p32_geometry_ok(uint32_t hc, uint32_t lowrank, bool has_inj, uint32_t T, uint32_t t_max) noexcept {
+    return hc == 4u && lowrank != 0u && (lowrank & 3u) == 0u && T >= 1u && T <= t_max &&
+           lowrank / 4u + (has_inj ? hc : 0u) <= kP18CoresidentWgs;
+}
+
+// =====================================================================================================================
+// [P31W2] MAGNETO_Q4_HC_DOWN_DEC_P31W2 (default 1; exactly "0" disables; read once, the test override wins; contract: qwen4_mhc.hpp).
+// k_hc_down_x_i8_p31w2<kTG>: TOKEN-PER-WAVE replacement of k_hc_down_x_i8_wide_p18 (kTG = 8, T = 5..8 slot) and of
+// k_hc_down_x_i8_wide_vec16<4u> on grid (65, 2) (kTG = 16, T = 9..16 slot). Grid (lowrank / 4 [+ hc]), block kTG x 32:
+//   * workgroup bx < lowrank / 4 owns W_down rows 4 bx .. 4 bx + 3, workgroup lowrank / 4 + i owns W_inj row i (the P18 layout);
+//   * wave t owns token t (t >= T: the wave returns at once -- there is NO LDS and NO barrier in this kernel, so a wave-uniform
+//     return is legal); every wave of the workgroup reads the same W rows (L0 / L1 reuse across the kTG waves), each its own hn row.
+// Exactness: the reference reduces (row r, token t) over a 256-thread workgroup: thread tid = 32 w + l runs dot16_i8 over k16 = 0, 1
+// (W_down, K offsets k16 * 4096 + tid * 16) / dot8 over j = 0..3 (W_inj, K offsets (j * 256 + tid) * 8) from 0.0f; wave w's lane-0
+// wave32_sum is stored to LDS; the merge is sum = s[0]; sum += s[1..7]. Here a physical wave REPLAYS the 8 reference waves ("virtual
+// waves" vw = 0..7) in order with lane l playing reference thread 32 vw + l: the same loads, the same chain per lane, the same
+// wave32_sum lane tree (lane positions are identical), and tot = s[0] (vw == 0 is assigned, never 0.0f + s[0], so a -0.0f partial
+// survives), tot += s[vw] ascending; lane 0 runs the reference epilogue silu_f32((tot * w_down_s[r]) / hc) / 2 * sigmoid_f32(tot / hc).
+// => dws / inj 0-bit-diff vs P18 / wide_vec16<4u> (and every kernel those are 0-bit-diff against), rows_exact (token t never reads
+// another token's data).
+// Speed rationale (UNMEASURED; A/B on tatooine): the reference's per-token-iteration hn round trip is serialised behind the token loop
+// and ONE workgroup-wide barrier gates the epilogue; here each wave is independent (no barrier, no LDS), double-buffers the next
+// virtual wave's W (uint4) + hn (float4) fragment under the current dots, the T = 9..16 slot reads W_down ONCE in 68 workgroups
+// (one residency wave) instead of twice on the 130-workgroup (65, 2) grid, and the W_inj rows run in hc parallel workgroups.
+// Live set ~ 2 x (8 uint4 + 8 float4) = 128 + ~16 VGPRs (down) / 2 x (4 uint4 + 8 float4) = 96 + ~16 (inj); no launch-bounds wave
+// hint (the cap is the wave32 maximum, no spill: PRIV = VSP = SSP = 0 to be confirmed by the tatooine ISA audit). No atomics.
+// Host contract: hc == 4, K = 8192, lowrank % 4 == 0, T <= kTG, inj != nullptr <=> the hc W_inj workgroups are launched, 16 B aligned
+// w_down_i8 / w_inj / hn.
+// =====================================================================================================================
+std::atomic<int>      g_hc_down_dec_p31w2_override{-1};
+std::atomic<uint64_t> g_hc_down_dec_p31w2_launches{0u};
+
+bool hc_down_dec_p31w2_on() noexcept {
+    const int ov = g_hc_down_dec_p31w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_hc_down_dec_p31w2_parse(std::getenv("MAGNETO_Q4_HC_DOWN_DEC_P31W2"));
+    return enabled;
+}
+
+template <uint32_t kTG>
+__global__ __launch_bounds__(kTG * 32u) void k_hc_down_x_i8_p31w2(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens, uint32_t hc,
+    uint32_t lowrank) {
+    static_assert(kTG == 8u || kTG == 16u, "8 or 16 token waves per workgroup");
+    constexpr uint32_t kR  = 4u;      // W_down rows per workgroup (the P18 / wide_vec16<4u> row group)
+    constexpr uint32_t kVW = kWaves;  // virtual waves of the 256-thread reference workgroup
+    const uint32_t     lane = threadIdx.x & 31u;
+    const uint32_t     t    = threadIdx.x >> 5;  // this wave's token
+    if (t >= num_tokens) return;                 // wave-uniform; no LDS / barrier anywhere in this kernel
+    const uint32_t     nb = lowrank / kR;
+    const uint32_t     bx = blockIdx.x;
+    const float* const xt = hn + uint64_t(t) * 8192u;
+
+    if (bx < nb) {
+        const uint32_t      r0 = bx * kR;
+        const int8_t* const wb = w_down_i8 + uint64_t(r0) * 8192u + lane * 16u;
+        const float* const  xb = xt + lane * 16u;
+        // Virtual wave vw: reference thread 32 vw + lane => K offset (32 vw + lane) * 16 = vw * 512 + lane * 16.
+        auto ld = [&](uint32_t vw, uint4 (&w)[kR][2], float4 (&x)[2][4]) __attribute__((always_inline)) {
+            const uint32_t o = vw * 512u;
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                for (uint32_t q = 0u; q < kR; ++q) {
+                    w[q][k16] = *reinterpret_cast<const uint4*>(wb + uint64_t(q) * 8192u + k16 * 4096u + o);
+                }
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) x[k16][c] = *reinterpret_cast<const float4*>(xb + k16 * 4096u + o + c * 4u);
+            }
+        };
+        uint4  wc[kR][2], wn[kR][2];
+        float4 xc[2][4], xn[2][4];
+        ld(0u, wc, xc);
+        float tot[kR] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+        for (uint32_t vw = 0u; vw < kVW; ++vw) {
+            ld(vw + 1u < kVW ? vw + 1u : vw, wn, xn);  // next virtual wave (the last iteration re-reads an L0-hot fragment)
+            q4_w10_fence();                            // keep the prefetch above the current dots
+            float acc[kR] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                for (uint32_t q = 0u; q < kR; ++q) {
+                    acc[q] = dot16_i8(wc[q][k16], xc[k16][0], xc[k16][1], xc[k16][2], xc[k16][3], acc[q]);
+                }
+            }
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const float a = wave32_sum(acc[q]);
+                tot[q]        = (vw == 0u) ? a : (tot[q] + a);
+            }
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+#pragma unroll
+                for (uint32_t q = 0u; q < kR; ++q) wc[q][k16] = wn[q][k16];
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) xc[k16][c] = xn[k16][c];
+            }
+        }
+        if (lane == 0u) {
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const uint32_t r                = r0 + q;
+                dws[uint64_t(t) * lowrank + r] = silu_f32((tot[q] * w_down_s[r]) / float(hc));
+            }
+        }
+    } else {
+        const uint32_t        ri = bx - nb;  // W_inj row (inj column); host: inj != nullptr && ri < hc
+        const uint16_t* const wi = w_inj + uint64_t(ri) * 8192u + lane * 8u;
+        const float* const    xi = xt + lane * 8u;
+        // Virtual wave vw: K offset (j * 256 + 32 vw + lane) * 8 = j * 2048 + vw * 256 + lane * 8.
+        auto ld = [&](uint32_t vw, uint4 (&w)[4], float4 (&x)[4][2]) __attribute__((always_inline)) {
+            const uint32_t o = vw * 256u;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                w[j]    = *reinterpret_cast<const uint4*>(wi + j * 2048u + o);
+                x[j][0] = *reinterpret_cast<const float4*>(xi + j * 2048u + o);
+                x[j][1] = *reinterpret_cast<const float4*>(xi + j * 2048u + o + 4u);
+            }
+        };
+        uint4  wc[4], wn[4];
+        float4 xc[4][2], xn[4][2];
+        ld(0u, wc, xc);
+        float tot = 0.0f;
+#pragma unroll 1
+        for (uint32_t vw = 0u; vw < kVW; ++vw) {
+            ld(vw + 1u < kVW ? vw + 1u : vw, wn, xn);
+            q4_w10_fence();
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) acc = dot8(wc[j], xc[j][0], xc[j][1], acc);
+            const float a = wave32_sum(acc);
+            tot           = (vw == 0u) ? a : (tot + a);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                wc[j]    = wn[j];
+                xc[j][0] = xn[j][0];
+                xc[j][1] = xn[j][1];
+            }
+        }
+        if (lane == 0u) inj[uint64_t(t) * hc + ri] = 2.0f * sigmoid_f32(tot / float(hc));
     }
 }
 
@@ -3643,6 +3946,290 @@ __global__ __launch_bounds__(kThreads, 4) void k_hc_down_x_i8_wide_p21(
             }
             const float a = wave32_sum(acc);
             if (lane == 0u) s_part[(t * kR) * kWaves + wave] = a;
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kWideTokens * kR) {
+        const uint32_t q  = tid / kWideTokens;
+        const uint32_t tt = tid % kWideTokens;
+        if (tt < nt && (is_down || q == 0u)) {
+            const float* sp  = &s_part[(tt * kR + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            if (is_down) {
+                const uint32_t r = bx * kR + q;
+                dws[uint64_t(tt) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            } else {
+                inj[uint64_t(tt) * hc + (bx - nb)] = 2.0f * sigmoid_f32(sum / float(hc));
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
+// [P29-W2] MAGNETO_Q4_HC_DOWN_P29W2 (opt-in default 0 after P29-W2 A/B; exactly "1" enables; read once, the
+// set_hc_down_p29w2_override hook wins). rocprofv3 (3.2bpw-moe34 TP = 2, DFlash2 R = 8 verify, T = 8): k_hc_down_x_i8_wide_p18 ran
+// 70.2 x / step = 763 us / step (10.9 us / call) on grid lowrank / 4 + hc = 68 WGs: 4 WGs past the 64 CUs AND the whole T x 8192 F32
+// hn tensor (256 KiB at T = 8) re-read by all 68 WGs. k_hc_down_x_i8_wide_p29w2 owns kR = 8 W_down rows per WG: lowrank / 8 + hc =
+// 32 + 4 = 36 WGs (one WG per CU, a single residency wave) and 36 instead of 68 hn sweeps per call.
+// Body: k_hc_down_x_i8_wide_p21 (= P18 + hc_p21_opaque) with kR = 8. hc_p21_opaque is REQUIRED here, not optional: without it LLVM hoists
+// the int8 -> f32 unpack of the loop-invariant register-resident W_down words out of the `#pragma unroll 1` token loop (the cause of
+// P18's measured 176 VGPRs at kR = 4); at kR = 8 that would be 8 x 2 x 16 = 256 live F32 weight copies -> spills. With the opaque
+// redefinition at the top of every token iteration each dot re-unpacks its words next to the FMAs: live set ~ wv[8][2] (64 VGPRs) +
+// xa[4] (16; q4_w10_fence keeps the k16 = 1 loads below the k16 = 0 dots) + acc[8] (8) + transient unpacks / addresses ~ 110 VGPRs,
+// under the 256-VGPR ceiling of __launch_bounds__(256, 2) (the P18 bound) -> PRIV = VSP = SSP = 0 by construction (the tatooine ISA
+// audit must confirm). LDS: s_part [8 tokens][8 rows][8 waves] F32 = 2 KiB.
+// Per (row, token) every FP32 instruction is P18's: dot16_i8 over k16 = 0, 1 (W_down) / dot8 over j = 0..3 at (j * 256 + tid) * 8 (W_inj,
+// one row per WG as P18) from 0.0f, wave32_sum, the ascending-wave LDS merge sp[0] + sp[1] + .. + sp[7], silu_f32((sum * w_down_s[r]) /
+// hc) / 2 * sigmoid_f32(sum / hc) => dws / inj 0-bit-diff vs k_hc_down_x_i8_wide_p18 / _p21 / wide_vec16<4u> and rows_exact (token t
+// does not depend on T). One LDS-only barrier (q4_lds_barrier); every early exit is block-uniform and precedes it.
+// Host contract: hc == 4, K = 8192, T <= kWideTokens, lowrank % 8 == 0, lowrank / 8 + (inj != nullptr ? hc : 0) <= 64
+// (q4_hc_down_p29w2_geometry_ok), 16 B aligned views. Grid (lowrank / 8 + (inj != nullptr ? hc : 0), 1), block 256.
+std::atomic<int>      g_hc_down_p29w2_override{-1};
+std::atomic<uint64_t> g_hc_down_p29w2_launches{0u};
+
+bool hc_down_p29w2_on() noexcept {
+    const int ov = g_hc_down_p29w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_DOWN_P29W2");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(kThreads, 2) void k_hc_down_x_i8_wide_p29w2(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens,
+    uint32_t hc, uint32_t lowrank) {
+    constexpr uint32_t kR = kQ4HcDownP29w2Rows;  // 8 W_down rows per workgroup
+    static_assert(kR == 8u && kWideTokens * kR <= kThreads, "p29w2 down: 8 rows x 8 tokens epilogue threads");
+    __shared__ float   s_part[kWideTokens * kR * kWaves];  // [token][row][wave], 2 KiB
+    const uint32_t     nb      = lowrank / kR;
+    const uint32_t     bx      = blockIdx.x;
+    const bool         is_down = bx < nb;
+    if (!is_down && (inj == nullptr || bx >= nb + hc)) return;  // block-uniform, before the barrier
+    const uint32_t nt   = num_tokens < kWideTokens ? num_tokens : kWideTokens;  // 1..8
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    if (is_down) {
+        const uint32_t r0 = bx * kR;
+        uint4          wv[kR][2];
+#pragma unroll
+        for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                wv[q][k16] = *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r0 + q) * 8192u + k16 * 4096u + tid * 16u);
+            }
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+                for (uint32_t k16 = 0u; k16 < 2u; ++k16) hc_p21_opaque(wv[q][k16]);
+            }
+            const float* xb = hn + uint64_t(t) * 8192u + tid * 16u;
+            float        acc[kR];
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = 0.0f;
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                float4 xa[4];
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) xa[c] = *reinterpret_cast<const float4*>(xb + k16 * 4096u + c * 4u);
+#pragma unroll
+                for (uint32_t q = 0u; q < kR; ++q) acc[q] = dot16_i8(wv[q][k16], xa[0], xa[1], xa[2], xa[3], acc[q]);
+                q4_w10_fence();
+            }
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const float a = wave32_sum(acc[q]);
+                if (lane == 0u) s_part[(t * kR + q) * kWaves + wave] = a;
+            }
+        }
+    } else {
+        const uint32_t ri = bx - nb;  // W_inj row (inj column)
+        uint4          wq[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            wq[j] = *reinterpret_cast<const uint4*>(w_inj + uint64_t(ri) * 8192u + (j * 256u + tid) * 8u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) hc_p21_opaque(wq[j]);
+            const float* xb  = hn + uint64_t(t) * 8192u;
+            float        acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c  = (j * 256u + tid) * 8u;
+                const float4   a0 = *reinterpret_cast<const float4*>(xb + c);
+                const float4   a1 = *reinterpret_cast<const float4*>(xb + c + 4u);
+                acc               = dot8(wq[j], a0, a1, acc);
+            }
+            const float a = wave32_sum(acc);
+            if (lane == 0u) s_part[(t * kR) * kWaves + wave] = a;
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kWideTokens * kR) {
+        const uint32_t q  = tid / kWideTokens;
+        const uint32_t tt = tid % kWideTokens;
+        if (tt < nt && (is_down || q == 0u)) {
+            const float* sp  = &s_part[(tt * kR + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            if (is_down) {
+                const uint32_t r = bx * kR + q;
+                dws[uint64_t(tt) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            } else {
+                inj[uint64_t(tt) * hc + (bx - nb)] = 2.0f * sigmoid_f32(sum / float(hc));
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
+// [P29-W3] MAGNETO_Q4_HC_DOWN_P29W3 (default 1; exactly "0" disables; read once, qwen4_hc_set_down_p29w3_override_for_test wins).
+// k_hc_down_x_i8_wide_p29w3: the P18 slot (T = 5..8 Class X decode / verify down) with kR = 2 W_down rows per WG: lowrank / 2 + hc =
+// 128 + 4 = 132 WGs at the production lowrank 256 (P18: 68 = 64 x 4-row WGs + 4 inj WGs, ~1 WG / CU, each WG streaming 4 x 8 KiB of
+// W_down before its first dot). __launch_bounds__(256, 4) (<= 128 VGPRs) => >= 2 co-resident WGs / CU: the 132 WGs are one residency
+// wave and every CU overlaps two WGs' memory stalls.
+// Latency: P18 issues the k16 = 1 hn loads only after the k16 = 0 dots (q4_w10_fence inside every (t, k16) step: one exposed L2 round
+// trip per step, 16 per T = 8 call). Here the hn stream is double-buffered across (t, k16) with NO fence: xa0 / xa1 hold the k16 = 0 /
+// 1 halves; both halves of token 0 are primed before the token loop, and each half is refilled with token tn = min(t + 1, nt - 1) right
+// after its dot16_i8 consumed it (the (t + 1, 0) load is in flight under the (t, 1) dots, the (t + 1, 1) load under the (t + 1, 0) dots;
+// the clamp re-reads the last token instead of branching, always in bounds). The W_inj WGs prefetch the next token's 8 hn float4s
+// (xn[4][2]) under the current token's dot8 chain the same way. hc_p21_opaque on the register-resident W_down / W_inj words at the top
+// of every token keeps the int8 / bf16 -> f32 unpack out of the hoisted live set (P21 / P29W2 reasoning): live set ~ wv[2][2] (16) +
+// xa0 / xa1 (32) + acc[2] + addresses / transient unpacks ~ 70 VGPRs (inj WGs: wq[4] 16 + xc / xn 64 + ~10); the tatooine ISA audit
+// must confirm PRIV = VSP = SSP = 0. LDS: s_part [8 tokens][2 rows][8 waves] F32 = 512 B.
+// Per (row, token) every FP32 instruction is P18's: dot16_i8 over k16 = 0 then 1 (W_down) / dot8 over j = 0..3 at (j * 256 + tid) * 8
+// (W_inj, one row per WG) from 0.0f, wave32_sum, the ascending-wave LDS merge sp[0] + sp[1] + .. + sp[7] of
+// s_part[(t * kR + q) * kWaves + wave], silu_f32((sum * w_down_s[r]) / hc) / 2 * sigmoid_f32(sum / hc) => dws / inj 0-bit-diff vs
+// k_hc_down_x_i8_wide_p18 / _p21 / _p29w2 and rows_exact. One LDS-only barrier (q4_lds_barrier); every early exit is block-uniform and
+// precedes it. Host contract: hc == 4, K = 8192, 1 <= T <= kWideTokens (T > 8 is clamped like P18), q4_hc_down_p29w3_geometry_ok, 16 B
+// aligned views. Grid (lowrank / 2 + (inj != nullptr ? hc : 0), 1), block 256.
+std::atomic<int>      g_hc_down_p29w3_override{-1};
+std::atomic<uint64_t> g_hc_down_p29w3_launches{0u};
+
+bool hc_down_p29w3_on() noexcept {
+    const int ov = g_hc_down_p29w3_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_DOWN_P29W3");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(kThreads, 4) void k_hc_down_x_i8_wide_p29w3(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens,
+    uint32_t hc, uint32_t lowrank) {
+    constexpr uint32_t kR = kQ4HcDownP29w3Rows;  // 2 W_down rows per workgroup
+    static_assert(kR == 2u && kWideTokens * kR <= kThreads, "p29w3 down: 2 rows x 8 tokens epilogue threads");
+    __shared__ float   s_part[kWideTokens * kR * kWaves];  // [token][row][wave], 512 B
+    const uint32_t     nb      = lowrank / kR;
+    const uint32_t     bx      = blockIdx.x;
+    const bool         is_down = bx < nb;
+    if (!is_down && (inj == nullptr || bx >= nb + hc)) return;  // block-uniform, before the barrier
+    const uint32_t nt = num_tokens < kWideTokens ? num_tokens : kWideTokens;  // 1..8
+    if (nt == 0u) return;                                                     // kernel-uniform (never dispatched), before the barrier
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    if (is_down) {
+        const uint32_t r0 = bx * kR;
+        uint4          wv[kR][2];
+#pragma unroll
+        for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                wv[q][k16] = *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r0 + q) * 8192u + k16 * 4096u + tid * 16u);
+            }
+        }
+        // prime: both k16 halves of token 0
+        float4 xa0[4], xa1[4];
+        {
+            const float* x0 = hn + tid * 16u;
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa0[c] = *reinterpret_cast<const float4*>(x0 + c * 4u);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa1[c] = *reinterpret_cast<const float4*>(x0 + 4096u + c * 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+                for (uint32_t k16 = 0u; k16 < 2u; ++k16) hc_p21_opaque(wv[q][k16]);
+            }
+            const uint32_t tn = (t + 1u < nt) ? (t + 1u) : t;  // next token, clamped (last refill re-reads token nt - 1)
+            const float*   xn = hn + uint64_t(tn) * 8192u + tid * 16u;
+            float          acc[kR];
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = 0.0f;
+            // k16 = 0 (token t), then refill xa0 with (tn, 0): in flight under the k16 = 1 dots
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = dot16_i8(wv[q][0], xa0[0], xa0[1], xa0[2], xa0[3], acc[q]);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa0[c] = *reinterpret_cast<const float4*>(xn + c * 4u);
+            // k16 = 1 (token t), then refill xa1 with (tn, 1): in flight under the next token's k16 = 0 dots
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = dot16_i8(wv[q][1], xa1[0], xa1[1], xa1[2], xa1[3], acc[q]);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa1[c] = *reinterpret_cast<const float4*>(xn + 4096u + c * 4u);
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const float a = wave32_sum(acc[q]);
+                if (lane == 0u) s_part[(t * kR + q) * kWaves + wave] = a;
+            }
+        }
+    } else {
+        const uint32_t ri = bx - nb;  // W_inj row (inj column)
+        uint4          wq[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            wq[j] = *reinterpret_cast<const uint4*>(w_inj + uint64_t(ri) * 8192u + (j * 256u + tid) * 8u);
+        }
+        // prime: token 0's 8 float4s, issued together with the W_inj words
+        float4 xc[4][2];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = (j * 256u + tid) * 8u;
+            xc[j][0]         = *reinterpret_cast<const float4*>(hn + c);
+            xc[j][1]         = *reinterpret_cast<const float4*>(hn + c + 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) hc_p21_opaque(wq[j]);
+            const uint32_t tn = (t + 1u < nt) ? (t + 1u) : t;  // next token, clamped
+            const float*   xb = hn + uint64_t(tn) * 8192u;
+            float4         xn[4][2];  // next token's hn, issued before the current token's dot8 chain
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = (j * 256u + tid) * 8u;
+                xn[j][0]         = *reinterpret_cast<const float4*>(xb + c);
+                xn[j][1]         = *reinterpret_cast<const float4*>(xb + c + 4u);
+            }
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) acc = dot8(wq[j], xc[j][0], xc[j][1], acc);
+            const float a = wave32_sum(acc);
+            if (lane == 0u) s_part[(t * kR) * kWaves + wave] = a;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                xc[j][0] = xn[j][0];
+                xc[j][1] = xn[j][1];
+            }
         }
     }
     q4_lds_barrier();
@@ -3906,6 +4493,245 @@ bool hc_dec_fast_p22_fits(const HcWeights& w, uint32_t T, bool with_inj) noexcep
     const uint32_t gy = (T + kWideTokens - 1u) / kWideTokens;
     if (with_inj && nb < w.hc * kWideTokens) return false;
     return uint64_t(nb) * gy <= kP18CoresidentWgs;
+}
+
+// =====================================================================================================================
+// [P29-W5] MAGNETO_Q4_HC_DOWN_P29W5 (default 1; "0" = the pre-P29W5 dispatch; "2" = mode 2; read once, the
+// qwen4_hc_set_down_p29w5_override_for_test hook wins; contract: qwen4_mhc.hpp).
+// Root causes (rocprofv3 p29w4_df_lru + ISA audit #19866): k_hc_down_x_i8_wide_vec16<4u> (T = 9..16, 189.67 ms) runs 130 WGs on grid
+// (65, 2) = a second residency wave whose two W_inj WGs each grind 4 rows x 8 tokens serially, and reads W_down twice;
+// k_hc_down_x_i8_wide_p18 (T = 5..8, 71.53 ms) sits at 173 VGPRs because LLVM hoists the int8 -> f32 unpack of the 8 register-resident
+// W_down words (128 F32 copies) out of the `#pragma unroll 1` token loop. (The P16-W15 64-WG kernel that read W_down once regressed
+// together with its rd16_w15 up + mix -- 176+ VGPRs of pre-unpacked BF16 weights -- and without hc_p21_opaque on its own words.)
+// k_hc_down_x_i8_wide_p29w5<kTokGroup, kInjWgs>: workgroup bx < lowrank / 4 owns W_down rows 4 bx .. 4 bx + 3 of the token group
+// blockIdx.y (tokens [kTokGroup y, kTokGroup y + kTokGroup)):
+//   * the 8 packed words wv[4][2] (32 VGPRs) are loaded once; hc_p21_opaque on them at the top of every token iteration keeps each
+//     unpack next to its dot (no instruction, FP32 order unchanged);
+//   * hn streams through the double buffer xa0 / xa1 (P29W3's prefetch): both k16 halves of token 0 are primed, each half is refilled
+//     with token min(t + 1, nt - 1) right after its 4 dot16_i8 consumed it (always in bounds, no branch);
+//   * !kInjWgs: the hc x nt W_inj (row, token) units of the group are folded one per WG (WG bx < hc * nt: row bx % hc of token bx / hc),
+//     run after the W_down token loop (q4_w10_fence keeps the 4 W_inj words below it), merged through s_inj by thread kTokGroup * 4;
+//     kInjWgs (mode 2, T = 5..8): WGs lowrank / 4 .. + hc - 1 each own ONE W_inj row over all nt tokens (the P18 layout, P29W3's
+//     prefetching body).
+// Live set ~ wv 32 + xa0 / xa1 32 + acc 4 + addressing ~ 80 VGPRs under __launch_bounds__(256, 4) (<= 128 by this repo's waves-per-EU
+// convention: the cap is a guarantee, the reduction is structural). ONE LDS-only barrier; every early exit block-uniform and before it.
+// Per (row, token) every FP32 instruction is P18's (see qwen4_mhc.hpp) => dws / inj 0-bit-diff vs knob 0, rows_exact.
+// Host contract: hc == 4, K = 8192, 16 B aligned views, q4_hc_down_p29w5_geometry_ok(hc, lowrank, inj != nullptr, T, mode).
+// =====================================================================================================================
+std::atomic<int>      g_hc_down_p29w5_override{-1};
+std::atomic<uint64_t> g_hc_down_p29w5_launches{0u};
+
+uint32_t hc_down_p29w5_env_mode() noexcept {
+    static const uint32_t mode = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_DOWN_P29W5");
+        if (e == nullptr || e[0] == '\0') return 0u;  // [P29-W5 pruned to opt-in 0 after A/B]
+        const std::string_view v(e);
+        if (v == "0") return 0u;
+        return (v == "2") ? 2u : 1u;
+    }();
+    return mode;
+}
+
+// Knob value (override / env), no yield rule.
+uint32_t hc_down_p29w5_knob() noexcept {
+    const int ov = g_hc_down_p29w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return static_cast<uint32_t>(ov);
+    return hc_down_p29w5_env_mode();
+}
+
+// Dispatch mode: an override >= 0 is final; at -1 the knob yields (0) to an explicitly pinned legacy kernel of its slots.
+uint32_t hc_down_p29w5_dispatch_mode() noexcept {
+    const int ov = g_hc_down_p29w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return static_cast<uint32_t>(ov);
+    if (g_mhc_dec_occ_p21_override.load(std::memory_order_relaxed) >= 0 ||
+        g_hc_down_p29w2_override.load(std::memory_order_relaxed) >= 0 ||
+        g_hc_down_p29w3_override.load(std::memory_order_relaxed) >= 0 ||
+        g_mhc_dec_fast_p22_override.load(std::memory_order_relaxed) >= 0) {
+        return 0u;
+    }
+    return hc_down_p29w5_env_mode();
+}
+
+template <uint32_t kTokGroup, bool kInjWgs>
+__global__ __launch_bounds__(kThreads, 4) void k_hc_down_x_i8_wide_p29w5(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const float* __restrict__ w_down_s,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens,
+    uint32_t hc, uint32_t lowrank) {
+    constexpr uint32_t kR = kQ4HcDownP29w5Rows;  // 4 W_down rows per workgroup
+    static_assert(kR == 4u && (kTokGroup == 8u || kTokGroup == 16u), "p29w5 down: 4 rows x 8 | 16 tokens");
+    static_assert(kTokGroup * kR < kThreads, "p29w5 down: dws epilogue threads + the folded W_inj thread");
+    __shared__ float s_part[kTokGroup * kR * kWaves];  // [token][row][wave]: 2 KiB (16 tokens) / 1 KiB (8 tokens)
+    __shared__ float s_inj[kWaves];                    // [wave] of the folded W_inj (row, token) unit, 32 B
+    const uint32_t   nb      = lowrank / kR;
+    const uint32_t   bx      = blockIdx.x;
+    const uint32_t   t0      = blockIdx.y * kTokGroup;
+    const bool       is_down = bx < nb;
+    if (t0 >= num_tokens) return;  // block-uniform, before the barrier
+    if (!is_down && (!kInjWgs || inj == nullptr || bx >= nb + hc)) return;  // block-uniform, before the barrier
+    const uint32_t nt       = (num_tokens - t0) < kTokGroup ? (num_tokens - t0) : kTokGroup;  // 1..kTokGroup
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t wave     = tid >> 5;
+    const float*   hg       = hn + uint64_t(t0) * 8192u;  // token 0 of this group
+    const uint32_t fi_r     = bx % hc;                    // folded W_inj unit (!kInjWgs): row (inj column) ...
+    const uint32_t fi_t     = bx / hc;                    // ... of token fi_t of the group
+    const bool     fold_inj = !kInjWgs && inj != nullptr && is_down && fi_t < nt;  // block-uniform
+
+    if (is_down) {
+        const uint32_t r0 = bx * kR;
+        uint4          wv[kR][2];
+#pragma unroll
+        for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+            for (uint32_t k16 = 0u; k16 < 2u; ++k16) {
+                wv[q][k16] = *reinterpret_cast<const uint4*>(w_down_i8 + uint64_t(r0 + q) * 8192u + k16 * 4096u + tid * 16u);
+            }
+        }
+        // prime: both k16 halves of token 0 of the group
+        float4 xa0[4], xa1[4];
+        {
+            const float* x0 = hg + tid * 16u;
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa0[c] = *reinterpret_cast<const float4*>(x0 + c * 4u);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa1[c] = *reinterpret_cast<const float4*>(x0 + 4096u + c * 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+            // [P21 idiom] the int8 -> f32 unpack of the register-resident words stays inside the token loop (no instruction).
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+#pragma unroll
+                for (uint32_t k16 = 0u; k16 < 2u; ++k16) hc_p21_opaque(wv[q][k16]);
+            }
+            const uint32_t tn = (t + 1u < nt) ? (t + 1u) : t;  // next token, clamped (the last refill re-reads token nt - 1)
+            const float*   xn = hg + uint64_t(tn) * 8192u + tid * 16u;
+            float          acc[kR];
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = 0.0f;
+            // k16 = 0 of token t, then refill xa0 with (tn, 0): in flight under the k16 = 1 dots
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = dot16_i8(wv[q][0], xa0[0], xa0[1], xa0[2], xa0[3], acc[q]);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa0[c] = *reinterpret_cast<const float4*>(xn + c * 4u);
+            // k16 = 1 of token t, then refill xa1 with (tn, 1): in flight under the next token's k16 = 0 dots
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) acc[q] = dot16_i8(wv[q][1], xa1[0], xa1[1], xa1[2], xa1[3], acc[q]);
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) xa1[c] = *reinterpret_cast<const float4*>(xn + 4096u + c * 4u);
+#pragma unroll
+            for (uint32_t q = 0u; q < kR; ++q) {
+                const float a = wave32_sum(acc[q]);
+                if (lane == 0u) s_part[(t * kR + q) * kWaves + wave] = a;
+            }
+        }
+        if (fold_inj) {
+            q4_w10_fence();  // the W_inj words are loaded below the W_down token loop (live set)
+            uint4 wq[4];
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                wq[j] = *reinterpret_cast<const uint4*>(w_inj + uint64_t(fi_r) * 8192u + (j * 256u + tid) * 8u);
+            }
+            const float* xb  = hg + uint64_t(fi_t) * 8192u;
+            float        acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c  = (j * 256u + tid) * 8u;
+                const float4   a0 = *reinterpret_cast<const float4*>(xb + c);
+                const float4   a1 = *reinterpret_cast<const float4*>(xb + c + 4u);
+                acc               = dot8(wq[j], a0, a1, acc);
+            }
+            const float a = wave32_sum(acc);
+            if (lane == 0u) s_inj[wave] = a;
+        }
+    } else if constexpr (kInjWgs) {
+        const uint32_t ri = bx - nb;  // W_inj row (inj column)
+        uint4          wq[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            wq[j] = *reinterpret_cast<const uint4*>(w_inj + uint64_t(ri) * 8192u + (j * 256u + tid) * 8u);
+        }
+        // prime: token 0's 8 float4s, issued together with the W_inj words
+        float4 xc[4][2];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = (j * 256u + tid) * 8u;
+            xc[j][0]         = *reinterpret_cast<const float4*>(hg + c);
+            xc[j][1]         = *reinterpret_cast<const float4*>(hg + c + 4u);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < nt; ++t) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) hc_p21_opaque(wq[j]);
+            const uint32_t tn = (t + 1u < nt) ? (t + 1u) : t;  // next token, clamped
+            const float*   xb = hg + uint64_t(tn) * 8192u;
+            float4         xn[4][2];  // next token's hn, issued before the current token's dot8 chain
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = (j * 256u + tid) * 8u;
+                xn[j][0]         = *reinterpret_cast<const float4*>(xb + c);
+                xn[j][1]         = *reinterpret_cast<const float4*>(xb + c + 4u);
+            }
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) acc = dot8(wq[j], xc[j][0], xc[j][1], acc);
+            const float a = wave32_sum(acc);
+            if (lane == 0u) s_part[(t * kR) * kWaves + wave] = a;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                xc[j][0] = xn[j][0];
+                xc[j][1] = xn[j][1];
+            }
+        }
+    }
+    q4_lds_barrier();
+    if (tid < kTokGroup * kR) {
+        const uint32_t q  = tid / kTokGroup;
+        const uint32_t tt = tid % kTokGroup;
+        if (tt < nt && (is_down || q == 0u)) {
+            const float* sp  = &s_part[(tt * kR + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            if (is_down) {
+                const uint32_t r = bx * kR + q;
+                dws[uint64_t(t0 + tt) * lowrank + r] = silu_f32((sum * w_down_s[r]) / float(hc));
+            } else {
+                inj[uint64_t(t0 + tt) * hc + (bx - nb)] = 2.0f * sigmoid_f32(sum / float(hc));
+            }
+        }
+    } else if (tid == kTokGroup * kR && fold_inj) {
+        float sum = s_inj[0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kWaves; ++w) sum += s_inj[w];
+        inj[uint64_t(t0 + fi_t) * hc + fi_r] = 2.0f * sigmoid_f32(sum / float(hc));
+    }
+}
+
+// True when launch_down_x_i8's T = 5..16 SIMT slot (the caller's branch) should run P29W5 for this call; *mode_out = 1 | 2.
+bool hc_down_p29w5_fits(const HcWeights& w, uint32_t T, bool with_inj, uint32_t* mode_out) noexcept {
+    const uint32_t mode = hc_down_p29w5_dispatch_mode();
+    if (mode == 0u || !q4_hc_down_p29w5_geometry_ok(w.hc, w.lowrank, with_inj, T, mode)) return false;
+    *mode_out = mode;
+    return true;
+}
+
+// Enqueue k_hc_down_x_i8_wide_p29w5 for mode 1 | 2 (host contract checked by hc_down_p29w5_fits). Host enqueue counter +1.
+void hc_launch_down_p29w5(hipStream_t st, uint32_t mode, const float* hn, const int8_t* wdi, const float* wds, const uint16_t* wi,
+                          float* dws, float* inj, uint32_t T, uint32_t hc, uint32_t lowrank) {
+    const uint32_t nb = lowrank / kQ4HcDownP29w5Rows;
+    if (mode == 1u) {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wide_p29w5<kQ4HcDownP29w5Mode1Tg, false>), dim3(nb, 1u), dim3(kThreads), 0, st, hn,
+                           wdi, wds, wi, dws, inj, T, hc, lowrank);
+    } else if (T <= kQ4HcDownP29w5Mode2Tg) {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wide_p29w5<kQ4HcDownP29w5Mode2Tg, true>), dim3(nb + (inj != nullptr ? hc : 0u), 1u),
+                           dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T, hc, lowrank);
+    } else {
+        const uint32_t gy = (T + kQ4HcDownP29w5Mode2Tg - 1u) / kQ4HcDownP29w5Mode2Tg;
+        hipLaunchKernelGGL((k_hc_down_x_i8_wide_p29w5<kQ4HcDownP29w5Mode2Tg, false>), dim3(nb, gy), dim3(kThreads), 0, st, hn,
+                           wdi, wds, wi, dws, inj, T, hc, lowrank);
+    }
+    g_hc_down_p29w5_launches.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // =====================================================================================================================
@@ -6281,6 +7107,13 @@ bool   hc_p20_down_try(hipStream_t st, const float* hn, const HcWeights& w, floa
                        float* part);
 bool   hc_p20_up_try(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out, uint32_t T);
 
+// [P33] Defined with the kernels below (hc_wmma_x_launch). hc_p33_dec_applies: P33 will run in launch_down_x_i8 AND the standalone norm
+// launch can zero its tickets (callers: hc_collapse / hc_write_collapse; NOT hc_read_from_hn). hc_p33_down_try: false = not applicable.
+bool hc_p33_forced() noexcept;
+bool hc_p33_dec_applies(const HcWeights& w, const DeviceView& h, const DeviceView& workspace, uint32_t T, bool with_inj) noexcept;
+bool hc_p33_down_try(hipStream_t st, const float* hn, const HcWeights& w, float* dws, float* inj, uint32_t T, uint32_t K, float* part,
+                     uint32_t* done, bool forced_pass);
+
 // [P24] MAGNETO_Q4_MHC_DEC_I8_P24 (qwen4_mhc.hpp; defined with the kernels below, after the P20 block):
 //   hc_p24_dec_applies: pure function of the cached knob / test overrides + weight views + T (HipGraph-invariant); ONE predicate for
 //     the down and the up of every T = 1..16, so T = 1 and every row of T = 2..16 always take the same (P24 or legacy) arithmetic.
@@ -6378,7 +7211,10 @@ uint32_t hc_opt_down_rpb(uint32_t lowrank, uint32_t gy) noexcept {
 
 template <uint32_t NIT>
 void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const uint16_t* wi, float* dws, float* inj,
-                      uint32_t T, uint32_t K, uint32_t rows, float* p17_part = nullptr, float* p20_part = nullptr) {
+                      uint32_t T, uint32_t K, uint32_t rows, float* p17_part = nullptr, float* p20_part = nullptr,
+                      float* p33_part = nullptr, uint32_t* p33_done = nullptr) {
+    // [P33] a test override > 0 forces the one-launch BF16 WMMA down over the legacy pins / opt-ins (p33_done: tickets zeroed by the norm).
+    if (hc_p33_down_try(st, hn, w, dws, inj, T, K, p33_part, p33_done, /*forced_pass=*/true)) return;
     // [P24] T = 1..16 INT8 sdot4 (T == 1) / iu8 WMMA (T >= 2) down (+ the legacy F32 W_inj), rows_exact across T; never applies while
     // P20 / P17 (or any other opted-in experimental decode path) is on, so the order against the tries below does not matter.
     if (hc_p24_down_try(st, hn, w, dws, inj, T, K)) return;
@@ -6389,6 +7225,9 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
     if (T >= 5u && T <= 16u && hc_dec_p17_down_try(st, hn, w, dws, inj, T, K, p17_part)) return;
     // [P25] CU-scaled Class X SIMT down (+ strided W_inj) for T = 2..16 (0-bit-diff vs baseline vec16).
     if (hc_p25_cu_down_try(st, hn, w, wi, dws, inj, T, K, rows)) return;
+    // [P33] T = 1..16 one-launch rows_exact BF16 WMMA down (+ W_inj), default on; older explicitly opted-in decode knobs keep precedence
+    // (hc_p33_core_applies); ahead of P32 / P18 / P29 / P22 / vec16<4u> below.
+    if (hc_p33_down_try(st, hn, w, dws, inj, T, K, p33_part, p33_done, /*forced_pass=*/false)) return;
     const auto* wdi       = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
     const auto* wds       = static_cast<const float*>(w.w_down_s.dev_ptr);
     const bool  use_vec16 = (K == 8192u && (w.lowrank & 1u) == 0u && aligned16(w.w_down_i8) && hc_t1_vec16_enabled());
@@ -6437,6 +7276,45 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
                                     hipLaunchKernelGGL(k_hc_down_x_i8_wide_p21, dim3(nbp, 1u), dim3(kThreads), 0, st, hn,
                                                        wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
                                     g_mhc_dec_occ_p21_down_launches.fetch_add(1u, std::memory_order_relaxed);
+                                } else if (hc_down_p29w2_on() &&
+                                           q4_hc_down_p29w2_geometry_ok(w.hc, w.lowrank, inj != nullptr)) {
+                                    // [P29-W2] same slot, 8 W_down rows / WG: lowrank / 8 (+ hc) WGs (36 at lowrank = 256 + inj:
+                                    // one WG per CU, half the hn sweeps of P18's 68). 0-bit-diff vs P18; the P18 counter still
+                                    // counts the slot. An explicitly opted-in [P21] keeps precedence (branch above).
+                                    const uint32_t nb8 =
+                                        w.lowrank / kQ4HcDownP29w2Rows + (inj != nullptr ? w.hc : 0u);
+                                    hipLaunchKernelGGL(k_hc_down_x_i8_wide_p29w2, dim3(nb8, 1u), dim3(kThreads), 0, st, hn,
+                                                       wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                                    g_hc_down_p29w2_launches.fetch_add(1u, std::memory_order_relaxed);
+                                } else if (hc_down_p29w3_on() &&
+                                           q4_hc_down_p29w3_geometry_ok(w.hc, w.lowrank, inj != nullptr)) {
+                                    // [P29-W3] same slot, 2 W_down rows / WG: lowrank / 2 (+ hc) WGs (132 at lowrank = 256 + inj,
+                                    // >= 2 WGs / CU), double-buffered hn prefetch (no per-step fence stall). 0-bit-diff vs P18; the
+                                    // P18 counter still counts the slot. Explicit [P21] / [P29-W2] keep precedence (branches above).
+                                    const uint32_t nb2 =
+                                        w.lowrank / kQ4HcDownP29w3Rows + (inj != nullptr ? w.hc : 0u);
+                                    hipLaunchKernelGGL(k_hc_down_x_i8_wide_p29w3, dim3(nb2, 1u), dim3(kThreads), 0, st, hn,
+                                                       wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                                    g_hc_down_p29w3_launches.fetch_add(1u, std::memory_order_relaxed);
+                                } else if (uint32_t m5 = 0u; hc_down_p29w5_fits(w, T, inj != nullptr, &m5)) {
+                                    // [P29-W5] same slot: mode 1 = 64 WGs x every token (W_inj folded), mode 2 = 64 + hc WGs
+                                    // (P18 layout); packed W_down + hc_p21_opaque + double-buffered hn. 0-bit-diff vs P18; the
+                                    // P18 counter still counts the slot. Explicit [P21] / [P29-W2] / [P29-W3] keep precedence.
+                                    hc_launch_down_p29w5(st, m5, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                                } else if (hc_down_dec_p31w2_on()) {
+                                    // [P31W2] same slot / grid (lowrank / 4 + hc), token-per-wave barrier-free twin (0-bit-diff);
+                                    // the P18 counter still counts the slot. Explicitly opted-in older twins keep precedence.
+                                    hipLaunchKernelGGL((k_hc_down_x_i8_p31w2<kWideTokens>), dim3(nbp, 1u),
+                                                       dim3(kWideTokens * 32u), 0, st, hn, wdi, wds, wi, dws, inj, T, w.hc,
+                                                       w.lowrank);
+                                    g_hc_down_dec_p31w2_launches.fetch_add(1u, std::memory_order_relaxed);
+                                } else if (mhc_dec_opt_p32_on() &&
+                                           q4_hc_down_p32_geometry_ok(w.hc, w.lowrank, inj != nullptr, T, kWideTokens)) {
+                                    // [P32] same slot / grid / block / launch bounds, next-token hn prefetch (0-bit-diff);
+                                    // the P18 counter still counts the slot.
+                                    hipLaunchKernelGGL((k_hc_down_x_i8_wide_p32<kWideTokens>), dim3(nbp, 1u),
+                                                       dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                                    g_mhc_dec_opt_p32_launches.fetch_add(1u, std::memory_order_relaxed);
                                 } else {
                                     hipLaunchKernelGGL(k_hc_down_x_i8_wide_p18, dim3(nbp, 1u), dim3(kThreads), 0, st, hn,
                                                        wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
@@ -6459,6 +7337,25 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
                             hipLaunchKernelGGL(k_hc_down_x_i8_wide_p22, dim3(w.lowrank / 4u, gy), dim3(kThreads), 0, st, hn,
                                                wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
                             g_mhc_dec_fast_p22_launches.fetch_add(1u, std::memory_order_relaxed);
+                        } else if (uint32_t m5 = 0u; hc_down_p29w5_fits(w, T, inj != nullptr, &m5)) {
+                            // [P29-W5] T = 9..16: mode 1 = ONE 64-WG sweep (W_down read once, W_inj folded one unit per WG),
+                            // mode 2 = the P22 grid (lowrank / 4, 2). 0-bit-diff vs the wide_vec16<4u> launch below.
+                            hc_launch_down_p29w5(st, m5, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                        } else if (hc_down_dec_p31w2_on()) {
+                            // [P31W2] T = 9..16: lowrank / 4 + hc workgroups x 16 token waves (W_down read once, one residency
+                            // wave, W_inj rows in hc parallel workgroups), barrier-free. 0-bit-diff vs the wide_vec16<4u> below.
+                            const uint32_t nbq = w.lowrank / 4u + (inj != nullptr ? w.hc : 0u);
+                            hipLaunchKernelGGL((k_hc_down_x_i8_p31w2<2u * kWideTokens>), dim3(nbq, 1u),
+                                               dim3(2u * kWideTokens * 32u), 0, st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                            g_hc_down_dec_p31w2_launches.fetch_add(1u, std::memory_order_relaxed);
+                        } else if (mhc_dec_opt_p32_on() &&
+                                   q4_hc_down_p32_geometry_ok(w.hc, w.lowrank, inj != nullptr, T, 2u * kWideTokens)) {
+                            // [P32] T = 9..16: lowrank / 4 + hc workgroups x 256 threads (68 = one residency wave), W_down read
+                            // ONCE (the (65, 2) grid reads it twice over 130 WGs), next-token hn prefetch. 0-bit-diff.
+                            const uint32_t nbq = w.lowrank / 4u + (inj != nullptr ? w.hc : 0u);
+                            hipLaunchKernelGGL((k_hc_down_x_i8_wide_p32<2u * kWideTokens>), dim3(nbq, 1u), dim3(kThreads), 0,
+                                               st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
+                            g_mhc_dec_opt_p32_launches.fetch_add(1u, std::memory_order_relaxed);
                         } else {
                             const uint32_t gxw = detail::moe_grid_avoid_stall(2u, (rows + 3u) / 4u, kWaves);
                             hipLaunchKernelGGL((k_hc_down_x_i8_wide_vec16<4u>), dim3(gxw, 2u), dim3(kThreads), 0, st, hn,
@@ -6522,6 +7419,13 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
     }
 }
 
+// [P28] fused up + mix + router tail (defined at the end of this TU): true iff it replaced this up + mix (a Q4HcRouterP28Scope is
+// armed on the enqueueing thread for this x_out / T and the call is in the legacy SIMT slot; see qwen4_mhc.hpp).
+bool hc_p28_up_router_try(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out, uint32_t T);
+// [P30W2] fused up + mix + FITQ A8 quantizer (defined at the end of this TU): true iff it replaced this up + mix (a
+// Q4HcQuant1P30W2Scope is armed on the enqueueing thread for this x_out / T and the call is in the legacy SIMT slot).
+bool hc_p30w2_up_quant_try(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out, uint32_t T);
+
 template <uint32_t NS>
 void launch_up_mix_x_i8(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out,
                         uint32_t T) {
@@ -6530,6 +7434,10 @@ void launch_up_mix_x_i8(hipStream_t st, const float* hn, const float* dws, const
     const bool  can_vec16 = (w.lowrank <= 256u && (w.lowrank & 15u) == 0u && aligned16(w.w_up_i8) &&
                             hc_t1_vec16_enabled());
     if constexpr (NS == 4u) {
+        // [P28] MAGNETO_Q4_HC_ROUTER_FUSE_P28: up + mix + router + top-k (+ sg, dedup) in ONE launch when armed (x 0-bit-diff).
+        if (hc_p28_up_router_try(st, hn, dws, w, x_out, T)) return;
+        // [P30W2] MAGNETO_Q4_HC_QUANT1_FUSE_P30W2: up + mix + the FITQ rot_in 1 / 2048 A8 quantizer in ONE launch when armed.
+        if (hc_p30w2_up_quant_try(st, hn, dws, w, x_out, T)) return;
         // [P24] T = 1..16 INT8 sdot4 (T == 1) / iu8 WMMA (T >= 2) up + mix, rows_exact across T (exclusive with P20 / P17).
         if (hc_p24_up_try(st, hn, dws, w, x_out, T)) return;
         // [P20-W1] T = 1..16 rows_exact INT8 WMMA up + mix (128 WGs, W_up read once); false while DEC_WMMA_P17 is on.
@@ -6945,6 +7853,306 @@ Status hc_collapse_w32(HipStream& stream, const HcWeights& w, const DeviceView& 
     return hip_err(hipGetLastError(), "hc_collapse_w32(up_mix)");
 }
 
+// =====================================================================================================================
+// [P30] MAGNETO_Q4_HC_BF16_FUSED_P30 (default 1; exactly "0" = the split BF16 Class X launches, byte for byte): ONE 64-WG launch for
+// the split-BF16 Class X collapse (no INT8 shadows, no native int8_w32) at T = 1..24, production geometry (2048, 4, 256) only. See the
+// header block in qwen4_mhc.hpp for the phases, the bit-exactness argument and the deadlock-freedom argument. Summary of what each
+// phase reproduces verbatim:
+//   phase A : hc_row_inv_rms_wave (== k_hc_norm_w32_x / k_rmsnorm<256> inv_rms) of all 4 T rows, every WG, LDS only (no cross-WG
+//             data); hn is formed on the fly with the hc_hn8 expression, never stored.
+//   phase B : k_hc_down_x<4, true> / k_hc_down_x_t1<4, true> per-row arithmetic (chunk (j * 256 + tid) * 8, dot8 chain over j from
+//             0.0f, wave32_sum, ascending 8-wave merge, z = sum / 4, silu_f32 | 2 * sigmoid_f32). WG b owns W_down rows b + 64 q
+//             (q = 0..3) and, with inj, W_inj row b for b < 4.
+//   barrier : every wave fence(RELEASE, agent) + LDS-only barrier, thread 0 relaxed agent CAS arrival + relaxed agent polls (s_sleep,
+//             bounded -> trap), LDS-only barrier. No acquire fence (global_inv = 0): dws of other WGs is read ONLY with relaxed
+//             agent-scope atomic loads (L2), once per WG, into LDS.
+//   phase C : k_hc_up_mix_x<4> / k_hc_up_mix_x_t1<4> per-column arithmetic (W_up rows of the column pair register resident, lane
+//             chunk lane * 8, dot8 from 0.0f, wave32_sum, fmaf(sigmoid_f32(da), hn, acc) ascending s from 0.0f, bf16_rne(acc / 4)).
+// PRIV = 0: every register array (wv[5][4], nw[4], acc[5], wa / wb[4], nwp[4], da / db[4]) is indexed with compile-time constants
+// only (fully unrolled loops); the token / row loops are rolled. LDS 28,800 B. The ISA audit (VGPR <= 256, PRIV = VSP = SSP = 0) is a
+// tatooine gate.
+// =====================================================================================================================
+constexpr uint32_t kP30Wgs         = kQ4HcBf16P30Wgs;        // 64 (exact grid, never stall-padded)
+constexpr uint32_t kP30MaxT        = kQ4HcBf16P30MaxTokens;  // 24
+constexpr uint32_t kP30Rows        = 5u;                     // W_down rows b + 64 q (q < 4) + W_inj row b (b < 4, with inj)
+constexpr uint32_t kP30H           = 2048u;
+constexpr uint32_t kP30K           = 8192u;                  // hc * H
+constexpr uint32_t kP30R           = 256u;                   // lowrank
+constexpr uint32_t kP30UpPairs     = kP30H / 2u;             // 1024 hidden column pairs
+constexpr uint32_t kP30AllWaves    = kP30Wgs * kWaves;       // 512
+constexpr uint64_t kP30BarMagic    = 0x7FA53330B16Eull;      // 48-bit magic; its high 32 bits 0x7FA53330 are an F32 signaling NaN
+constexpr uint32_t kP30BarArrivals = 2u * kP30Wgs;           // the grid barrier + the final (reset) arrival
+constexpr uint32_t kP30SpinLimit   = 1u << 24;               // failed polls (s_sleep(1) each) before the trap
+static_assert(kP30R == 4u * kP30Wgs, "phase B: 4 W_down rows per WG");
+static_assert(kP30UpPairs % kP30AllWaves == 0u, "phase C: whole column pairs per wave");
+static_assert(kP30MaxT * kP30Rows <= kThreads, "phase B merge: one thread per (token, row)");
+static_assert(kP30BarArrivals < 0xFFFFu, "arrival count fits the 16-bit count field");
+
+struct HcBf16P30Args {
+    const uint16_t* h;        // BF16 [T, 4, 2048] (read only)
+    const uint16_t* norm_w;   // BF16 [8192]
+    const uint16_t* w_down;   // BF16 [256, 8192]
+    const uint16_t* w_inj;    // BF16 [4, 8192]; nullptr = mixer
+    const uint16_t* w_up;     // BF16 [8192, 256]
+    float*          dws;      // F32 [T, 256] (workspace + align256(T * 8192 * 4), the split path's dws slot)
+    float*          inj;      // F32 [T, 4] new gains; nullptr = mixer
+    uint16_t*       x_out;    // BF16 [T, 2048]
+    uint64_t*       bar;      // arrival word (workspace + 0: the hn slot, unused by this kernel)
+    uint32_t        num_tokens;
+    float           eps;
+};
+
+// One relaxed agent-scope arrival on the magic | count word (no acquire anywhere: no global_inv). A word without the 48-bit magic or
+// with an impossible count (stale data another launch left in the workspace) counts as 0. Returns the new count.
+__device__ __forceinline__ uint32_t hc_p30_arrive(uint64_t* bar) {
+    uint64_t old = __hip_atomic_load(bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    for (;;) {
+        const bool     valid = (old >> 16) == kP30BarMagic && (old & 0xFFFFull) <= kP30BarArrivals;
+        const uint64_t nw    = (valid ? old : (kP30BarMagic << 16)) + 1u;
+        if (__hip_atomic_compare_exchange_strong(bar, &old, nw, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+            return static_cast<uint32_t>(nw & 0xFFFFull);
+        }
+    }
+}
+
+// The single grid barrier: every wave's global stores are complete at agent scope (release fence = s_wait_storecnt, no invalidate),
+// LDS-only barrier, thread 0 arrives and polls (relaxed, agent scope: L2), LDS-only barrier. The compiler barrier keeps the caller's
+// subsequent relaxed atomic loads of other WGs' data behind the second s_barrier.
+__device__ __forceinline__ void hc_p30_grid_sync(uint64_t* bar) {
+    hc_du_fence_release_agent();
+    q4_lds_barrier();
+    if (threadIdx.x == 0u) {
+        (void)hc_p30_arrive(bar);
+        uint32_t spins = 0u;
+        while ((__hip_atomic_load(bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) & 0xFFFFull) < uint64_t(kP30Wgs)) {
+            __builtin_amdgcn_s_sleep(1);
+            if (++spins > kP30SpinLimit) __builtin_trap();  // a WG is not co-resident: fail loudly instead of hanging
+        }
+    }
+    q4_lds_barrier();
+    __asm__ __volatile__("" ::: "memory");
+}
+
+__global__ __launch_bounds__(kThreads) void k_hc_bf16_fused_p30(const HcBf16P30Args a) {
+    __shared__ float               s_inv[kP30MaxT * 4u];                  //    384 B: inv_rms[t][s]
+    __shared__ float               s_part[kP30MaxT * kP30Rows * kWaves];  //  3,840 B: per-wave partial dots [t][q][wave]
+    __shared__ __align__(16) float s_dws[kP30MaxT * kP30R];               // 24,576 B: dws [t][256] (all tokens)
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t wave     = tid >> 5;
+    const uint32_t b        = blockIdx.x;          // gridDim.x == kP30Wgs (never padded: every WG reaches the barrier)
+    const uint32_t T        = a.num_tokens;        // 1..kP30MaxT (host-checked)
+    const bool     has_inj  = a.inj != nullptr;    // grid-uniform
+    const bool     has5     = has_inj && b < 4u;   // WG-uniform: this WG also owns W_inj row b
+
+    // ---- phase B operands issued first (in flight under phase A) ----
+    uint4 wv[kP30Rows][4];
+#pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        const uint16_t* wr = a.w_down + uint64_t(b + kP30Wgs * q) * kP30K;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) wv[q][j] = *reinterpret_cast<const uint4*>(wr + (j * 256u + tid) * 8u);
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) wv[4][j] = make_uint4(0u, 0u, 0u, 0u);
+    if (has5) {
+        const uint16_t* wr = a.w_inj + uint64_t(b) * kP30K;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) wv[4][j] = *reinterpret_cast<const uint4*>(wr + (j * 256u + tid) * 8u);
+    }
+    uint4 nw[4];
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) nw[j] = *reinterpret_cast<const uint4*>(a.norm_w + (j * 256u + tid) * 8u);
+
+    // ---- phase A: exact inv_rms of every (token, stream) row, one wave per row ----
+#pragma unroll 1
+    for (uint32_t ri = wave; ri < 4u * T; ri += kWaves) {
+        const float inv = hc_row_inv_rms_wave(a.h + uint64_t(ri >> 2) * kP30K + (ri & 3u) * kP30H, lane, a.eps);
+        if (lane == 0u) s_inv[ri] = inv;  // [t][s]
+    }
+    q4_lds_barrier();
+
+    // ---- phase B: W_down (+ W_inj) rows of this WG over every token, hn on the fly ----
+#pragma unroll 1
+    for (uint32_t t = 0u; t < T; ++t) {
+        float acc[kP30Rows];
+#pragma unroll
+        for (uint32_t q = 0u; q < kP30Rows; ++q) acc[q] = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c  = (j * 256u + tid) * 8u;
+            const uint4    hv = *reinterpret_cast<const uint4*>(a.h + uint64_t(t) * kP30K + c);
+            float4         x0, x1;
+            hc_hn8(hv, nw[j], s_inv[t * 4u + j], x0, x1);
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) acc[q] = dot8(wv[q][j], x0, x1, acc[q]);
+            if (has5) acc[4] = dot8(wv[4][j], x0, x1, acc[4]);
+        }
+#pragma unroll
+        for (uint32_t q = 0u; q < kP30Rows; ++q) {
+            const float sw = wave32_sum(acc[q]);
+            if (lane == 0u) s_part[(t * kP30Rows + q) * kWaves + wave] = sw;
+        }
+    }
+    q4_lds_barrier();
+    if (tid < T * kP30Rows) {
+        const uint32_t t = tid / kP30Rows;
+        const uint32_t q = tid % kP30Rows;
+        if (q < 4u || has5) {
+            const float* sp  = &s_part[(t * kP30Rows + q) * kWaves];
+            float        sum = sp[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kWaves; ++w) sum += sp[w];
+            const float z = sum / 4.0f;
+            if (q < 4u) {
+                a.dws[uint64_t(t) * kP30R + b + kP30Wgs * q] = silu_f32(z);
+            } else {
+                a.inj[uint64_t(t) * 4u + b] = 2.0f * sigmoid_f32(z);
+            }
+        }
+    }
+
+    // ---- the single grid barrier (every WG, unconditionally) ----
+    hc_p30_grid_sync(a.bar);
+
+    // ---- dws of ALL WGs -> LDS (relaxed agent-scope loads: L2, never a stale L0 line; no acquire / global_inv) ----
+    {
+        uint32_t* const src = reinterpret_cast<uint32_t*>(a.dws);
+        for (uint32_t i = tid; i < T * kP30R; i += kThreads) {
+            s_dws[i] = __uint_as_float(__hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase C: W_up + sigmoid + stream mean, column pairs p = 8 b + wave, + 512 ----
+    const uint32_t gw = b * kWaves + wave;
+#pragma unroll 1
+    for (uint32_t p = gw; p < kP30UpPairs; p += kP30AllWaves) {
+        const uint32_t d0 = 2u * p;
+        uint4          wa[4];
+        uint4          wb[4];
+        uint32_t       nwp[4];
+#pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint16_t* row = a.w_up + uint64_t(s * kP30H + d0) * kP30R + lane * 8u;
+            wa[s]               = *reinterpret_cast<const uint4*>(row);
+            wb[s]               = *reinterpret_cast<const uint4*>(row + kP30R);
+            nwp[s]              = *reinterpret_cast<const uint32_t*>(a.norm_w + s * kP30H + d0);
+        }
+#pragma unroll 1
+        for (uint32_t t = 0u; t < T; ++t) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&s_dws[t * kP30R + lane * 8u]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&s_dws[t * kP30R + lane * 8u + 4u]);
+            float        da[4];
+            float        db[4];
+#pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                da[s] = wave32_sum(dot8(wa[s], x0, x1, 0.0f));
+                db[s] = wave32_sum(dot8(wb[s], x0, x1, 0.0f));
+            }
+            if (lane == 0u) {
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+#pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    const uint32_t hp  = *reinterpret_cast<const uint32_t*>(a.h + uint64_t(t) * kP30K + s * kP30H + d0);
+                    const float    inv = s_inv[t * 4u + s];
+                    const float    hn0 = (bf_lo(hp) * inv) * (1.0f + bf_lo(nwp[s]));  // the hc_hn8 expression
+                    const float    hn1 = (bf_hi(hp) * inv) * (1.0f + bf_hi(nwp[s]));
+                    acc0               = fmaf(sigmoid_f32(da[s]), hn0, acc0);
+                    acc1               = fmaf(sigmoid_f32(db[s]), hn1, acc1);
+                }
+                uint16_t* const xo = a.x_out + uint64_t(t) * kP30H + d0;
+                xo[0]              = f2bf_rne(acc0 / 4.0f);
+                xo[1]              = f2bf_rne(acc1 / 4.0f);
+            }
+        }
+    }
+
+    // ---- final arrival: the 128th (last) one idles the word for the next launch / HipGraph replay ----
+    if (tid == 0u) {
+        const uint32_t c = hc_p30_arrive(a.bar);
+        if (c == kP30BarArrivals) __hip_atomic_store(a.bar, uint64_t(0), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+std::atomic<int>      g_hc_bf16_p30_override{-1};                  // MAGNETO_Q4_HC_BF16_FUSED_P30 test override
+std::atomic<uint64_t> g_hc_bf16_p30_launches{0u};                  // k_hc_bf16_fused_p30 host enqueues
+std::atomic<int>      g_hc_bf16_p30_resident[kHcDuMaxDevices];     // 0 = unknown, 1 = 64 WGs co-resident, 2 = not
+
+bool hc_bf16_p30_on() noexcept {
+    const int ov = g_hc_bf16_p30_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_BF16_FUSED_P30");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';  // [P30] pruned to opt-in default 0
+    }();
+    return enabled;
+}
+
+// True when all kP30Wgs workgroups are guaranteed co-resident on the CURRENT device (occupancy * CUs >= 64). Cached per device.
+bool hc_bf16_p30_resident() noexcept {
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kHcDuMaxDevices) return false;
+    const int cached = g_hc_bf16_p30_resident[dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 1;
+    int        cus = 0;
+    int        occ = 0;
+    const bool ok  = hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+                    hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_hc_bf16_fused_p30, static_cast<int>(kThreads), 0) ==
+                        hipSuccess &&
+                    cus > 0 && occ > 0 && static_cast<int64_t>(cus) * occ >= static_cast<int64_t>(kP30Wgs);
+    if (!ok) (void)hipGetLastError();
+    g_hc_bf16_p30_resident[dev].store(ok ? 1 : 2, std::memory_order_relaxed);
+    return ok;
+}
+
+// The exact slot of the fused kernel: hc_collapse would run the split BF16 Class X sequence (no per-row INT8 shadow of either matrix,
+// no native int8_w32 route) and the kernel's geometry / size / alignment / co-residency requirements hold.
+bool hc_bf16_p30_ok(const HcWeights& w, const DeviceView& h, const DeviceView& x_out, const DeviceView* inj_out,
+                    const DeviceView& workspace, uint32_t T) noexcept {
+    if (!hc_bf16_p30_on()) return false;
+    if (T == 0u || T > kP30MaxT) return false;
+    if (w.hc != 4u || w.hidden != kP30H || w.lowrank != kP30R) return false;
+    if (w.w_down_i8.dev_ptr != nullptr || w.w_up_i8.dev_ptr != nullptr) return false;           // INT8 shadow slots
+    if (hc_int8_direct_on() && hc_w32_views_ok(w, inj_out != nullptr) && aligned16(h)) return false;  // native int8_w32 route
+    constexpr uint64_t K = kP30K, R = kP30R;
+    if (!fits(h, uint64_t(T) * K * 2u) || !aligned16(h)) return false;
+    if (!fits(w.norm_w, K * 2u) || !aligned16(w.norm_w)) return false;
+    if (!fits(w.w_down, R * K * 2u) || !aligned16(w.w_down)) return false;
+    if (!fits(w.w_up, K * R * 2u) || !aligned16(w.w_up)) return false;
+    if (inj_out != nullptr) {
+        if (!fits(w.w_inj, 4u * K * 2u) || !aligned16(w.w_inj)) return false;
+        if (!fits(*inj_out, uint64_t(T) * 4u * 4u) || (reinterpret_cast<uintptr_t>(inj_out->dev_ptr) & 3u) != 0u) return false;
+    }
+    if (!fits(x_out, uint64_t(T) * kP30H * 2u) || (reinterpret_cast<uintptr_t>(x_out.dev_ptr) & 1u) != 0u) return false;
+    if (!fits(workspace, hc_workspace_bytes(T, kP30H, 4u, kP30R)) || !aligned16(workspace)) return false;
+    return hc_bf16_p30_resident();
+}
+
+// Precondition: hc_bf16_p30_ok(...). Enqueue-only (HipGraph-capturable: fixed grid, the arrival word idles at 0 after every launch).
+Status hc_bf16_p30_launch(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                          const DeviceView* inj_out, const DeviceView& workspace, uint32_t T, float eps) {
+    auto* const   wsb = static_cast<uint8_t*>(workspace.dev_ptr);
+    HcBf16P30Args a{};
+    a.h          = static_cast<const uint16_t*>(h.dev_ptr);
+    a.norm_w     = static_cast<const uint16_t*>(w.norm_w.dev_ptr);
+    a.w_down     = static_cast<const uint16_t*>(w.w_down.dev_ptr);
+    a.w_inj      = inj_out != nullptr ? static_cast<const uint16_t*>(w.w_inj.dev_ptr) : nullptr;
+    a.w_up       = static_cast<const uint16_t*>(w.w_up.dev_ptr);
+    a.dws        = reinterpret_cast<float*>(wsb + q4_align256(uint64_t(T) * kP30K * 4u));
+    a.inj        = inj_out != nullptr ? static_cast<float*>(inj_out->dev_ptr) : nullptr;
+    a.x_out      = static_cast<uint16_t*>(x_out.dev_ptr);
+    a.bar        = reinterpret_cast<uint64_t*>(wsb);
+    a.num_tokens = T;
+    a.eps        = eps;
+    const auto st = static_cast<hipStream_t>(stream.native_handle());
+    hipLaunchKernelGGL(k_hc_bf16_fused_p30, dim3(kP30Wgs), dim3(kThreads), 0, st, a);
+    const Status s = hip_err(hipGetLastError(), "hc_bf16_fused_p30");
+    if (s.ok()) g_hc_bf16_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    return s;
+}
+
 // Shared body of launch_hc_read (with_inj) and launch_hc_mixer.
 // [P16-W2] Decode (T <= 16) fusion audit -- a single fused down + up + mix launch (MAGNETO_Q4_HC_DECODE_FUSED) was evaluated
 // and NOT added. The default T <= 16 sequence is already 2 launches (fused norm + down: k_hc_norm_down_x_i8_t1_vec16 /
@@ -7016,7 +8224,10 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     // [P24] T = 1..16 INT8 sdot4 / iu8 WMMA down + up: like P20, the standalone norm feeds launch_down_x_i8 / launch_up_mix_x_i8<4>
     // (the fused SIMT norm + down kernels below are skipped) so T = 1 and every row of T = 2..16 run the SAME P24 kernels.
     const bool     p24_dec      = !wmma_x && use_down_i8 && use_up_i8 && hc_p24_dec_applies(w, num_tokens, inj_out != nullptr);
-    const bool     use_fused_t1 = (!wmma_x && p20_part == nullptr && !p24_dec && num_tokens == 1u && S == 4u && H == 2048u &&
+    // [P33] T = 1..16 one-launch BF16 WMMA down: like P24, the standalone norm feeds launch_down_x_i8 (the fused SIMT norm + down kernels
+    // are skipped) and ALSO zeroes the 4-block K-tickets (Option A: hc_zero_done through `done`, the P14-W2 pattern).
+    const bool     p33_dec      = !wmma_x && use_down_i8 && Ku == 8192u && hc_p33_dec_applies(w, h, workspace, num_tokens, inj_out != nullptr);
+    const bool     use_fused_t1 = (!wmma_x && p20_part == nullptr && !p24_dec && !p33_dec && num_tokens == 1u && S == 4u && H == 2048u &&
                                    use_down_i8 && Ku == 8192u && aligned16(h) && aligned16(w.norm_w) &&
                                    hc_fused_t1_enabled());
     // [P15-W2] T = 2..16: fused norm + mt8 down exactly where the unfused sequence would be (k_hc_norm_w32_x |
@@ -7025,14 +8236,21 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     // from the standalone norm's hn, so the fused SIMT norm + down is skipped.
     const bool     mt_wmma      = !wmma_x && hc_mt_wmma_supported(w, h, x_out, num_tokens, inj_out != nullptr);
     const bool     use_fused_mt = num_tokens >= 2u && hc_norm_down_mt_geometry_ok(w, h, num_tokens) && !wmma_x &&
-                              !mt_wmma && !use_fused_t1 && use_down_i8 && hc_mt8_on() && p20_part == nullptr && !p24_dec;
+                              !mt_wmma && !use_fused_t1 && use_down_i8 && hc_mt8_on() && p20_part == nullptr && !p24_dec && !p33_dec;
     // [P14-W2] WMMA-exact scratch (partials + the done counter slice) and its pre-zeroing by the norm launch below.
     auto* const    wsb_x = static_cast<uint8_t*>(workspace.dev_ptr);
     const XwLayout xl    = xw_layout_x(num_tokens, H, S, R);
     uint32_t*      done  = nullptr;
-    if (wmma_x) {
+    if (wmma_x || p33_dec) {  // [P33] hc_p33_dec_applies already checked fits(workspace, xl.end)
         if (!fits(workspace, xl.end)) return bad("wmma_x workspace too small");
         done = reinterpret_cast<uint32_t*>(wsb_x + xl.done);
+    }
+    // [P30] The split BF16 slot (neither INT8 shadow usable, no native w32 / WMMA-exact / MT_WMMA): norm -> k_hc_down_x -> k_hc_up_mix_x
+    // becomes ONE 64-WG k_hc_bf16_fused_p30 launch at T = 1..24 (x_out / inj / dws 0-bit-diff; MAGNETO_Q4_HC_BF16_FUSED_P30=0 restores
+    // the three launches below byte for byte).
+    if (!wmma_x && !mt_wmma && !use_down_i8 && !use_up_i8 &&
+        hc_bf16_p30_ok(w, h, x_out, inj_out, workspace, num_tokens)) {
+        return hc_bf16_p30_launch(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
     }
     // [P17-W1] ONE 64-WG launch for norm + down + up + mix (h read-only, gains -> inj_out when non-null); 0-bit-diff vs the
     // sequence below. Only where the default mode-0 SIMT vec16 dispatch runs (no WMMA-exact / MT_WMMA / native w32).
@@ -7044,7 +8262,7 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
     if (!use_fused_t1 && !use_fused_mt) {
         // wmma_x implies S == 4, H == 2048 and 16 B aligned h / norm_w: it always takes k_hc_norm_w32_x (0-bit-diff vs
         // k_rmsnorm), whose block (0, 0) also zeroes the done slice -- independent of MAGNETO_Q4_HC_NORM_X.
-        if (S == 4u && H == 2048u && aligned16(h) && aligned16(w.norm_w) && (wmma_x || hc_norm_x_on())) {
+        if (S == 4u && H == 2048u && aligned16(h) && aligned16(w.norm_w) && (wmma_x || p33_dec || hc_norm_x_on())) {
             // [12-8] hn via k_hc_norm_w32_x<0, false>: the k_rmsnorm<256> arithmetic with 16 B loads / stores
             // (0-bit-diff; MAGNETO_Q4_HC_NORM_X=0 restores k_rmsnorm outside the WMMA-exact path).
             launch_norm_w32(st, static_cast<uint16_t*>(h.dev_ptr), nullptr, Q4DType::BF16, nullptr,
@@ -7095,9 +8313,12 @@ Status hc_collapse(HipStream& stream, const HcWeights& w, const DeviceView& h, c
                            static_cast<const float*>(w.w_down_s.dev_ptr), wi, dws, inj, R, rows, eps);
     } else if (nit <= 4u && use_down_i8) {
         float* const p17_part = hc_dec_p17_scratch(workspace, num_tokens);  // [P17-W3] nullptr: keep W15 / W10
-        if (nit <= 1u)      launch_down_x_i8<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part);
-        else if (nit <= 2u) launch_down_x_i8<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part);
-        else                launch_down_x_i8<4>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part);
+        // [P33] scratch (partials + inj partials, 4 splits) = the xw_layout_x part region; tickets = the done slice the norm zeroed.
+        float* const    p33_part = p33_dec ? reinterpret_cast<float*>(wsb_x + xl.part) : nullptr;
+        uint32_t* const p33_done = p33_dec ? done : nullptr;
+        if (nit <= 1u)      launch_down_x_i8<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part, p33_part, p33_done);
+        else if (nit <= 2u) launch_down_x_i8<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part, p33_part, p33_done);
+        else                launch_down_x_i8<4>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows, p17_part, p20_part, p33_part, p33_done);
     } else if (down_fast) {
         if (nit <= 1u)      launch_down_x<1>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
         else if (nit <= 2u) launch_down_x<2>(st, hnp, w, wi, dws, inj, num_tokens, Ku, rows);
@@ -7289,7 +8510,10 @@ Status hc_write_collapse(HipStream& stream, const HcWeights& w, const DeviceView
     // mode 2 bake in the FP32 vec16 order), so a T == 1 call is k_hc_write_norm_x -> the P24 sdot4 down -> the P24 sdot4 up, the same
     // per-row arithmetic as every row of T = 2..16 (rows_exact).
     const bool   p24      = !wx && !mtw && hc_p24_dec_applies(w, num_tokens, /*with_inj=*/true);
-    if (mode != 2 || wx || mtw || p20 || p24) {
+    // [P33] T = 1..16 one-launch BF16 WMMA down: the split's k_hc_write_norm_x zeroes the 4-block K-tickets (Option A, `done`), the P23 T == 1
+    // fusion / the P25 fused write + norm + down are skipped (they would not zero them), launch_down_x_i8 runs the P33 kernel.
+    const bool   p33      = !wx && !mtw && hc_p33_dec_applies(w, h, workspace, num_tokens, /*with_inj=*/true);
+    if (mode != 2 || wx || mtw || p20 || p24 || p33) {
         // [P17-W1] write + RMSNorm + down + up + mix in ONE 64-WG launch (h / inj / x_out 0-bit-diff vs the launches below).
         if (!wx && !mtw &&
             hc_du64_ok(w, &h, &y, y_dtype, &inj, x_out, workspace, num_tokens, y_dtype == Q4DType::BF16 ? 1u : 2u)) {
@@ -7298,7 +8522,7 @@ Status hc_write_collapse(HipStream& stream, const HcWeights& w, const DeviceView
         }
         // ---- [P25] MAGNETO_Q4_HC_WN_DOWN_P25: fused 1x write + RMSNorm + down (+ strided W_inj) + commit up_mix across
         // T = 1..16 (2 launches instead of 3, eliminating k_hc_write_norm_x = 80 launches / step, 0-bit-diff). ----
-        if (!wx && !mtw && !p20 && !p24 && hc_p25_wn_down_applies(w, num_tokens)) {
+        if (!wx && !mtw && !p20 && !p24 && !p33 && hc_p25_wn_down_applies(w, num_tokens)) {
             return hc_p25_wn_down_launch(st, w, hp, y.dev_ptr, y_dtype, ip, nwp, h_new, hnw, wdi, wds, wi, dws, inj_new,
                                          static_cast<uint16_t*>(x_out.dev_ptr), num_tokens, eps);
         }
@@ -7308,7 +8532,7 @@ Status hc_write_collapse(HipStream& stream, const HcWeights& w, const DeviceView
         // w_down_i8 and T1_VEC16 are hc_write_read_geometry_ok's) -> k_hc_up_mix_x_i8_rd4_vec16 (launch_up_mix_x_i8: no P20 up,
         // MT_OPT on; MT_OPT off = k_hc_up_mix_x_i8_t1_vec16<4>, whose commit twin <4, true> is used instead). 0-bit-diff: h, inj,
         // x_out, hn (workspace + 0) and dws (workspace + hn_bytes); the staging region (workspace + x_bytes) is scratch. ----
-        if (!wx && !mtw && !p20 && !p24 && num_tokens == 1u && hc_dec_mhc_p2p_p23_on() && (R & 1u) == 0u && R >= 4u) {
+        if (!wx && !mtw && !p20 && !p24 && !p33 && num_tokens == 1u && hc_dec_mhc_p2p_p23_on() && (R & 1u) == 0u && R >= 4u) {
             const uint32_t g1 = detail::moe_grid_avoid_stall(1u, (rows + kXDownRows - 1u) / kXDownRows, kWaves);
             if (y_dtype == Q4DType::BF16) {
                 hipLaunchKernelGGL((k_hc_write_norm_down_x_i8_t1_p23<true>), dim3(g1), dim3(kThreads), 0, st, hp, y.dev_ptr, ip,
@@ -7340,7 +8564,7 @@ Status hc_write_collapse(HipStream& stream, const HcWeights& w, const DeviceView
         // [P14-W2] On the WMMA-exact path block (0, 0) also zeroes the p1 done slice (no extra launch / memset).
         const XwLayout xl   = xw_layout_x(num_tokens, H, S, R);
         uint32_t*      done = nullptr;
-        if (wx) {
+        if (wx || p33) {  // [P33] the K-tickets live in the same done slice
             if (!fits(workspace, xl.end)) return bad("wmma_x workspace too small");
             done = reinterpret_cast<uint32_t*>(wsb + xl.done);
         }
@@ -7380,7 +8604,8 @@ Status hc_write_collapse(HipStream& stream, const HcWeights& w, const DeviceView
                                      static_cast<uint16_t*>(x_out.dev_ptr), num_tokens);
         }
         launch_down_x_i8<4>(st, hnw, w, wi, dws, ip, num_tokens, static_cast<uint32_t>(K), rows,
-                            hc_dec_p17_scratch(workspace, num_tokens), p20_part);  // [P17-W3] / [P20-W1]
+                            hc_dec_p17_scratch(workspace, num_tokens), p20_part,  // [P17-W3] / [P20-W1]
+                            p33 ? reinterpret_cast<float*>(wsb + xl.part) : nullptr, p33 ? done : nullptr);  // [P33]
         sn = hip_err(hipGetLastError(), "hc_write_collapse(down)");
         if (!sn.ok()) return sn;
         launch_up_mix_x_i8<4>(st, hnw, dws, w, static_cast<uint16_t*>(x_out.dev_ptr), num_tokens);
@@ -10354,6 +11579,123 @@ __device__ __forceinline__ void hc_write_norm_token_row(
     }
 }
 
+// [P31W2] MAGNETO_Q4_HC_NORM_DOWN_PF_P31W2 pass 1 of k_hc_norm_down_wmma_i8_p21<.., kWriteMode 1 / 2, .., kP31W2 = true>: the wave's
+// 2 * NP = 4 fused hc_write tokens tm(qt) = (qt >> 1) * 32 + 2 wid + (qt & 1) (== the legacy pass-1 loop) as ONE software pipeline of
+// (token, i) steps: step (tm, i) = the 4 h uint4 of column block i (+ its raw y: one uint4 BF16 / two uint4 = F32 bit patterns) and the
+// next step's loads (the token's i + 1, or the NEXT token's i = 0 + its prev_inj float4) are issued BEFORE the current step's
+// hc_write8 / store / hc_acc_ss8 (q4_compiler_fence keeps them there). The legacy helper (hc_write_norm_token_row) issues each step's
+// loads only after the previous step's stores: 32 dependent HBM round trips per wave in a phase every wave of the tile runs before the
+// first barrier. Values: the same loaded bits (y converted at use exactly as the legacy loads: bf_lo / bf_hi of the same BF16 words,
+// F32 via the same bit pattern), the same hc_write8 / store / hc_acc_ss8 sequence per stream and i ascending, the same wave32_sum /
+// rsqrtf / r_inv / s_rinv epilogue per token => h / r_inv / s_rinv 0-bit-diff. Loads never alias pending stores (a step stores only
+// its own column block of its own token; the prefetch reads the next column block / the next token). Token validity is monotone in qt
+// (tm(1) = tm(0) + 1, tm(3) = tm(2) + 1, tm(2) > tm(1)), so "the next token is invalid" means no later token is valid either.
+// VGPRs: 2 x (4 + 2) uint4 + inj float4 x 2 + 4 ss ~ 60, live ONLY in pass 1 (pass 2's accumulators are not yet live).
+template <uint32_t kWriteMode>
+__device__ __forceinline__ void hc_write_norm_rows_p31w2(uint16_t* __restrict__ hb, const void* __restrict__ y,
+                                                         const float* prev_inj, float* __restrict__ r_inv, float (*s_rinv)[4],
+                                                         uint32_t t0, uint32_t wid, uint32_t m_valid, uint32_t lane, float eps) {
+    static_assert(kWriteMode == 1u || kWriteMode == 2u, "fused hc_write modes only");
+    const uint4 z4    = make_uint4(0u, 0u, 0u, 0u);
+    auto        tm_of = [&](uint32_t qt) __attribute__((always_inline)) { return (qt >> 1) * 32u + wid * 2u + (qt & 1u); };
+    // Raw loads of step (tm, i): h[0..3] = streams 0..3, yr[0] (BF16 y) / yr[0..1] (F32 y as bit patterns).
+    auto ld = [&](uint32_t tm, uint32_t i, uint4 (&h)[4], uint4 (&yr)[2]) __attribute__((always_inline)) {
+        const uint32_t        col  = i * 256u;
+        const uint16_t* const htok = hb + uint64_t(tm) * kFK + lane * 8u + col;
+        if constexpr (kWriteMode == 1u) {
+            yr[0] = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y) + uint64_t(t0 + tm) * kFH + lane * 8u + col);
+            yr[1] = z4;
+        } else {
+            const float* const yp = static_cast<const float*>(y) + uint64_t(t0 + tm) * kFH + lane * 8u + col;
+            yr[0]                 = *reinterpret_cast<const uint4*>(yp);
+            yr[1]                 = *reinterpret_cast<const uint4*>(yp + 4u);
+        }
+#pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) h[s] = *reinterpret_cast<const uint4*>(htok + uint64_t(s) * kFH);
+    };
+    auto ld_inj = [&](uint32_t tm) __attribute__((always_inline)) {
+        return *reinterpret_cast<const float4*>(prev_inj + uint64_t(t0 + tm) * 4u);
+    };
+
+    uint4  nh[4] = {z4, z4, z4, z4};
+    uint4  ny[2] = {z4, z4};
+    float4 ninj  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tm_of(0u) < m_valid) {  // wave-uniform prime: token 0's inj + step 0
+        ninj = ld_inj(tm_of(0u));
+        ld(tm_of(0u), 0u, nh, ny);
+    }
+#pragma unroll 1
+    for (uint32_t qt = 0u; qt < 4u; ++qt) {
+        const uint32_t tm = tm_of(qt);
+        float          r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        if (tm < m_valid) {  // wave-uniform
+            const float4    inj4 = ninj;
+            uint16_t* const htok = hb + uint64_t(tm) * kFK + lane * 8u;
+            float           ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+#pragma unroll 1
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint4 c0 = nh[0], c1 = nh[1], c2 = nh[2], c3 = nh[3];
+                const uint4 cy0 = ny[0], cy1 = ny[1];
+                if (i + 1u < 8u) {  // wave-uniform: this token's next column block
+                    ld(tm, i + 1u, nh, ny);
+                } else if (qt + 1u < 4u && tm_of(qt + 1u) < m_valid) {  // the next token's first block (+ its inj)
+                    ninj = ld_inj(tm_of(qt + 1u));
+                    ld(tm_of(qt + 1u), 0u, nh, ny);
+                }
+                q4_compiler_fence();  // the prefetch above stays above the stores below
+                float4 y0, y1;
+                if constexpr (kWriteMode == 1u) {
+                    y0 = make_float4(bf_lo(cy0.x), bf_hi(cy0.x), bf_lo(cy0.y), bf_hi(cy0.y));
+                    y1 = make_float4(bf_lo(cy0.z), bf_hi(cy0.z), bf_lo(cy0.w), bf_hi(cy0.w));
+                } else {
+                    y0 = make_float4(__uint_as_float(cy0.x), __uint_as_float(cy0.y), __uint_as_float(cy0.z),
+                                     __uint_as_float(cy0.w));
+                    y1 = make_float4(__uint_as_float(cy1.x), __uint_as_float(cy1.y), __uint_as_float(cy1.z),
+                                     __uint_as_float(cy1.w));
+                }
+                const uint32_t col = i * 256u;
+                uint4* const   hp0 = reinterpret_cast<uint4*>(htok + col);
+                uint4* const   hp1 = reinterpret_cast<uint4*>(htok + kFH + col);
+                uint4* const   hp2 = reinterpret_cast<uint4*>(htok + 2ull * kFH + col);
+                uint4* const   hp3 = reinterpret_cast<uint4*>(htok + 3ull * kFH + col);
+                const uint4    h0  = hc_write8(c0, inj4.x, y0, y1);
+                *hp0               = h0;
+                ss0                = hc_acc_ss8(h0, ss0);
+                const uint4 h1     = hc_write8(c1, inj4.y, y0, y1);
+                *hp1               = h1;
+                ss1                = hc_acc_ss8(h1, ss1);
+                const uint4 h2     = hc_write8(c2, inj4.z, y0, y1);
+                *hp2               = h2;
+                ss2                = hc_acc_ss8(h2, ss2);
+                const uint4 h3     = hc_write8(c3, inj4.w, y0, y1);
+                *hp3               = h3;
+                ss3                = hc_acc_ss8(h3, ss3);
+            }
+            ss0 = wave32_sum(ss0);
+            ss1 = wave32_sum(ss1);
+            ss2 = wave32_sum(ss2);
+            ss3 = wave32_sum(ss3);
+            r0  = rsqrtf(ss0 * (1.0f / float(kFH)) + eps);
+            r1  = rsqrtf(ss1 * (1.0f / float(kFH)) + eps);
+            r2  = rsqrtf(ss2 * (1.0f / float(kFH)) + eps);
+            r3  = rsqrtf(ss3 * (1.0f / float(kFH)) + eps);
+            if (lane == 0u) {
+                float* const rp = r_inv + uint64_t(t0 + tm) * 4u;
+                rp[0]           = r0;
+                rp[1]           = r1;
+                rp[2]           = r2;
+                rp[3]           = r3;
+            }
+        }
+        if (lane == 0u) {
+            s_rinv[tm][0] = r0;
+            s_rinv[tm][1] = r1;
+            s_rinv[tm][2] = r2;
+            s_rinv[tm][3] = r3;
+        }
+    }
+}
+
 // One W_down row tile x one 32-wide K half x the (up to) four 16-token tiles of the staged chunk. Only ONE transient WMMA
 // accumulator `c` is live at a time. two1 / two2 / two3 (wave-uniform): token tile 1 / 2 / 3 holds a valid row.
 __device__ __forceinline__ void down64_w10_half(v8f32& a0, v8f32& a1, v8f32& a2, v8f32& a3, v8f16 wf0, v8f16 wf1,
@@ -11600,7 +12942,10 @@ bool hc_down_occ_p21_on() noexcept {
 // epilogue are untouched => d / r_inv / inj / h are 0-bit-diff vs kWPf = false. VGPRs: +16 (W_down) [+16 (W_inj) with inj] on
 // top of P21's ~95 estimate, carried only across the WMMA phase (the stage temporaries live after the current fragment died): ~127
 // at the peak with inj -- the tatooine ISA audit must confirm <= 128 / PRIV = VSP = SSP = 0 for the four kWPf instantiations.
-template <bool kWithInj, uint32_t kWriteMode = 0u, bool kWPf = false>
+// [P31W2] kP31W2 (MAGNETO_Q4_HC_NORM_DOWN_PF_P31W2, kWriteMode 1 / 2 only): pass 1 runs hc_write_norm_rows_p31w2 (software-pipelined
+// fused hc_write, 0-bit-diff) instead of the per-token hc_write_norm_token_row loop; pass 2 is untouched. kP31W2 = false instantiations
+// are the pre-P31W2 kernels.
+template <bool kWithInj, uint32_t kWriteMode = 0u, bool kWPf = false, bool kP31W2 = false>
 __global__ __launch_bounds__(kP21DnThreads, 4) void k_hc_norm_down_wmma_i8_p21(
     uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
     const float* __restrict__ w_down_s, const uint16_t* __restrict__ w_inj, float* __restrict__ r_inv,
@@ -11645,10 +12990,15 @@ __global__ __launch_bounds__(kP21DnThreads, 4) void k_hc_norm_down_wmma_i8_p21(
         }
     } else {
         // Wave `wid` writes the exact 2 * NP tokens its lanes stage / read in pass 2 (tr = 2 wid, 2 wid + 1; tokens pp * 32 + tr).
+        if constexpr (kP31W2) {
+            static_assert(NP == 2u, "hc_write_norm_rows_p31w2 covers exactly the 2 * NP = 4 tokens of the wave");
+            hc_write_norm_rows_p31w2<kWriteMode>(hb, y, prev_inj, r_inv, s_rinv, t0, wid, m_valid, lane, eps);
+        } else {
 #pragma unroll 1
-        for (uint32_t qt = 0u; qt < 2u * NP; ++qt) {
-            const uint32_t tm = (qt >> 1) * 32u + wid * 2u + (qt & 1u);
-            hc_write_norm_token_row<kWriteMode>(hb, y, prev_inj, r_inv, s_rinv[tm], t0, tm, m_valid, lane, eps);
+            for (uint32_t qt = 0u; qt < 2u * NP; ++qt) {
+                const uint32_t tm = (qt >> 1) * 32u + wid * 2u + (qt & 1u);
+                hc_write_norm_token_row<kWriteMode>(hb, y, prev_inj, r_inv, s_rinv[tm], t0, tm, m_valid, lane, eps);
+            }
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     }
@@ -13189,6 +14539,267 @@ void hc_launch_down_w16(hipStream_t st, uint32_t grid, uint16_t* hp, const uint1
     }
 }
 
+// =====================================================================================================================
+// [P28] MAGNETO_Q4_HC_PLANAR_PF_P28 (default 0 opt-in after A/B pruning; non-empty != "0" enables; read once,
+// set_hc_planar_pf_p28_override wins; contract: qwen4_mhc.hpp). k_hc_norm_down_wmma_i8_bm32_p28 = hc_down_i8_w16_body<kBM32, kWithInj,
+// kWriteMode = 0> with the W_down row dimension split over blockIdx.y (2 row halves of 128 rows): grid (ceil(T / 32), 2).
+//   pass 1   : the kWriteMode == 0 r_inv chain verbatim (every WG needs all 32 x 4 r_inv for its own staging); only y == 0 stores r_inv.
+//   pass 2   : the staging / quantizer verbatim (the SAME per-(token, 128-chunk) INT8 values in both WGs), wave w owns ONE row tile
+//              (rows 128 y + 16 w .. + 15) = bm32_w16's acc0 (y == 0) or acc1 (y == 1) chain bit for bit; one LDS-only barrier per
+//              128-wide chunk (double-buffered s_q / s_hsc), bm32's post-WMMA activation loads.
+//   inj      : y == 0 only (block-uniform `do_inj`): the W10 dot8 chains + group8_sum / xor-8 merge verbatim; y == 1 skips the W_inj
+//              loads and dot8s (it never stores inj).
+//   epilogue : w_down_s scale + store_silu8 of the WG's own 128 rows.
+// No fused hc_write (two WGs per token tile cannot both own the in-place h update): write_read_f keeps bm32_w16. LDS 9,472 B (bm32's),
+// LDS-only barriers, every early exit block-uniform before the first barrier, register arrays indexed by unrolled constants (PRIV = 0;
+// the tatooine ISA audit must confirm VSP = SSP = 0). `__launch_bounds__(kThreads, 2)` as bm32_w16 (one accumulator tile fewer).
+// =====================================================================================================================
+constexpr uint32_t kP28PfMinVT = 512u;  // hc_variant_tokens(T) threshold of the P28 BM = 32 row-split down
+
+std::atomic<int>      g_hc_planar_pf_p28_override{-1};
+std::atomic<uint64_t> g_hc_planar_pf_p28_launches{0u};
+
+bool hc_planar_pf_p28_on() noexcept {
+    const int ov = g_hc_planar_pf_p28_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_PLANAR_PF_P28");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads, 2) void k_hc_norm_down_wmma_i8_bm32_p28(
+    const uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
+    const float* __restrict__ w_down_s, const uint16_t* __restrict__ w_inj, float* __restrict__ r_inv,
+    float* __restrict__ d, float* inj, uint32_t num_tokens, uint32_t lowrank, float eps) {
+    constexpr uint32_t kBM = kBM32;
+    constexpr uint32_t NT  = kBM / 16u;  // token tiles == staging passes (2)
+    __shared__ float s_rinv[kBM][4];     //    512 B
+    __shared__ uint2 s_q[2][kBM][17];    //  8,704 B
+    __shared__ float s_hsc[2][kBM];      //    256 B
+    static_assert(sizeof(s_rinv) + sizeof(s_q) + sizeof(s_hsc) <= 32768u, "bm32 p28 down LDS footprint");
+
+    const uint32_t t0 = blockIdx.x * kBM;
+    if (t0 >= num_tokens) return;  // block-uniform before any barrier (also the stall-padding blocks)
+    const uint32_t  m_valid = (num_tokens - t0) < kBM ? (num_tokens - t0) : kBM;
+    const uint32_t  rh      = blockIdx.y;  // W_down row half
+    const bool      lead    = rh == 0u;    // block-uniform: the only r_inv / inj writer
+    const uint32_t  tid     = threadIdx.x;
+    const uint32_t  lane    = tid & 31u;
+    const uint32_t  wid     = tid >> 5;
+    const uint16_t* hb      = h + uint64_t(t0) * kFK;
+
+    // ---- pass 1: r_inv[t, s] (hc_down_i8_w16_body kWriteMode == 0, verbatim) ----
+#pragma unroll 2
+    for (uint32_t q = 0u; q < kBM / 2u; ++q) {
+        const uint32_t g   = wid * (kBM / 2u) + q;
+        const uint32_t tmr = g >> 2;
+        const uint32_t sr  = g & 3u;
+        float          r   = 0.0f;
+        if (tmr < m_valid) {  // wave-uniform
+            const uint16_t* row = hb + uint64_t(tmr) * kFK + sr * kFH + lane * 8u;
+            float           ss  = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint4 v = *reinterpret_cast<const uint4*>(row + i * 256u);
+                ss            = hc_acc_ss8(v, ss);
+            }
+            ss = wave32_sum(ss);
+            r  = rsqrtf(ss * (1.0f / float(kFH)) + eps);
+            if (lead && lane == 0u) r_inv[uint64_t(t0 + tmr) * 4u + sr] = r;
+        }
+        if (lane == 0u) s_rinv[tmr][sr] = r;
+    }
+    q4_lds_barrier();
+
+    // ---- pass 2 (one row tile per wave: rows 128 rh + 16 wid .. + 15) ----
+    const uint32_t        gq     = tid & 15u;
+    const uint32_t        tr     = tid >> 4;
+    const uint32_t        h_hlf  = lane >> 4;
+    const uint32_t        l_idx  = lane & 15u;
+    const uint32_t        r_t0   = rh * (kWaves * 16u) + wid * 16u;
+    const bool            has0   = r_t0 < lowrank;
+    const uint4           z4     = make_uint4(0u, 0u, 0u, 0u);
+    const v8f32           z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int8_t*         wd0    = w_down_i8 + uint64_t(has0 ? (r_t0 + l_idx) : 0u) * kFK + h_hlf * 64u;
+    const uint16_t*       nwp    = norm_w + gq * 8u;
+    [[maybe_unused]] const bool do_inj = kWithInj && lead;  // block-uniform
+    v8f32                 acc0[NT];
+    [[maybe_unused]] float ia0[NT], ia1[NT], ia2[NT], ia3[NT];
+#pragma unroll
+    for (uint32_t t = 0u; t < NT; ++t) {
+        acc0[t] = z8;
+        ia0[t]  = 0.0f;
+        ia1[t]  = 0.0f;
+        ia2[t]  = 0.0f;
+        ia3[t]  = 0.0f;
+    }
+
+    auto ld_h = [&](uint32_t pp, uint32_t kb) __attribute__((always_inline)) {
+        const uint32_t tm = pp * 16u + tr;
+        return tm < m_valid ? *reinterpret_cast<const uint4*>(hb + uint64_t(tm) * kFK + kb + gq * 8u) : z4;
+    };
+    auto ld_n = [&](uint32_t kb) __attribute__((always_inline)) {
+        return *reinterpret_cast<const uint4*>(nwp + kb);
+    };
+
+    // hn chunk (this thread's 8 K elements of NT tokens) -> per-(token, 128-chunk) INT8 into buffer `buf`; exact F32 inj dots (y == 0).
+    auto stage = [&](uint32_t buf, uint32_t kb, const uint4 (&hv)[NT], uint4 nw) __attribute__((always_inline)) {
+        [[maybe_unused]] uint4 wi0 = z4, wi1 = z4, wi2 = z4, wi3 = z4;
+        if constexpr (kWithInj) {
+            if (do_inj) {  // block-uniform
+                const uint16_t* wip = w_inj + kb + gq * 8u;
+                wi0                 = *reinterpret_cast<const uint4*>(wip);
+                wi1                 = *reinterpret_cast<const uint4*>(wip + uint64_t(kFK));
+                wi2                 = *reinterpret_cast<const uint4*>(wip + 2ull * kFK);
+                wi3                 = *reinterpret_cast<const uint4*>(wip + 3ull * kFK);
+            }
+        }
+        const uint32_t sidx = kb >> 11;  // stream (a 128 chunk never straddles streams)
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NT; ++pp) {
+            const uint32_t tm = pp * 16u + tr;
+            const bool     ok = tm < m_valid;
+            const uint4    hx = hv[pp];
+            const float    r  = s_rinv[tm][sidx];
+            const float o0 = ok ? (bf_lo(hx.x) * r) * (1.0f + bf_lo(nw.x)) : 0.0f;
+            const float o1 = ok ? (bf_hi(hx.x) * r) * (1.0f + bf_hi(nw.x)) : 0.0f;
+            const float o2 = ok ? (bf_lo(hx.y) * r) * (1.0f + bf_lo(nw.y)) : 0.0f;
+            const float o3 = ok ? (bf_hi(hx.y) * r) * (1.0f + bf_hi(nw.y)) : 0.0f;
+            const float o4 = ok ? (bf_lo(hx.z) * r) * (1.0f + bf_lo(nw.z)) : 0.0f;
+            const float o5 = ok ? (bf_hi(hx.z) * r) * (1.0f + bf_hi(nw.z)) : 0.0f;
+            const float o6 = ok ? (bf_lo(hx.w) * r) * (1.0f + bf_lo(nw.w)) : 0.0f;
+            const float o7 = ok ? (bf_hi(hx.w) * r) * (1.0f + bf_hi(nw.w)) : 0.0f;
+            float mx = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+            mx       = fmaxf(mx, fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7))));
+            mx       = group16_max_w16(mx);  // all 16 lanes of the token (the 128-wide chunk)
+            const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+            const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+            s_q[buf][tm][gq] = make_uint2(pack_i8x4_w16(o0, o1, o2, o3, inv), pack_i8x4_w16(o4, o5, o6, o7, inv));
+            if (gq == 0u) s_hsc[buf][tm] = sc;
+            if constexpr (kWithInj) {
+                if (do_inj) {  // block-uniform
+                    const float4 x0 = make_float4(o0, o1, o2, o3);
+                    const float4 x1 = make_float4(o4, o5, o6, o7);
+                    ia0[pp]         = dot8(wi0, x0, x1, ia0[pp]);
+                    ia1[pp]         = dot8(wi1, x0, x1, ia1[pp]);
+                    ia2[pp]         = dot8(wi2, x0, x1, ia2[pp]);
+                    ia3[pp]         = dot8(wi3, x0, x1, ia3[pp]);
+                }
+            }
+        }
+    };
+
+    // The row tile x one 128-wide chunk x all NT token tiles: 8 iu8 WMMAs per tile, then acc += float(int32) * chunk scale.
+    auto mma = [&](uint32_t kb, uint32_t p) __attribute__((always_inline)) {
+        uint4 wv[4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) wv[u] = *reinterpret_cast<const uint4*>(wd0 + kb + u * 16u);
+#pragma unroll
+        for (uint32_t t = 0u; t < NT; ++t) {
+            v8i32_w16 c = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                c = wmma_iu8_w16(make_uint2(wv[u].x, wv[u].y), s_q[p][t * 16u + l_idx][h_hlf * 8u + u * 2u], c);
+                c = wmma_iu8_w16(make_uint2(wv[u].z, wv[u].w), s_q[p][t * 16u + l_idx][h_hlf * 8u + u * 2u + 1u], c);
+            }
+            const float sc = s_hsc[p][t * 16u + l_idx];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) acc0[t][e] = fmaf(static_cast<float>(c[e]), sc, acc0[t][e]);
+        }
+    };
+
+    {  // chunk 0 -> buffer 0
+        uint4 hv0[NT];
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NT; ++pp) hv0[pp] = ld_h(pp, 0u);
+        const uint4 nw0 = ld_n(0u);
+        stage(0u, 0u, hv0, nw0);
+    }
+    q4_lds_barrier();
+
+#pragma unroll 1
+    for (uint32_t c = 0u; c < kFK / 128u; ++c) {
+        const uint32_t p        = c & 1u;
+        const uint32_t kb       = c * 128u;
+        const uint32_t kn       = kb + 128u;
+        const bool     has_next = kn < kFK;  // block-uniform
+        if (has0) mma(kb, p);
+        if (has_next) {  // stage the next chunk into the other buffer: ONE barrier per 128-wide chunk
+            q4_compiler_fence();
+            uint4 hvN[NT];
+#pragma unroll
+            for (uint32_t pp = 0u; pp < NT; ++pp) hvN[pp] = ld_h(pp, kn);  // bm32: load after the WMMAs
+            const uint4 nwN = ld_n(kn);
+            stage(p ^ 1u, kn, hvN, nwN);
+            q4_lds_barrier();
+        }
+    }
+
+    if constexpr (kWithInj) {
+        if (do_inj) {  // block-uniform (y == 0 only)
+            // Per lane ia* holds the even-64 (gq < 8) or odd-64 (gq >= 8) W10 chain; E + O is the W10 `group8_sum(iaE) + group8_sum(iaO)`.
+#pragma unroll
+            for (uint32_t pp = 0u; pp < NT; ++pp) {
+                const float e0 = group8_sum(ia0[pp]);
+                const float e1 = group8_sum(ia1[pp]);
+                const float e2 = group8_sum(ia2[pp]);
+                const float e3 = group8_sum(ia3[pp]);
+                const float a0 = e0 + __shfl_xor(e0, 8, 32);
+                const float a1 = e1 + __shfl_xor(e1, 8, 32);
+                const float a2 = e2 + __shfl_xor(e2, 8, 32);
+                const float a3 = e3 + __shfl_xor(e3, 8, 32);
+                const uint32_t tm = pp * 16u + tr;
+                if (gq == 0u && tm < m_valid) {
+                    float* ip = inj + uint64_t(t0 + tm) * 4u;
+                    ip[0]     = 2.0f * sigmoid_f32(a0 * 0.25f);
+                    ip[1]     = 2.0f * sigmoid_f32(a1 * 0.25f);
+                    ip[2]     = 2.0f * sigmoid_f32(a2 * 0.25f);
+                    ip[3]     = 2.0f * sigmoid_f32(a3 * 0.25f);
+                }
+            }
+        }
+    }
+
+    // d[t, r] = silu(w_down_s[r] * acc / 4) for the WG's own row tile (bm32_w16's store_rows verbatim).
+    if (has0) {
+        const float4 s0 = *reinterpret_cast<const float4*>(w_down_s + r_t0 + h_hlf * 8u);
+        const float4 s1 = *reinterpret_cast<const float4*>(w_down_s + r_t0 + h_hlf * 8u + 4u);
+#pragma unroll
+        for (uint32_t t = 0u; t < NT; ++t) {
+            const uint32_t trow = t * 16u + l_idx;
+            if (trow < m_valid) {
+                v8f32 a = acc0[t];
+                a[0] *= s0.x; a[1] *= s0.y; a[2] *= s0.z; a[3] *= s0.w;
+                a[4] *= s1.x; a[5] *= s1.y; a[6] *= s1.z; a[7] *= s1.w;
+                store_silu8(d + uint64_t(t0 + trow) * lowrank + r_t0 + h_hlf * 8u, a);
+            }
+        }
+    }
+}
+
+// True when the BM = 32 down of an hc_collapse_f_i8_w16 call (bm32 && !BM128 && !P21 already established by the caller) runs P28.
+bool hc_planar_pf_p28_applies(uint32_t variant_tokens, const void* yp) noexcept {
+    return yp == nullptr && variant_tokens >= kP28PfMinVT && hc_planar_pf_p28_on();
+}
+
+void hc_launch_down_bm32_p28(hipStream_t st, uint16_t* hp, const uint16_t* nwp, const int8_t* wdi, const float* wds,
+                             const uint16_t* wip, float* rinv, float* dws, float* ip, uint32_t num_tokens, uint32_t R, float eps,
+                             bool with_inj) {
+    // 2 row-half WGs per 32-token tile; the token-tile count is padded out of the 2048 * k +- 64 wave windows (padding exits).
+    const uint32_t gx = detail::moe_grid_avoid_stall(2u, (num_tokens + kBM32 - 1u) / kBM32, kWaves);
+    if (with_inj) {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_bm32_p28<true>), dim3(gx, 2u), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(hp), nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps);
+    } else {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_bm32_p28<false>), dim3(gx, 2u), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(hp), nwp, wdi, wds, static_cast<const uint16_t*>(nullptr), rinv, dws,
+                           static_cast<float*>(nullptr), num_tokens, R, eps);
+    }
+}
+
 // [P23] MAGNETO_Q4_PF_MHC_P23 (default 1; exactly "0" disables): k_hc_norm_down_wmma_i8_p21<.., kWPf = true> (W_down / W_inj
 // register prefetch one 128-wide chunk ahead) in exactly P21's dispatch slot (same grid / block / args; the P21 counter still
 // counts the slot). 0-bit-diff. Env read once and cached (HipGraph-invariant); the test override (>= 0) wins.
@@ -13205,11 +14816,33 @@ bool hc_pf_mhc_p23_on() noexcept {
     return enabled;
 }
 
+// [P31W2] MAGNETO_Q4_HC_NORM_DOWN_PF_P31W2 (default 1; exactly "0" disables; env read once, the test override wins): the fused
+// hc_write instantiations of the P21 slot (kWriteMode 1 / 2) run kP31W2 = true (software-pipelined pass 1, 0-bit-diff); the P21 /
+// P23 counters still count the slot. Counter: host enqueues of a kP31W2 = true kernel.
+std::atomic<int>      g_hc_norm_down_pf_p31w2_override{-1};
+std::atomic<uint64_t> g_hc_norm_down_pf_p31w2_launches{0u};
+
+bool hc_norm_down_pf_p31w2_on() noexcept {
+    const int ov = g_hc_norm_down_pf_p31w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_hc_norm_down_pf_p31w2_parse(std::getenv("MAGNETO_Q4_HC_NORM_DOWN_PF_P31W2"));
+    return enabled;
+}
+
 template <bool kWPf>
 void hc_launch_down_p21_t(hipStream_t st, uint32_t grid, uint16_t* hp, const uint16_t* nwp, const int8_t* wdi, const float* wds,
                           const uint16_t* wip, float* rinv, float* dws, float* ip, uint32_t num_tokens, uint32_t R, float eps,
                           const void* yp, Q4DType y_dtype, bool with_inj) {
-    if (yp != nullptr) {  // fused hc_write (inj_out is the previous inj and the new inj)
+    if (yp != nullptr && hc_norm_down_pf_p31w2_on()) {  // [P31W2] fused hc_write, pipelined pass 1
+        if (y_dtype == Q4DType::BF16) {
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p21<true, 1u, kWPf, true>), dim3(grid), dim3(kP21DnThreads), 0, st, hp,
+                               nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, ip);
+        } else {
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p21<true, 2u, kWPf, true>), dim3(grid), dim3(kP21DnThreads), 0, st, hp,
+                               nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, ip);
+        }
+        g_hc_norm_down_pf_p31w2_launches.fetch_add(1u, std::memory_order_relaxed);
+    } else if (yp != nullptr) {  // fused hc_write (inj_out is the previous inj and the new inj)
         if (y_dtype == Q4DType::BF16) {
             hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p21<true, 1u, kWPf>), dim3(grid), dim3(kP21DnThreads), 0, st, hp, nwp,
                                wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, ip);
@@ -13499,6 +15132,446 @@ void hc_launch_down_bm128_p24(hipStream_t st, uint32_t grid, uint16_t* hp, const
     }
 }
 
+// =====================================================================================================================
+// [P27] MAGNETO_Q4_PF_MHC_P27 (default 1; exactly "0" disables = the P21 / P23 slot byte for byte; read once, set_pf_mhc_p27_override
+// wins): k_hc_norm_down_wmma_i8_p27 in the P21 slot (hc_collapse_f_i8_w16's `p21` branch: hc_variant_tokens(T) >= 2048 and
+// T <= 2560 || T >= 6144, i.e. the 8K prefill). Same grid / block (512 threads = 16 waves) / static LDS (18,944 B) / 64-token tile.
+// Why P21 is slow (and why BM128 / the P23 W prefetch did not help): pass 1 reads all 4 streams of the tile's 64 tokens (1 MiB of h)
+// for r_inv (write modes: reads h + y, writes h') and pass 2 then re-reads the SAME 1 MiB chunk by chunk. With ~96 resident 16-wave
+// blocks the re-read distance is ~96 MiB, more than the 64 MiB MALL, so pass 2 streams h from DRAM a second time: ~2x the DRAM floor
+// of the kernel (0.83 ms / call measured vs ~0.4 ms for one pass over h at 627 GB/s). W_down (2 MiB INT8) is L2-resident, so halving
+// its traffic (BM128) or prefetching it (P23) attacked a non-bottleneck.
+// P27 splits pass 1 PER STREAM and moves it next to the chunks that consume it:
+//   * prologue: r_inv (write modes: the fused hc_write + r_inv) of stream 0 only;
+//   * stream s + 1's pass 1 is spread over stream s's 16 chunk iterations: iteration j = c % 16 runs ONE i-step (i = j >> 1 of the 8
+//     256-column steps of a row, token pair pp = j & 1) for the two tokens (pp * 32 + 2 w, + 1) of the wave, with its global loads
+//     issued at the top of the iteration (under the 32 iu8 WMMAs) and consumed right after them; r of stream s + 1 is finalized at
+//     j == 15, right before the stage of stream s + 1's first chunk;
+//   * every wave normalizes / writes EXACTLY the 4 tokens its own lanes stage (tr = 2 w, 2 w + 1; tokens pp * 32 + tr), so s_rinv and
+//     the written h' only ever cross lanes of ONE wave: no new barrier (LDS ops of a wave are in order; h' visibility: an
+//     agent-scope release fence -- s_wait_storecnt, never a global_inv -- at the top of iterations j == 13 / 15, ahead of the first
+//     prefetch that can read the stores of iterations <= 12 / 14; the prologue keeps P21's fence + barrier).
+// The h re-read distance per block drops from 1 MiB to one stream (256 KiB, ~24 MiB across ~96 resident blocks: L2 / MALL hits). The
+// cost: write modes re-read the 4 KiB (BF16) / 8 KiB (F32) y row once per stream instead of once (MALL-resident at the same distance).
+// Every per-token expression is P21's verbatim: per (token, stream) row the SAME lane decomposition (lane owns columns i * 256 +
+// lane * 8, i ascending) and chain (hc_acc_ss8 / hc_write8 / wave32_sum / rsqrtf), the same quantizer, iu8 WMMAs, fmaf chunk chain,
+// dot8 inj chains and epilogue => d / r_inv / inj / h / x_out 0-bit-diff vs P21 (and therefore vs bm64_w16 / bm32_w16 / BM128 / P23).
+// VGPRs (worst: kWriteMode 2 + inj): P21's ~95 estimate + 4 loop-carried ss + the one-step spread operands (2 x (h 4 + y 8) + 2 inj
+// scalars = 26, live only from the iteration top to right after the WMMAs) ~= 125 under __launch_bounds__(512, 4) (<= 128) -- the
+// same envelope as P23's +32 kWPf registers; the tatooine ISA audit must confirm PRIV = VSP = SSP = 0 for all four instantiations.
+// With the override at -1 P27 yields to an explicit DOWN_OCC_P21 / PF_MHC_P23 / MHC_PF_BM128_P24 test override (>= 0); an override > 0
+// forces it wherever the P21 slot is reached. The P21 counter keeps counting the slot; get_pf_mhc_p27_launches counts P27 enqueues.
+// =====================================================================================================================
+std::atomic<int>      g_pf_mhc_p27_override{-1};
+std::atomic<uint64_t> g_pf_mhc_p27_launches{0u};
+
+// Pruned in Gate 1A (opt-in default 0; non-empty != "0" enables).
+bool hc_pf_mhc_p27_env_on() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_MHC_P27");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+bool hc_pf_mhc_p27_on() noexcept {
+    const int ov = g_pf_mhc_p27_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return hc_pf_mhc_p27_env_on();
+}
+
+// True when a call that reached the P21 slot runs k_hc_norm_down_wmma_i8_p27.
+bool hc_pf_mhc_p27_applies() noexcept {
+    const int ov = g_pf_mhc_p27_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    if (!hc_pf_mhc_p27_env_on()) return false;
+    // A test pinning the P21 / P23 / BM128 down slot (either value) asserts its kernels / counters: keep the pre-P27 selection.
+    return g_mhc_down_occ_p21_override.load(std::memory_order_relaxed) < 0 &&
+           g_pf_mhc_p23_override.load(std::memory_order_relaxed) < 0 &&
+           g_mhc_pf_bm128_p24_override.load(std::memory_order_relaxed) < 0;
+}
+
+// One 256-column step i of the stream-s rows of the two tokens tmA = tm0, tmB = tm0 + 1 (wave-uniform validity okA / okB): raw loads.
+// kWriteMode 0: h only. kWriteMode 1 / 2: h_old + y (BF16 / F32) + the previous inj gains of stream s.
+struct HcP27Step {
+    uint4  ha, hb;      // h (mode 0) / h_old (write modes) of the lane's 8 columns
+    uint4  ya, yb;      // BF16 y (mode 1) / F32 y columns 0..3 (mode 2, as float bits)
+    uint4  ya2, yb2;    // F32 y columns 4..7 (mode 2)
+    float  ia, ib;      // prev_inj[t, s] (write modes)
+};
+
+template <uint32_t kWriteMode>
+__device__ __forceinline__ HcP27Step hc_p27_step_load(const uint16_t* __restrict__ hb, [[maybe_unused]] const void* __restrict__ y,
+                                                      [[maybe_unused]] const float* prev_inj, [[maybe_unused]] uint32_t t0,
+                                                      uint32_t tm0, bool okA, bool okB, uint32_t s, uint32_t i, uint32_t lane) {
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    HcP27Step   r;
+    r.ha = r.hb = r.ya = r.yb = r.ya2 = r.yb2 = z4;
+    r.ia = r.ib = 0.0f;
+    const uint32_t col = i * 256u + lane * 8u;  // column inside the stream row (P21 pass 1: lane * 8 + i * 256)
+    if (okA) r.ha = *reinterpret_cast<const uint4*>(hb + uint64_t(tm0) * kFK + s * kFH + col);
+    if (okB) r.hb = *reinterpret_cast<const uint4*>(hb + uint64_t(tm0 + 1u) * kFK + s * kFH + col);
+    if constexpr (kWriteMode == 1u) {
+        const uint16_t* yp = static_cast<const uint16_t*>(y) + uint64_t(t0 + tm0) * kFH + col;
+        if (okA) r.ya = *reinterpret_cast<const uint4*>(yp);
+        if (okB) r.yb = *reinterpret_cast<const uint4*>(yp + kFH);
+    } else if constexpr (kWriteMode == 2u) {
+        const float* yp = static_cast<const float*>(y) + uint64_t(t0 + tm0) * kFH + col;
+        if (okA) {
+            r.ya  = *reinterpret_cast<const uint4*>(yp);
+            r.ya2 = *reinterpret_cast<const uint4*>(yp + 4u);
+        }
+        if (okB) {
+            r.yb  = *reinterpret_cast<const uint4*>(yp + kFH);
+            r.yb2 = *reinterpret_cast<const uint4*>(yp + kFH + 4u);
+        }
+    }
+    if constexpr (kWriteMode != 0u) {
+        if (okA) r.ia = prev_inj[uint64_t(t0 + tm0) * 4u + s];
+        if (okB) r.ib = prev_inj[uint64_t(t0 + tm0 + 1u) * 4u + s];
+    }
+    return r;
+}
+
+// Consume one step: (write modes) h' = hc_write8(h_old, inj_s, y) stored in place, then ss = hc_acc_ss8(h (or h'), ss) -- the exact
+// per-(token, stream) chain of P21's pass 1 (hc_write_norm_token_row / the kWriteMode 0 row loop).
+template <uint32_t kWriteMode>
+__device__ __forceinline__ void hc_p27_step_use([[maybe_unused]] uint16_t* __restrict__ hb, const HcP27Step& st,
+                                                [[maybe_unused]] uint32_t tm0, bool okA, bool okB, [[maybe_unused]] uint32_t s,
+                                                [[maybe_unused]] uint32_t i, [[maybe_unused]] uint32_t lane, float& ssA,
+                                                float& ssB) {
+    if constexpr (kWriteMode == 0u) {
+        if (okA) ssA = hc_acc_ss8(st.ha, ssA);
+        if (okB) ssB = hc_acc_ss8(st.hb, ssB);
+    } else {
+        const uint32_t col = i * 256u + lane * 8u;
+        auto y_of = [](const uint4& y, [[maybe_unused]] const uint4& y2, float4& y0, float4& y1) __attribute__((always_inline)) {
+            if constexpr (kWriteMode == 1u) {
+                y0 = make_float4(bf_lo(y.x), bf_hi(y.x), bf_lo(y.y), bf_hi(y.y));
+                y1 = make_float4(bf_lo(y.z), bf_hi(y.z), bf_lo(y.w), bf_hi(y.w));
+            } else {
+                y0 = make_float4(__uint_as_float(y.x), __uint_as_float(y.y), __uint_as_float(y.z), __uint_as_float(y.w));
+                y1 = make_float4(__uint_as_float(y2.x), __uint_as_float(y2.y), __uint_as_float(y2.z), __uint_as_float(y2.w));
+            }
+        };
+        if (okA) {
+            float4 y0, y1;
+            y_of(st.ya, st.ya2, y0, y1);
+            const uint4 hn = hc_write8(st.ha, st.ia, y0, y1);
+            *reinterpret_cast<uint4*>(hb + uint64_t(tm0) * kFK + s * kFH + col) = hn;
+            ssA = hc_acc_ss8(hn, ssA);
+        }
+        if (okB) {
+            float4 y0, y1;
+            y_of(st.yb, st.yb2, y0, y1);
+            const uint4 hn = hc_write8(st.hb, st.ib, y0, y1);
+            *reinterpret_cast<uint4*>(hb + uint64_t(tm0 + 1u) * kFK + s * kFH + col) = hn;
+            ssB = hc_acc_ss8(hn, ssB);
+        }
+    }
+}
+
+// r of the (token, stream s) rows tmA = tm0 / tmB = tm0 + 1 from their per-lane ss chains (P21: wave32_sum, rsqrtf; invalid rows r = 0
+// and no r_inv store). s_rinv is read only by this wave's own stage lanes.
+__device__ __forceinline__ void hc_p27_finalize2(float (&s_rinv)[kBM64][4], float* __restrict__ r_inv, uint32_t t0, uint32_t tm0,
+                                                 bool okA, bool okB, uint32_t s, uint32_t lane, float eps, float ssA, float ssB) {
+    float rA = 0.0f, rB = 0.0f;
+    if (okA) {
+        rA = rsqrtf(wave32_sum(ssA) * (1.0f / float(kFH)) + eps);
+        if (lane == 0u) r_inv[uint64_t(t0 + tm0) * 4u + s] = rA;
+    }
+    if (okB) {
+        rB = rsqrtf(wave32_sum(ssB) * (1.0f / float(kFH)) + eps);
+        if (lane == 0u) r_inv[uint64_t(t0 + tm0 + 1u) * 4u + s] = rB;
+    }
+    if (lane == 0u) {
+        s_rinv[tm0][s]      = rA;
+        s_rinv[tm0 + 1u][s] = rB;
+    }
+}
+
+template <bool kWithInj, uint32_t kWriteMode = 0u>
+__global__ __launch_bounds__(kP21DnThreads, 4) void k_hc_norm_down_wmma_i8_p27(
+    uint16_t* __restrict__ h, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
+    const float* __restrict__ w_down_s, const uint16_t* __restrict__ w_inj, float* __restrict__ r_inv,
+    float* __restrict__ d, float* inj, uint32_t num_tokens, uint32_t lowrank, float eps,
+    [[maybe_unused]] const void* __restrict__ y = nullptr, [[maybe_unused]] const float* prev_inj = nullptr) {
+    __shared__ float s_rinv[kBM64][4];   //  1,024 B
+    __shared__ uint2 s_q[2][kBM64][17];  // 17,408 B (P21's layout)
+    __shared__ float s_hsc[2][kBM64];    //    512 B
+    static_assert(sizeof(s_rinv) + sizeof(s_q) + sizeof(s_hsc) <= 32768u, "P27 down LDS footprint");
+    static_assert(kFK / 128u == 64u && kFH / 128u == 16u, "P27 down: 16 chunks of 128 per stream, 4 streams");
+    constexpr uint32_t NT = kBM64 / 16u;   // 4 token tiles
+    constexpr uint32_t NP = kP21DnPasses;  // 2 staging passes
+    const uint32_t     t0 = blockIdx.x * kBM64;
+    if (t0 >= num_tokens) return;  // block-uniform before any barrier (also the stall-padding blocks)
+    const uint32_t m_valid = (num_tokens - t0) < kBM64 ? (num_tokens - t0) : kBM64;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wid     = tid >> 5;
+    uint16_t*      hb      = h + uint64_t(t0) * kFK;
+
+    // The wave's 4 pass-1 tokens == its stage tokens: (pp * 32 + 2 wid, + 1), pp = 0, 1.
+    const uint32_t tmP0  = 2u * wid;
+    const uint32_t tmP1  = 32u + 2u * wid;
+    const bool     okA0  = tmP0 < m_valid;
+    const bool     okB0  = tmP0 + 1u < m_valid;
+    const bool     okA1  = tmP1 < m_valid;
+    const bool     okB1  = tmP1 + 1u < m_valid;
+
+    // ---- prologue: pass 1 of stream 0 for the wave's 4 tokens ----
+    {
+#pragma unroll 1
+        for (uint32_t pp = 0u; pp < 2u; ++pp) {
+            const uint32_t tm0 = pp == 0u ? tmP0 : tmP1;
+            const bool     okA = pp == 0u ? okA0 : okA1;
+            const bool     okB = pp == 0u ? okB0 : okB1;
+            float          ssA = 0.0f, ssB = 0.0f;
+            if constexpr (kWriteMode == 0u) {
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const HcP27Step st = hc_p27_step_load<kWriteMode>(hb, y, prev_inj, t0, tm0, okA, okB, 0u, i, lane);
+                    hc_p27_step_use<kWriteMode>(hb, st, tm0, okA, okB, 0u, i, lane, ssA, ssB);
+                }
+            } else {
+#pragma unroll 2
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const HcP27Step st = hc_p27_step_load<kWriteMode>(hb, y, prev_inj, t0, tm0, okA, okB, 0u, i, lane);
+                    hc_p27_step_use<kWriteMode>(hb, st, tm0, okA, okB, 0u, i, lane, ssA, ssB);
+                }
+            }
+            hc_p27_finalize2(s_rinv, r_inv, t0, tm0, okA, okB, 0u, lane, eps, ssA, ssB);
+        }
+        if constexpr (kWriteMode != 0u) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    }
+    q4_lds_barrier();
+    if constexpr (kWriteMode != 0u) q4_compiler_fence();
+
+    // ---- pass 2 (P21 verbatim) + the spread pass 1 of the next stream ----
+    const uint32_t  gq    = tid & 15u;
+    const uint32_t  tr    = tid >> 4;  // 0..31 (== 2 wid + (lane >> 4))
+    const uint32_t  h_hlf = lane >> 4;
+    const uint32_t  l_idx = lane & 15u;
+    const uint32_t  r_t   = wid * 16u;  // < lowrank == 256 (host contract)
+    const uint4     z4    = make_uint4(0u, 0u, 0u, 0u);
+    const v8f32     z8    = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int8_t*   wd    = w_down_i8 + uint64_t(r_t + l_idx) * kFK + h_hlf * 64u;
+    const uint16_t* nwp   = norm_w + gq * 8u;
+    v8f32           acc[NT];
+    [[maybe_unused]] float ia0[NP], ia1[NP], ia2[NP], ia3[NP];
+#pragma unroll
+    for (uint32_t t = 0u; t < NT; ++t) acc[t] = z8;
+#pragma unroll
+    for (uint32_t pp = 0u; pp < NP; ++pp) {
+        ia0[pp] = 0.0f;
+        ia1[pp] = 0.0f;
+        ia2[pp] = 0.0f;
+        ia3[pp] = 0.0f;
+    }
+
+    auto ld_h = [&](uint32_t pp, uint32_t kb) __attribute__((always_inline)) {
+        const uint32_t tm = pp * 32u + tr;
+        return tm < m_valid ? *reinterpret_cast<const uint4*>(hb + uint64_t(tm) * kFK + kb + gq * 8u) : z4;
+    };
+    auto ld_n = [&](uint32_t kb) __attribute__((always_inline)) {
+        return *reinterpret_cast<const uint4*>(nwp + kb);
+    };
+
+    // P21's stage (kWPf = false) verbatim.
+    auto stage = [&](uint32_t buf, uint32_t kb, const uint4 (&hv)[NP], uint4 nw) __attribute__((always_inline)) {
+        [[maybe_unused]] uint4 wi0 = z4, wi1 = z4, wi2 = z4, wi3 = z4;
+        if constexpr (kWithInj) {
+            const uint16_t* wip = w_inj + kb + gq * 8u;
+            wi0                 = *reinterpret_cast<const uint4*>(wip);
+            wi1                 = *reinterpret_cast<const uint4*>(wip + uint64_t(kFK));
+            wi2                 = *reinterpret_cast<const uint4*>(wip + 2ull * kFK);
+            wi3                 = *reinterpret_cast<const uint4*>(wip + 3ull * kFK);
+        }
+        const uint32_t sidx = kb >> 11;  // stream (a 128 chunk never straddles streams)
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NP; ++pp) {
+            const uint32_t tm = pp * 32u + tr;
+            const bool     ok = tm < m_valid;
+            const uint4    hx = hv[pp];
+            const float    r  = s_rinv[tm][sidx];
+            const float o0 = ok ? (bf_lo(hx.x) * r) * (1.0f + bf_lo(nw.x)) : 0.0f;
+            const float o1 = ok ? (bf_hi(hx.x) * r) * (1.0f + bf_hi(nw.x)) : 0.0f;
+            const float o2 = ok ? (bf_lo(hx.y) * r) * (1.0f + bf_lo(nw.y)) : 0.0f;
+            const float o3 = ok ? (bf_hi(hx.y) * r) * (1.0f + bf_hi(nw.y)) : 0.0f;
+            const float o4 = ok ? (bf_lo(hx.z) * r) * (1.0f + bf_lo(nw.z)) : 0.0f;
+            const float o5 = ok ? (bf_hi(hx.z) * r) * (1.0f + bf_hi(nw.z)) : 0.0f;
+            const float o6 = ok ? (bf_lo(hx.w) * r) * (1.0f + bf_lo(nw.w)) : 0.0f;
+            const float o7 = ok ? (bf_hi(hx.w) * r) * (1.0f + bf_hi(nw.w)) : 0.0f;
+            float mx = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+            mx       = fmaxf(mx, fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7))));
+            mx       = group16_max_w16(mx);  // all 16 lanes of the token (the 128-wide chunk)
+            const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+            const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+            s_q[buf][tm][gq] = make_uint2(pack_i8x4_w16(o0, o1, o2, o3, inv), pack_i8x4_w16(o4, o5, o6, o7, inv));
+            if (gq == 0u) s_hsc[buf][tm] = sc;
+            if constexpr (kWithInj) {
+                const float4 x0 = make_float4(o0, o1, o2, o3);
+                const float4 x1 = make_float4(o4, o5, o6, o7);
+                ia0[pp]         = dot8(wi0, x0, x1, ia0[pp]);
+                ia1[pp]         = dot8(wi1, x0, x1, ia1[pp]);
+                ia2[pp]         = dot8(wi2, x0, x1, ia2[pp]);
+                ia3[pp]         = dot8(wi3, x0, x1, ia3[pp]);
+            }
+        }
+    };
+
+    // P21's mma (kWPf = false) verbatim.
+    auto mma = [&](uint32_t kb, uint32_t p) __attribute__((always_inline)) {
+        uint4 wv[4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) wv[u] = *reinterpret_cast<const uint4*>(wd + kb + u * 16u);
+#pragma unroll
+        for (uint32_t t = 0u; t < NT; ++t) {
+            v8i32_w16 c = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                c = wmma_iu8_w16(make_uint2(wv[u].x, wv[u].y), s_q[p][t * 16u + l_idx][h_hlf * 8u + u * 2u], c);
+                c = wmma_iu8_w16(make_uint2(wv[u].z, wv[u].w), s_q[p][t * 16u + l_idx][h_hlf * 8u + u * 2u + 1u], c);
+            }
+            const float sc = s_hsc[p][t * 16u + l_idx];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) acc[t][e] = fmaf(static_cast<float>(c[e]), sc, acc[t][e]);
+        }
+    };
+
+    {  // chunk 0 -> buffer 0
+        uint4 hv0[NP];
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NP; ++pp) hv0[pp] = ld_h(pp, 0u);
+        const uint4 nw0 = ld_n(0u);
+        stage(0u, 0u, hv0, nw0);
+    }
+    q4_lds_barrier();
+
+    // Spread pass-1 chains of the NEXT stream (loop-carried; reset at every stream start).
+    float ssA0 = 0.0f, ssB0 = 0.0f, ssA1 = 0.0f, ssB1 = 0.0f;
+#pragma unroll 1
+    for (uint32_t c = 0u; c < kFK / 128u; ++c) {
+        const uint32_t p        = c & 1u;
+        const uint32_t kb       = c * 128u;
+        const uint32_t kn       = kb + 128u;
+        const bool     has_next = kn < kFK;  // block-uniform
+        const uint32_t s_cur    = c >> 4;    // stream of chunk c
+        const uint32_t j        = c & 15u;   // chunk index inside the stream
+        const bool     spread   = s_cur < 3u;  // block-uniform: stream s_cur + 1 exists
+        const uint32_t s_nx     = s_cur + 1u;
+        const uint32_t sp_pp    = j & 1u;
+        const uint32_t sp_i     = j >> 1;
+        const uint32_t sp_tm0   = sp_pp == 0u ? tmP0 : tmP1;
+        const bool     sp_okA   = sp_pp == 0u ? okA0 : okA1;
+        const bool     sp_okB   = sp_pp == 0u ? okB0 : okB1;
+        if constexpr (kWriteMode != 0u) {
+            // h' stores of this wave's earlier spread steps must be complete before the prefetches below can read them: the stores of
+            // iterations <= 14 of a stream are first read by the stage of the next stream's chunk 0 (prefetched at j == 15), those of
+            // iteration 15 by the stage of chunk 14 of the next stream (prefetched at j == 13). Wave-uniform, outside any barrier.
+            if (j == 13u || j == 15u) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        }
+        if (j == 0u) {
+            ssA0 = 0.0f;
+            ssB0 = 0.0f;
+            ssA1 = 0.0f;
+            ssB1 = 0.0f;
+        }
+        uint4 hvN[NP];
+        uint4 nwN = z4;
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NP; ++pp) hvN[pp] = z4;
+        if (has_next) {  // prefetch the next activations under this chunk's WMMAs (P21)
+#pragma unroll
+            for (uint32_t pp = 0u; pp < NP; ++pp) hvN[pp] = ld_h(pp, kn);
+            nwN = ld_n(kn);
+        }
+        HcP27Step sp;  // spread step of stream s_cur + 1 (issued after the prefetch: stage never waits on it)
+        sp.ha = sp.hb = sp.ya = sp.yb = sp.ya2 = sp.yb2 = z4;
+        sp.ia = sp.ib = 0.0f;
+        if (spread) sp = hc_p27_step_load<kWriteMode>(hb, y, prev_inj, t0, sp_tm0, sp_okA, sp_okB, s_nx, sp_i, lane);
+        mma(kb, p);
+        q4_compiler_fence();
+        if (spread) {
+            if (sp_pp == 0u) {
+                hc_p27_step_use<kWriteMode>(hb, sp, sp_tm0, sp_okA, sp_okB, s_nx, sp_i, lane, ssA0, ssB0);
+            } else {
+                hc_p27_step_use<kWriteMode>(hb, sp, sp_tm0, sp_okA, sp_okB, s_nx, sp_i, lane, ssA1, ssB1);
+            }
+            if (j == 15u) {  // stream s_cur + 1 complete: r for the stage of its first chunk (below, same wave)
+                hc_p27_finalize2(s_rinv, r_inv, t0, tmP0, okA0, okB0, s_nx, lane, eps, ssA0, ssB0);
+                hc_p27_finalize2(s_rinv, r_inv, t0, tmP1, okA1, okB1, s_nx, lane, eps, ssA1, ssB1);
+            }
+        }
+        if (has_next) {  // stage the next chunk into the other buffer: ONE barrier per 128-wide chunk
+            q4_compiler_fence();
+            stage(p ^ 1u, kn, hvN, nwN);
+            q4_lds_barrier();
+        }
+    }
+
+    if constexpr (kWithInj) {
+        // Per lane ia* holds the even-64 (gq < 8) or odd-64 (gq >= 8) W10 chain; E + O is the W10 `group8_sum(iaE) + group8_sum(iaO)`.
+#pragma unroll
+        for (uint32_t pp = 0u; pp < NP; ++pp) {
+            const float e0 = group8_sum(ia0[pp]);
+            const float e1 = group8_sum(ia1[pp]);
+            const float e2 = group8_sum(ia2[pp]);
+            const float e3 = group8_sum(ia3[pp]);
+            const float a0 = e0 + __shfl_xor(e0, 8, 32);
+            const float a1 = e1 + __shfl_xor(e1, 8, 32);
+            const float a2 = e2 + __shfl_xor(e2, 8, 32);
+            const float a3 = e3 + __shfl_xor(e3, 8, 32);
+            const uint32_t tm = pp * 32u + tr;
+            if (gq == 0u && tm < m_valid) {
+                float* ip = inj + uint64_t(t0 + tm) * 4u;
+                ip[0]     = 2.0f * sigmoid_f32(a0 * 0.25f);
+                ip[1]     = 2.0f * sigmoid_f32(a1 * 0.25f);
+                ip[2]     = 2.0f * sigmoid_f32(a2 * 0.25f);
+                ip[3]     = 2.0f * sigmoid_f32(a3 * 0.25f);
+            }
+        }
+    }
+
+    // d[t, r] = silu(w_down_s[r] * acc / 4) (P21 verbatim).
+    const float4 s0 = *reinterpret_cast<const float4*>(w_down_s + r_t + h_hlf * 8u);
+    const float4 s1 = *reinterpret_cast<const float4*>(w_down_s + r_t + h_hlf * 8u + 4u);
+#pragma unroll
+    for (uint32_t t = 0u; t < NT; ++t) {
+        const uint32_t trow = t * 16u + l_idx;
+        if (trow < m_valid) {
+            v8f32 a = acc[t];
+            a[0] *= s0.x; a[1] *= s0.y; a[2] *= s0.z; a[3] *= s0.w;
+            a[4] *= s1.x; a[5] *= s1.y; a[6] *= s1.z; a[7] *= s1.w;
+            store_silu8(d + uint64_t(t0 + trow) * lowrank + r_t + h_hlf * 8u, a);
+        }
+    }
+}
+
+// Launches k_hc_norm_down_wmma_i8_p27 (the same four variants as hc_launch_down_p21: fused write BF16 / F32 y, inj, no inj).
+void hc_launch_down_p27(hipStream_t st, uint32_t grid, uint16_t* hp, const uint16_t* nwp, const int8_t* wdi, const float* wds,
+                        const uint16_t* wip, float* rinv, float* dws, float* ip, uint32_t num_tokens, uint32_t R, float eps,
+                        const void* yp, Q4DType y_dtype, bool with_inj) {
+    if (yp != nullptr) {  // fused hc_write (inj_out is the previous inj and the new inj)
+        if (y_dtype == Q4DType::BF16) {
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p27<true, 1u>), dim3(grid), dim3(kP21DnThreads), 0, st, hp, nwp, wdi, wds,
+                               wip, rinv, dws, ip, num_tokens, R, eps, yp, static_cast<const float*>(ip));
+        } else {
+            hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p27<true, 2u>), dim3(grid), dim3(kP21DnThreads), 0, st, hp, nwp, wdi, wds,
+                               wip, rinv, dws, ip, num_tokens, R, eps, yp, static_cast<const float*>(ip));
+        }
+    } else if (with_inj) {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p27<true, 0u>), dim3(grid), dim3(kP21DnThreads), 0, st, hp, nwp, wdi, wds,
+                           wip, rinv, dws, ip, num_tokens, R, eps, static_cast<const void*>(nullptr),
+                           static_cast<const float*>(nullptr));
+    } else {
+        hipLaunchKernelGGL((k_hc_norm_down_wmma_i8_p27<false, 0u>), dim3(grid), dim3(kP21DnThreads), 0, st, hp, nwp, wdi, wds,
+                           static_cast<const uint16_t*>(nullptr), rinv, dws, static_cast<float*>(nullptr), num_tokens, R,
+                           eps, static_cast<const void*>(nullptr), static_cast<const float*>(nullptr));
+    }
+}
+
 // [P16-W16] Down + up pair. Host contract: hc_w16_weights_ok(w, R), 64 <= T <= 65535 (the caller's W10 gate), y != nullptr implies
 // inj_out != nullptr. Enqueue-only (HipGraph-capturable); the launch counter counts one per successful pair.
 // [P21] Also the token-slice worker of launch_*_tokens_p21 (num_tokens = slice count, views pre-offset, HcSpScope(full T) set).
@@ -13519,13 +15592,25 @@ Status hc_collapse_f_i8_w16(hipStream_t st, const HcWeights& w, uint16_t* hp, co
     const bool        bm128 = hc_pf_bm128_p24_applies(vt);
     // [P21] the BM = 64 slot runs the 16-wave register-lean twin (same tile, 0-bit-diff) on FITQ 2048 and INT8 >= 8K (avoids T=4096); BM = 32 is unchanged.
     const bool        p21  = !bm128 && !bm32 && hc_down_occ_p21_on() && (num_tokens <= 2560u || num_tokens >= 6144u);
+    // [P28] the BM = 32 slot without fused write at hc_variant_tokens(T) >= 512: row-split twin (grid (tiles, 2), 0-bit-diff).
+    const bool        p28  = !bm128 && bm32 && hc_planar_pf_p28_applies(vt, yp);
     const uint32_t    g1   = bm128 ? detail::moe_grid_avoid_stall(1u, (num_tokens + kBM128 - 1u) / kBM128, kP21DnWaves)
                                    : detail::moe_grid_avoid_stall(1u, (num_tokens + bm - 1u) / bm, p21 ? kP21DnWaves : kWaves);
-    if (bm128) {
+    if (p28) {
+        hc_launch_down_bm32_p28(st, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, inj_out != nullptr);
+    } else if (bm128) {
         hc_launch_down_bm128_p24(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype,
                                  inj_out != nullptr);
     } else if (p21) {
-        hc_launch_down_p21(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype, inj_out != nullptr);
+        // [P27] MAGNETO_Q4_PF_MHC_P27: stream-phased pass 1 in the P21 slot (same grid / block / LDS, 0-bit-diff).
+        if (hc_pf_mhc_p27_applies()) {
+            hc_launch_down_p27(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype,
+                               inj_out != nullptr);
+            g_pf_mhc_p27_launches.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            hc_launch_down_p21(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype,
+                               inj_out != nullptr);
+        }
     } else if (bm32) {
         hc_launch_down_w16<kBM32>(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype,
                                   inj_out != nullptr);
@@ -13533,10 +15618,12 @@ Status hc_collapse_f_i8_w16(hipStream_t st, const HcWeights& w, uint16_t* hp, co
         hc_launch_down_w16<kBM64>(st, g1, hp, nwp, wdi, wds, wip, rinv, dws, ip, num_tokens, R, eps, yp, y_dtype,
                                   inj_out != nullptr);
     }
-    Status sd = hip_err(hipGetLastError(), bm128 ? "hc_collapse_f(norm_down_wmma_i8_bm128_p24)"
-                                           : p21 ? "hc_collapse_f(norm_down_wmma_i8_p21)"
-                                                 : "hc_collapse_f(norm_down_wmma_i8_w16)");
+    Status sd = hip_err(hipGetLastError(), p28     ? "hc_collapse_f(norm_down_wmma_i8_bm32_p28)"
+                                           : bm128 ? "hc_collapse_f(norm_down_wmma_i8_bm128_p24)"
+                                           : p21   ? "hc_collapse_f(norm_down_wmma_i8_p21)"
+                                                   : "hc_collapse_f(norm_down_wmma_i8_w16)");
     if (!sd.ok()) return sd;
+    if (p28) g_hc_planar_pf_p28_launches.fetch_add(1u, std::memory_order_relaxed);
     if (bm128) g_mhc_pf_bm128_p24_launches.fetch_add(1u, std::memory_order_relaxed);
     if (p21) g_mhc_down_occ_p21_launches.fetch_add(1u, std::memory_order_relaxed);
     const uint32_t gx = kFH / kFBC;
@@ -15100,6 +17187,242 @@ Status hc_wmma_x_launch(hipStream_t st, const HcWeights& w, const float* hn, flo
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// [P33] MAGNETO_Q4_MHC_DOWN_WMMA_P33 (default 1; exactly "0" disables; contract: qwen4_mhc.hpp): T = 1..16 rows_exact BF16 (hi + lo) WMMA
+// decode / verify down (+ W_inj) in ONE launch (the P13-W3 sk16 arithmetic with 4 K-splits of 2048 and the fused p2 of P14-W2).
+//   k_hc_down_x_i8_wmma_p33<kWithInj>: grid (16 + kWithInj, 4) x 8 waves (544 waves <= 2048 - 64). Block (b_tile < 16) = 16 W_down rows x a
+//     2048-wide K slice; wave w = K [w * 256, +256) of the slice = 8 groups of 32 K; lane (l_idx = lane & 15, h = lane >> 4) owns weight
+//     row 16 b_tile + l_idx and token column l_idx (zero B operand for l_idx >= T). Per (row, token) the order is: 16 WMMA K-steps (hi
+//     chain, lo chain: g ascending, j = 0, 1) -> hi + lo -> waves 0..7 ascending (LDS) -> splits 0..3 ascending (last block of the tile):
+//     independent of T and of the token column => rows_exact (row i of a T = 8 launch == the T = 1 launch of that row, 0-bit-diff).
+//     b_tile == 16 (kWithInj): the 4 W_inj streams x 2 K halves per split, the SIMT dot8 chain verbatim, wave32_sum, 2 halves added.
+//   Ticket: done[b_tile] (b_tile 0..16 of the xw_layout_x(T).done slice). Zeroed by the standalone norm launch that precedes the down
+//     (hc_zero_done: slots 0 .. kHcDoneSlots - 3, never the last 8 B P17 DU64 barrier word); the 4th (last) block of a tile stores 0
+//     back before it reduces, so the slice is all-zero again when the launch ends (HipGraph-invariant). NOT used by hc_read_from_hn.
+//   Memory model: per-thread agent RELEASE fence (partials performed at L2) -> LDS barrier -> tid 0 relaxed agent RMW -> LDS barrier ->
+//     agent ACQUIRE fence in the elected block only. No other global synchronization; every other barrier is q4_lds_barrier.
+// ---------------------------------------------------------------------------------------------------------
+constexpr uint32_t kP33Splits = 4u;
+constexpr uint32_t kP33SliceK = kFK / kP33Splits;      // 2048 K per split
+constexpr uint32_t kP33WaveK  = kP33SliceK / kWaves;   // 256 K per wave
+constexpr uint32_t kP33Groups = kP33WaveK / 32u;       // 8 groups of 32 K per wave
+static_assert(kFBM == 16u && kWaves == 8u && kThreads == 256u && kP33SliceK * kP33Splits == kFK && kP33WaveK % 32u == 0u &&
+                  kP33Groups % 2u == 0u,
+              "P33: 16-token tiles, 8 waves, split-K = 4 over K = 8192, 2-group activation halves");
+static_assert(kXwLowrank / 16u + 1u <= kHcDoneSlots - 2u, "P33: the tickets (slots 0..16) stay clear of the last 8 B barrier word");
+static_assert(kThreads == kFBM * 16u, "P33: one merge / epilogue element per thread (T <= 16)");
+
+std::atomic<int>      g_mhc_down_wmma_p33_override{-1};
+std::atomic<uint64_t> g_mhc_down_wmma_p33_launches{0u};
+
+bool mhc_down_wmma_p33_on() noexcept {
+    const int ov = g_mhc_down_wmma_p33_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_mhc_down_wmma_p33_parse(std::getenv("MAGNETO_Q4_MHC_DOWN_WMMA_P33"));
+    return enabled;
+}
+
+// An explicit test override > 0 forces P33 over every legacy pin / opt-in (and routes it ahead of P24 / P20 / P17 / P25 in launch_down_x_i8).
+bool hc_p33_forced() noexcept { return g_mhc_down_wmma_p33_override.load(std::memory_order_relaxed) > 0; }
+
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_down_x_i8_wmma_p33(
+    const float* __restrict__ hn, const int8_t* __restrict__ w_down_i8, const uint16_t* __restrict__ w_inj, float* partial,
+    uint32_t* done, const float* __restrict__ w_down_s, float* __restrict__ dws, float* __restrict__ inj, uint32_t num_tokens) {
+    // `partial` (and the inj partials behind it) / `done` are deliberately not __restrict__: other blocks write what the elected block reads.
+    __shared__ uint32_t s_last;
+    constexpr uint32_t r_tiles = kXwLowrank / 16u;  // 16
+    const uint32_t     nt      = num_tokens;        // 1..16 (host contract)
+    const uint32_t     b_tile  = blockIdx.x;
+    const uint32_t     split   = blockIdx.y;
+    const uint32_t     tid     = threadIdx.x;
+    const uint32_t     lane    = tid & 31u;
+    const uint32_t     wid     = tid >> 5;
+    const uint32_t     k0_sp   = split * kP33SliceK;
+    [[maybe_unused]] float* const partial_inj = partial + uint64_t(kP33Splits) * num_tokens * kXwLowrank;
+
+    if (b_tile < r_tiles) {
+        __shared__ float s_red[kWaves][kFBM][16];  // [wave][token][weight row], 8 KiB
+
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const uint32_t k_w    = k0_sp + wid * kP33WaveK + h_hlf * 16u;
+        const bool     tok_ok = l_idx < nt;
+        const int8_t*  wp     = w_down_i8 + uint64_t(b_tile * 16u + l_idx) * kFK + k_w;
+        const float*   xp     = hn + uint64_t(tok_ok ? l_idx : 0u) * kFK + k_w;
+
+        // The 8 weight chunks (32 VGPRs) first; the F32 activations stream in 2-group halves (32 VGPRs live). The WMMA order (g ascending,
+        // j = 0, 1, hi then lo) never depends on T: columns past T are zero B operands.
+        uint4 wv[kP33Groups];
+#pragma unroll
+        for (uint32_t g = 0u; g < kP33Groups; ++g) wv[g] = *reinterpret_cast<const uint4*>(wp + g * 32u);
+
+        v8f32 acc_hi = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        v8f32 acc_lo = acc_hi;
+#pragma unroll
+        for (uint32_t hf = 0u; hf < kP33Groups / 2u; ++hf) {
+            float4 xv[2][4];
+#pragma unroll
+            for (uint32_t gg = 0u; gg < 2u; ++gg) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    xv[gg][q] = tok_ok ? *reinterpret_cast<const float4*>(xp + (hf * 2u + gg) * 32u + q * 4u)
+                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+#pragma unroll
+            for (uint32_t gg = 0u; gg < 2u; ++gg) {
+#pragma unroll
+                for (uint32_t j = 0u; j < 2u; ++j) {
+                    const v8bf16 wf = xw_w_step(wv[hf * 2u + gg], j);
+                    const float4 a  = xv[gg][2u * j];
+                    const float4 b  = xv[gg][2u * j + 1u];
+                    const uint4  hi = xw_pack_hi(a, b);
+                    acc_hi = wmma_bf16(wf, u4_to_v8bf16(hi), acc_hi);
+                    acc_lo = wmma_bf16(wf, u4_to_v8bf16(xw_pack_lo(a, b, hi)), acc_lo);
+                }
+            }
+        }
+        const v8f32 acc = acc_hi + acc_lo;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) s_red[wid][l_idx][h_hlf * 8u + j] = acc[j];
+        q4_lds_barrier();
+
+        {  // one (token, row) element per thread (kThreads == 16 * 16): waves 0..7 ascending
+            const uint32_t t = tid >> 4;
+            const uint32_t r = tid & 15u;
+            if (t < nt) {
+                float s = s_red[0][t][r];
+#pragma unroll
+                for (uint32_t w = 1u; w < kWaves; ++w) s += s_red[w][t][r];
+                partial[(uint64_t(split) * num_tokens + t) * kXwLowrank + b_tile * 16u + r] = s;
+            }
+        }
+    } else if constexpr (kWithInj) {
+        if (b_tile == r_tiles) {
+            __shared__ float s_inj[2][4][kFBM];     // [K half][stream][token]
+            const uint32_t   stream = wid & 3u;     // wave = (K half, stream)
+            const uint32_t   half   = wid >> 2;
+            const uint32_t   k_l    = k0_sp + half * 1024u + lane * 16u;
+            const uint16_t*  wrow   = w_inj + uint64_t(stream) * kFK + k_l;
+            const uint4      wa0    = *reinterpret_cast<const uint4*>(wrow);
+            const uint4      wb0    = *reinterpret_cast<const uint4*>(wrow + 8u);
+            const uint4      wa1    = *reinterpret_cast<const uint4*>(wrow + 512u);
+            const uint4      wb1    = *reinterpret_cast<const uint4*>(wrow + 520u);
+#pragma unroll 1
+            for (uint32_t t = 0u; t < nt; ++t) {
+                const float* xp = hn + uint64_t(t) * kFK + k_l;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
+                const float4 x2 = *reinterpret_cast<const float4*>(xp + 8u);
+                const float4 x3 = *reinterpret_cast<const float4*>(xp + 12u);
+                const float4 x4 = *reinterpret_cast<const float4*>(xp + 512u);
+                const float4 x5 = *reinterpret_cast<const float4*>(xp + 516u);
+                const float4 x6 = *reinterpret_cast<const float4*>(xp + 520u);
+                const float4 x7 = *reinterpret_cast<const float4*>(xp + 524u);
+                float        d  = dot8(wa0, x0, x1, 0.0f);
+                d               = dot8(wb0, x2, x3, d);
+                d               = dot8(wa1, x4, x5, d);
+                d               = dot8(wb1, x6, x7, d);
+                d               = wave32_sum(d);
+                if (lane == 0u) s_inj[half][stream][t] = d;
+            }
+            q4_lds_barrier();
+            if (tid < nt * 4u) {
+                const uint32_t t = tid >> 2;
+                const uint32_t s = tid & 3u;
+                partial_inj[(uint64_t(split) * num_tokens + t) * 4u + s] = s_inj[0][s][t] + s_inj[1][s][t];
+            }
+        }
+    }
+
+    // ---- fused p2: elect the last (4th) block of this row tile (grid.x == 16 [+ 1]: every block owns a real tile; block-uniform flow) ----
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's partial stores are performed at L2 ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(done + b_tile, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev == kP33Splits - 1u);
+        if (last) __hip_atomic_store(done + b_tile, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset: all 4 arrivals are in
+        s_last = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_last == 0u) return;  // block-uniform
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    if (b_tile < r_tiles) {
+        const uint64_t s_stride = uint64_t(num_tokens) * kXwLowrank;
+        const uint32_t t        = tid >> 4;
+        if (t < nt) {
+            const uint32_t r   = b_tile * 16u + (tid & 15u);
+            const uint64_t off = uint64_t(t) * kXwLowrank + r;
+            float          sum = partial[off];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < kP33Splits; ++sp) sum += partial[uint64_t(sp) * s_stride + off];
+            dws[off] = silu_f32((sum * w_down_s[r]) * 0.25f);
+        }
+    } else if constexpr (kWithInj) {
+        if (tid < nt * 4u) {  // b_tile == 16
+            const uint64_t s_stride = uint64_t(num_tokens) * 4u;
+            float          sum      = partial_inj[tid];  // tid == t * 4 + s
+#pragma unroll
+            for (uint32_t sp = 1u; sp < kP33Splits; ++sp) sum += partial_inj[uint64_t(sp) * s_stride + tid];
+            inj[tid] = 2.0f * sigmoid_f32(sum * 0.25f);
+        }
+    }
+}
+
+// Pure function of the cached knobs / test overrides + the weight views + T (HipGraph-invariant). Older explicitly opted-in / pinned decode
+// knobs keep precedence unless the test override forces P33 (> 0).
+bool hc_p33_core_applies(const HcWeights& w, uint32_t T, bool with_inj) noexcept {
+    if (!mhc_down_wmma_p33_on()) return false;
+    if (T == 0u || T > kFBM || w.hc != 4u || w.hidden != 2048u || w.lowrank != 256u) return false;
+    // The explicitly opted-in experimental decode paths own their dispatch outright (routed before / around launch_down_x_i8).
+    if (hc_wmma_exact_on() || hc_mt_wmma_on() || hc_dec_wmma_p17_on() || hc_du64_on() || hc_down_wmma_p20_on() ||
+        hc_up_wmma_p20_on()) {
+        return false;
+    }
+    if (!hc_p33_forced()) {
+        if (!hc_t1_vec16_enabled() || !hc_x_mtile_enabled() || !hc_mt_opt_on()) return false;
+        if (hc_p25_legacy_pinned() || hc_cu_p25_on() || hc_wn_down_p25_on()) return false;
+        if (hc_dec_occ_p21_on() || hc_down_p29w2_on() || hc_down_p29w3_on() || hc_down_p29w5_knob() != 0u ||
+            hc_down_dec_p31w2_on() || mhc_dec_opt_p32_on()) {
+            return false;
+        }
+    }
+    constexpr uint64_t K = 8192u, R = 256u;
+    if (!fits(w.w_down_i8, R * K) || !aligned16(w.w_down_i8) || !fits(w.w_down_s, R * 4u)) return false;
+    if (with_inj && (!fits(w.w_inj, 4u * K * 2u) || !aligned16(w.w_inj))) return false;
+    return true;
+}
+
+// Caller predicate (hc_collapse / hc_write_collapse): P33 will run in launch_down_x_i8 AND the standalone norm launch can zero the tickets
+// (S == 4 / H == 2048 / 16 B aligned h and norm_w: the k_hc_norm_w32_x slot; the xw_layout_x done slice fits the workspace).
+bool hc_p33_dec_applies(const HcWeights& w, const DeviceView& h, const DeviceView& workspace, uint32_t T, bool with_inj) noexcept {
+    if (!hc_p33_core_applies(w, T, with_inj)) return false;
+    if (!aligned16(h) || !aligned16(w.norm_w) || !fits(w.norm_w, 8192u * 2u)) return false;
+    if (workspace.dev_ptr == nullptr || !aligned16(workspace)) return false;
+    return fits(workspace, xw_layout_x(T, 2048u, 4u, 256u).end);
+}
+
+// forced_pass == true: only runs when the test override forces P33 (called first in launch_down_x_i8); false: the default slot.
+bool hc_p33_down_try(hipStream_t st, const float* hn, const HcWeights& w, float* dws, float* inj, uint32_t T, uint32_t K, float* part,
+                     uint32_t* done, bool forced_pass) {
+    if (part == nullptr || done == nullptr || K != 8192u || forced_pass != hc_p33_forced()) return false;
+    if (!hc_p33_core_applies(w, T, inj != nullptr)) return false;
+    if (((reinterpret_cast<uintptr_t>(hn) | reinterpret_cast<uintptr_t>(part)) & 15u) != 0u) return false;
+    const auto*    wdi  = static_cast<const int8_t*>(w.w_down_i8.dev_ptr);
+    const auto*    wds  = static_cast<const float*>(w.w_down_s.dev_ptr);
+    const auto*    wip  = (inj != nullptr) ? static_cast<const uint16_t*>(w.w_inj.dev_ptr) : nullptr;
+    const dim3     grid(kXwLowrank / 16u + (inj != nullptr ? 1u : 0u), kP33Splits);  // fixed per (inj): HipGraph-invariant
+    if (inj != nullptr) {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p33<true>), grid, dim3(kThreads), 0, st, hn, wdi, wip, part, done, wds, dws, inj, T);
+    } else {
+        hipLaunchKernelGGL((k_hc_down_x_i8_wmma_p33<false>), grid, dim3(kThreads), 0, st, hn, wdi, wip, part, done, wds, dws, inj, T);
+    }
+    g_mhc_down_wmma_p33_launches.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // [P16-W7] MAGNETO_Q4_HC_MT_WMMA (default 1): exact (hi, lo) BF16 WMMA Class X decode collapse for M = T = 5..16 (hc == 4, H == 2048,
 // lowrank == 256, per-row INT8 shadows). W_down (2 MiB) is read ONCE for all <= 16 tokens (the SIMT wide kernel reads it once per
 // 8-token group through 130 row-pair blocks of 8 waves) and the work is spread over 128 / 144 blocks x 8 waves; there is NO atomic
@@ -16414,6 +18737,16 @@ int      get_mhc_pf_bm128_p24_override() noexcept { return g_mhc_pf_bm128_p24_ov
 uint64_t get_mhc_pf_bm128_p24_launches() noexcept { return g_mhc_pf_bm128_p24_launches.load(std::memory_order_relaxed); }
 void     reset_mhc_pf_bm128_p24_launches() noexcept { g_mhc_pf_bm128_p24_launches.store(0u, std::memory_order_relaxed); }
 
+// ---- [P27] MAGNETO_Q4_PF_MHC_P27 (qwen4_mhc.hpp) ---------------------------------------------------------------------------------
+bool q4_pf_mhc_p27_enabled() noexcept { return hc_pf_mhc_p27_on(); }
+bool q4_pf_mhc_p27_env_enabled() noexcept { return hc_pf_mhc_p27_env_on(); }
+void set_pf_mhc_p27_override(int mode) noexcept {
+    g_pf_mhc_p27_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      get_pf_mhc_p27_override() noexcept { return g_pf_mhc_p27_override.load(std::memory_order_relaxed); }
+uint64_t get_pf_mhc_p27_launches() noexcept { return g_pf_mhc_p27_launches.load(std::memory_order_relaxed); }
+void     reset_pf_mhc_p27_launches() noexcept { g_pf_mhc_p27_launches.store(0u, std::memory_order_relaxed); }
+
 // ---- [P25] MAGNETO_Q4_MHC_CU_P25 (qwen4_mhc.hpp) ---------------------------------------------------------------------------------
 bool q4_mhc_cu_p25_enabled() noexcept { return hc_cu_p25_on(); }
 void set_mhc_cu_p25_override(int mode) noexcept {
@@ -16668,6 +19001,3172 @@ Status launch_hc_write(HipStream& stream, const DeviceView& h, const DeviceView&
                            static_cast<const float*>(inj.dev_ptr), num_tokens, hidden, hc);
     }
     return hip_err(hipGetLastError(), "launch_hc_write");
+}
+
+// =====================================================================================================================
+// [P28] MAGNETO_Q4_HC_ROUTER_FUSE_P28 (default 1; exactly "0" disables; contract + wiring: qwen4_mhc.hpp): router (P20 / w15
+// arithmetic verbatim, 4 experts per WG on 64 WGs) + shared-expert sigmoid gate + ONE-ticket hand-off + exact fast top-k / softmax
+// + W4A8 MoE dedup_small tables, in ONE launch. This TU is IEEE-strict (-fno-fast-math -ffp-contract=off) exactly like
+// qwen4_router.hip (top-k / softmax / dedup), qwen4_moe_fp8.hip (k_shared_sgate) and exl3_w4a8_wmma.hip (w4_mlp_sigmoid_rows), so
+// the verbatim expression copies below compile to the same correctly-ordered FP32 code (expf, IEEE divide, no contraction).
+//
+// RDNA 4 coherence of the hand-off (gfx1201, P20's mechanism; NO acquire fence => no buffer_inv / global_inv in the kernel):
+//   producers : plain global stores of the logits -> __builtin_amdgcn_fence(RELEASE, "agent") (waits for the stores to reach the
+//               device-coherent L2) -> LDS-only barrier (every thread of the WG has drained) -> tid 0: ONE relaxed agent fetch_add.
+//   consumer  : the 64th arriver learns "last" from the RMW's return value (control dependency, broadcast through LDS), resets the
+//               ticket (relaxed agent store) and reads EVERY logit with __hip_atomic_load(RELAXED, AGENT): scope-DEV loads are
+//               served by L2 and never hit a stale line of the per-CU L0 (which may hold an old logits line of a previous step).
+//   sg / ids / weights / dedup words are consumed only by later launches on the stream (kernel-boundary visibility).
+// =====================================================================================================================
+namespace {
+
+constexpr uint32_t kP28RtE       = 256u;                    // experts (router rows)
+constexpr uint32_t kP28RtK       = 2048u;                   // hidden (router K)
+constexpr uint32_t kP28RtExp     = 4u;                      // experts per WG (A rows 0..3 of the 16-row WMMA tile)
+constexpr uint32_t kP28RtWgs     = kP28RtE / kP28RtExp;     // 64 WGs = 64 ticket arrivals (512 waves: far from 2048 k +- 64)
+constexpr uint32_t kP28RtWaves   = 8u;
+constexpr uint32_t kP28RtThreads = kP28RtWaves * 32u;       // 256
+constexpr uint32_t kP28RtChunkK  = 128u;                    // one w15 (split, wave) chunk = 2 groups of 64 K = 8 WMMA K-steps
+constexpr uint32_t kP28RtChunks  = kP28RtK / kP28RtChunkK;  // 16
+constexpr uint32_t kP28RtWaveK   = kP28RtK / kP28RtWaves;   // 256 = 2 chunks per wave
+constexpr uint32_t kP28RtMaxT    = 16u;
+constexpr uint32_t kP28RtMaxP    = kQ4RouterDedupP22MaxP;   // 128 (token, expert) pairs
+constexpr uint64_t kP28RtLgOff   = kQ4HcRouterP28LgStageOff;  // logits staging (null logits view), see qwen4_mhc.hpp
+// Fused up + mix + router (k_hc_up_mix_router_p28): 128 WGs x 8 waves, wave w of WG b = hidden columns 16 b + 2 w + {0, 1} (one
+// 16-lane half-wave per column, the W10 lane map); 8 consecutive WGs = one 128-wide w15 K chunk.
+constexpr uint32_t kP28FuCols      = kP28RtWaves * 2u;          // 16 hidden columns per fused WG
+constexpr uint32_t kP28FuWgs       = kP28RtK / kP28FuCols;      // 128 WGs (1,024 waves = the rd4 / W10 decode up + mix count)
+constexpr uint32_t kP28FuGroupWgs  = kP28RtChunkK / kP28FuCols; // 8 WGs per 128-wide chunk
+constexpr uint32_t kP28FuChunkPart = kP28RtMaxT * kP28RtE;      // floats per chunk partial slab [16 tokens][256 experts]
+static_assert(kP28FuGroupWgs * kP28RtChunks == kP28FuWgs, "16 chunk groups of 8 WGs");
+static_assert(uint64_t(kP28RtChunks) * kP28FuChunkPart * 4u == kQ4HcRouterP28PartBytes, "chunk partial region size");
+static_assert(kQ4HcRouterP28LgStageOff == kQ4HcRouterP28PartOff + kQ4HcRouterP28PartBytes, "workspace layout");
+static_assert(kP28RtWaveK == 2u * kP28RtChunkK && kP28RtChunks == 2u * kP28RtWaves, "a wave owns exactly two w15 chunks");
+static_assert(kP28RtChunks == 16u, "16 w15 chunks = 4 splits x 4 waves (the w15 / P20 summation order)");
+static_assert(kP28RtMaxT * kP28RtExp <= kP28RtThreads, "one logit cell per thread");
+static_assert(kP28RtMaxT * 8u == kP28RtMaxP && kP28RtMaxP <= kP28RtThreads, "P = T * topk <= 128 pairs, one thread per pair");
+
+std::atomic<int>      g_hc_router_fuse_p28_override{-1};
+std::atomic<uint64_t> g_hc_router_fuse_p28_launches{0u};
+std::atomic<uint64_t> g_hc_router_fuse_p28_dedup_launches{0u};
+
+bool hc_router_fuse_p28_on() noexcept {
+    const int ov = g_hc_router_fuse_p28_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_ROUTER_FUSE_P28");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
+// tk_lane_best of qwen4_router.hip, verbatim.
+__device__ __forceinline__ void p28_tk_lane_best(const float (&p)[8], uint32_t lane, float& bv, uint32_t& bi) {
+    bv = -3.0f;
+    bi = 0xFFFFFFFFu;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {  // ascending expert id within the lane: strict '>' keeps the lowest
+        if (p[j] > bv) {
+            bv = p[j];
+            bi = j * 32u + lane;
+        }
+    }
+}
+
+// tk_row<kAtomic, kLdsIds = true> of qwen4_router.hip, verbatim (E == 256, topk <= 8): kAtomic = agent-scope relaxed atomic logits
+// loads (logits written by OTHER workgroups), else plain loads (LDS); max (j ascending, xor 16 .. 1); p = expf(l - m); sum (j
+// ascending, xor 1 .. 16); p / s; per round the (value desc, id asc) butterfly, removal to -2, selsum += bv in round order;
+// w = renorm ? w / selsum : w. The ids are mirrored to s_ids[t * topk + k]. Same values either way.
+// [P29-W5] kLdsIds == false: no LDS mirror (s_ids unused, may be nullptr); every instantiation returns the lane's id (meaningful on
+// lanes < topk), which k_hc_up_mix_router_p29w5 parks in a register until s_lg is dead. kLdsIds == true is the P28 code verbatim.
+template <bool kAtomic, bool kLdsIds = true>
+__device__ __forceinline__ int32_t p28_tk_row(const float* lg, int32_t* __restrict__ ids, float* __restrict__ wts, uint32_t t,
+                                              uint32_t lane, uint32_t topk, uint32_t renorm, [[maybe_unused]] int32_t* s_ids) {
+    const float kNegInf = __uint_as_float(0xFF800000u);
+
+    float p[8];
+    float m = kNegInf;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        if constexpr (kAtomic) {
+            p[j] = __uint_as_float(__hip_atomic_load(
+                const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(lg + j * 32u + lane)), __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_AGENT));
+        } else {
+            p[j] = lg[j * 32u + lane];
+        }
+        m = fmaxf(m, p[j]);
+    }
+#pragma unroll
+    for (uint32_t off = 16u; off >= 1u; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+
+    float s = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        p[j] = expf(p[j] - m);
+        s += p[j];
+    }
+    s += __shfl_xor(s, 1, 32);
+    s += __shfl_xor(s, 2, 32);
+    s += __shfl_xor(s, 4, 32);
+    s += __shfl_xor(s, 8, 32);
+    s += __shfl_xor(s, 16, 32);
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) p[j] = p[j] / s;
+
+    float    lbv;
+    uint32_t lbi;
+    p28_tk_lane_best(p, lane, lbv, lbi);
+
+    float   my_w   = 0.0f;
+    int32_t my_id  = 0;
+    float   selsum = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        if (k >= topk) break;  // uniform
+        float    bv = lbv;
+        uint32_t bi = lbi;
+#pragma unroll
+        for (uint32_t off = 16u; off >= 1u; off >>= 1) {
+            const float    ov = __shfl_xor(bv, off, 32);
+            const uint32_t oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        // Removal (exactly the reference's predicate); only the owner lane's candidate can change.
+        bool hit = false;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            if (j * 32u + lane == bi) {
+                p[j] = -2.0f;
+                hit  = true;
+            }
+        }
+        if (hit) p28_tk_lane_best(p, lane, lbv, lbi);
+        if (lane == k) {
+            my_w  = bv;
+            my_id = static_cast<int32_t>(bi);
+        }
+        selsum += bv;  // identical in every lane, k ascending
+    }
+    if (lane < topk) {
+        ids[uint64_t(t) * topk + lane] = my_id;
+        wts[uint64_t(t) * topk + lane] = (renorm != 0u) ? (my_w / selsum) : my_w;
+        if constexpr (kLdsIds) s_ids[t * topk + lane] = my_id;
+    }
+    return my_id;
+}
+
+// k_exl3_w4a8_moe_dedup_small, verbatim (k_q4_router_topk_dedup_p22's tail; threads < 128 own one pair slot each). Block-uniform
+// call by a 256-thread WG AFTER the barrier that completes s_tk (two LDS-only barriers inside). Integer-only.
+__device__ __forceinline__ void p28_dedup_tail(const int32_t* s_tk, int32_t* s_id, uint32_t* s_lead, uint32_t m, uint32_t topk,
+                                               uint32_t E, uint32_t tile, uint32_t* __restrict__ d_counts,
+                                               uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+                                               uint32_t* __restrict__ d_sorted) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t P   = m * topk;
+    const bool     own = tid < kP28RtMaxP;
+    int32_t        eid = -1;
+    if (tid < P) {
+        const int32_t v = s_tk[tid];
+        eid             = (v >= 0 && static_cast<uint32_t>(v) < E) ? v : -1;
+    }
+    if (own) {
+        s_id[tid]   = eid;
+        s_lead[tid] = 0u;
+    }
+    q4_lds_barrier();
+
+    // Grouped position = #valid pairs with a smaller expert id + #earlier pairs of the same expert.
+    uint32_t pos = 0u, rank = 0u, cnt_e = 0u;
+    if (eid >= 0) {  // implies tid < P <= 128
+        for (uint32_t q = 0u; q < P; ++q) {
+            const int32_t o = s_id[q];
+            pos   += (o >= 0 && o < eid) ? 1u : 0u;
+            rank  += (o == eid && q < tid) ? 1u : 0u;
+            cnt_e += (o == eid) ? 1u : 0u;
+        }
+        pos += rank;
+        d_sorted[pos] = tid;
+        if ((rank % tile) == 0u) s_lead[pos] = 1u;
+    }
+    q4_lds_barrier();
+
+    if (eid >= 0 && (rank % tile) == 0u) {
+        uint32_t u = 0u;
+        for (uint32_t q = 0u; q < pos; ++q) u += s_lead[q];
+        const uint32_t rem = cnt_e - rank;
+        d_off[u]           = static_cast<uint32_t>(eid);
+        d_toff[u]          = pos | (((rem < tile) ? rem : tile) << 16);
+    }
+    if (tid == 0u) {
+        uint32_t total = 0u, n_valid = 0u;
+        for (uint32_t q = 0u; q < kP28RtMaxP; ++q) {
+            total   += s_lead[q];
+            n_valid += (s_id[q] >= 0) ? 1u : 0u;
+        }
+        d_counts[0] = total;
+        d_counts[1] = n_valid;  // #grouped positions (sorted[0 .. n_valid - 1]), consumed by moe_dedup_preq
+    }
+}
+
+// Shared-expert sigmoid gate of one token row, k_shared_sgate / w4_mlp_sigmoid_rows verbatim (one wave: lane chain over
+// c = 8 lane + 256 i ascending, d += bf_dot8(gate_inp, x), wave32_sum, 1 / (1 + expf(-d))). kAtomic: x was written by OTHER
+// workgroups of this launch -> agent-scope relaxed 64-bit atomic loads (L2), else plain loads. Same values either way.
+template <bool kAtomic>
+__device__ __forceinline__ void p28_sg_row(const uint16_t* xm, const uint16_t* __restrict__ gate_inp, float* __restrict__ sg_t,
+                                           uint32_t lane) {
+    float a = 0.0f;
+    for (uint32_t c = lane * 8u; c < kP28RtK; c += 256u) {
+        const uint4 gv = *reinterpret_cast<const uint4*>(gate_inp + c);
+        uint4       xq;
+        if constexpr (kAtomic) {
+            uint64_t* const p64 = const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(xm + c));
+            const uint64_t  lo  = __hip_atomic_load(p64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t  hi  = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            xq = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32), static_cast<uint32_t>(hi),
+                            static_cast<uint32_t>(hi >> 32));
+        } else {
+            xq = *reinterpret_cast<const uint4*>(xm + c);
+        }
+        a += kernels::bf_dot8(gv, xq);
+    }
+    a = wave32_sum(a);
+    if (lane == 0u) *sg_t = sigmoid_f32(a);
+}
+
+// grid kP28RtWgs (64) x kP28RtThreads (256). d_counts == nullptr: no dedup (kernel-uniform); sg == nullptr: no sigmoid gate.
+__global__ __launch_bounds__(kP28RtThreads) void k_q4_hc_router_shared_p28(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ gate_inp,
+    float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts, float* __restrict__ sg,
+    uint32_t* __restrict__ ticket, uint32_t m, uint32_t topk, uint32_t renorm, uint32_t* __restrict__ d_counts,
+    uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff, uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile) {
+    __shared__ float    s_red[kP28RtChunks][kP28RtMaxT][kP28RtExp];  // [w15 chunk][token][expert] = 4 KiB
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];    // top-k ids of the launch, [t * topk + k]
+    __shared__ int32_t  s_id[kP28RtMaxP];    // dedup_small s_id (valid expert id or -1)
+    __shared__ uint32_t s_lead[kP28RtMaxP];  // dedup_small s_lead (indexed by grouped position)
+    static_assert(sizeof(s_red) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) <= 32768u,
+                  "P28 router LDS footprint");
+
+    const uint32_t n0    = blockIdx.x * kP28RtExp;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wid   = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t l_idx = lane & 15u;
+    const uint32_t h_hlf = lane >> 4;
+
+    // ---- main loop: P20's per-wave body (16 + 16 uint4 in flight, two independent 8-step BF16 WMMA chains) on 4 expert rows ----
+    const bool      tok_ok = l_idx < m;
+    const bool      row_ok = l_idx < kP28RtExp;
+    const uint32_t  k_off  = wid * kP28RtWaveK + h_hlf * 32u;
+    const uint16_t* wp     = w + uint64_t(n0 + (row_ok ? l_idx : 0u)) * kP28RtK + k_off;
+    const uint16_t* xp     = x + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off;
+    const uint4     z4     = make_uint4(0u, 0u, 0u, 0u);
+    uint4           wv[2][2][4];
+    uint4           xv[2][2][4];
+#pragma unroll
+    for (uint32_t c = 0u; c < 2u; ++c) {
+#pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                wv[c][g][q] = row_ok ? *reinterpret_cast<const uint4*>(wp + c * kP28RtChunkK + g * 64u + q * 8u) : z4;
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t c = 0u; c < 2u; ++c) {
+#pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                xv[c][g][q] = tok_ok ? *reinterpret_cast<const uint4*>(xp + c * kP28RtChunkK + g * 64u + q * 8u) : z4;
+            }
+        }
+    }
+    v8f32 acc0 = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32 acc1 = acc0;
+#pragma unroll
+    for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) acc0 = wmma_bf16(u4_to_v8bf16(wv[0][g][q]), u4_to_v8bf16(xv[0][g][q]), acc0);
+    }
+#pragma unroll
+    for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) acc1 = wmma_bf16(u4_to_v8bf16(wv[1][g][q]), u4_to_v8bf16(xv[1][g][q]), acc1);
+    }
+    // acc[j] of lane l = D[expert n0 + 8 h + j][token l & 15]: the 4 real experts sit in lanes h == 0, j = 0..3.
+    if (h_hlf == 0u) {
+#pragma unroll
+        for (uint32_t j = 0u; j < kP28RtExp; ++j) {
+            s_red[2u * wid][l_idx][j]      = acc0[j];
+            s_red[2u * wid + 1u][l_idx][j] = acc1[j];
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- logits: w15's split partial (4 chunks ascending) then w15's logit (4 splits ascending) ----
+    if (tid < m * kP28RtExp) {
+        const uint32_t t = tid >> 2;
+        const uint32_t c = tid & 3u;
+        float          p[4];
+#pragma unroll
+        for (uint32_t sp = 0u; sp < 4u; ++sp) {
+            float s = s_red[sp * 4u][t][c];
+#pragma unroll
+            for (uint32_t i = 1u; i < 4u; ++i) s += s_red[sp * 4u + i][t][c];
+            p[sp] = s;
+        }
+        float s = p[0];
+#pragma unroll
+        for (uint32_t sp = 1u; sp < 4u; ++sp) s += p[sp];
+        lg[uint64_t(t) * kP28RtE + n0 + c] = s;
+    }
+
+    // ---- shared-expert sigmoid gate of token b = blockIdx.x (b < m), wave 7 (idle in the logit step): k_shared_sgate verbatim ----
+    if (sg != nullptr && blockIdx.x < m && wid == kP28RtWaves - 1u) {  // wave-uniform
+        p28_sg_row<false>(x + uint64_t(blockIdx.x) * kP28RtK, gate_inp, sg + blockIdx.x, lane);
+    }
+
+    // ---- one-ticket hand-off (P20 verbatim) ----
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's logits stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(ticket, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtWgs);
+        if (last) __hip_atomic_store(ticket, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform; not the 64th arriver
+
+    // ---- 64th arriver: exact fast top-k + softmax (E == 256) on 8 waves (wave tt takes tokens tt, tt + 8) ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<true>(lg + uint64_t(tt) * kP28RtE, ids, wts, tt, lane, topk, renorm, s_tk);
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// =====================================================================================================================
+// [P28] k_hc_up_mix_router_p28: the decode / verify mHC up + mix (launch_up_mix_x_i8<4>'s legacy SIMT slot: rd4_vec16 / rd16_vec16_w10
+// / W12 / W15 / P18 / P21 / P25-CU, all 0-bit-diff per column) FUSED with the router + top-k + sg + dedup tables. ONE launch instead
+// of up + mix -> router (one launch and one launch gap fewer per MoE block); x is still written once (the routed / shared experts
+// read it) and re-read only from L2 by the chunk reducers. grid kP28FuWgs (128) x 256 threads, hc 4, hidden 2048, lowrank 256.
+//   phase 1 (all 128 WGs): wave w of WG b = hidden columns d = 16 b + 2 w + half (16-lane half-wave per column, the W10 lane map):
+//            w0..w3 / ws_mine as k_hc_up_mix_x_i8_rd16_vec16_w10<true>, then per 4-token batch hc_up_mix_w12_batch (= the W10 loop
+//            body verbatim, which stores x[t, d] = f2bf_rne(acc / 4)) => x 0-bit-diff vs the unfused up + mix, rows_exact.
+//   chunk hand-off: x stores -> agent RELEASE fence -> LDS barrier -> tid 0 relaxed agent fetch_add on group[j] (j = b / 8, the
+//            128-wide K chunk [128 j, 128 j + 128) of the WG's columns); the 8th arriver self-resets group[j].
+//   phase 2 (16 chunk reducers): chunk j's w15 / P20 partial for ALL 256 experts: wave w runs expert tiles 2 w, 2 w + 1 (16 experts
+//            each) with P20's lane / K permutation (A = W_router rows, lane (l_idx, h): K 128 j + 64 g + 32 h + 8 q, B = x token
+//            l_idx at the same K, read with agent-scope relaxed 64-bit atomic loads: L2, never a stale L0 line) and 8 chained BF16
+//            WMMA K-steps from a zero accumulator => exactly P20's c[j] cells; stored to ws part[j][t][e] (t < T) -> RELEASE fence ->
+//            LDS barrier -> relaxed agent fetch_add on final; the 16th finisher self-resets final.
+//   phase 3 (1 WG): logit = (((c[4sp] + c[4sp+1]) + c[4sp+2]) + c[4sp+3]) summed over sp = 0..3 ascending (P20's order) from 64-bit
+//            agent atomic loads of the 16 partials -> lg + LDS; P20's tk_row from LDS (8 waves); sg rows (k_shared_sgate math, x via
+//            atomic loads); dedup_small tail. => logits / ids / weights / sg / dedup 0-bit-diff vs launch_up_mix_x_i8<4> +
+//            launch_q4_router_topk_dedup_p22 (P20 route) + k_shared_sgate.
+// No acquire fence / buffer_inv / global_inv anywhere; LDS-only barriers; every early exit block-uniform. Tickets: group[16] + final
+// in the P28 workspace (zeroed once, self-resetting); one in-flight launch per workspace.
+// =====================================================================================================================
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_p28(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile) {
+    __shared__ float    s_lg[kP28RtMaxT][kP28RtE];  // 16 KiB: logits of the launch (phase 3 only)
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+    static_assert(sizeof(s_lg) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) <= 32768u,
+                  "P28 fused up + router LDS footprint");
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (k_hc_up_mix_x_i8_rd16_vec16_w10<kFull = true>, verbatim per column) ----
+    {
+        constexpr uint32_t hidden = kP28RtK;
+        constexpr uint32_t lowrank = 256u;
+        const uint32_t     sub      = lane & 15u;
+        const uint32_t     half     = lane >> 4;
+        const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+        const uint32_t     c        = sub * 16u;
+        const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+        const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+        const uint4        w0       = *reinterpret_cast<const uint4*>(w_base);
+        const uint4        w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+        const uint4        w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+        const uint4        w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+        const uint32_t     m_owner  = sub >> 2;
+        const uint32_t     s_owner  = sub & 3u;
+        const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+        const uint64_t     ls       = lowrank;
+#pragma unroll 1
+        for (uint32_t tb = 0u; tb < m; tb += kHcOptUpTokens) {
+            const uint32_t nm     = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+            const float    hn_val = (m_owner < nm) ? hn[(uint64_t(tb + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+            hc_up_mix_w12_batch(dws, x_out, w0, w1, w2, w3, ws_mine, hn_val, /*active=*/true, tb, nm, c, ls, lane, sub, hidden,
+                                d);
+        }
+    }
+
+    // ---- chunk hand-off: the 8th arriver of chunk group j reduces chunk j ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform
+
+    // ---- phase 2: chunk j's P20 WMMA partial for all 256 experts (wave wid: expert tiles 2 wid, 2 wid + 1) ----
+    {
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const bool     tok_ok = l_idx < m;
+        const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+        uint4          xv[2][4];
+        {
+            uint64_t* const xp64 =
+                reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+        uint4 wv[2][2][4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            // acc[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform; not the 16th chunk finisher
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (an expert pair = one aligned 64-bit word) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS (wave tt takes tokens tt, tt + 8), sg rows, dedup tail ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// =====================================================================================================================
+// [P29-W3] MAGNETO_Q4_HC_ROUTER_P29W3 (default 1; exactly "0" disables; read once, qwen4_hc_set_router_p29w3_override_for_test wins).
+// k_hc_up_mix_router_p29w3: k_hc_up_mix_router_p28 with the SAME grid (kP28FuWgs) / block (kP28RtThreads) / workspace / tickets /
+// signature, launched from P28's fused slot (hc_p28_up_router_try) instead of it. Changes (data movement only):
+//   phase 1: W_up words w0..w3, the scale and the first batch's hn value are issued first; then the WG stages dws[0 .. m)[0 .. 256)
+//            (m <= 16: <= 1,024 float4 = 16 KiB) ONCE into LDS aliased onto s_lg (s_dws = float4 view of s_lg, 16 B aligned) behind
+//            one LDS-only barrier, and every 4-token batch runs hc_up_mix_p18_batch from LDS (k_hc_up_mix_x_i8_lds_p18's batch body:
+//            hc_up_mix_w12_batch with active = true and the dws operand from LDS -> the same F32 values through the same dot16 /
+//            reduce_scatter16 / sigmoid_f32 / shuffle-mix / f2bf_rne instructions) instead of 16 half-waves per WG re-reading the
+//            16 KiB dws tile from L2. The next batch's strided hn value is prefetched under the current batch.
+//   phase 2: the chunk reducer issues its W_router tile loads (wv[2][2][4], independent of x) BEFORE the agent-scope relaxed atomic
+//            loads of x (xv[2][4]), so the HBM / L2 W_router traffic overlaps the x round trips (same 104-VGPR operand set as P28).
+// Phase-1 reads of the aliased s_lg are ordered before phase 3a's writes to it by the chunk-ticket and final-ticket barrier pairs (only
+// the final WG reaches phase 3a). Hand-off, fences, tickets, WMMA order, phase 3 and the dedup tail are P28's verbatim => x / logits /
+// ids / weights / sg / dedup tables 0-bit-diff vs k_hc_up_mix_router_p28, rows_exact. No acquire fence / buffer_inv / global_inv;
+// LDS-only barriers; every early exit block-uniform. The tatooine ISA audit must confirm PRIV = VSP = SSP = 0.
+std::atomic<int>      g_hc_router_p29w3_override{-1};
+std::atomic<uint64_t> g_hc_router_p29w3_launches{0u};
+
+bool hc_router_p29w3_on() noexcept {
+    const int ov = g_hc_router_p29w3_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_ROUTER_P29W3");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_p29w3(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile) {
+    // 16 KiB, 16 B aligned: phase 1 = the staged dws tile (float4 [m][64]); phase 3 = the logits of the launch.
+    __shared__ __attribute__((aligned(16))) float s_lg[kP28RtMaxT][kP28RtE];
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+    static_assert(sizeof(s_lg) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) <= 32768u,
+                  "P29W3 fused up + router LDS footprint");
+    static_assert(sizeof(s_lg) == kP28RtMaxT * 256u * sizeof(float), "s_lg holds the [16][256] F32 dws tile");
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (hc_up_mix_p18_batch from the LDS-staged dws tile, per column == P28 / W10) ----
+    {
+        constexpr uint32_t hidden   = kP28RtK;
+        constexpr uint32_t lowrank  = 256u;
+        const uint32_t     sub      = lane & 15u;
+        const uint32_t     half     = lane >> 4;
+        const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+        const uint32_t     c        = sub * 16u;
+        const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+        const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+        const uint4        w0       = *reinterpret_cast<const uint4*>(w_base);
+        const uint4        w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+        const uint4        w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+        const uint4        w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+        const uint32_t     m_owner  = sub >> 2;
+        const uint32_t     s_owner  = sub & 3u;
+        const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+        float              hn_nxt   = (m_owner < m) ? hn[(uint64_t(m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+
+        float4* const       s_dws = reinterpret_cast<float4*>(&s_lg[0][0]);  // [token][float4 of the 256-wide dws row]
+        const float4* const g_dws = reinterpret_cast<const float4*>(dws);    // dws [m][256] F32, 16 B aligned (host checked)
+#pragma unroll 1
+        for (uint32_t i = tid; i < m * (lowrank / 4u); i += kP28RtThreads) s_dws[i] = g_dws[i];
+        q4_lds_barrier();
+
+#pragma unroll 1
+        for (uint32_t tb = 0u; tb < m; tb += kHcOptUpTokens) {
+            const uint32_t nm     = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+            const float    hn_val = hn_nxt;
+            const uint32_t tn     = tb + kHcOptUpTokens;  // next batch's hn value, issued under this batch
+            hn_nxt = (tn + m_owner < m) ? hn[(uint64_t(tn + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+            hc_up_mix_p18_batch(s_dws, x_out, w0, w1, w2, w3, ws_mine, hn_val, tb, nm, lane, sub, hidden, d);
+        }
+    }
+
+    // ---- chunk hand-off: the 8th arriver of chunk group j reduces chunk j (P28 verbatim) ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket (also: s_dws reads done)
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform
+
+    // ---- phase 2: chunk j's P20 WMMA partial for all 256 experts; W_router tiles issued before the x atomic loads ----
+    {
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const bool     tok_ok = l_idx < m;
+        const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+        uint4          wv[2][2][4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+        uint4 xv[2][4];
+        {
+            uint64_t* const xp64 =
+                reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            // acc[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform; not the 16th chunk finisher
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (P28 verbatim; overwrites the aliased dws tile) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS (wave tt takes tokens tt, tt + 8), sg rows, dedup tail (P28 verbatim) ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// =====================================================================================================================
+// [P29-W5] MAGNETO_Q4_HC_ROUTER_P29W5 (default 1; exactly "0" disables; read once, qwen4_hc_set_router_p29w5_override_for_test wins;
+// contract: qwen4_mhc.hpp). k_hc_up_mix_router_p29w5: k_hc_up_mix_router_p28 with the SAME grid / block / workspace / tickets /
+// signature and FP32 / WMMA arithmetic, minus its two occupancy cliffs (ISA audit #19866: 141 VGPRs, 17,924 B LDS => 1 WG / CU):
+//   VGPRs, phase 1: w0..w3 (the packed W_up words, 16 VGPRs) were loop-invariant across the `#pragma unroll 1` batch loop, so LLVM
+//            hoisted their int8 -> f32 unpacks (64 F32) out of it. hc_p21_opaque(w0..w3) at the top of every batch keeps each unpack
+//            next to its hc_up_dot16 (no instruction; k_hc_up_mix_x_i8_rd16_vec16_p21's idiom).
+//   VGPRs, phase 2: P28 held xv[2][4] (32) AND wv[2][2][4] (64) at once. Here the x operand is loaded once and the W_router tile of
+//            ONE 16-expert tile u at a time: u = 0's tile is issued first (overlapping the x atomic loads, as P29W3), u = 1's tile
+//            only after u = 0's WMMA chain and partial store (q4_w10_fence) -> 32 + 32 operand VGPRs instead of 96.
+//   LDS: P28 = s_lg 16,384 + s_flag 4 + s_tk / s_id / s_lead 3 x 512 = 17,924 B. Here s_lg[16][256] is the ONLY __shared__ array
+//            (16,384 B): (a) the ticket flag lives in s_lg[0][0] -- nothing touches s_lg before phase 3a, and the final WG executes
+//            one extra LDS-only barrier after its flag read so no wave's phase-3a store can overwrite the flag before every wave has
+//            read it; (b) tk_row runs WITHOUT its LDS id mirror (p28_tk_row<false, false>): each wave keeps the ids of its <= 2 rows
+//            (tokens wid, wid + 8) in registers, and after the barrier that ends every tk_row read of s_lg they are written to s_tk =
+//            s_lg words [0, 128); s_id / s_lead are words [128, 256) / [256, 384) of the dead s_lg (p28_dedup_tail verbatim).
+// Every FP32 / WMMA instruction and order (phase 1 per column, phase 2 K-steps per tile from a zero accumulator, phase 3a's partial sum
+// order, tk_row, sg rows, dedup) is P28's => x / logits / ids / weights / sg / dedup tables 0-bit-diff vs k_hc_up_mix_router_p28,
+// rows_exact. Hand-off: P28's (release fence -> LDS-only barrier -> one relaxed agent fetch_add; relaxed agent atomic loads of other
+// WGs' data); no acquire fence => no buffer_inv / global_inv. Every early exit is block-uniform. __launch_bounds__(256, 4) (<= 128
+// VGPRs by this repo's waves-per-EU convention; natural live set ~90). The tatooine ISA audit must confirm VGPR / LDS 16,384 B /
+// PRIV = VSP = SSP = 0.
+// =====================================================================================================================
+std::atomic<int>      g_hc_router_p29w5_override{-1};
+std::atomic<uint64_t> g_hc_router_p29w5_launches{0u};
+
+bool hc_router_p29w5_env() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_ROUTER_P29W5");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";  // [P29-W5 pruned to opt-in 0 after A/B]
+    }();
+    return enabled;
+}
+
+// Knob value (override / env), no yield rule.
+bool hc_router_p29w5_knob() noexcept {
+    const int ov = g_hc_router_p29w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return hc_router_p29w5_env();
+}
+
+// Dispatch: an override >= 0 is final; at -1 the knob yields to an explicitly pinned P29W3 router override (its suite's exact routes).
+bool hc_router_p29w5_dispatch() noexcept {
+    const int ov = g_hc_router_p29w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (g_hc_router_p29w3_override.load(std::memory_order_relaxed) >= 0) return false;
+    return hc_router_p29w5_env();
+}
+
+// One 16-expert tile of the chunk partial: P28's 8 chained BF16 WMMA K-steps (g = 0, 1 x q = 0..3) from a zero accumulator, then the
+// (token-valid) float4 x 2 store of D[expert 16 tile + 8 h + jj][token l_idx] to part[j][l_idx][16 tile + 8 h ..].
+__device__ __forceinline__ void p29w5_rt_tile(const uint4 (&wv)[2][4], const uint4 (&xv)[2][4], float* __restrict__ part,
+                                              uint32_t j, uint32_t tile, uint32_t l_idx, uint32_t h_hlf, bool tok_ok) {
+    v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[g][q]), u4_to_v8bf16(xv[g][q]), acc);
+    }
+    if (tok_ok) {
+        float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + tile * 16u + h_hlf * 8u;
+        *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+}
+
+__global__ __launch_bounds__(kP28RtThreads, 4) void k_hc_up_mix_router_p29w5(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile) {
+    // The ONLY LDS of the kernel (16,384 B): hand-off flag (word 0, phases 1-2) | logits (phase 3a / 3b) | s_tk / s_id / s_lead
+    // (dedup tail, after the barrier that ends every tk_row read).
+    __shared__ __attribute__((aligned(16))) float s_lg[kP28RtMaxT][kP28RtE];
+    static_assert(sizeof(s_lg) == kQ4HcRouterP29w5LdsBytes, "P29W5 fused up + router: exactly 16 KiB of LDS");
+    static_assert(3u * kP28RtMaxP * sizeof(int32_t) <= sizeof(s_lg), "P29W5: s_tk / s_id / s_lead fit in the dead s_lg");
+    uint32_t* const s_flag = reinterpret_cast<uint32_t*>(&s_lg[0][0]);
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (P28 verbatim per column) + hc_p21_opaque on the packed W_up words per batch ----
+    {
+        constexpr uint32_t hidden   = kP28RtK;
+        constexpr uint32_t lowrank  = 256u;
+        const uint32_t     sub      = lane & 15u;
+        const uint32_t     half     = lane >> 4;
+        const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+        const uint32_t     c        = sub * 16u;
+        const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+        const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+        uint4              w0       = *reinterpret_cast<const uint4*>(w_base);
+        uint4              w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+        uint4              w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+        uint4              w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+        const uint32_t     m_owner  = sub >> 2;
+        const uint32_t     s_owner  = sub & 3u;
+        const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+        const uint64_t     ls       = lowrank;
+#pragma unroll 1
+        for (uint32_t tb = 0u; tb < m; tb += kHcOptUpTokens) {
+            hc_p21_opaque(w0);
+            hc_p21_opaque(w1);
+            hc_p21_opaque(w2);
+            hc_p21_opaque(w3);
+            const uint32_t nm     = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+            const float    hn_val = (m_owner < nm) ? hn[(uint64_t(tb + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+            hc_up_mix_w12_batch(dws, x_out, w0, w1, w2, w3, ws_mine, hn_val, /*active=*/true, tb, nm, c, ls, lane, sub, hidden,
+                                d);
+        }
+    }
+
+    // ---- chunk hand-off: the 8th arriver of chunk group j reduces chunk j (P28's protocol; flag in s_lg[0][0]) ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        *s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (*s_flag == 0u) return;  // WG-uniform
+
+    // ---- phase 2: chunk j's P20 WMMA partial for all 256 experts (wave wid: expert tiles 2 wid, 2 wid + 1), one W_router tile
+    //      in registers at a time ----
+    {
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const bool     tok_ok = l_idx < m;
+        const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+        uint4          wv[2][4];
+        {
+            const uint16_t* wp = w_router + uint64_t((2u * wid) * 16u + l_idx) * kP28RtK + k_off;  // tile u = 0
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+        uint4 xv[2][4];
+        {
+            uint64_t* const xp64 =
+                reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+        p29w5_rt_tile(wv, xv, part, j, 2u * wid, l_idx, h_hlf, tok_ok);
+        q4_w10_fence();  // u = 1's W_router loads stay below u = 0's WMMA chain + partial store (32 instead of 64 wv VGPRs)
+        {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + 1u) * 16u + l_idx) * kP28RtK + k_off;  // tile u = 1
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+        p29w5_rt_tile(wv, xv, part, j, 2u * wid + 1u, l_idx, h_hlf, tok_ok);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        *s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (*s_flag == 0u) return;  // WG-uniform; not the 16th chunk finisher
+    q4_lds_barrier();           // every wave has read the flag before phase 3a overwrites s_lg[0][0]
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (P28 verbatim) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS (wave wid: tokens wid, wid + 8), sg rows; ids kept in registers ----
+    const uint32_t tt1 = wid + kP28RtWaves;
+    int32_t        id0 = 0;
+    int32_t        id1 = 0;
+    if (wid < m) {  // wave-uniform
+        id0 = p28_tk_row<false, false>(&s_lg[wid][0], ids, wts, wid, lane, topk, renorm, nullptr);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(wid) * kP28RtK, gate_inp, sg + wid, lane);  // kernel-uniform
+    }
+    if (tt1 < m) {  // wave-uniform
+        id1 = p28_tk_row<false, false>(&s_lg[tt1][0], ids, wts, tt1, lane, topk, renorm, nullptr);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt1) * kP28RtK, gate_inp, sg + tt1, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // every tk_row read of s_lg is done: s_lg is dead from here on
+    int32_t* const  s_tk   = reinterpret_cast<int32_t*>(&s_lg[0][0]);      // words [0, 128)
+    int32_t* const  s_id   = s_tk + kP28RtMaxP;                             // words [128, 256)
+    uint32_t* const s_lead = reinterpret_cast<uint32_t*>(s_tk + 2u * kP28RtMaxP);  // words [256, 384)
+    if (lane < topk) {
+        if (wid < m) s_tk[wid * topk + lane] = id0;
+        if (tt1 < m) s_tk[tt1 * topk + lane] = id1;
+    }
+    q4_lds_barrier();  // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// =====================================================================================================================
+// [P29-W6] MAGNETO_Q4_HC_ROUTER_P29W6 (default 0, opt-in: non-empty and != "0" enables; pruned after A/B #19894: 156 VGPR regressed
+// -14.9 tok/s sum; read once, qwen4_hc_set_router_p29w6_override_for_test wins;
+// contract: qwen4_mhc.hpp). k_hc_up_mix_router_p29w6: k_hc_up_mix_router_p29w5 (16,384 B LDS, opaque W_up words, flag in s_lg[0][0],
+// register-parked top-k ids) with the two live sets P29W5 left at P28's size streamed (ISA #19876 / #19878: P28 141 VGPRs, P29W5 157):
+//   phase 2 : P29W5 kept the x operand xv[2][4] (32 VGPRs) live across BOTH expert tiles' W_router loads (wv[2][4], 32) plus the WMMA
+//             chain. Here the K half g (64 K = 4 WMMA K-steps) is the OUTER `#pragma unroll 1` loop: per g the x operand xv[4] (16) is
+//             loaded once, tile u = 0's W_router words wv[4] (16) feed acc0's 4 K-steps, then (q4_w10_fence) the SAME wv[4] registers
+//             are reloaded with tile u = 1's words for acc1's 4 K-steps (q4_w10_fence before the next g). Live operands 16 + 16 + 2 x 8
+//             accumulators = 48 VGPRs (P28: 96 + 16). Each accumulator still runs P28's chain (g = 0, q = 0..3) -> (g = 1, q = 0..3)
+//             from a zero accumulator => the same D bits; both tiles are stored after the loop (the same part[j] words).
+//   phase 3a: P28 / P29W5 loaded all 16 chunk partial words pv[16] (32 VGPRs) + plo[4] / phi[4] (8) per expert pair. Here one split
+//             sp (4 chunks, pv[4] = 8 VGPRs) at a time: slo / shi = ((c[4 sp] + c[4 sp + 1]) + c[4 sp + 2]) + c[4 sp + 3] exactly as
+//             before, then lo = slo (sp = 0, peeled: NOT 0.0f + slo, which would turn a -0.0f logit into +0.0f) and lo += slo (sp =
+//             1..3 ascending) = P28's (((p0 + p1) + p2) + p3) => the same logit bits; q4_w10_fence between splits keeps LLVM from
+//             re-hoisting all 16 loads (pv + sums ~10 VGPRs instead of 40).
+//   phase 1 / hand-off / phase 3b / dedup tail: k_hc_up_mix_router_p29w5 verbatim (P21 hc_p21_opaque on w0..w3 every batch; the ONLY
+//             __shared__ array is s_lg[16][256] = 16,384 B: flag in s_lg[0][0] + the extra post-flag LDS-only barrier of the final WG;
+//             ids of tokens wid / wid + 8 kept in registers via p28_tk_row<false, false>; s_tk / s_id / s_lead over the dead s_lg).
+// __launch_bounds__(kP28RtThreads, 2): in HIP the second argument is amdgpu_waves_per_eu (the note at the top of this file), a
+// non-binding request on gfx1201 (P29W5 measured 157 VGPRs under (256, 4)); the reduction is structural: phase 1 (~P21 up body) is the
+// intended peak, phase 2 ~48 + addressing, phase 3 ~45. Target <= 104 VGPRs (>= 2 WGs / SIMD pair) with 16,384 B LDS (4 WGs / CU LDS
+// capacity). Every FP32 / WMMA instruction and order is P28's => x / logits / ids / weights / sg / dedup tables 0-bit-diff vs
+// k_hc_up_mix_router_p28, rows_exact. Hand-off: P28's (release fence -> LDS-only barrier -> one relaxed agent fetch_add; relaxed agent
+// atomic loads of other WGs' data); no acquire fence => no buffer_inv / global_inv. Every early exit is block-uniform. The tatooine ISA
+// audit must confirm VGPR <= 104 / LDS 16,384 B / PRIV = VSP = SSP = 0.
+// =====================================================================================================================
+std::atomic<int>      g_hc_router_p29w6_override{-1};
+std::atomic<uint64_t> g_hc_router_p29w6_launches{0u};
+
+// Knob value (override / env), no yield rule.
+bool hc_router_p29w6_knob() noexcept {
+    const int ov = g_hc_router_p29w6_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_HC_ROUTER_P29W6");
+        return e != nullptr && e[0] != '\0' && std::string_view(e) != "0"; // [P29-W6 pruned to opt-in 0 after A/B (#19894): 156 VGPR regressed -14.9 tok/s sum]
+    }();
+    return enabled;
+}
+
+// Dispatch: an override >= 0 is final; at -1 the knob yields to an explicitly pinned P29W3 or P29W5 router override (their suites'
+// exact routes).
+bool hc_router_p29w6_dispatch() noexcept {
+    const int ov = g_hc_router_p29w6_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (g_hc_router_p29w3_override.load(std::memory_order_relaxed) >= 0 ||
+        g_hc_router_p29w5_override.load(std::memory_order_relaxed) >= 0) {
+        return false;
+    }
+    return hc_router_p29w6_knob();
+}
+
+// 4 chained BF16 WMMA K-steps (q = 0..3) of one 64-K half of a 16-expert tile, accumulating into acc (P28's per-step operands).
+__device__ __forceinline__ v8f32 p29w6_rt_half(const uint4 (&wv)[4], const uint4 (&xv)[4], v8f32 acc) {
+#pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[q]), u4_to_v8bf16(xv[q]), acc);
+    return acc;
+}
+
+__global__ __launch_bounds__(kP28RtThreads, 2) void k_hc_up_mix_router_p29w6(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile) {
+    // The ONLY LDS of the kernel (16,384 B): hand-off flag (word 0, phases 1-2) | logits (phase 3a / 3b) | s_tk / s_id / s_lead
+    // (dedup tail, after the barrier that ends every tk_row read). P29W5's layout verbatim.
+    __shared__ __attribute__((aligned(16))) float s_lg[kP28RtMaxT][kP28RtE];
+    static_assert(sizeof(s_lg) == kQ4HcRouterP29w6LdsBytes, "P29W6 fused up + router: exactly 16 KiB of LDS");
+    static_assert(3u * kP28RtMaxP * sizeof(int32_t) <= sizeof(s_lg), "P29W6: s_tk / s_id / s_lead fit in the dead s_lg");
+    uint32_t* const s_flag = reinterpret_cast<uint32_t*>(&s_lg[0][0]);
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (P29W5 verbatim: P28 per column + hc_p21_opaque on the packed W_up words per batch) ----
+    {
+        constexpr uint32_t hidden   = kP28RtK;
+        constexpr uint32_t lowrank  = 256u;
+        const uint32_t     sub      = lane & 15u;
+        const uint32_t     half     = lane >> 4;
+        const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+        const uint32_t     c        = sub * 16u;
+        const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+        const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+        uint4              w0       = *reinterpret_cast<const uint4*>(w_base);
+        uint4              w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+        uint4              w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+        uint4              w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+        const uint32_t     m_owner  = sub >> 2;
+        const uint32_t     s_owner  = sub & 3u;
+        const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+        const uint64_t     ls       = lowrank;
+#pragma unroll 1
+        for (uint32_t tb = 0u; tb < m; tb += kHcOptUpTokens) {
+            hc_p21_opaque(w0);
+            hc_p21_opaque(w1);
+            hc_p21_opaque(w2);
+            hc_p21_opaque(w3);
+            const uint32_t nm     = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+            const float    hn_val = (m_owner < nm) ? hn[(uint64_t(tb + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+            hc_up_mix_w12_batch(dws, x_out, w0, w1, w2, w3, ws_mine, hn_val, /*active=*/true, tb, nm, c, ls, lane, sub, hidden,
+                                d);
+        }
+    }
+
+    // ---- chunk hand-off: the 8th arriver of chunk group j reduces chunk j (P28's protocol; flag in s_lg[0][0]) ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        *s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (*s_flag == 0u) return;  // WG-uniform
+
+    // ---- phase 2: chunk j's P20 WMMA partial for all 256 experts (wave wid: expert tiles 2 wid, 2 wid + 1), streamed over the K half
+    //      g (outer) and the tile u (inner): 16 x VGPRs + 16 W_router VGPRs + 2 accumulators live ----
+    {
+        const uint32_t        l_idx  = lane & 15u;
+        const uint32_t        h_hlf  = lane >> 4;
+        const bool            tok_ok = l_idx < m;
+        const uint32_t        k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4           z4     = make_uint4(0u, 0u, 0u, 0u);
+        const uint16_t* const wp0    = w_router + uint64_t((2u * wid) * 16u + l_idx) * kP28RtK + k_off;       // tile u = 0
+        const uint16_t* const wp1    = w_router + uint64_t((2u * wid + 1u) * 16u + l_idx) * kP28RtK + k_off;  // tile u = 1
+        uint64_t* const       xp64   = reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+        v8f32                 acc0   = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        v8f32                 acc1   = acc0;
+#pragma unroll 1
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            uint4 wv[4];
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) wv[q] = *reinterpret_cast<const uint4*>(wp0 + g * 64u + q * 8u);  // issued first
+            uint4 xv[4];
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                    uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                    const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    xv[q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32), static_cast<uint32_t>(hi),
+                                       static_cast<uint32_t>(hi >> 32));
+                } else {
+                    xv[q] = z4;
+                }
+            }
+            acc0 = p29w6_rt_half(wv, xv, acc0);  // tile u = 0, K-steps (g, q = 0..3)
+            q4_w10_fence();                      // u = 1's W_router loads reuse wv's registers: keep them below u = 0's chain
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) wv[q] = *reinterpret_cast<const uint4*>(wp1 + g * 64u + q * 8u);
+            acc1 = p29w6_rt_half(wv, xv, acc1);  // tile u = 1, K-steps (g, q = 0..3)
+            q4_w10_fence();                      // g = 1's loads stay below g = 0's chains
+        }
+        // acc0[jj] / acc1[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+        if (tok_ok) {
+            float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid) * 16u + h_hlf * 8u;
+            *reinterpret_cast<float4*>(dst)       = make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);  // tile 2 wid
+            *reinterpret_cast<float4*>(dst + 4u)  = make_float4(acc0[4], acc0[5], acc0[6], acc0[7]);
+            *reinterpret_cast<float4*>(dst + 16u) = make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);  // tile 2 wid + 1
+            *reinterpret_cast<float4*>(dst + 20u) = make_float4(acc1[4], acc1[5], acc1[6], acc1[7]);
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        *s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (*s_flag == 0u) return;  // WG-uniform; not the 16th chunk finisher
+    q4_lds_barrier();           // every wave has read the flag before phase 3a overwrites s_lg[0][0]
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials, one split (4 chunks) of an expert pair at a time ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            float          lo   = 0.0f;  // assigned (not accumulated) at sp = 0
+            float          hi   = 0.0f;
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                uint64_t pv[4];
+#pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    pv[i] = __hip_atomic_load(part64 + uint64_t(sp * 4u + i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT);
+                }
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[0]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[0] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[i] >> 32));
+                }
+                if (sp == 0u) {  // compile-time after unrolling: P28's `lo = plo[0]` (no 0.0f + x, which would map -0.0f to +0.0f)
+                    lo = slo;
+                    hi = shi;
+                } else {
+                    lo += slo;
+                    hi += shi;
+                }
+                q4_w10_fence();  // the next split's 4 loads stay below this split's sum (pv[4], not pv[16])
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS (wave wid: tokens wid, wid + 8), sg rows; ids kept in registers (P29W5) ----
+    const uint32_t tt1 = wid + kP28RtWaves;
+    int32_t        id0 = 0;
+    int32_t        id1 = 0;
+    if (wid < m) {  // wave-uniform
+        id0 = p28_tk_row<false, false>(&s_lg[wid][0], ids, wts, wid, lane, topk, renorm, nullptr);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(wid) * kP28RtK, gate_inp, sg + wid, lane);  // kernel-uniform
+    }
+    if (tt1 < m) {  // wave-uniform
+        id1 = p28_tk_row<false, false>(&s_lg[tt1][0], ids, wts, tt1, lane, topk, renorm, nullptr);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt1) * kP28RtK, gate_inp, sg + tt1, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // every tk_row read of s_lg is done: s_lg is dead from here on
+    int32_t* const  s_tk   = reinterpret_cast<int32_t*>(&s_lg[0][0]);             // words [0, 128)
+    int32_t* const  s_id   = s_tk + kP28RtMaxP;                                    // words [128, 256)
+    uint32_t* const s_lead = reinterpret_cast<uint32_t*>(s_tk + 2u * kP28RtMaxP);  // words [256, 384)
+    if (lane < topk) {
+        if (wid < m) s_tk[wid * topk + lane] = id0;
+        if (tt1 < m) s_tk[tt1 * topk + lane] = id1;
+    }
+    q4_lds_barrier();  // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+bool p28_aligned4(const DeviceView& v) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & 3u) == 0u; }
+
+// nullptr when the call is supported, else the reason (InvalidArgument message).
+const char* p28_router_reject(const Q4HcRouterP28Args& a) {
+    const uint32_t m = a.num_tokens;
+    if (m == 0u || m > kP28RtMaxT || a.topk == 0u || a.topk > 8u) {
+        return "hc_router_p28: unsupported shape (need 1 <= T <= 16, 1 <= topk <= 8)";
+    }
+    if (!fits(a.x, uint64_t(m) * kP28RtK * 2u) || !fits(a.w_router, uint64_t(kP28RtE) * kP28RtK * 2u)) {
+        return "hc_router_p28: x [T, 2048] / w_router [256, 2048] BF16 null or too small";
+    }
+    if (!aligned16(a.x) || !aligned16(a.w_router)) return "hc_router_p28: x / w_router must be 16 B aligned";
+    const uint64_t pk = uint64_t(m) * a.topk * 4u;
+    if (!fits(a.ids, pk) || !fits(a.wts, pk) || !p28_aligned4(a.ids) || !p28_aligned4(a.wts)) {
+        return "hc_router_p28: ids / weights [T, topk] null, too small or not 4 B aligned";
+    }
+    const bool lg_ext = a.logits.dev_ptr != nullptr;
+    if (lg_ext && (a.logits.size < uint64_t(m) * kP28RtE * 4u || !p28_aligned4(a.logits))) {
+        return "hc_router_p28: logits [T, 256] F32 too small or not 4 B aligned";
+    }
+    if (!fits(a.ws, kQ4HcRouterP28WsBytes) || !aligned16(a.ws)) {
+        return "hc_router_p28: workspace null / smaller than q4_hc_router_p28_ws_bytes() / not 16 B aligned";
+    }
+    if (a.sg.dev_ptr != nullptr) {
+        if (a.sg.size < uint64_t(m) * 4u || !p28_aligned4(a.sg)) return "hc_router_p28: sg [T] F32 too small or not 4 B aligned";
+        if (!fits(a.gate_inp, uint64_t(kP28RtK) * 2u) || !aligned16(a.gate_inp)) {
+            return "hc_router_p28: sg requested but gate_inp [2048] BF16 null, too small or not 16 B aligned";
+        }
+    }
+    return nullptr;
+}
+
+// W4A8 MoE dedup tables of a call: launch_q4_router_topk_dedup_p22's predicate minus the router-side checks (done by the reject).
+struct P28Dedup {
+    bool      on     = false;
+    uint32_t* counts = nullptr;
+    uint32_t* off    = nullptr;
+    uint32_t* toff   = nullptr;
+    uint32_t* sorted = nullptr;
+    uint32_t  tile   = 0u;
+};
+P28Dedup p28_dedup(const Q4HcRouterP28Args& a, bool want) {
+    P28Dedup                     d;
+    const uint32_t               m   = a.num_tokens;
+    const uint64_t               P   = uint64_t(m) * a.topk;
+    const uint32_t               Pc  = static_cast<uint32_t>(P < kP28RtMaxP ? P : kP28RtMaxP);
+    const Q4RouterDedupP22Layout L   = q4_router_dedup_p22_layout(kP28RtE, a.moe.n, Pc);
+    const uintptr_t              mws = reinterpret_cast<uintptr_t>(a.moe.ws.dev_ptr);
+    d.on = want && m >= 2u && m <= kQ4RouterDedupP22MaxM && P <= kP28RtMaxP && a.moe.ws.dev_ptr != nullptr && (mws & 3u) == 0u &&
+           a.moe.n != 0u && (a.moe.n & 127u) == 0u && q4_router_dedup_p22_tile_ok(a.moe.tile) && a.moe.ws.size >= L.end;
+    if (d.on) {
+        auto* const mb = static_cast<uint8_t*>(a.moe.ws.dev_ptr);
+        d.counts       = reinterpret_cast<uint32_t*>(mb + L.counts);
+        d.off          = reinterpret_cast<uint32_t*>(mb + L.off);
+        d.toff         = reinterpret_cast<uint32_t*>(mb + L.toff);
+        d.sorted       = reinterpret_cast<uint32_t*>(mb + L.sorted);
+        d.tile         = a.moe.tile;
+    }
+    return d;
+}
+
+// =====================================================================================================================
+// [P30W2] MAGNETO_Q4_HC_QUANT1_FUSE_P30W2 (default 1; exactly "0" disables; contract + wiring: qwen4_mhc.hpp): the FITQ per-row A8
+// input quantizer (launch_fitq_rotate_quant_a8, K = 2048, rot_in 1 / 2048) fused into the tail of the P28 phase-1 up + mix:
+//   k_hc_up_mix_router_quant_p30w2 = k_hc_up_mix_router_p28 + quantizer tail (MoE entry, armed via Q4HcRouterP28Tail::quant_p30w2)
+//   k_hc_up_mix_quant_p30w2        = P28 phase 1 + quantizer tail          (attention entry, armed via Q4HcQuant1P30W2Scope)
+// Quantizer tail (no spin: last-arriver tickets only; no acquire fence / buffer_inv / global_inv; LDS-only barriers):
+//   block stage : the 16th WG of 256-column block p (16 fused WGs x 16 columns) runs k_fitq_rotate_quant_a8_fast2048<1u>'s wave-p
+//                 arithmetic (rows t = wave, wave + 8) on x read back with relaxed agent atomic loads -> wht[t][p][256] (F32).
+//   final stage : the 8th block finisher runs fast2048's final 8-point butterfly / lmax / 127 / amax / rintf / clamp / sum with fast2048's
+//                 thread ownership (positions sb * 256 + tid), wht read with relaxed agent atomic loads, 8 rows per LDS barrier.
+// rot_in == 1 replaces both transforms by the identity (bf16 -> f32), the generic k_fitq_rotate_quant_a8 arithmetic (same ownership).
+// This TU and moe_fitq.hip are both IEEE-strict (-fno-fast-math -ffp-contract=off): the verbatim expressions compile to the same
+// correctly-rounded FP32 adds / multiplies / divide / rintf, so a_i8 / amax / suma are 0-bit-diff vs the separate launch.
+// =====================================================================================================================
+constexpr uint32_t kP30W2Blocks       = 8u;                          // 256-column WHT blocks of one 2048-wide row
+constexpr uint32_t kP30W2BlkWgs       = kP28FuWgs / kP30W2Blocks;    // 16 fused WGs (16 columns each) per block
+constexpr uint32_t kP30W2MaxT         = kQ4HcQuantP30W2MaxTokens;    // 16
+constexpr uint32_t kP30W2Batch        = 8u;                          // final-stage rows per LDS barrier (8 x 8 F32 = 64 VGPRs)
+constexpr float    kP30W2InvSqrt2048  = 0.02209708691207961f;        // k_fitq_rotate_quant_a8_fast2048's 1 / sqrt(2048), verbatim
+static_assert(kP30W2BlkWgs * kP28FuCols == 256u && kP30W2Blocks * 256u == kP28RtK, "P30W2: 16 WGs x 16 columns per 256-block");
+static_assert(kP30W2MaxT == kP28RtMaxT && kP30W2MaxT <= 2u * kP28RtWaves, "P30W2 block stage: <= 2 rows per wave");
+static_assert(kQ4HcQuantP30W2FinOff + 4u <= kQ4HcQuantP30W2ZeroBytes && kP30W2Blocks * 4u <= kQ4HcQuantP30W2FinOff,
+              "P30W2 tickets live in the zeroed prefix");
+
+std::atomic<int>      g_hc_quant1_p30w2_override{-1};
+std::atomic<uint64_t> g_hc_quant1_p30w2_router_launches{0u};
+std::atomic<uint64_t> g_hc_quant1_p30w2_read_launches{0u};
+
+bool hc_quant1_p30w2_on() noexcept {
+    const int ov = g_hc_quant1_p30w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_hc_quant1_fuse_p30w2_parse(std::getenv("MAGNETO_Q4_HC_QUANT1_FUSE_P30W2"));
+    return enabled;
+}
+
+// Host predicate behind q4_hc_quant1_p30w2_supported (knob + operands; see qwen4_mhc.hpp).
+bool p30w2_quant_ok(const Q4FitqRotQuantP30& rq, const DeviceView& x, uint32_t T) noexcept {
+    if (!hc_quant1_p30w2_on() || !rq.enabled || !q4_hc_quant1_p30w2_rot_ok(rq.rot_in)) return false;
+    if (T == 0u || T > kP30W2MaxT) return false;
+    if (rq.rot_in == 2048u &&
+        (!fits(rq.sign_in, uint64_t(kP28RtK / 32u) * 4u) || (reinterpret_cast<uintptr_t>(rq.sign_in.dev_ptr) & 3u) != 0u)) {
+        return false;
+    }
+    if (!fits(x, uint64_t(T) * kP28RtK * 2u) || !aligned16(x)) return false;
+    if (!fits(rq.a_i8, uint64_t(T) * kP28RtK) || !fits(rq.amax, uint64_t(T) * 4u) || !fits(rq.suma, uint64_t(T) * 4u)) return false;
+    if (((reinterpret_cast<uintptr_t>(rq.amax.dev_ptr) | reinterpret_cast<uintptr_t>(rq.suma.dev_ptr)) & 3u) != 0u) return false;
+    return fits(rq.ws_p30w2, kQ4HcQuantP30W2WsBytes) && aligned16(rq.ws_p30w2);
+}
+
+// Same quantizer operands (the armed rq of a fused tail vs the rq handed to the finisher).
+bool p30w2_same_rq(const Q4FitqRotQuantP30& a, const Q4FitqRotQuantP30& b) noexcept {
+    return a.enabled == b.enabled && a.rot_in == b.rot_in && a.a_i8.dev_ptr == b.a_i8.dev_ptr && a.amax.dev_ptr == b.amax.dev_ptr &&
+           a.suma.dev_ptr == b.suma.dev_ptr && (a.rot_in <= 1u || a.sign_in.dev_ptr == b.sign_in.dev_ptr);
+}
+
+// Block stage of 256-column block p, rows t = wid and wid + 8 (< m; wave-uniform): k_fitq_rotate_quant_a8_fast2048<1u>'s wave-p body
+// verbatim (raw 8 BF16 of lane, sign word sign_in[p * 8 + lane / 4] >> 8 (lane & 3), in-register 8-point, shfl_xor 1..16) for rot2048,
+// else the bf16 -> f32 identity; the lane's 8 F32 go to wht[t][p][8 lane ..] (fast2048's s_buf[p][8 lane ..]).
+// [P33] kPlain (MAGNETO_Q4_MHC_UP_OPT_P33): the caller issued ONE agent acquire fence after the ticket barrier, so x (other WGs' stores)
+// is read with a plain coalesced uint4 load instead of two relaxed agent-scope 64-bit atomic loads. Default false = pre-P33.
+template <bool kPlain = false>
+__device__ __forceinline__ void p30w2_q_block(uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in, float* __restrict__ wht,
+                                              uint32_t m, uint32_t p, uint32_t wid, uint32_t lane, bool rot2048) {
+    uint4 raw[2];
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t t = wid + i * kP28RtWaves;
+        raw[i]           = make_uint4(0u, 0u, 0u, 0u);
+        if (t < m) {  // x of other WGs: agent-scope relaxed loads (L2), never a stale L0 line
+            if constexpr (kPlain) {
+                raw[i] = *reinterpret_cast<const uint4*>(x + uint64_t(t) * kP28RtK + p * 256u + lane * 8u);
+            } else {
+                uint64_t* const xp = reinterpret_cast<uint64_t*>(x + uint64_t(t) * kP28RtK + p * 256u + lane * 8u);
+                const uint64_t  lo = __hip_atomic_load(xp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const uint64_t  hi = __hip_atomic_load(xp + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                raw[i] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32), static_cast<uint32_t>(hi),
+                                    static_cast<uint32_t>(hi >> 32));
+            }
+        }
+    }
+    const uint32_t sw_word = rot2048 ? sign_in[p * 8u + (lane >> 2)] : 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t t = wid + i * kP28RtWaves;
+        if (t >= m) continue;  // wave-uniform
+        const uint4 r    = raw[i];
+        float       v[8] = {bf_lo(r.x), bf_hi(r.x), bf_lo(r.y), bf_hi(r.y), bf_lo(r.z), bf_hi(r.z), bf_lo(r.w), bf_hi(r.w)};
+        if (rot2048) {  // kernel-uniform
+            const uint32_t sw = sw_word >> ((lane & 3u) << 3);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if ((sw >> j) & 1u) v[j] = -v[j];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const float a = v[j], b = v[j + 1];
+                v[j] = a + b; v[j + 1] = a - b;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j += 4) {
+                const float a0 = v[j], b0 = v[j + 2], a1 = v[j + 1], b1 = v[j + 3];
+                v[j] = a0 + b0; v[j + 2] = a0 - b0;
+                v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float a = v[j], b = v[j + 4];
+                v[j] = a + b; v[j + 4] = a - b;
+            }
+#pragma unroll
+            for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+                const bool hi = (lane & mask) != 0u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float b = __shfl_xor(v[j], static_cast<int>(mask));
+                    v[j] = hi ? (b - v[j]) : (v[j] + b);
+                }
+            }
+        }
+        float* const dst = wht + uint64_t(t) * kP28RtK + p * 256u + lane * 8u;
+        *reinterpret_cast<float4*>(dst)      = make_float4(v[0], v[1], v[2], v[3]);
+        *reinterpret_cast<float4*>(dst + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+    }
+}
+
+// Final stage (the 8th block finisher), rows t < m in batches of 8: thread tid owns positions sb * 256 + tid of every row (fast2048's
+// final-butterfly / quantize ownership; the generic rot_in == 1 kernel owns the same positions). wht via relaxed agent atomic loads.
+__device__ __forceinline__ void p30w2_q_final(float* __restrict__ wht, int8_t* __restrict__ a_i8, float* __restrict__ amax_out,
+                                              int32_t* __restrict__ suma_out, uint32_t m, uint32_t tid, uint32_t wid, uint32_t lane,
+                                              bool rot2048, float (&red_f)[kP30W2MaxT][kP28RtWaves],
+                                              int32_t (&red_i)[kP30W2MaxT][kP28RtWaves]) {
+    uint32_t* const w32 = reinterpret_cast<uint32_t*>(wht);
+#pragma unroll 1
+    for (uint32_t t0 = 0u; t0 < m; t0 += kP30W2Batch) {
+        const uint32_t nb = (m - t0) < kP30W2Batch ? (m - t0) : kP30W2Batch;
+        float          y[kP30W2Batch][8];
+#pragma unroll
+        for (uint32_t i = 0u; i < kP30W2Batch; ++i) {
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) y[i][w] = 0.0f;
+            if (i < nb) {  // block-uniform; all loads of the batch are issued before any use
+                uint32_t* const src = w32 + uint64_t(t0 + i) * kP28RtK + tid;
+#pragma unroll
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    y[i][w] = __uint_as_float(__hip_atomic_load(src + w * 256u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < kP30W2Batch; ++i) {
+            if (i >= nb) continue;  // block-uniform
+            if (rot2048) {          // fast2048's final 8-point butterfly, verbatim (x0..x7 = s_buf[0..7][tid])
+                const float x0 = y[i][0], x1 = y[i][1], x2 = y[i][2], x3 = y[i][3];
+                const float x4 = y[i][4], x5 = y[i][5], x6 = y[i][6], x7 = y[i][7];
+                const float a0 = x0 + x1, a1 = x0 - x1;
+                const float a2 = x2 + x3, a3 = x2 - x3;
+                const float a4 = x4 + x5, a5 = x4 - x5;
+                const float a6 = x6 + x7, a7 = x6 - x7;
+                const float b0 = a0 + a2, b2 = a0 - a2;
+                const float b1 = a1 + a3, b3 = a1 - a3;
+                const float b4 = a4 + a6, b6 = a4 - a6;
+                const float b5 = a5 + a7, b7 = a5 - a7;
+                y[i][0] = (b0 + b4) * kP30W2InvSqrt2048;
+                y[i][1] = (b1 + b5) * kP30W2InvSqrt2048;
+                y[i][2] = (b2 + b6) * kP30W2InvSqrt2048;
+                y[i][3] = (b3 + b7) * kP30W2InvSqrt2048;
+                y[i][4] = (b0 - b4) * kP30W2InvSqrt2048;
+                y[i][5] = (b1 - b5) * kP30W2InvSqrt2048;
+                y[i][6] = (b2 - b6) * kP30W2InvSqrt2048;
+                y[i][7] = (b3 - b7) * kP30W2InvSqrt2048;
+            }
+            float lmax = 1e-8f;
+#pragma unroll
+            for (uint32_t sb = 0u; sb < 8u; ++sb) lmax = fmaxf(lmax, fabsf(y[i][sb]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+            if (lane == 0u) red_f[t0 + i][wid] = lmax;
+        }
+        q4_lds_barrier();  // red_f of the batch complete
+#pragma unroll
+        for (uint32_t i = 0u; i < kP30W2Batch; ++i) {
+            if (i >= nb) continue;  // block-uniform
+            const uint32_t t    = t0 + i;
+            float          amax = red_f[t][0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kP28RtWaves; ++w) amax = fmaxf(amax, red_f[t][w]);
+            const float inv_s = 127.0f / amax;
+            int32_t     lsum  = 0;
+            int8_t*     dst   = a_i8 + uint64_t(t) * kP28RtK;
+#pragma unroll
+            for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                int32_t qi = static_cast<int32_t>(rintf(y[i][sb] * inv_s));
+                if (qi > 127) qi = 127;
+                if (qi < -127) qi = -127;
+                lsum += qi;
+                dst[sb * 256u + tid] = static_cast<int8_t>(qi);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off);
+            if (lane == 0u) red_i[t][wid] = lsum;
+        }
+    }
+    q4_lds_barrier();  // red_i complete (red_f rows are never rewritten within a launch)
+    if (tid < m) {
+        float amax = red_f[tid][0];
+#pragma unroll
+        for (uint32_t w = 1u; w < kP28RtWaves; ++w) amax = fmaxf(amax, red_f[tid][w]);
+        int32_t sum_a = 0;
+#pragma unroll
+        for (uint32_t w = 0u; w < kP28RtWaves; ++w) sum_a += red_i[tid][w];
+        amax_out[tid] = amax;
+        suma_out[tid] = sum_a;
+    }
+}
+
+// The 16th arriver of block p (caller: after the block ticket, WG-uniform): block stage -> RELEASE fence -> LDS barrier -> fin ticket
+// (the 8th self-resets it) -> final stage. `s_q` is the caller's LDS flag (every thread read it before this call).
+__device__ __forceinline__ void p30w2_q_after_block(uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
+                                                    int8_t* __restrict__ a_i8, float* __restrict__ amax_out,
+                                                    int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t m,
+                                                    uint32_t p, uint32_t tid, uint32_t wid, uint32_t lane, bool rot2048,
+                                                    uint32_t& s_q, float (&red_f)[kP30W2MaxT][kP28RtWaves],
+                                                    int32_t (&red_i)[kP30W2MaxT][kP28RtWaves]) {
+    float* const wht = reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff);
+    p30w2_q_block(x, sign_in, wht, m, p, wid, lane, rot2048);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's wht stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the fin ticket
+    if (tid == 0u) {
+        uint32_t* const fin  = reinterpret_cast<uint32_t*>(qws + kQ4HcQuantP30W2FinOff);
+        const uint32_t  prev = __hip_atomic_fetch_add(fin, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool      last = (prev + 1u == kP30W2Blocks);
+        if (last) __hip_atomic_store(fin, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_q = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_q == 0u) return;  // WG-uniform
+    p30w2_q_final(wht, a_i8, amax_out, suma_out, m, tid, wid, lane, rot2048, red_f, red_i);
+}
+
+// Block ticket of WG b (tid 0 only; caller: after its x stores + RELEASE fence + LDS barrier). Returns "16th arriver of block b / 16".
+__device__ __forceinline__ bool p30w2_q_blk_ticket(uint8_t* __restrict__ qws, uint32_t b) {
+    uint32_t* const blk  = reinterpret_cast<uint32_t*>(qws + kQ4HcQuantP30W2BlkOff) + b / kP30W2BlkWgs;
+    const uint32_t  prev = __hip_atomic_fetch_add(blk, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const bool      last = (prev + 1u == kP30W2BlkWgs);
+    if (last) __hip_atomic_store(blk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+    return last;
+}
+
+// P28 phase 1 (k_hc_up_mix_router_p28's block, verbatim): WG b, wave wid, hidden column d = 16 b + 2 wid + half.
+__device__ __forceinline__ void p30w2_up_mix_phase1(const float* __restrict__ hn, const float* __restrict__ dws,
+                                                    const int8_t* __restrict__ w_up_i8, const float* __restrict__ w_up_s,
+                                                    uint16_t* __restrict__ x_out, uint32_t m, uint32_t b, uint32_t wid,
+                                                    uint32_t lane) {
+    constexpr uint32_t hidden   = kP28RtK;
+    constexpr uint32_t lowrank  = 256u;
+    const uint32_t     sub      = lane & 15u;
+    const uint32_t     half     = lane >> 4;
+    const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+    const uint32_t     c        = sub * 16u;
+    const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+    const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+    const uint4        w0       = *reinterpret_cast<const uint4*>(w_base);
+    const uint4        w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+    const uint4        w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+    const uint4        w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+    const uint32_t     m_owner  = sub >> 2;
+    const uint32_t     s_owner  = sub & 3u;
+    const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+    const uint64_t     ls       = lowrank;
+#pragma unroll 1
+    for (uint32_t tb = 0u; tb < m; tb += kHcOptUpTokens) {
+        const uint32_t nm     = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+        const float    hn_val = (m_owner < nm) ? hn[(uint64_t(tb + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+        hc_up_mix_w12_batch(dws, x_out, w0, w1, w2, w3, ws_mine, hn_val, /*active=*/true, tb, nm, c, ls, lane, sub, hidden, d);
+    }
+}
+
+// [P30W2] k_hc_up_mix_quant_p30w2: P28 phase 1 (x 0-bit-diff vs the legacy SIMT up + mix, rows_exact) + the quantizer tail.
+// grid kP28FuWgs (128, exact) x kP28RtThreads (256). ~1 KiB LDS. rot2048: 1 => rot_in 2048 (sign_in required), 0 => rot_in 1.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_quant_p30w2(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ a_i8, float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t m,
+    uint32_t rot2048) {
+    __shared__ uint32_t s_q;
+    __shared__ float    s_qred_f[kP30W2MaxT][kP28RtWaves];
+    __shared__ int32_t  s_qred_i[kP30W2MaxT][kP28RtWaves];
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_out, m, b, wid, lane);
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the block ticket
+    if (tid == 0u) s_q = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    q4_lds_barrier();
+    if (s_q == 0u) return;  // WG-uniform
+    p30w2_q_after_block(x_out, sign_in, a_i8, amax_out, suma_out, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q,
+                        s_qred_f, s_qred_i);
+}
+
+// [P30W2] k_hc_up_mix_router_quant_p30w2: k_hc_up_mix_router_p28 (phases 1 / 2 / 3, verbatim: same grid / block / workspace / tickets)
+// + the quantizer tail, run by the 16th WG of each 256-column block right after the chunk ticket and BEFORE that WG's router phase 2
+// (quantizer state: qws + its own LDS; the router's s_flag / s_lg / tickets are untouched). x / logits / ids / weights / sg / dedup
+// 0-bit-diff vs k_hc_up_mix_router_p28, a_i8 / amax / suma vs launch_fitq_rotate_quant_a8 on that x.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_quant_p30w2(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile, const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a_i8,
+    float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t rot2048) {
+    __shared__ float    s_lg[kP28RtMaxT][kP28RtE];  // 16 KiB: logits of the launch (phase 3 only)
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+    __shared__ uint32_t s_q;
+    __shared__ float    s_qred_f[kP30W2MaxT][kP28RtWaves];
+    __shared__ int32_t  s_qred_i[kP30W2MaxT][kP28RtWaves];
+    static_assert(sizeof(s_lg) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) + sizeof(s_q) + sizeof(s_qred_f) +
+                          sizeof(s_qred_i) <= 32768u,
+                  "P30W2 fused up + router + quantizer LDS footprint");
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (k_hc_up_mix_router_p28's phase 1, verbatim) ----
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_out, m, b, wid, lane);
+
+    // ---- chunk hand-off (P28) + the quantizer block ticket ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the tickets
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+        s_q    = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_q != 0u) {  // WG-uniform: the 16th WG of 256-column block b / 16 runs the quantizer tail first
+        p30w2_q_after_block(x_out, sign_in, a_i8, amax_out, suma_out, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q,
+                            s_qred_f, s_qred_i);
+    }
+    if (s_flag == 0u) return;  // WG-uniform
+
+    // ---- phase 2: chunk j's P20 WMMA partial for all 256 experts (k_hc_up_mix_router_p28's phase 2, verbatim) ----
+    {
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const bool     tok_ok = l_idx < m;
+        const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+        uint4          xv[2][4];
+        {
+            uint64_t* const xp64 =
+                reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+        uint4 wv[2][2][4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            // acc[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;  // WG-uniform; not the 16th chunk finisher
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (verbatim) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS, sg rows, dedup tail (verbatim) ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// =====================================================================================================================
+// [P31W1] MAGNETO_Q4_HC_QUANT_P31 (default 1; exactly "0" disables = the P30W2 kernels byte for byte; contract: qwen4_mhc.hpp).
+//   k_hc_up_mix_quant_p31        = k_hc_up_mix_quant_p30w2        with the wave-owned barrier-free final stage + explicit x destination
+//   k_hc_up_mix_router_quant_p31 = k_hc_up_mix_router_quant_p30w2 + W_router prefetch over the block stage, chunk partial published
+//                                  before the quantizer final stage, wave-owned final stage, explicit x destination
+// Every output 0-bit-diff vs P30W2 (pure re-ordering of independent work; the final stage's row max / integer sum are order-free).
+// Tickets / workspace prefix / grid / block are the P30W2 ones (the P30W2 and P31 kernels may share one workspace on one stream).
+// =====================================================================================================================
+std::atomic<int>      g_hc_quant_p31_override{-1};
+std::atomic<uint64_t> g_hc_quant_p31_router_launches{0u};
+std::atomic<uint64_t> g_hc_quant_p31_read_launches{0u};
+std::atomic<uint64_t> g_hc_quant_p31_noy_launches{0u};
+
+bool hc_quant_p31_on() noexcept {
+    const int ov = g_hc_quant_p31_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_hc_quant_p31_parse(std::getenv("MAGNETO_Q4_HC_QUANT_P31"));
+    return enabled;
+}
+
+// On top of p30w2_quant_ok (the caller checked it): 0 = keep the P30W2 kernel, 1 = P31 writing x_out, 2 = P31 staging x in the
+// workspace slab (write_y == false). a_i8 must be 8 B aligned (64-bit row-segment stores of the final stage).
+uint32_t p31_quant_mode(const Q4FitqRotQuantP30& rq) noexcept {
+    if (!hc_quant_p31_on() || (reinterpret_cast<uintptr_t>(rq.a_i8.dev_ptr) & 7u) != 0u) return 0u;
+    return (!rq.write_x_p31 && fits(rq.ws_p30w2, kQ4HcQuantP31WsBytes)) ? 2u : 1u;
+}
+
+// The x destination of a P31 launch: x_out (mode 1) or the workspace staging slab (mode 2, 16 B aligned: ws is, the offset is 256 B).
+uint16_t* p31_x_dst(const Q4FitqRotQuantP30& rq, uint16_t* x_out, uint32_t mode) noexcept {
+    return mode == 2u ? reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr) + kQ4HcQuantP31XStageOff) : x_out;
+}
+
+// Block stage of the 16th arriver of 256-column block p (p30w2_q_block verbatim) -> RELEASE fence -> LDS barrier -> fin ticket (the 8th
+// self-resets it) -> LDS barrier. Returns "this WG is the 8th block finisher" (WG-uniform). Caller: WG-uniform, every thread already
+// read `s_q` (the block ticket) before this call.
+template <bool kPlain = false>  // [P33] kPlain: the caller already issued the agent acquire fence (see p30w2_q_block)
+__device__ __forceinline__ bool p31_q_block_fin(uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in, uint8_t* __restrict__ qws,
+                                                uint32_t m, uint32_t p, uint32_t tid, uint32_t wid, uint32_t lane, bool rot2048,
+                                                uint32_t& s_q) {
+    float* const wht = reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff);
+    p30w2_q_block<kPlain>(x, sign_in, wht, m, p, wid, lane, rot2048);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's wht stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the fin ticket
+    if (tid == 0u) {
+        uint32_t* const fin  = reinterpret_cast<uint32_t*>(qws + kQ4HcQuantP30W2FinOff);
+        const uint32_t  prev = __hip_atomic_fetch_add(fin, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool      last = (prev + 1u == kP30W2Blocks);
+        if (last) __hip_atomic_store(fin, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_q = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    return s_q != 0u;
+}
+
+// One element of the P30W2 / fast2048 quantizer, verbatim: rintf(y * (127 / amax)), clamp +-127, += the integer row sum; returns the
+// int8 bit pattern in the low byte.
+__device__ __forceinline__ uint32_t p31_q8_byte(float y, float inv_s, int32_t& lsum) {
+    int32_t qi = static_cast<int32_t>(rintf(y * inv_s));
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    lsum += qi;
+    return static_cast<uint32_t>(qi) & 0xFFu;
+}
+
+// Final stage (the 8th block finisher), WAVE-OWNED rows: wave w finalizes rows t = w, w + 8 (< m; wave-uniform), lane l owns columns
+// 8 l .. 8 l + 7 of every 256-column block. y[b][j] = wht[t][b * 256 + 8 l + j] (4 x 64-bit relaxed agent atomic loads per block); for
+// rot2048 the final 8-point butterfly over the 8 blocks of column j is fast2048's (== p30w2_q_final's) verbatim, output k ->
+// position k * 256 + 8 l + j; lmax from 1e-8f, the xor-16..1 wave max = the row max (fmaxf over non-NaN values is order-free); 127 /
+// amax, rintf, clamp +-127 per element as in p30w2_q_final; a_i8 as one 8-byte store per block; the int32 row sum via the xor wave
+// sum. No LDS, no barrier. a_i8 must be 8 B aligned (host predicate p31_quant_mode).
+__device__ __forceinline__ void p31_q_final(float* __restrict__ wht, int8_t* __restrict__ a_i8, float* __restrict__ amax_out,
+                                            int32_t* __restrict__ suma_out, uint32_t m, uint32_t wid, uint32_t lane, bool rot2048) {
+#pragma unroll 1
+    for (uint32_t t = wid; t < m; t += kP28RtWaves) {  // wave-uniform: <= 2 rows per wave (m <= 16)
+        float           y[8][8];                       // [block b][column j]; after the butterfly [output block k][column j]
+        uint64_t* const src = reinterpret_cast<uint64_t*>(wht + uint64_t(t) * kP28RtK + lane * 8u);
+#pragma unroll
+        for (uint32_t b = 0u; b < 8u; ++b) {
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint64_t v  = __hip_atomic_load(src + b * 128u + q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                y[b][2u * q]      = __uint_as_float(static_cast<uint32_t>(v));
+                y[b][2u * q + 1u] = __uint_as_float(static_cast<uint32_t>(v >> 32));
+            }
+        }
+        if (rot2048) {  // kernel-uniform: fast2048's final 8-point butterfly, verbatim (x0..x7 = the 8 blocks of column j)
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float x0 = y[0][j], x1 = y[1][j], x2 = y[2][j], x3 = y[3][j];
+                const float x4 = y[4][j], x5 = y[5][j], x6 = y[6][j], x7 = y[7][j];
+                const float a0 = x0 + x1, a1 = x0 - x1;
+                const float a2 = x2 + x3, a3 = x2 - x3;
+                const float a4 = x4 + x5, a5 = x4 - x5;
+                const float a6 = x6 + x7, a7 = x6 - x7;
+                const float b0 = a0 + a2, b2 = a0 - a2;
+                const float b1 = a1 + a3, b3 = a1 - a3;
+                const float b4 = a4 + a6, b6 = a4 - a6;
+                const float b5 = a5 + a7, b7 = a5 - a7;
+                y[0][j] = (b0 + b4) * kP30W2InvSqrt2048;
+                y[1][j] = (b1 + b5) * kP30W2InvSqrt2048;
+                y[2][j] = (b2 + b6) * kP30W2InvSqrt2048;
+                y[3][j] = (b3 + b7) * kP30W2InvSqrt2048;
+                y[4][j] = (b0 - b4) * kP30W2InvSqrt2048;
+                y[5][j] = (b1 - b5) * kP30W2InvSqrt2048;
+                y[6][j] = (b2 - b6) * kP30W2InvSqrt2048;
+                y[7][j] = (b3 - b7) * kP30W2InvSqrt2048;
+            }
+        }
+        float lmax = 1e-8f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) lmax = fmaxf(lmax, fabsf(y[k][j]));
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+        const float   inv_s = 127.0f / lmax;
+        int32_t       lsum  = 0;
+        int8_t* const dst   = a_i8 + uint64_t(t) * kP28RtK + lane * 8u;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            uint32_t lo = 0u, hi = 0u;  // bytes 0..3 / 4..7 of the lane's 8-column segment (scalars: no private array)
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) lo |= p31_q8_byte(y[k][j], inv_s, lsum) << (j << 3);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) hi |= p31_q8_byte(y[k][j + 4u], inv_s, lsum) << (j << 3);
+            *reinterpret_cast<uint2*>(dst + k * 256u) = make_uint2(lo, hi);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off);
+        if (lane == 0u) {
+            amax_out[t] = lmax;
+            suma_out[t] = lsum;
+        }
+    }
+}
+
+// [P31W1] k_hc_up_mix_quant_p31: P28 phase 1 into x_dst (x_out, or the workspace slab for write_y == false) + the P30W2 block stage +
+// the wave-owned final stage. grid kP28FuWgs (128, exact) x kP28RtThreads (256). 4 B LDS. rot2048: 1 => rot_in 2048, 0 => rot_in 1.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_quant_p31(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_dst, const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ a_i8, float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t m,
+    uint32_t rot2048) {
+    __shared__ uint32_t s_q;
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_dst, m, b, wid, lane);
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the block ticket
+    if (tid == 0u) s_q = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    q4_lds_barrier();
+    if (s_q == 0u) return;  // WG-uniform
+    if (p31_q_block_fin(x_dst, sign_in, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q)) {
+        p31_q_final(reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff), a_i8, amax_out, suma_out, m, wid, lane, rot2048 != 0u);
+    }
+}
+
+// [P31W1] k_hc_up_mix_router_quant_p31: k_hc_up_mix_router_quant_p30w2 with (a) the phase-2 W_router tile issued right after the
+// tickets (before the quantizer block stage), (b) phase 2 + the final router ticket before the quantizer final stage, (c) the
+// wave-owned final stage, (d) x_dst for x everywhere (phase 1 stores, phase 2 / block stage / sg reads). Phases 1 / 2 / 3 are
+// k_hc_up_mix_router_p28's verbatim => x / logits / ids / weights / sg / dedup 0-bit-diff, a_i8 / amax / suma as P30W2.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_quant_p31(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_dst, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile, const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a_i8,
+    float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t rot2048) {
+    __shared__ float    s_lg[kP28RtMaxT][kP28RtE];  // 16 KiB: logits of the launch (phase 3 only)
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+    __shared__ uint32_t s_q;
+    static_assert(sizeof(s_lg) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) + sizeof(s_q) <= 32768u,
+                  "P31W1 fused up + router + quantizer LDS footprint");
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (k_hc_up_mix_router_p28's phase 1, verbatim, into x_dst) ----
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_dst, m, b, wid, lane);
+
+    // ---- chunk hand-off (P28) + the quantizer block ticket (P30W2) ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the tickets
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+        s_q    = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    // Both flags are read by every thread HERE, before any later barrier after which tid 0 may overwrite them.
+    const bool chunk = s_flag != 0u;  // WG-uniform: this WG runs router phase 2 for chunk j
+    const bool qblk  = s_q != 0u;     // WG-uniform: this WG runs the quantizer block stage of block b / 16
+    if (!chunk && !qblk) return;      // WG-uniform
+
+    // ---- (a) phase-2 operands that depend on no other WG: the W_router tile (k_hc_up_mix_router_p28's loads, verbatim) ----
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t h_hlf  = lane >> 4;
+    const bool     tok_ok = l_idx < m;
+    const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+    const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+    uint4          wv[2][2][4];
+    if (chunk) {  // WG-uniform
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = z4;
+            }
+        }
+    }
+
+    // ---- quantizer block stage + fin ticket (the W_router loads above are in flight meanwhile) ----
+    bool qfin = false;
+    if (qblk) qfin = p31_q_block_fin(x_dst, sign_in, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q);  // WG-uniform
+
+    // ---- (b) phase 2: chunk j's P20 WMMA partial for all 256 experts (k_hc_up_mix_router_p28's phase 2, verbatim) + final ticket ----
+    bool rfin = false;
+    if (chunk) {  // WG-uniform
+        uint4 xv[2][4];
+        {
+            uint64_t* const xp64 = reinterpret_cast<uint64_t*>(x_dst + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {  // 8 BF16 = 16 B = two 64-bit words at element offset 64 g + 8 q
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            // acc[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+        q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+        if (tid == 0u) {
+            const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const bool     last = (prev + 1u == kP28RtChunks);
+            if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+            s_flag = last ? 1u : 0u;
+        }
+        q4_lds_barrier();
+        rfin = s_flag != 0u;  // WG-uniform
+    }
+
+    // ---- quantizer final stage (the 8th block finisher; barrier-free) ----
+    if (qfin) {
+        p31_q_final(reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff), a_i8, amax_out, suma_out, m, wid, lane, rot2048 != 0u);
+    }
+    if (!rfin) return;  // WG-uniform; not the 16th chunk finisher
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (verbatim) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS, sg rows, dedup tail (verbatim; sg reads x from x_dst) ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<true>(x_dst + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+std::atomic<uint64_t> g_hc_router_fuse_p28_fused_launches{0u};
+
+// =====================================================================================================================
+// [P33] MAGNETO_Q4_MHC_UP_OPT_P33 (default 1; exactly "0" disables = the P31 kernels byte for byte; contract: qwen4_mhc.hpp).
+//   p33_up_mix_phase1                 = p30w2_up_mix_phase1 with every token batch's hn load hoisted above the dws / dot chains and the
+//                                       column pair (d, d + 1) of a half-wave pair stored as ONE 32-bit word (hc_up_mix_w12_batch<true>)
+//   k_hc_up_mix_quant_p33             = k_hc_up_mix_quant_p31 with the quantizer block stage reading x through plain uint4 loads
+//   k_hc_up_mix_router_quant_p33      = k_hc_up_mix_router_quant_p31 with ONE agent acquire fence after the ticket barrier (every thread of a
+//                                       WG that won a ticket) and plain coalesced uint4 loads of x_dst (router phase 2, quantizer block
+//                                       stage, sg row) instead of the per-64-bit relaxed agent atomic loads.
+// Memory model: x stores -> agent RELEASE fence (every thread) -> LDS barrier -> tid 0 relaxed agent RMW tickets -> LDS barrier -> agent
+// ACQUIRE fence (every thread of a winner WG) -> plain loads (the same release / barrier / ticket / barrier / acquire pattern as the P14-W2
+// p1 election). The wht (quantizer block stage -> final stage) hand-off keeps P31's relaxed agent atomics. Every FP32 / integer operation
+// and its order is P31's => x / logits / ids / weights / sg / dedup / a_i8 / amax / suma 0-bit-diff vs P31. Host contract: x_dst 16 B aligned.
+// =====================================================================================================================
+std::atomic<int>      g_mhc_up_opt_p33_override{-1};
+std::atomic<uint64_t> g_mhc_up_opt_p33_launches{0u};
+
+bool mhc_up_opt_p33_on() noexcept {
+    const int ov = g_mhc_up_opt_p33_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_mhc_up_opt_p33_parse(std::getenv("MAGNETO_Q4_MHC_UP_OPT_P33"));
+    return enabled;
+}
+
+static_assert(kP28RtMaxT == 4u * kHcOptUpTokens, "P33 phase 1 unrolls exactly 4 token batches (m <= 16)");
+
+__device__ __forceinline__ void p33_up_mix_phase1(const float* __restrict__ hn, const float* __restrict__ dws,
+                                                  const int8_t* __restrict__ w_up_i8, const float* __restrict__ w_up_s,
+                                                  uint16_t* __restrict__ x_out, uint32_t m, uint32_t b, uint32_t wid,
+                                                  uint32_t lane) {
+    constexpr uint32_t hidden   = kP28RtK;
+    constexpr uint32_t lowrank  = 256u;
+    const uint32_t     sub      = lane & 15u;
+    const uint32_t     half     = lane >> 4;
+    const uint32_t     d        = b * kP28FuCols + wid * 2u + half;
+    const uint32_t     c        = sub * 16u;
+    const int8_t*      w_base   = w_up_i8 + uint64_t(d) * lowrank + c;
+    const uint64_t     s_stride = uint64_t(hidden) * lowrank;
+    const uint4        w0       = *reinterpret_cast<const uint4*>(w_base);
+    const uint4        w1       = *reinterpret_cast<const uint4*>(w_base + s_stride);
+    const uint4        w2       = *reinterpret_cast<const uint4*>(w_base + 2ull * s_stride);
+    const uint4        w3       = *reinterpret_cast<const uint4*>(w_base + 3ull * s_stride);
+    const uint32_t     m_owner  = sub >> 2;
+    const uint32_t     s_owner  = sub & 3u;
+    const float        ws_mine  = w_up_s[uint64_t(s_owner) * hidden + d];
+    const uint64_t     ls       = lowrank;
+    // All four batches' strided hn loads issued up front (they overlap the dws / W_up traffic of batch 0).
+    float hnv[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t tb = i * kHcOptUpTokens;
+        const uint32_t nm = (m > tb) ? ((m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens) : 0u;
+        hnv[i]            = (m_owner < nm) ? hn[(uint64_t(tb + m_owner) * 4u + s_owner) * hidden + d] : 0.0f;
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t tb = i * kHcOptUpTokens;
+        if (tb < m) {  // wave-uniform
+            const uint32_t nm = (m - tb) < kHcOptUpTokens ? (m - tb) : kHcOptUpTokens;  // 1..4
+            hc_up_mix_w12_batch<true>(dws, x_out, w0, w1, w2, w3, ws_mine, hnv[i], /*active=*/true, tb, nm, c, ls, lane, sub, hidden,
+                                      d);
+        }
+    }
+}
+
+// [P33] k_hc_up_mix_quant_p33: k_hc_up_mix_quant_p31 + vectorized phase 1 + plain-load quantizer block stage. grid kP28FuWgs x 256.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_quant_p33(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_dst, const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ a_i8, float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t m,
+    uint32_t rot2048) {
+    __shared__ uint32_t s_q;
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    p33_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_dst, m, b, wid, lane);
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the block ticket
+    if (tid == 0u) s_q = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    q4_lds_barrier();
+    if (s_q == 0u) return;  // WG-uniform
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");  // the 16 WGs' x stores of this 256-column block are visible to the plain loads below
+    if (p31_q_block_fin<true>(x_dst, sign_in, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q)) {
+        p31_q_final(reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff), a_i8, amax_out, suma_out, m, wid, lane, rot2048 != 0u);
+    }
+}
+
+// [P33] k_hc_up_mix_router_quant_p33: k_hc_up_mix_router_quant_p31 + vectorized phase 1 + ONE acquire fence + plain x_dst loads.
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_quant_p33(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_dst, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile, const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a_i8,
+    float* __restrict__ amax_out, int32_t* __restrict__ suma_out, uint8_t* __restrict__ qws, uint32_t rot2048) {
+    __shared__ float    s_lg[kP28RtMaxT][kP28RtE];  // 16 KiB: logits of the launch (phase 3 only)
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+    __shared__ uint32_t s_q;
+    static_assert(sizeof(s_lg) + sizeof(s_flag) + sizeof(s_tk) + sizeof(s_id) + sizeof(s_lead) + sizeof(s_q) <= 32768u,
+                  "P33 fused up + router + quantizer LDS footprint");
+
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+
+    // ---- phase 1: up + mix of hidden column d (vectorized, 0-bit-diff vs P31 / P28) ----
+    p33_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_dst, m, b, wid, lane);
+
+    // ---- chunk hand-off (P28) + the quantizer block ticket (P30W2): unchanged tickets ----
+    const uint32_t j = b / kP28FuGroupWgs;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's x stores are device-visible ...
+    q4_lds_barrier();                                    // ... for every thread of the WG before the tickets
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+        s_flag = last ? 1u : 0u;
+        s_q    = p30w2_q_blk_ticket(qws, b) ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    const bool chunk = s_flag != 0u;  // WG-uniform: this WG runs router phase 2 for chunk j
+    const bool qblk  = s_q != 0u;     // WG-uniform: this WG runs the quantizer block stage of block b / 16
+    if (!chunk && !qblk) return;      // WG-uniform
+    // The ONE acquire fence of this WG: orders every plain x_dst load below (quantizer block stage, phase 2, sg rows) after the
+    // ticket observations of tid 0 (the other WGs' x stores were released before their ticket RMW).
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    // ---- (a) phase-2 operands that depend on no other WG: the W_router tile (P31's loads, verbatim) ----
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t h_hlf  = lane >> 4;
+    const bool     tok_ok = l_idx < m;
+    const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+    const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+    uint4          wv[2][2][4];
+    if (chunk) {  // WG-uniform
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = z4;
+            }
+        }
+    }
+
+    // ---- quantizer block stage + fin ticket (the W_router loads above are in flight meanwhile) ----
+    bool qfin = false;
+    if (qblk) qfin = p31_q_block_fin<true>(x_dst, sign_in, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q);  // WG-uniform
+
+    // ---- (b) phase 2: chunk j's P20 WMMA partial for all 256 experts (P31's phase 2) + final ticket ----
+    bool rfin = false;
+    if (chunk) {  // WG-uniform
+        uint4 xv[2][4];
+        {
+            const uint16_t* const xp = x_dst + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    // 8 BF16 = 16 B at element offset 64 g + 8 q: one coalesced plain load (after the acquire fence above)
+                    xv[g][q] = tok_ok ? *reinterpret_cast<const uint4*>(xp + g * 64u + q * 8u) : z4;
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            // acc[jj] of lane (l_idx, h) = D[expert 16 (2 wid + u) + 8 h + jj][token l_idx]
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // this thread's chunk partial stores are device-visible ...
+        q4_lds_barrier();                                    // ... for every thread of the WG before the final ticket
+        if (tid == 0u) {
+            const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const bool     last = (prev + 1u == kP28RtChunks);
+            if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+            s_flag = last ? 1u : 0u;
+        }
+        q4_lds_barrier();
+        rfin = s_flag != 0u;  // WG-uniform
+    }
+
+    // ---- quantizer final stage (the 8th block finisher; barrier-free; wht via P31's relaxed agent atomics) ----
+    if (qfin) {
+        p31_q_final(reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff), a_i8, amax_out, suma_out, m, wid, lane, rot2048 != 0u);
+    }
+    if (!rfin) return;  // WG-uniform; not the 16th chunk finisher
+    // The sg rows below read x of EVERY chunk (stored by WGs this WG only learns about through the final ticket): re-acquire after it.
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    // ---- phase 3a: logits in P20's order from the 16 chunk partials (P31's, verbatim: relaxed agent atomic loads) ----
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+    // ---- phase 3b: exact fast top-k + softmax from LDS, sg rows (plain x_dst loads: this WG holds the acquire fence), dedup tail ----
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<false>(x_dst + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);  // kernel-uniform
+    }
+    if (d_counts == nullptr) return;  // kernel-uniform: no dedup tables requested
+    q4_lds_barrier();                 // s_tk complete
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
+}
+
+// The armed fused tail of the enqueueing thread (Q4HcRouterP28Scope). Host-only state like g_hc_sp_full_tokens: the amdgcn device
+// pass has no TLS and never executes the host functions reading it. Decisions are taken at enqueue / capture time (HipGraph-safe).
+#if defined(__HIP_DEVICE_COMPILE__)
+Q4HcRouterP28Tail* g_p28_tail = nullptr;
+#else
+thread_local Q4HcRouterP28Tail* g_p28_tail = nullptr;
+#endif
+
+// True when the unfused launch_up_mix_x_i8<4>(hn, dws, w, x_out, T) of this call would run the legacy vec16 SIMT up + mix family
+// (rd4_vec16 / rd16_vec16[_w10 / _w12 / _p21] / W15 / P18 / P25-CU: one per-column arithmetic, 0-bit-diff among them), i.e. never
+// the INT8-activation P24, the WMMA P20 or the WMMA P17 up + mix, on the production geometry the fused kernel hard-codes.
+bool hc_p28_fuse_slot_ok(const HcWeights& w, const float* hn, const float* dws, uint32_t T) noexcept {
+    if (T == 0u || T > kP28RtMaxT || w.hc != 4u || w.hidden != kP28RtK || w.lowrank != 256u) return false;
+    constexpr uint64_t K = 8192u, R = 256u;
+    if (!fits(w.w_up_i8, K * R) || !aligned16(w.w_up_i8) || !fits(w.w_up_s, K * 4u)) return false;
+    if (((reinterpret_cast<uintptr_t>(hn) | reinterpret_cast<uintptr_t>(dws)) & 15u) != 0u) return false;
+    if (hc_p24_dec_applies(w, T, /*with_inj=*/false) || hc_p20_up_applies(w, T)) return false;
+    if (T >= 5u && hc_dec_wmma_p17_on() && hc_dec_p17_geom(w, T)) return false;
+    return hc_t1_vec16_enabled() && (T == 1u || hc_x_mtile_enabled()) && hc_mt_opt_on();
+}
+
+// Called first by launch_up_mix_x_i8<4> (forward-declared above it): runs k_hc_up_mix_router_p28 instead of the up + mix when a
+// Q4HcRouterP28Scope is armed on this thread for exactly this x_out / T, the knob is on, the slot is the legacy SIMT one and the
+// router arguments are valid. Otherwise false (the unfused up + mix runs; the caller then runs its router itself).
+bool hc_p28_up_router_try(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out, uint32_t T) {
+    Q4HcRouterP28Tail* const tl = g_p28_tail;
+    if (tl == nullptr || tl->fused || !hc_router_fuse_p28_on()) return false;
+    const Q4HcRouterP28Args& a = tl->args;
+    if (static_cast<void*>(x_out) != a.x.dev_ptr || T != a.num_tokens) return false;
+    if (!hc_p28_fuse_slot_ok(w, hn, dws, T) || p28_router_reject(a) != nullptr) return false;
+    const P28Dedup  dd      = p28_dedup(a, tl->want_dedup);
+    auto* const     ws8     = static_cast<uint8_t*>(a.ws.dev_ptr);
+    float* const    lgp     = a.logits.dev_ptr != nullptr ? static_cast<float*>(a.logits.dev_ptr)
+                                                          : reinterpret_cast<float*>(ws8 + kP28RtLgOff);
+    const bool      with_sg = a.sg.dev_ptr != nullptr;
+    const uint16_t* gip     = with_sg ? static_cast<const uint16_t*>(a.gate_inp.dev_ptr) : nullptr;
+    float* const    sgp     = with_sg ? static_cast<float*>(a.sg.dev_ptr) : nullptr;
+    // [P29-W6] same grid / block / workspace / arguments, P29W5 + streamed phase 2 (g outer, one 16-VGPR W_router tile) and phase 3a
+    // (one 4-chunk split at a time) (0-bit-diff vs P28). Default on and first; at override -1 it yields to a pinned P29W3 / P29W5 router
+    // override. Below it the pre-P29W6 order is unchanged (opt-in P29W3, then opt-in P29W5, then P28).
+    const bool      p29w6 = hc_router_p29w6_dispatch();
+    // [P29-W3] same grid / block / workspace / arguments, LDS-staged dws + early W_router loads (0-bit-diff vs P28). The P28 fused
+    // counter keeps counting the slot either way.
+    const bool      p29w3 = !p29w6 && hc_router_p29w3_on();
+    // [P29-W5] same grid / block / workspace / arguments, opaque W_up words + one W_router tile at a time + 16 KiB LDS (0-bit-diff vs
+    // P28). An enabled P29W3 keeps its kernel.
+    const bool      p29w5 = !p29w6 && !p29w3 && hc_router_p29w5_dispatch();
+    const auto*     wup   = static_cast<const int8_t*>(w.w_up_i8.dev_ptr);
+    const auto*     wus   = static_cast<const float*>(w.w_up_s.dev_ptr);
+    const auto*     wrt   = static_cast<const uint16_t*>(a.w_router.dev_ptr);
+    int32_t* const  idp   = static_cast<int32_t*>(a.ids.dev_ptr);
+    float* const    wtp   = static_cast<float*>(a.wts.dev_ptr);
+    const uint32_t  rn    = a.renorm ? 1u : 0u;
+    // [P30W2] the armed FITQ A8 quantizer rides on the P28 kernel only (the opt-in P29W3 / P29W5 / P29W6 routers keep the separate
+    // quantizer launch): k_hc_up_mix_router_quant_p30w2 = k_hc_up_mix_router_p28 + the quantizer tail.
+    const Q4FitqRotQuantP30* const rq30 = tl->quant_p30w2;
+    const bool q30 = rq30 != nullptr && !p29w6 && !p29w3 && !p29w5 && p30w2_quant_ok(*rq30, a.x, T);
+    // [P31W1] MAGNETO_Q4_HC_QUANT_P31: the P31 twin replaces the P30W2 kernel exactly where it would run (0-bit-diff).
+    const uint32_t q31 = q30 ? p31_quant_mode(*rq30) : 0u;
+    if (p29w6) {
+        hipLaunchKernelGGL(k_hc_up_mix_router_p29w6, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
+                           lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    } else if (q31 != 0u) {
+        const bool      r2k = rq30->rot_in == 2048u;
+        uint16_t* const xd  = p31_x_dst(*rq30, x_out, q31);
+        // [P33] MAGNETO_Q4_MHC_UP_OPT_P33: the P31 kernel with the vectorized phase 1 + plain x loads (0-bit-diff); needs a 16 B aligned x_dst.
+        const bool      p33 = mhc_up_opt_p33_on() && (reinterpret_cast<uintptr_t>(xd) & 15u) == 0u;
+        if (p33) {
+            hipLaunchKernelGGL(k_hc_up_mix_router_quant_p33, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, xd, wrt,
+                               gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile,
+                               r2k ? static_cast<const uint32_t*>(rq30->sign_in.dev_ptr) : nullptr,
+                               static_cast<int8_t*>(rq30->a_i8.dev_ptr), static_cast<float*>(rq30->amax.dev_ptr),
+                               static_cast<int32_t*>(rq30->suma.dev_ptr), static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr), r2k ? 1u : 0u);
+            g_mhc_up_opt_p33_launches.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            hipLaunchKernelGGL(k_hc_up_mix_router_quant_p31, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, xd, wrt,
+                               gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile,
+                               r2k ? static_cast<const uint32_t*>(rq30->sign_in.dev_ptr) : nullptr,
+                               static_cast<int8_t*>(rq30->a_i8.dev_ptr), static_cast<float*>(rq30->amax.dev_ptr),
+                               static_cast<int32_t*>(rq30->suma.dev_ptr), static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr), r2k ? 1u : 0u);
+        }
+    } else if (q30) {
+        const bool r2k = rq30->rot_in == 2048u;
+        hipLaunchKernelGGL(k_hc_up_mix_router_quant_p30w2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt,
+                           gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile,
+                           r2k ? static_cast<const uint32_t*>(rq30->sign_in.dev_ptr) : nullptr,
+                           static_cast<int8_t*>(rq30->a_i8.dev_ptr), static_cast<float*>(rq30->amax.dev_ptr),
+                           static_cast<int32_t*>(rq30->suma.dev_ptr), static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr), r2k ? 1u : 0u);
+    } else if (p29w3) {
+        hipLaunchKernelGGL(k_hc_up_mix_router_p29w3, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
+                           lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    } else if (p29w5) {
+        hipLaunchKernelGGL(k_hc_up_mix_router_p29w5, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
+                           lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    } else {
+        hipLaunchKernelGGL(k_hc_up_mix_router_p28, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
+                           lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    }
+    tl->fused            = true;
+    tl->dedup_done       = dd.on;
+    tl->quant_done_p30w2 = q30;
+    if (q30) g_hc_quant1_p30w2_router_launches.fetch_add(1u, std::memory_order_relaxed);  // [P31W1] also counts P31 (quantizer fused)
+    tl->x_staged_p31     = q31 == 2u;
+    if (q31 != 0u) g_hc_quant_p31_router_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (q31 == 2u) g_hc_quant_p31_noy_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (p29w6) g_hc_router_p29w6_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (p29w3) g_hc_router_p29w3_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (p29w5) g_hc_router_p29w5_launches.fetch_add(1u, std::memory_order_relaxed);
+    g_hc_router_fuse_p28_fused_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (dd.on) g_hc_router_fuse_p28_dedup_launches.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+
+// [P30W2] The armed attention-side quantizer tail of the enqueueing thread (Q4HcQuant1P30W2Scope; host-only, like g_p28_tail).
+#if defined(__HIP_DEVICE_COMPILE__)
+Q4HcQuant1P30W2Tail* g_p30w2_qtail = nullptr;
+#else
+thread_local Q4HcQuant1P30W2Tail* g_p30w2_qtail = nullptr;
+#endif
+
+// Called by launch_up_mix_x_i8<4> right after hc_p28_up_router_try: runs k_hc_up_mix_quant_p30w2 instead of the legacy SIMT up + mix
+// when a Q4HcQuant1P30W2Scope is armed for exactly this x_out / T, the slot is the legacy SIMT one (hc_p28_fuse_slot_ok) and the
+// quantizer operands qualify (p30w2_quant_ok, incl. the knob). Otherwise false (the unfused up + mix runs; the finisher quantizes).
+bool hc_p30w2_up_quant_try(hipStream_t st, const float* hn, const float* dws, const HcWeights& w, uint16_t* x_out, uint32_t T) {
+    Q4HcQuant1P30W2Tail* const tl = g_p30w2_qtail;
+    if (tl == nullptr || tl->fused) return false;
+    if (static_cast<void*>(x_out) != tl->x.dev_ptr || T != tl->num_tokens) return false;
+    if (!hc_p28_fuse_slot_ok(w, hn, dws, T) || !p30w2_quant_ok(tl->rq, tl->x, T)) return false;
+    const Q4FitqRotQuantP30& rq   = tl->rq;
+    const bool               r2k  = rq.rot_in == 2048u;
+    const uint32_t           q31  = p31_quant_mode(rq);  // [P31W1] MAGNETO_Q4_HC_QUANT_P31 (0-bit-diff twin)
+    if (q31 != 0u) {
+        uint16_t* const xd  = p31_x_dst(rq, x_out, q31);
+        // [P33] MAGNETO_Q4_MHC_UP_OPT_P33: the P31 kernel with the vectorized phase 1 + plain x loads (0-bit-diff); needs a 16 B aligned x_dst.
+        if (mhc_up_opt_p33_on() && (reinterpret_cast<uintptr_t>(xd) & 15u) == 0u) {
+            hipLaunchKernelGGL(k_hc_up_mix_quant_p33, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
+                               static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr), xd,
+                               r2k ? static_cast<const uint32_t*>(rq.sign_in.dev_ptr) : nullptr, static_cast<int8_t*>(rq.a_i8.dev_ptr),
+                               static_cast<float*>(rq.amax.dev_ptr), static_cast<int32_t*>(rq.suma.dev_ptr),
+                               static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T, r2k ? 1u : 0u);
+            g_mhc_up_opt_p33_launches.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+        hipLaunchKernelGGL(k_hc_up_mix_quant_p31, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
+                           static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr),
+                           xd, r2k ? static_cast<const uint32_t*>(rq.sign_in.dev_ptr) : nullptr,
+                           static_cast<int8_t*>(rq.a_i8.dev_ptr), static_cast<float*>(rq.amax.dev_ptr),
+                           static_cast<int32_t*>(rq.suma.dev_ptr), static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T, r2k ? 1u : 0u);
+        }
+        g_hc_quant_p31_read_launches.fetch_add(1u, std::memory_order_relaxed);
+        if (q31 == 2u) g_hc_quant_p31_noy_launches.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        hipLaunchKernelGGL(k_hc_up_mix_quant_p30w2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
+                           static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr), x_out,
+                           r2k ? static_cast<const uint32_t*>(rq.sign_in.dev_ptr) : nullptr, static_cast<int8_t*>(rq.a_i8.dev_ptr),
+                           static_cast<float*>(rq.amax.dev_ptr), static_cast<int32_t*>(rq.suma.dev_ptr),
+                           static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T, r2k ? 1u : 0u);
+    }
+    tl->fused = true;
+    g_hc_quant1_p30w2_read_launches.fetch_add(1u, std::memory_order_relaxed);  // [P31W1] also counts P31 (quantizer fused)
+    return true;
+}
+}  // namespace
+
+// ---- [P28] fused up + mix + router tail (qwen4_mhc.hpp) -------------------------------------------------------------------------
+Q4HcRouterP28Scope::Q4HcRouterP28Scope(Q4HcRouterP28Tail& tail) noexcept : prev_(g_p28_tail) {
+    tail.fused            = false;
+    tail.dedup_done       = false;
+    tail.quant_done_p30w2 = false;
+    tail.x_staged_p31     = false;
+    g_p28_tail            = &tail;
+}
+
+Q4HcRouterP28Scope::~Q4HcRouterP28Scope() { g_p28_tail = prev_; }
+
+uint64_t get_hc_router_fuse_p28_fused_launches() noexcept {
+    return g_hc_router_fuse_p28_fused_launches.load(std::memory_order_relaxed);
+}
+
+Status launch_q4_hc_norm_down_router_shared_p28(HipStream& stream, const HcWeights& w, const DeviceView& h,
+                                                const DeviceView& x_out, const DeviceView* inj_out, const DeviceView& workspace,
+                                                uint32_t num_tokens, float eps, const Q4HcRouterP28Args& router,
+                                                bool* out_dedup_done, bool* out_fused) {
+    if (out_dedup_done != nullptr) *out_dedup_done = false;
+    if (out_fused != nullptr) *out_fused = false;
+    if (router.x.dev_ptr != x_out.dev_ptr || router.num_tokens != num_tokens) {
+        return bad("hc_norm_down_router_p28: router.x must be x_out and router.num_tokens == num_tokens");
+    }
+    Q4HcRouterP28Tail tail;
+    tail.args       = router;
+    tail.want_dedup = out_dedup_done != nullptr;
+    Status s;
+    {
+        const Q4HcRouterP28Scope scope(tail);
+        s = hc_collapse(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
+    }
+    if (!s.ok()) return s;
+    if (tail.fused) {
+        if (out_dedup_done != nullptr) *out_dedup_done = tail.dedup_done;
+        if (out_fused != nullptr) *out_fused = true;
+        return Status::Ok();
+    }
+    // The collapse did not reach the legacy SIMT up + mix slot (P24 / P20 / P17 / WMMA-exact / MT_WMMA / DU64 / native w32 / knob off
+    // / invalid router arguments): the router runs on its own, bit-identical to the P20 route.
+    return launch_q4_hc_router_shared_p28(stream, router, out_dedup_done);
+}
+
+// ---- [P28] MAGNETO_Q4_HC_ROUTER_FUSE_P28 (qwen4_mhc.hpp) --------------------------------------------------------------------------
+bool qwen4_hc_router_fuse_p28_enabled() noexcept { return hc_router_fuse_p28_on(); }
+void set_hc_router_fuse_p28_override(int mode) noexcept {
+    g_hc_router_fuse_p28_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      get_hc_router_fuse_p28_override() noexcept { return g_hc_router_fuse_p28_override.load(std::memory_order_relaxed); }
+uint64_t get_hc_router_fuse_p28_launches() noexcept { return g_hc_router_fuse_p28_launches.load(std::memory_order_relaxed); }
+uint64_t get_hc_router_fuse_p28_dedup_launches() noexcept {
+    return g_hc_router_fuse_p28_dedup_launches.load(std::memory_order_relaxed);
+}
+void reset_hc_router_fuse_p28_launches() noexcept {
+    g_hc_router_fuse_p28_launches.store(0u, std::memory_order_relaxed);
+    g_hc_router_fuse_p28_dedup_launches.store(0u, std::memory_order_relaxed);
+    g_hc_router_fuse_p28_fused_launches.store(0u, std::memory_order_relaxed);
+}
+
+uint64_t q4_hc_router_p28_ws_bytes(uint32_t max_tokens) noexcept {
+    (void)max_tokens;  // fixed layout (16-token partial stride): the size does not depend on T
+    return kQ4HcRouterP28WsBytes;
+}
+
+bool q4_hc_router_p28_supported(const Q4HcRouterP28Args& a) noexcept { return p28_router_reject(a) == nullptr; }
+
+Status launch_q4_hc_router_shared_p28(HipStream& stream, const Q4HcRouterP28Args& a, bool* out_dedup_done) {
+    if (out_dedup_done != nullptr) *out_dedup_done = false;
+    if (const char* why = p28_router_reject(a)) return Status::Err(ErrorCode::InvalidArgument, std::string(why));
+
+    // Dedup predicate (launch_q4_router_topk_dedup_p22's, minus the router-side checks already done): host shapes / pointers only.
+    const uint32_t  m     = a.num_tokens;
+    const P28Dedup  dd    = p28_dedup(a, out_dedup_done != nullptr);
+    const bool      dedup = dd.on;
+    auto* const     ws8 = static_cast<uint8_t*>(a.ws.dev_ptr);
+    float* const    lgp = a.logits.dev_ptr != nullptr ? static_cast<float*>(a.logits.dev_ptr)
+                                                      : reinterpret_cast<float*>(ws8 + kP28RtLgOff);
+    const bool      with_sg = a.sg.dev_ptr != nullptr;
+    const uint16_t* gip     = with_sg ? static_cast<const uint16_t*>(a.gate_inp.dev_ptr) : nullptr;
+    float* const    sgp     = with_sg ? static_cast<float*>(a.sg.dev_ptr) : nullptr;
+    const auto      st      = static_cast<hipStream_t>(stream.native_handle());
+    hipLaunchKernelGGL(k_q4_hc_router_shared_p28, dim3(kP28RtWgs), dim3(kP28RtThreads), 0, st,
+                       static_cast<const uint16_t*>(a.x.dev_ptr), static_cast<const uint16_t*>(a.w_router.dev_ptr), gip, lgp,
+                       static_cast<int32_t*>(a.ids.dev_ptr), static_cast<float*>(a.wts.dev_ptr), sgp,
+                       reinterpret_cast<uint32_t*>(ws8 + kQ4HcRouterP28TicketOff), m, a.topk, a.renorm ? 1u : 0u, dd.counts,
+                       dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    const Status s = hip_err(hipGetLastError(), "launch_q4_hc_router_shared_p28");
+    if (s.ok()) {
+        g_hc_router_fuse_p28_launches.fetch_add(1u, std::memory_order_relaxed);
+        if (dedup) {
+            g_hc_router_fuse_p28_dedup_launches.fetch_add(1u, std::memory_order_relaxed);
+            *out_dedup_done = true;
+        }
+    }
+    return s;
+}
+
+// ---- [P28] MAGNETO_Q4_HC_PLANAR_PF_P28 (qwen4_mhc.hpp) ----------------------------------------------------------------------------
+bool qwen4_hc_planar_pf_p28_enabled() noexcept { return hc_planar_pf_p28_on(); }
+void set_hc_planar_pf_p28_override(int mode) noexcept {
+    g_hc_planar_pf_p28_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      get_hc_planar_pf_p28_override() noexcept { return g_hc_planar_pf_p28_override.load(std::memory_order_relaxed); }
+uint64_t get_hc_planar_pf_p28_launches() noexcept { return g_hc_planar_pf_p28_launches.load(std::memory_order_relaxed); }
+void     reset_hc_planar_pf_p28_launches() noexcept { g_hc_planar_pf_p28_launches.store(0u, std::memory_order_relaxed); }
+
+// ---- [P29-W2] MAGNETO_Q4_HC_DOWN_P29W2 (qwen4_mhc.hpp) -----------------------------------------------------------------------------
+bool qwen4_hc_down_p29w2_enabled() noexcept { return hc_down_p29w2_on(); }
+void set_hc_down_p29w2_override(int mode) noexcept {
+    g_hc_down_p29w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      get_hc_down_p29w2_override() noexcept { return g_hc_down_p29w2_override.load(std::memory_order_relaxed); }
+uint64_t get_hc_down_p29w2_launches() noexcept { return g_hc_down_p29w2_launches.load(std::memory_order_relaxed); }
+void     reset_hc_down_p29w2_launches() noexcept { g_hc_down_p29w2_launches.store(0u, std::memory_order_relaxed); }
+
+// ---- [P29-W3] MAGNETO_Q4_HC_DOWN_P29W3 / MAGNETO_Q4_HC_ROUTER_P29W3 (qwen4_mhc.hpp) ------------------------------------------------
+bool qwen4_hc_down_p29w3_enabled() noexcept { return hc_down_p29w3_on(); }
+void qwen4_hc_set_down_p29w3_override_for_test(int mode) noexcept {
+    g_hc_down_p29w3_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_hc_get_down_p29w3_override_for_test() noexcept { return g_hc_down_p29w3_override.load(std::memory_order_relaxed); }
+uint64_t qwen4_hc_down_p29w3_launches_for_test() noexcept {
+    return g_hc_down_p29w3_launches.load(std::memory_order_relaxed);
+}
+void qwen4_hc_reset_down_p29w3_launches_for_test() noexcept { g_hc_down_p29w3_launches.store(0u, std::memory_order_relaxed); }
+
+bool qwen4_hc_router_p29w3_enabled() noexcept { return hc_router_p29w3_on(); }
+void qwen4_hc_set_router_p29w3_override_for_test(int mode) noexcept {
+    g_hc_router_p29w3_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_hc_get_router_p29w3_override_for_test() noexcept {
+    return g_hc_router_p29w3_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_router_p29w3_launches_for_test() noexcept {
+    return g_hc_router_p29w3_launches.load(std::memory_order_relaxed);
+}
+void qwen4_hc_reset_router_p29w3_launches_for_test() noexcept {
+    g_hc_router_p29w3_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- [P29-W5] MAGNETO_Q4_HC_ROUTER_P29W5 / MAGNETO_Q4_HC_DOWN_P29W5 (qwen4_mhc.hpp) ------------------------------------------------
+bool qwen4_hc_router_p29w5_enabled() noexcept { return hc_router_p29w5_knob(); }
+void qwen4_hc_set_router_p29w5_override_for_test(int mode) noexcept {
+    g_hc_router_p29w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_hc_get_router_p29w5_override_for_test() noexcept {
+    return g_hc_router_p29w5_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_router_p29w5_launches_for_test() noexcept {
+    return g_hc_router_p29w5_launches.load(std::memory_order_relaxed);
+}
+void qwen4_hc_reset_router_p29w5_launches_for_test() noexcept {
+    g_hc_router_p29w5_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- [P29-W6] MAGNETO_Q4_HC_ROUTER_P29W6 (qwen4_mhc.hpp) -----------------------------------------------------------------------------
+bool qwen4_hc_router_p29w6_enabled() noexcept { return hc_router_p29w6_knob(); }
+void qwen4_hc_set_router_p29w6_override_for_test(int mode) noexcept {
+    g_hc_router_p29w6_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_hc_get_router_p29w6_override_for_test() noexcept {
+    return g_hc_router_p29w6_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_router_p29w6_launches_for_test() noexcept {
+    return g_hc_router_p29w6_launches.load(std::memory_order_relaxed);
+}
+void qwen4_hc_reset_router_p29w6_launches_for_test() noexcept {
+    g_hc_router_p29w6_launches.store(0u, std::memory_order_relaxed);
+}
+
+uint32_t qwen4_hc_down_p29w5_mode() noexcept { return hc_down_p29w5_knob(); }
+bool     qwen4_hc_down_p29w5_enabled() noexcept { return hc_down_p29w5_knob() != 0u; }
+void     qwen4_hc_set_down_p29w5_override_for_test(int mode) noexcept {
+    g_hc_down_p29w5_override.store(mode < 0 ? -1 : (mode == 0 ? 0 : (mode == 2 ? 2 : 1)), std::memory_order_relaxed);
+}
+int qwen4_hc_get_down_p29w5_override_for_test() noexcept { return g_hc_down_p29w5_override.load(std::memory_order_relaxed); }
+uint64_t qwen4_hc_down_p29w5_launches_for_test() noexcept {
+    return g_hc_down_p29w5_launches.load(std::memory_order_relaxed);
+}
+void qwen4_hc_reset_down_p29w5_launches_for_test() noexcept { g_hc_down_p29w5_launches.store(0u, std::memory_order_relaxed); }
+
+// =====================================================================================================================================
+// [P30] Slice D host API (qwen4_mhc.hpp)
+// =====================================================================================================================================
+// ---- MAGNETO_Q4_HC_BF16_FUSED_P30 ---------------------------------------------------------------------------------------------------
+bool qwen4_hc_bf16_fused_p30_enabled() noexcept { return hc_bf16_p30_on(); }
+void qwen4_hc_set_bf16_fused_p30_override_for_test(int mode) noexcept {
+    g_hc_bf16_p30_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      qwen4_hc_get_bf16_fused_p30_override_for_test() noexcept { return g_hc_bf16_p30_override.load(std::memory_order_relaxed); }
+uint64_t qwen4_hc_bf16_fused_p30_launches_for_test() noexcept { return g_hc_bf16_p30_launches.load(std::memory_order_relaxed); }
+void     qwen4_hc_reset_bf16_fused_p30_launches_for_test() noexcept { g_hc_bf16_p30_launches.store(0u, std::memory_order_relaxed); }
+
+bool hc_bf16_fused_p30_supported(const HcWeights& w, const DeviceView& h, const DeviceView& x_out, const DeviceView* inj_out,
+                                 const DeviceView& workspace, uint32_t num_tokens) noexcept {
+    // hc_collapse additionally requires that neither INT8 shadow is usable and that WMMA-exact / MT_WMMA are not taken; both need the
+    // shadows, which hc_bf16_p30_ok already rejects (any non-null shadow pointer => false), so this predicate is exact.
+    return hc_bf16_p30_ok(w, h, x_out, inj_out, workspace, num_tokens);
+}
+
+Status launch_hc_bf16_fused_p30(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                                const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps) {
+    if (!hc_bf16_p30_ok(w, h, x_out, inj_out, workspace, num_tokens)) {
+        return bad("hc_bf16_fused_p30: unsupported call (knob, T, geometry, INT8 shadows / native w32 present, sizes, alignment or "
+                   "co-residency); nothing was enqueued");
+    }
+    return hc_bf16_p30_launch(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
+}
+
+// ---- MAGNETO_Q4_FITQ_HC_ROUTER_P30 --------------------------------------------------------------------------------------------------
+namespace {
+std::atomic<int>      g_fitq_hc_router_p30_override{-1};
+std::atomic<uint64_t> g_fitq_hc_router_p30_launches{0u};
+std::atomic<uint64_t> g_fitq_hc_router_p30_fused_launches{0u};
+
+bool fitq_hc_router_p30_on() noexcept {
+    const int ov = g_fitq_hc_router_p30_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_FITQ_HC_ROUTER_P30");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
+}
+
+// Validation of the optional FITQ A8 quantizer operands (BEFORE anything is enqueued).
+Status fitq_rq_p30_check(const Q4FitqRotQuantP30* rq, const DeviceView& x, uint32_t T) {
+    if (rq == nullptr || !rq->enabled) return Status::Ok();
+    constexpr uint64_t H = 2048u;
+    if (rq->rot_in == 0u || rq->rot_in > 4096u || (rq->rot_in & (rq->rot_in - 1u)) != 0u) {
+        return bad("fitq_hc_router_p30: rot_in must be a power of two in [1, 4096]");
+    }
+    if (rq->rot_in > 1u && !rq->sign_in.valid()) return bad("fitq_hc_router_p30: rot_in > 1 needs sign_in");
+    if (!fits(x, uint64_t(T) * H * 2u)) return bad("fitq_hc_router_p30: x too small for the quantizer");
+    if (!fits(rq->a_i8, uint64_t(T) * H) || !fits(rq->amax, uint64_t(T) * 4u) || !fits(rq->suma, uint64_t(T) * 4u)) {
+        return bad("fitq_hc_router_p30: a_i8 / amax / suma too small");
+    }
+    return Status::Ok();
+}
+
+Status fitq_rq_p30_launch(HipStream& stream, const Q4FitqRotQuantP30* rq, const DeviceView& x, uint32_t T) {
+    if (rq == nullptr || !rq->enabled) return Status::Ok();
+    kernels::launch_fitq_rotate_quant_a8(stream.native_handle(), x.dev_ptr, rq->rot_in > 1u ? rq->sign_in.dev_ptr : nullptr,
+                                         rq->a_i8.dev_ptr, rq->amax.dev_ptr, rq->suma.dev_ptr, T, 2048u, rq->rot_in);
+    return hip_err(hipGetLastError(), "fitq_hc_router_p30(rotate_quant_a8)");
+}
+}  // namespace
+
+bool qwen4_fitq_hc_router_p30_enabled() noexcept { return fitq_hc_router_p30_on(); }
+void qwen4_set_fitq_hc_router_p30_override_for_test(int mode) noexcept {
+    g_fitq_hc_router_p30_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_fitq_hc_router_p30_override_for_test() noexcept {
+    return g_fitq_hc_router_p30_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_fitq_hc_router_p30_launches_for_test() noexcept {
+    return g_fitq_hc_router_p30_launches.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_fitq_hc_router_p30_fused_launches_for_test() noexcept {
+    return g_fitq_hc_router_p30_fused_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_fitq_hc_router_p30_launches_for_test() noexcept {
+    g_fitq_hc_router_p30_launches.store(0u, std::memory_order_relaxed);
+    g_fitq_hc_router_p30_fused_launches.store(0u, std::memory_order_relaxed);
+}
+
+Status launch_q4_fitq_hc_router_p30(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                                    const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps,
+                                    const Q4HcRouterP28Args& router, const Q4FitqRotQuantP30* rq, bool* out_fused) {
+    if (out_fused != nullptr) *out_fused = false;
+    if (router.x.dev_ptr != x_out.dev_ptr || router.num_tokens != num_tokens) {
+        return bad("fitq_hc_router_p30: router.x must be x_out and router.num_tokens == num_tokens");
+    }
+    if (num_tokens == 0u || num_tokens > 16u) return bad("fitq_hc_router_p30: num_tokens must be 1..16");
+    Q4HcRouterP28Args a = router;
+    a.moe               = Q4RouterDedupP22Moe{};  // FITQ: no W4A8 dedup tables
+    if (!q4_hc_router_p28_supported(a)) return bad("fitq_hc_router_p30: invalid router arguments (q4_hc_router_p28_supported)");
+    if (Status s = fitq_rq_p30_check(rq, x_out, num_tokens); !s.ok()) return s;  // nothing enqueued yet
+    bool fused   = false;
+    bool q_fused = false;
+    if (fitq_hc_router_p30_on()) {
+        // hc_collapse inside an armed P28 tail: the legacy SIMT up + mix slot runs up + mix + router as ONE launch, any other slot runs
+        // the collapse unchanged followed by the bit-identical standalone router (launch_q4_hc_norm_down_router_shared_p28 with
+        // out_dedup_done == nullptr, inlined so that [P30W2] can also arm the quantizer on the tail).
+        Q4HcRouterP28Tail tail;
+        tail.args        = a;
+        tail.want_dedup  = false;
+        tail.quant_p30w2 = (rq != nullptr && rq->enabled) ? rq : nullptr;
+        Status s;
+        {
+            const Q4HcRouterP28Scope scope(tail);
+            s = hc_collapse(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
+        }
+        if (!s.ok()) return s;
+        fused   = tail.fused;
+        q_fused = tail.fused && tail.quant_done_p30w2;
+        if (!fused) {
+            if (Status r = launch_q4_hc_router_shared_p28(stream, a, nullptr); !r.ok()) return r;
+        }
+    } else {
+        if (Status s = hc_collapse(stream, w, h, x_out, inj_out, workspace, num_tokens, eps); !s.ok()) return s;
+        if (Status s = launch_q4_hc_router_shared_p28(stream, a, nullptr); !s.ok()) return s;
+    }
+    if (!q_fused) {
+        if (Status s = fitq_rq_p30_launch(stream, rq, x_out, num_tokens); !s.ok()) return s;
+    }
+    g_fitq_hc_router_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (fused) g_fitq_hc_router_p30_fused_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (out_fused != nullptr) *out_fused = fused;
+    return Status::Ok();
+}
+
+Status launch_q4_fitq_router_finish_p30(HipStream& stream, const Q4HcRouterP28Tail& tail, const Q4FitqRotQuantP30* rq) {
+    const Q4HcRouterP28Args& a = tail.args;
+    if (Status s = fitq_rq_p30_check(rq, a.x, a.num_tokens); !s.ok()) return s;
+    if (!tail.fused) {
+        Q4HcRouterP28Args ra = a;
+        ra.moe               = Q4RouterDedupP22Moe{};
+        if (Status s = launch_q4_hc_router_shared_p28(stream, ra, nullptr); !s.ok()) return s;
+    }
+    // [P30W2] the fused up + mix + router launch already wrote a_i8 / amax / suma for exactly this rq.
+    const bool q_fused = tail.fused && tail.quant_done_p30w2 && rq != nullptr && tail.quant_p30w2 != nullptr &&
+                         p30w2_same_rq(*tail.quant_p30w2, *rq);
+    if (!q_fused) {
+        // [P31W1] a write_y == false fused launch left x only in the armed rq's workspace slab (args.x was not written).
+        const DeviceView xq =
+            (tail.fused && tail.x_staged_p31 && tail.quant_p30w2 != nullptr)
+                ? DeviceView{static_cast<uint8_t*>(tail.quant_p30w2->ws_p30w2.dev_ptr) + kQ4HcQuantP31XStageOff,
+                             uint64_t(a.num_tokens) * kP28RtK * 2u}
+                : a.x;
+        if (Status s = fitq_rq_p30_launch(stream, rq, xq, a.num_tokens); !s.ok()) return s;
+    }
+    g_fitq_hc_router_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    if (tail.fused) g_fitq_hc_router_p30_fused_launches.fetch_add(1u, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+// ---- MAGNETO_Q4_PF_HC_SP_P30 --------------------------------------------------------------------------------------------------------
+namespace {
+std::atomic<int>      g_pf_hc_sp_p30_override{-1};
+std::atomic<uint64_t> g_pf_hc_sp_p30_launches{0u};
+
+bool pf_hc_sp_p30_on() noexcept {
+    const int ov = g_pf_hc_sp_p30_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_HC_SP_P30");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';  // [P30] pruned to opt-in default 0 (parity bug + PF regression)
+    }();
+    return enabled;
+}
+
+bool sp_p30_range_ok(uint32_t full, uint32_t off, uint32_t cnt) noexcept {
+    return full >= kQ4HcSpP30MinTokens && full <= 65535u && cnt != 0u && off < full && cnt <= full - off;
+}
+}  // namespace
+
+bool q4_pf_hc_sp_p30_enabled() noexcept { return pf_hc_sp_p30_on(); }
+void qwen4_set_pf_hc_sp_p30_override_for_test(int mode) noexcept {
+    g_pf_hc_sp_p30_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int      qwen4_get_pf_hc_sp_p30_override_for_test() noexcept { return g_pf_hc_sp_p30_override.load(std::memory_order_relaxed); }
+uint64_t qwen4_pf_hc_sp_p30_launches_for_test() noexcept { return g_pf_hc_sp_p30_launches.load(std::memory_order_relaxed); }
+void     qwen4_reset_pf_hc_sp_p30_launches_for_test() noexcept { g_pf_hc_sp_p30_launches.store(0u, std::memory_order_relaxed); }
+
+bool hc_read_f_sp_p30_supported(const HcWeights& w, const DeviceView& h, const DeviceView& x_out, const DeviceView* inj_out,
+                                const DeviceView& workspace, uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt) noexcept {
+    if (!pf_hc_sp_p30_on() || !sp_p30_range_ok(full_tokens, row_off, row_cnt)) return false;
+    return hc_read_f_tokens_p21_supported(w, h, x_out, inj_out, workspace, full_tokens, row_off, row_cnt);
+}
+
+bool hc_write_read_f_sp_p30_supported(const HcWeights& w, const DeviceView& h, const DeviceView& y, Q4DType y_dtype,
+                                      const DeviceView& inj, const DeviceView& x_out, const DeviceView& workspace,
+                                      uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt) noexcept {
+    if (!pf_hc_sp_p30_on() || !sp_p30_range_ok(full_tokens, row_off, row_cnt)) return false;
+    return hc_write_read_f_tokens_p21_supported(w, h, y, y_dtype, inj, x_out, workspace, full_tokens, row_off, row_cnt);
+}
+
+Status launch_hc_read_f_sp_p30(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                               const DeviceView* inj_out, const DeviceView& workspace, uint32_t full_tokens, uint32_t row_off,
+                               uint32_t row_cnt, float eps) {
+    if (!hc_read_f_sp_p30_supported(w, h, x_out, inj_out, workspace, full_tokens, row_off, row_cnt)) {
+        return bad("read_f sp_p30: unsupported slice (knob, T < 512, range, or the unsliced full-T call is not the W16 pair); "
+                   "nothing was enqueued");
+    }
+    const Status s = launch_hc_read_f_tokens_p21(stream, w, h, x_out, inj_out, workspace, full_tokens, row_off, row_cnt, eps);
+    if (s.ok()) g_pf_hc_sp_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    return s;
+}
+
+Status launch_hc_write_read_f_sp_p30(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& y,
+                                     Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out, const DeviceView& workspace,
+                                     uint32_t full_tokens, uint32_t row_off, uint32_t row_cnt, float eps) {
+    if (!hc_write_read_f_sp_p30_supported(w, h, y, y_dtype, inj, x_out, workspace, full_tokens, row_off, row_cnt)) {
+        return bad("write_read_f sp_p30: unsupported slice (knob, T < 512, range, or the unsliced full-T call is not the W16 pair); "
+                   "nothing was enqueued");
+    }
+    const Status s =
+        launch_hc_write_read_f_tokens_p21(stream, w, h, y, y_dtype, inj, x_out, workspace, full_tokens, row_off, row_cnt, eps);
+    if (s.ok()) g_pf_hc_sp_p30_launches.fetch_add(1u, std::memory_order_relaxed);
+    return s;
+}
+
+
+// ---- [P30W2] MAGNETO_Q4_HC_QUANT1_FUSE_P30W2 (qwen4_mhc.hpp) --------------------------------------------------------------------
+bool qwen4_hc_quant1_fuse_p30w2_enabled() noexcept { return hc_quant1_p30w2_on(); }
+void qwen4_set_hc_quant1_fuse_p30w2_override_for_test(int mode) noexcept {
+    g_hc_quant1_p30w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_hc_quant1_fuse_p30w2_override_for_test() noexcept {
+    return g_hc_quant1_p30w2_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_quant1_fuse_p30w2_router_launches_for_test() noexcept {
+    return g_hc_quant1_p30w2_router_launches.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_quant1_fuse_p30w2_read_launches_for_test() noexcept {
+    return g_hc_quant1_p30w2_read_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_hc_quant1_fuse_p30w2_launches_for_test() noexcept {
+    g_hc_quant1_p30w2_router_launches.store(0u, std::memory_order_relaxed);
+    g_hc_quant1_p30w2_read_launches.store(0u, std::memory_order_relaxed);
+}
+uint64_t q4_hc_quant1_p30w2_ws_bytes() noexcept { return kQ4HcQuantP30W2WsBytes; }
+bool     q4_hc_quant1_p30w2_supported(const Q4FitqRotQuantP30& rq, const DeviceView& x, uint32_t num_tokens) noexcept {
+    return p30w2_quant_ok(rq, x, num_tokens);
+}
+
+// ---- [P31W1] MAGNETO_Q4_HC_QUANT_P31 (qwen4_mhc.hpp) ----------------------------------------------------------------------------
+bool qwen4_hc_quant_p31_enabled() noexcept { return hc_quant_p31_on(); }
+void qwen4_set_hc_quant_p31_override_for_test(int mode) noexcept {
+    g_hc_quant_p31_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_hc_quant_p31_override_for_test() noexcept { return g_hc_quant_p31_override.load(std::memory_order_relaxed); }
+uint64_t qwen4_hc_quant_p31_router_launches_for_test() noexcept {
+    return g_hc_quant_p31_router_launches.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_quant_p31_read_launches_for_test() noexcept { return g_hc_quant_p31_read_launches.load(std::memory_order_relaxed); }
+uint64_t qwen4_hc_quant_p31_noy_launches_for_test() noexcept { return g_hc_quant_p31_noy_launches.load(std::memory_order_relaxed); }
+void     qwen4_reset_hc_quant_p31_launches_for_test() noexcept {
+    g_hc_quant_p31_router_launches.store(0u, std::memory_order_relaxed);
+    g_hc_quant_p31_read_launches.store(0u, std::memory_order_relaxed);
+    g_hc_quant_p31_noy_launches.store(0u, std::memory_order_relaxed);
+}
+uint64_t q4_hc_quant_p31_ws_bytes() noexcept { return kQ4HcQuantP31WsBytes; }
+bool     q4_hc_quant_p31_supported(const Q4FitqRotQuantP30& rq, const DeviceView& x, uint32_t num_tokens) noexcept {
+    return p30w2_quant_ok(rq, x, num_tokens) && p31_quant_mode(rq) != 0u;
+}
+bool q4_hc_quant_p31_skips_y(const Q4FitqRotQuantP30& rq, const DeviceView& x, uint32_t num_tokens) noexcept {
+    return p30w2_quant_ok(rq, x, num_tokens) && p31_quant_mode(rq) == 2u;
+}
+
+// ---- [P31W2] MAGNETO_Q4_HC_DOWN_DEC_P31W2 / MAGNETO_Q4_HC_NORM_DOWN_PF_P31W2 (qwen4_mhc.hpp) --------------------------------------
+bool qwen4_hc_down_dec_p31w2_enabled() noexcept { return hc_down_dec_p31w2_on(); }
+void qwen4_set_hc_down_dec_p31w2_override_for_test(int mode) noexcept {
+    g_hc_down_dec_p31w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_hc_down_dec_p31w2_override_for_test() noexcept {
+    return g_hc_down_dec_p31w2_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_down_dec_p31w2_launches_for_test() noexcept {
+    return g_hc_down_dec_p31w2_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_hc_down_dec_p31w2_launches_for_test() noexcept {
+    g_hc_down_dec_p31w2_launches.store(0u, std::memory_order_relaxed);
+}
+bool qwen4_hc_norm_down_pf_p31w2_enabled() noexcept { return hc_norm_down_pf_p31w2_on(); }
+void qwen4_set_hc_norm_down_pf_p31w2_override_for_test(int mode) noexcept {
+    g_hc_norm_down_pf_p31w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_hc_norm_down_pf_p31w2_override_for_test() noexcept {
+    return g_hc_norm_down_pf_p31w2_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_hc_norm_down_pf_p31w2_launches_for_test() noexcept {
+    return g_hc_norm_down_pf_p31w2_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_hc_norm_down_pf_p31w2_launches_for_test() noexcept {
+    g_hc_norm_down_pf_p31w2_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- [P32] MAGNETO_Q4_MHC_DEC_OPT_P32 (qwen4_mhc.hpp) ----
+bool qwen4_mhc_dec_opt_p32_enabled() noexcept { return mhc_dec_opt_p32_on(); }
+void qwen4_set_mhc_dec_opt_p32_override_for_test(int mode) noexcept {
+    g_mhc_dec_opt_p32_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_mhc_dec_opt_p32_override_for_test() noexcept {
+    return g_mhc_dec_opt_p32_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_mhc_dec_opt_p32_launches_for_test() noexcept {
+    return g_mhc_dec_opt_p32_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_mhc_dec_opt_p32_launches_for_test() noexcept {
+    g_mhc_dec_opt_p32_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- [P33] MAGNETO_Q4_MHC_DOWN_WMMA_P33 / MAGNETO_Q4_MHC_UP_OPT_P33 (qwen4_mhc.hpp) ----
+bool qwen4_mhc_down_wmma_p33_enabled() noexcept { return mhc_down_wmma_p33_on(); }
+void qwen4_set_mhc_down_wmma_p33_override_for_test(int mode) noexcept {
+    g_mhc_down_wmma_p33_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_mhc_down_wmma_p33_override_for_test() noexcept {
+    return g_mhc_down_wmma_p33_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_mhc_down_wmma_p33_launches_for_test() noexcept {
+    return g_mhc_down_wmma_p33_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_mhc_down_wmma_p33_launches_for_test() noexcept {
+    g_mhc_down_wmma_p33_launches.store(0u, std::memory_order_relaxed);
+}
+bool qwen4_mhc_up_opt_p33_enabled() noexcept { return mhc_up_opt_p33_on(); }
+void qwen4_set_mhc_up_opt_p33_override_for_test(int mode) noexcept {
+    g_mhc_up_opt_p33_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+int qwen4_get_mhc_up_opt_p33_override_for_test() noexcept {
+    return g_mhc_up_opt_p33_override.load(std::memory_order_relaxed);
+}
+uint64_t qwen4_mhc_up_opt_p33_launches_for_test() noexcept {
+    return g_mhc_up_opt_p33_launches.load(std::memory_order_relaxed);
+}
+void qwen4_reset_mhc_up_opt_p33_launches_for_test() noexcept {
+    g_mhc_up_opt_p33_launches.store(0u, std::memory_order_relaxed);
+}
+
+Q4HcQuant1P30W2Scope::Q4HcQuant1P30W2Scope(Q4HcQuant1P30W2Tail& tail) noexcept : prev_(g_p30w2_qtail) {
+    tail.fused    = false;
+    g_p30w2_qtail = &tail;
+}
+Q4HcQuant1P30W2Scope::~Q4HcQuant1P30W2Scope() { g_p30w2_qtail = prev_; }
+
+Status launch_hc_quant1_finish_p30w2(HipStream& stream, const Q4HcQuant1P30W2Tail& tail) {
+    if (tail.fused || !tail.rq.enabled) return Status::Ok();
+    if (Status s = fitq_rq_p30_check(&tail.rq, tail.x, tail.num_tokens); !s.ok()) return s;
+    return fitq_rq_p30_launch(stream, &tail.rq, tail.x, tail.num_tokens);
+}
+
+Status launch_hc_read_quant1_p30w2(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                                   const DeviceView* inj_out, const DeviceView& workspace, uint32_t num_tokens, float eps,
+                                   const Q4FitqRotQuantP30& rq, bool* out_fused) {
+    if (out_fused != nullptr) *out_fused = false;
+    if (Status s = fitq_rq_p30_check(&rq, x_out, num_tokens); !s.ok()) return s;  // nothing enqueued yet
+    Q4HcQuant1P30W2Tail tail;
+    tail.rq         = rq;
+    tail.x          = x_out;
+    tail.num_tokens = num_tokens;
+    Status s;
+    {
+        const Q4HcQuant1P30W2Scope scope(tail);
+        s = hc_collapse(stream, w, h, x_out, inj_out, workspace, num_tokens, eps);
+    }
+    if (!s.ok()) return s;
+    if (Status f = launch_hc_quant1_finish_p30w2(stream, tail); !f.ok()) return f;
+    if (out_fused != nullptr) *out_fused = tail.fused;
+    return Status::Ok();
 }
 
 } // namespace magneto::qwen4

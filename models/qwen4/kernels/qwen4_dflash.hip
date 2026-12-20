@@ -30,9 +30,13 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "qwen4_dflash.hpp"  // [P27] models/qwen4/kernels/qwen4_dflash.hpp (same directory; NOT the src/ drafter header)
+
 namespace magneto::qwen4 {
 
 namespace {
+std::atomic<int>      g_dflash_fuse_p27_override{-1};
+std::atomic<uint64_t> g_dflash_fuse_p27_launches{0};
 std::atomic<int>      g_dflash_w13_override{-1};
 std::atomic<int>      g_dflash_fuse_q8_w14_override{-1};
 std::atomic<uint64_t> g_dflash_fuse_q8_w14_launches{0};
@@ -44,7 +48,30 @@ std::atomic<int>      g_dflash_fuse_p19_override{-1};
 std::atomic<uint64_t> g_dflash_fuse_p19_launches{0};
 std::atomic<int>      g_dflash_kern_p25_override{-1};
 std::atomic<uint64_t> g_dflash_kern_p25_launches{0};
+std::atomic<int>      g_df_attn_1pass_p29w4_override{-1};
+std::atomic<uint64_t> g_df_attn_1pass_p29w4_launches{0};
 } // namespace
+
+// [P29W4] MAGNETO_Q4_DF_ATTN_1PASS_P29W4 (default 1; a value starting with '0' disables). Read ONCE per process
+// (HipGraph-invariant); host test override wins. See models/qwen4/kernels/qwen4_dflash.hpp [P29W4] (1A).
+void qwen4_set_df_attn_1pass_p29w4_override_for_test(int mode) noexcept {
+    g_df_attn_1pass_p29w4_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool qwen4_df_attn_1pass_p29w4_enabled() noexcept {
+    const int ov = g_df_attn_1pass_p29w4_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = qwen4_p29w4_knob_parse(std::getenv("MAGNETO_Q4_DF_ATTN_1PASS_P29W4")) != 0;
+    return enabled;
+}
+
+uint64_t qwen4_df_attn_1pass_p29w4_launches_for_test() noexcept {
+    return g_df_attn_1pass_p29w4_launches.load(std::memory_order_relaxed);
+}
+
+void qwen4_reset_df_attn_1pass_p29w4_launches_for_test() noexcept {
+    g_df_attn_1pass_p29w4_launches.store(0u, std::memory_order_relaxed);
+}
 
 // [P25] `MAGNETO_Q4_DF_KERN_P25` (default 1; "0" disables): faster 0-bit-diff DFlash2 5-layer block kernels
 // (software-pipelined Q4_0 linears with prefetched scales & activations, 2-slot parallel SwiGLU->Q8_0, single-barrier
@@ -78,6 +105,37 @@ void q4_dflash_reset_kern_p25_launches_for_test() noexcept {
 
 void q4_dflash_kern_p25_bump_launch_for_internal() noexcept {
     g_dflash_kern_p25_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+// [P27] `MAGNETO_Q4_DF_FUSE_P27` (default 1 = all P27 kernels; "0" disables; else a k_dflash_p27::kP27* mask, see
+// models/qwen4/kernels/qwen4_dflash.hpp). Read ONCE per process (HipGraph-invariant); host test override wins.
+void qwen4_dflash_set_fuse_p27_override_for_test(int mode) {
+    g_dflash_fuse_p27_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+}
+
+int qwen4_dflash_get_fuse_p27_override_for_test() noexcept {
+    return g_dflash_fuse_p27_override.load(std::memory_order_relaxed);
+}
+
+uint32_t q4_dflash_fuse_p27_mask() noexcept {
+    const int ov = g_dflash_fuse_p27_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return k_dflash_p27::p27_mask_from_value(static_cast<long>(ov));
+    static const uint32_t mask = k_dflash_p27::p27_mask_from_env(std::getenv("MAGNETO_Q4_DF_FUSE_P27"));
+    return mask;
+}
+
+bool q4_dflash_fuse_p27_enabled() noexcept { return q4_dflash_fuse_p27_mask() != 0u; }
+
+uint64_t q4_dflash_fuse_p27_launches_for_test() noexcept {
+    return g_dflash_fuse_p27_launches.load(std::memory_order_relaxed);
+}
+
+void q4_dflash_reset_fuse_p27_launches_for_test() noexcept {
+    g_dflash_fuse_p27_launches.store(0u, std::memory_order_relaxed);
+}
+
+void q4_dflash_fuse_p27_bump_launch_for_internal() noexcept {
+    g_dflash_fuse_p27_launches.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // [P19-W3] `MAGNETO_Q4_DF_FUSE_P19` (default 1; "0" disables): the draft-KV ingest's 5 per-layer K-norm + RoPE + ring-write
@@ -183,6 +241,9 @@ bool q4_dflash_fuse_q8_w14_enabled() noexcept {
 uint64_t q4_dflash_fuse_q8_w14_launches_for_test() noexcept {
     return g_dflash_fuse_q8_w14_launches.load(std::memory_order_relaxed);
 }
+
+// [P32] counter of the F32-output linears (defined in qwen4_dflash_q8.hip, same device library; declared in qwen4_dflash_q8.hpp).
+void q4_df_tp2_f32_ar_p32_bump_launch_for_internal() noexcept;
 
 } // namespace magneto::qwen4
 
@@ -366,9 +427,12 @@ __device__ __forceinline__ float ld_w_scale(const uint16_t* p) { return __half2f
 // ---------------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kUgLin = 4u;  // groups in flight per wave iteration
 
+// [P32] kF32: the raw split-K sum is stored as F32 (`out` is a float[M, N]) instead of its BF16 RNE (MAGNETO_Q4_DF_TP2_F32_AR_P32);
+// kF32 == false is the unchanged BF16 kernel (the accumulation / reduction order is shared).
+template <bool kF32>
 __global__ __launch_bounds__(128) void k_q8_linear(const int8_t* __restrict__ a8, const float* __restrict__ as_t,
                                                    const int8_t* __restrict__ w8, const uint16_t* __restrict__ ws,
-                                                   uint16_t* __restrict__ out, uint32_t M, uint32_t N, uint32_t K) {
+                                                   void* __restrict__ out_v, uint32_t M, uint32_t N, uint32_t K) {
     const uint32_t nt = blockIdx.x;
     if (nt * 16u >= N) return;  // 2048-wave-stall padding block (uniform, before any barrier)
     const uint32_t mt   = blockIdx.y;
@@ -414,7 +478,14 @@ __global__ __launch_bounds__(128) void k_q8_linear(const int8_t* __restrict__ a8
     for (uint32_t idx = threadIdx.x; idx < 256u; idx += 128u) {
         const float    v   = ((red[0][idx] + red[1][idx]) + red[2][idx]) + red[3][idx];
         const uint32_t row = mt * 16u + (idx >> 4u);
-        if (row < M) out[static_cast<uint64_t>(row) * N + static_cast<uint64_t>(nt) * 16u + (idx & 15u)] = f32_to_bf16_rne(v);
+        if (row < M) {
+            const uint64_t o = static_cast<uint64_t>(row) * N + static_cast<uint64_t>(nt) * 16u + (idx & 15u);
+            if constexpr (kF32) {
+                static_cast<float*>(out_v)[o] = v;
+            } else {
+                static_cast<uint16_t*>(out_v)[o] = f32_to_bf16_rne(v);
+            }
+        }
     }
 }
 
@@ -1220,6 +1291,170 @@ __global__ __launch_bounds__(2u * kW * 32u, (kW == 8u ? 1 : 2)) void k_q4_swiglu
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [P27] `MAGNETO_Q4_DF_FUSE_P27` (see models/qwen4/kernels/qwen4_dflash.hpp for the design notes).
+//   p27_q4_tile_acc: ONE 16 x 16 Q4_0 tile chain of one wave over its split-K slice [sb0, sb0 + nsb) superblocks, with the
+//   weights, weight scales, activation fragments and activation scales of superblock i + 1 all issued before the FMAs of
+//   superblock i (the legacy k_q4_linear loaded the activations of superblock i AFTER issuing superblock i + 1; gfx12 retires
+//   loads in order, so its wait on them also drained the prefetch). The arithmetic is q4_superblock_fma on the same values in
+//   the same ascending group order => acc is bit-identical to k_q4_linear<kW> / the w13 / p25 pair variants.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Q4ActStageP27 {
+    uint4 a[4];   // activation fragments of the 4 groups of one superblock
+    float sa[4];  // their activation scales
+};
+
+__device__ __forceinline__ void p27_q4_tile_acc(float (&acc)[8], const Q4Tile& tw, const uint4* aq, const float* asr, bool a_ok,
+                                                uint32_t sb0, uint32_t nsb) {
+    Q4Stage       cw{};
+    Q4ActStageP27 ca{};
+    if (nsb != 0u) {
+        q4_load_stage(cw, tw, sb0);
+        q4_load_act(ca.a, ca.sa, aq, asr, a_ok, sb0);
+    }
+    for (uint32_t i = 0u; i < nsb; ++i) {
+        Q4Stage       nw{};
+        Q4ActStageP27 na{};
+        if (i + 1u < nsb) {
+            q4_load_stage(nw, tw, sb0 + i + 1u);
+            q4_load_act(na.a, na.sa, aq, asr, a_ok, sb0 + i + 1u);
+        }
+        q4_superblock_fma(acc, cw, ca.a, ca.sa);
+        cw = nw;
+        ca = na;
+    }
+}
+
+// == k_q4_linear<kW> (same grid / block / split / LDS reduction / epilogue), main loop = p27_q4_tile_acc.
+template <uint32_t kW>
+__global__ __launch_bounds__(kW * 32u) void k_p27_q4_linear(const int8_t* __restrict__ a8, const float* __restrict__ as_t,
+                                                            const uint8_t* __restrict__ w4, const uint16_t* __restrict__ ws,
+                                                            uint16_t* __restrict__ out, uint32_t M, uint32_t N, uint32_t K) {
+    const uint32_t nt = blockIdx.x;
+    if (nt * 16u >= N) return;  // 2048-wave-stall padding block (uniform, before any barrier)
+    const uint32_t mt   = blockIdx.y;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t fr   = lane & 15u;
+    const uint32_t h    = lane >> 4u;
+    const uint32_t G    = K / kGroup;
+    const uint32_t nsb  = (G / kW) >> 2;  // superblocks per wave
+    const uint32_t sb0  = wave * nsb;
+    const bool     a_ok = (mt * 16u + fr) < M;
+
+    const Q4Tile tw  = q4_tile(w4, ws, static_cast<uint64_t>(nt) * 16u, fr, h, K, G);
+    const uint4* aq  = reinterpret_cast<const uint4*>(a8 + (static_cast<uint64_t>(mt) * 16u + fr) * K) + h;
+    const float* asr = as_t + static_cast<uint64_t>(mt) * G * kMTile + fr;
+
+    float acc[8];
+#pragma unroll
+    for (uint32_t j = 0; j < 8u; ++j) acc[j] = 0.0f;
+    p27_q4_tile_acc(acc, tw, aq, asr, a_ok, sb0, nsb);
+
+    __shared__ float red[kW][256];  // [wave][n_local * 16 + m_local]
+#pragma unroll
+    for (uint32_t j = 0; j < 8u; ++j) red[wave][(h * 8u + j) * 16u + fr] = acc[j];
+    lds_barrier();
+    for (uint32_t idx = threadIdx.x; idx < 256u; idx += kW * 32u) {
+        const uint32_t m_l = idx >> 4u, n_l = idx & 15u;  // consecutive threads -> consecutive output columns
+        const uint32_t row = mt * 16u + m_l;
+        if (row < M) {  // padded rows are never stored (their sums are never read)
+            const uint32_t ri = n_l * 16u + m_l;
+            float          v  = red[0][ri];
+#pragma unroll
+            for (uint32_t w = 1; w < kW; ++w) v += red[w][ri];
+            out[static_cast<uint64_t>(row) * N + static_cast<uint64_t>(nt) * 16u + n_l] = f32_to_bf16_rne(v);
+        }
+    }
+}
+
+// == k_q4_swiglu_gu_q8_w14<kW> (same grid: one block per 32-column Q8_0 group x M tile; same kW split; same reduction order and
+// epilogue), block = 4 units x kW waves: unit u -> tile (u >> 1) of the group (columns [32 g_out + 16 (u >> 1), +16)), matrix
+// (u & 1) (0 = gate rows [0, I), 1 = up rows [I, 2I)). Every (tile, gate | up) partial is the W14 chain of that tile / matrix
+// (W14's w13 pair loop and p27_q4_tile_acc perform the identical q4_group_fma sequence over the identical slice).
+template <uint32_t kW>
+__global__ __launch_bounds__(4u * kW * 32u) void k_p27_swiglu_gu_q8(const int8_t* __restrict__ a8,
+                                                                    const float* __restrict__ as_t,
+                                                                    const uint8_t* __restrict__ w4,
+                                                                    const uint16_t* __restrict__ ws,
+                                                                    int8_t* __restrict__ out_q8,
+                                                                    float* __restrict__ out_as_t, uint32_t M, uint32_t I,
+                                                                    uint32_t K) {
+    constexpr uint32_t kUnits   = 4u;
+    constexpr uint32_t kThreads = kUnits * kW * 32u;
+    constexpr uint32_t kWaves   = kUnits * kW;
+    static_assert(kWaves >= 16u, "one wave per padded M-tile row in the Q8_0 epilogue");
+    const uint32_t g_out = blockIdx.x;
+    if (g_out * 32u >= I) return;  // 2048-wave-stall padding block (uniform, before any barrier)
+    const uint32_t mt   = blockIdx.y;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t unit = wave / kW;          // 0 .. 3
+    const uint32_t wl   = wave - unit * kW;  // split-K wave 0 .. kW - 1
+    const uint32_t tile = unit >> 1u;        // 0: tile 2 g_out, 1: tile 2 g_out + 1
+    const uint32_t fr   = lane & 15u;
+    const uint32_t h    = lane >> 4u;
+    const uint32_t G    = K / kGroup;
+    const uint32_t nsb  = (G / kW) >> 2;  // == 2 * W14's pairs per wave (K % 512 == 0)
+    const uint32_t sb0  = wl * nsb;
+    const bool     a_ok = (mt * 16u + fr) < M;
+
+    const uint64_t row0 = ((unit & 1u) != 0u ? static_cast<uint64_t>(I) : 0u) + (2u * static_cast<uint64_t>(g_out) + tile) * 16u;
+    const Q4Tile   tw   = q4_tile(w4, ws, row0, fr, h, K, G);
+    const uint4*   aq   = reinterpret_cast<const uint4*>(a8 + (static_cast<uint64_t>(mt) * 16u + fr) * K) + h;
+    const float*   asr  = as_t + static_cast<uint64_t>(mt) * G * kMTile + fr;
+
+    float acc[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) acc[j] = 0.0f;
+    p27_q4_tile_acc(acc, tw, aq, asr, a_ok, sb0, nsb);
+
+    __shared__ float    red[kUnits][kW][256];  // [unit][wave][n_local * 16 + m_local]: 16 KiB at kW = 4
+    __shared__ uint16_t s_mid[16][32];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) red[unit][wl][(h * 8u + j) * 16u + fr] = acc[j];
+    lds_barrier();
+
+    // W14 epilogue (q4_swiglu_gu_tile_w13<kW, true>) for both tiles: idx = tile * 256 + m_l * 16 + n_l.
+    for (uint32_t idx = tid; idx < 2u * 256u; idx += kThreads) {
+        const uint32_t s   = idx >> 8u;
+        const uint32_t i   = idx & 255u;
+        const uint32_t m_l = i >> 4u, n_l = i & 15u;
+        const uint32_t ri  = n_l * 16u + m_l;
+        float          vg  = red[2u * s][0][ri];
+        float          vu  = red[2u * s + 1u][0][ri];
+#pragma unroll
+        for (uint32_t w = 1u; w < kW; ++w) {
+            vg += red[2u * s][w][ri];
+            vu += red[2u * s + 1u][w][ri];
+        }
+        const float    g   = bf16_round(vg);
+        const float    u   = bf16_round(vu);
+        const float    sv  = g / (1.0f + expf(-g));
+        const uint32_t row = mt * 16u + m_l;
+        if (row < M) s_mid[m_l][s * 16u + n_l] = f32_to_bf16_rne(sv * u);
+    }
+    lds_barrier();
+
+    // W14 Q8_0 quantization verbatim (rows >= M: f = 0 => int8 0 / scale 0.0f); one wave per row (kWaves >= 16).
+    const uint32_t G_out = I / kGroup;
+    for (uint32_t r = wave; r < 16u; r += kWaves) {
+        const uint32_t row  = mt * 16u + r;
+        const float    f    = (row < M) ? bf_lo_f(static_cast<uint32_t>(s_mid[r][lane])) : 0.0f;
+        float          amax = fabsf(f);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float d   = amax / 127.0f;
+        const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        int         q   = __float2int_rn(f * inv);
+        q               = q > 127 ? 127 : (q < -127 ? -127 : q);
+        out_q8[static_cast<uint64_t>(row) * I + static_cast<uint64_t>(g_out) * kGroup + lane] =
+            static_cast<int8_t>(q);
+        if (lane == 0u) out_as_t[(static_cast<uint64_t>(mt) * G_out + g_out) * kMTile + r] = d;
+    }
+}
+
 // =====================================================================================================================
 // [P16-W15] Fused DFlash2 producer + Q8_0 activation quantization (MAGNETO_Q4_DFLASH_FUSE_ACTQ8_W15).
 //
@@ -1731,15 +1966,43 @@ __device__ __forceinline__ void w16_merge_wave_half(float2 ml1, float4 o1, float
     m0                = m_new;
 }
 
+// [P29W4] agent-scope release fence of the one-pass split combine (kOnePass below): this thread's partial (m, l, acc) global
+// stores are complete at device (L2) scope before the workgroup's ticket. There is deliberately NO acquire counterpart: an
+// agent-scope acquire fence lowers to `global_inv` on gfx1201; the last arrival instead reads the partials with
+// `__hip_atomic_load(RELAXED, AGENT)` (device-coherent, bypasses the non-coherent L0) -- same scheme as
+// k_fitq_dense_packed_fused_sk (core/kernels/moe_fitq.hip).
+__device__ __forceinline__ void w16_release_agent() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
+    __threadfence();
+#endif
+}
+
 // Stage 1 (splits > 1: partial (m, l, acc) per split) or the whole attention (splits == 1: BF16 -> Q8_0 epilogue).
 // grid (num_kv_heads * gqa_chunks, splits, ceil(T / 8)), block 256. Block (blockIdx.z == 0, split 0) also zeroes the padded
 // rows [T, Mpad) of its (up to 4) Q heads when splits == 1 (comb_q8 does it for splits > 1).
+// [P29W4] kOnePass (MAGNETO_Q4_DF_ATTN_1PASS_P29W4, launched only for splits > 1): the split combine moves into THIS launch.
+// Every workgroup writes its partials exactly like the two-kernel path, then (agent release fence in every thread, LDS barrier)
+// thread 0 bumps the workgroup group's self-resetting counter `counters[blockIdx.x * gridDim.z + blockIdx.z]` (agent-scope
+// RELAXED fetch_add). The workgroup that observes num_splits - 1 is the last split of its (heads, row block): it resets the
+// counter to 0 (relaxed agent store; the next launch on the stream starts from 0, so graph replays need no reset node) and runs
+// -- with NO acquire fence (it would lower to `global_inv` on gfx1201 => this kernel emits zero global_inv) -- reading every
+// split's out_ml (8 B) / out_acc (16 B as 2 x 8 B) via __hip_atomic_load(RELAXED, AGENT) (device-coherent, bypasses the
+// non-coherent L0; the release fences drained them to L2 before the tickets; bit patterns reinterpreted unchanged) --
+// k_p25_block_attn_comb_q8's per-(head, row) combine (== k_w16_block_attn_comb_q8 bit for bit: same ascending split loop, same
+// skip test, o * a + acc * b, o / l, core f32_to_bf16, amax of the BF16 group, d = amax / 127, rint + clamp) for its up to 4 heads x
+// up to 8 rows, one wave per (head, row). The padded rows [T, Mpad) are zeroed by the (split 0, row block 0) workgroup at entry
+// (== the splits == 1 rule; nothing else writes them). No spin anywhere: never deadlocks whatever the workgroup schedule.
+template <bool kOnePass>
 __global__ __launch_bounds__(256, 4) void k_w16_block_attn_s1_q8(
     const uint16_t* __restrict__ q_rot, const uint16_t* __restrict__ kv_k, const uint16_t* __restrict__ kv_v,
     float2* __restrict__ out_ml, float* __restrict__ out_acc, uint16_t* __restrict__ out_attn, int8_t* __restrict__ a8,
     float* __restrict__ as_t, uint32_t T, uint32_t Mpad, uint32_t pos0_arg, uint32_t valid_pos_lo_arg,
     uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t ring_cap, uint32_t window,
-    uint32_t num_splits, float attn_scale_log2, const W16StepParams* d_step_params, bool is_causal) {
+    uint32_t num_splits, float attn_scale_log2, const W16StepParams* d_step_params, bool is_causal,
+    uint32_t* __restrict__ counters) {
+    (void)counters;
     if (num_kv_heads == 0u) return;
     const uint32_t gqa = num_q_heads / num_kv_heads;
     if (gqa == 0u) return;
@@ -1760,7 +2023,7 @@ __global__ __launch_bounds__(256, 4) void k_w16_block_attn_s1_q8(
     const uint32_t q_dim  = num_q_heads * head_dim;
     const uint32_t G32    = q_dim / kGroup;
 
-    if (num_splits == 1u && sp == 0u && blockIdx.z == 0u) {  // block-uniform padded-row zeroing
+    if ((num_splits == 1u || kOnePass) && sp == 0u && blockIdx.z == 0u) {  // block-uniform padded-row zeroing
         const uint32_t nh     = (gqa - g_base) < 4u ? (gqa - g_base) : 4u;
         const uint32_t c0     = (hk * gqa + g_base) * head_dim;
         const uint32_t ncol   = nh * head_dim;
@@ -1957,6 +2220,91 @@ __global__ __launch_bounds__(256, 4) void k_w16_block_attn_s1_q8(
                     const uint64_t ml_idx = (static_cast<uint64_t>(hq) * num_splits + sp) * T + r;
                     if (lane == 0u) out_ml[ml_idx] = make_float2(m_acc[qi], l_acc[qi]);
                     *reinterpret_cast<float4*>(out_acc + ml_idx * head_dim + d4) = o_acc[qi];
+                }
+            }
+        }
+    }
+
+    if constexpr (kOnePass) {
+        if (num_splits > 1u) {  // grid-uniform
+            __shared__ uint32_t s_last;
+            w16_release_agent();  // every thread: its partial stores above are visible at agent scope
+            lds_barrier();        // ... before thread 0's counter bump below
+            if (tid == 0u) {
+                uint32_t* const ctr  = counters + (static_cast<uint64_t>(blockIdx.x) * gridDim.z + blockIdx.z);
+                const uint32_t  old  = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const bool      last = (old == num_splits - 1u);
+                if (last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // self-reset
+                s_last = last ? 1u : 0u;
+            }
+            lds_barrier();
+            // block-uniform: another split finishes this (heads, row block). NO acquire fence on purpose (global_inv on
+            // gfx1201): the partials below are read with agent-scope relaxed atomic loads (L0 bypass).
+            if (s_last == 0u) return;
+
+            // == k_p25_block_attn_comb_q8 (== k_w16_block_attn_comb_q8) for (hq, r) in heads [g_base, g_base + nh) x rows
+            // [r_blk, r_hi); one wave per (head, row) pair, wave-uniform loop (the amax butterfly needs the whole wave).
+            const uint32_t nh    = (gqa - g_base) < 4u ? (gqa - g_base) : 4u;
+            const uint32_t r_hi  = min(r_blk + 8u, T);
+            const uint32_t nr    = r_hi - r_blk;
+            const uint32_t npair = nh * nr;
+            for (uint32_t p = wave; p < npair; p += 8u) {
+                const uint32_t h_loc = p / nr;
+                const uint32_t r     = r_blk + (p - h_loc * nr);
+                const uint32_t hq_c  = hk * gqa + g_base + h_loc;
+                const uint64_t col   = static_cast<uint64_t>(hq_c) * 128u + d4;
+                float          m     = -INFINITY;
+                float          l     = 0.0f;
+                float4         o     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (uint32_t s = 0u; s < num_splits; ++s) {
+                    const uint64_t ml_idx = (static_cast<uint64_t>(hq_c) * num_splits + s) * T + r;
+                    // Device-coherent (L0-bypassing) loads of the other splits' partials; raw bits -> identical floats.
+                    const uint64_t ml_b   = __hip_atomic_load(reinterpret_cast<uint64_t*>(out_ml + ml_idx), __ATOMIC_RELAXED,
+                                                              __HIP_MEMORY_SCOPE_AGENT);
+                    const float2   ml     = make_float2(__uint_as_float(static_cast<uint32_t>(ml_b)),
+                                                        __uint_as_float(static_cast<uint32_t>(ml_b >> 32)));
+                    if (!w16_finite(ml.x) || ml.y <= 0.0f) continue;
+                    const float     m_new = fmaxf(m, ml.x);
+                    const float     a     = w16_finite(m) ? exp2f(m - m_new) : 0.0f;
+                    const float     b     = exp2f(ml.x - m_new);
+                    uint64_t* const acc_p = reinterpret_cast<uint64_t*>(out_acc + ml_idx * 128u + d4);  // 16 B aligned
+                    const uint64_t  v01   = __hip_atomic_load(acc_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const uint64_t  v23   = __hip_atomic_load(acc_p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const float4    acc   = make_float4(__uint_as_float(static_cast<uint32_t>(v01)),
+                                                        __uint_as_float(static_cast<uint32_t>(v01 >> 32)),
+                                                        __uint_as_float(static_cast<uint32_t>(v23)),
+                                                        __uint_as_float(static_cast<uint32_t>(v23 >> 32)));
+                    o.x                = o.x * a + acc.x * b;
+                    o.y                = o.y * a + acc.y * b;
+                    o.z                = o.z * a + acc.z * b;
+                    o.w                = o.w * a + acc.w * b;
+                    l                  = l * a + ml.y * b;
+                    m                  = m_new;
+                }
+                const float    r0 = (l > 0.0f) ? (o.x / l) : 0.0f;
+                const float    r1 = (l > 0.0f) ? (o.y / l) : 0.0f;
+                const float    r2 = (l > 0.0f) ? (o.z / l) : 0.0f;
+                const float    r3 = (l > 0.0f) ? (o.w / l) : 0.0f;
+                const uint32_t p0 = w15_pack_bf16x2(r0, r1);
+                const uint32_t p1 = w15_pack_bf16x2(r2, r3);
+                if (out_attn != nullptr) {
+                    *reinterpret_cast<uint2*>(out_attn + static_cast<uint64_t>(r) * q_dim + col) = make_uint2(p0, p1);
+                }
+                const float f0 = bf_lo_f(p0), f1 = bf_hi_f(p0), f2 = bf_lo_f(p1), f3 = bf_hi_f(p1);
+                float       amax = fmaxf(0.0f, fabsf(f0));
+                amax             = fmaxf(amax, fabsf(f1));
+                amax             = fmaxf(amax, fabsf(f2));
+                amax             = fmaxf(amax, fabsf(f3));
+                amax             = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                amax             = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                amax             = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                const float    d   = amax / 127.0f;
+                const float    inv = d > 0.0f ? 1.0f / d : 0.0f;
+                const uint32_t pk  = w15_q8_byte(f0, inv) | (w15_q8_byte(f1, inv) << 8) | (w15_q8_byte(f2, inv) << 16) |
+                                    (w15_q8_byte(f3, inv) << 24);
+                *reinterpret_cast<uint32_t*>(a8 + static_cast<uint64_t>(r) * q_dim + col) = pk;
+                if ((lane & 7u) == 0u) {
+                    as_t[(static_cast<uint64_t>(r >> 4) * G32 + (col >> 5u)) * kMTile + (r & 15u)] = d;
                 }
             }
         }
@@ -2394,11 +2742,27 @@ int32_t launch_linear_q8_0(void* hip_stream, const void* a8, const void* a_scale
     if (M == 0u || N == 0u || K == 0u) return 0;
     const uint32_t gy = ceil_div_u32(M, kMTile);
     const uint32_t gx = pad_gx_avoid_2048_stall(N / 16u, gy, kWavesK);
-    hipLaunchKernelGGL((k_q8_linear), dim3(gx, gy, 1u), dim3(128u, 1u, 1u), 0, static_cast<hipStream_t>(hip_stream),
+    hipLaunchKernelGGL((k_q8_linear<false>), dim3(gx, gy, 1u), dim3(128u, 1u, 1u), 0, static_cast<hipStream_t>(hip_stream),
                        static_cast<const int8_t*>(a8), static_cast<const float*>(a_scales_f32),
-                       static_cast<const int8_t*>(w8), static_cast<const uint16_t*>(w_scales_f16),
-                       static_cast<uint16_t*>(out_bf16), M, N, K);
+                       static_cast<const int8_t*>(w8), static_cast<const uint16_t*>(w_scales_f16), out_bf16, M, N, K);
     return static_cast<int32_t>(hipGetLastError());
+}
+
+// [P32] F32-output twin of launch_linear_q8_0 (TP == 2 sharded o_proj / down partials, MAGNETO_Q4_DF_TP2_F32_AR_P32): same grid /
+// block / chain, the raw split-K sum is stored. M <= 8 only (the DFlash2 draft block).
+int32_t launch_linear_q8_0_f32_p32(void* hip_stream, const void* a8, const void* a_scales_f32, const void* w8,
+                                   const void* w_scales_f16, void* out_f32, uint32_t M, uint32_t N, uint32_t K) {
+    if (M == 0u || M > 8u || N == 0u || (N % 16u) != 0u || K == 0u || (K % 512u) != 0u || out_f32 == nullptr) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    const uint32_t gy = ceil_div_u32(M, kMTile);
+    const uint32_t gx = pad_gx_avoid_2048_stall(N / 16u, gy, kWavesK);
+    hipLaunchKernelGGL((k_q8_linear<true>), dim3(gx, gy, 1u), dim3(128u, 1u, 1u), 0, static_cast<hipStream_t>(hip_stream),
+                       static_cast<const int8_t*>(a8), static_cast<const float*>(a_scales_f32),
+                       static_cast<const int8_t*>(w8), static_cast<const uint16_t*>(w_scales_f16), out_f32, M, N, K);
+    const hipError_t err = hipGetLastError();
+    if (err == hipSuccess) q4_df_tp2_f32_ar_p32_bump_launch_for_internal();
+    return static_cast<int32_t>(err);
 }
 
 int32_t launch_swiglu_gu_q8_0(void* hip_stream, const void* a8, const void* a_scales_f32, const void* w8_gu,
@@ -2450,6 +2814,23 @@ int32_t launch_linear_q4_0(void* hip_stream, const void* a8, const void* a_scale
         }
         const hipError_t err = hipGetLastError();
         if (err == hipSuccess) g_dflash_kern_p25_launches.fetch_add(1u, std::memory_order_relaxed);
+        return static_cast<int32_t>(err);
+    }
+    // [P27] replaces ONLY the Profile A baseline (k_q4_linear<kW>); W13 / P25 keep their kernels.
+    if (!w13 && (q4_dflash_fuse_p27_mask() & k_dflash_p27::kP27Linear) != 0u) {
+        if (kw == 8u) {
+            hipLaunchKernelGGL((k_p27_q4_linear<8u>), dim3(gx, gy, 1u), dim3(256u, 1u, 1u), 0, s,
+                               static_cast<const int8_t*>(a8), static_cast<const float*>(a_scales_f32),
+                               static_cast<const uint8_t*>(w4), static_cast<const uint16_t*>(w_scales_f16),
+                               static_cast<uint16_t*>(out_bf16), M, N, K);
+        } else {
+            hipLaunchKernelGGL((k_p27_q4_linear<4u>), dim3(gx, gy, 1u), dim3(128u, 1u, 1u), 0, s,
+                               static_cast<const int8_t*>(a8), static_cast<const float*>(a_scales_f32),
+                               static_cast<const uint8_t*>(w4), static_cast<const uint16_t*>(w_scales_f16),
+                               static_cast<uint16_t*>(out_bf16), M, N, K);
+        }
+        const hipError_t err = hipGetLastError();
+        if (err == hipSuccess) q4_dflash_fuse_p27_bump_launch_for_internal();
         return static_cast<int32_t>(err);
     }
     if (kw == 8u) {
@@ -2541,6 +2922,20 @@ int32_t launch_swiglu_gu_q4_0_to_q8(void* hip_stream, const void* a8, const void
         if (err == hipSuccess) {
             g_dflash_fuse_q8_w14_launches.fetch_add(1u, std::memory_order_relaxed);
             g_dflash_kern_p25_launches.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return static_cast<int32_t>(err);
+    }
+    // [P27] kW = 4 (the Profile A k_q4_swiglu_gu_q8_w14<4u>): 4 units x 4 waves, one P27 chain per wave. kW = 8 keeps W14.
+    if (kw == 4u && (q4_dflash_fuse_p27_mask() & k_dflash_p27::kP27Swiglu) != 0u) {
+        const uint32_t gx = pad_gx_avoid_2048_stall(I / 32u, gy, 4u * kw);
+        hipLaunchKernelGGL((k_p27_swiglu_gu_q8<4u>), dim3(gx, gy, 1u), dim3(512u, 1u, 1u), 0, s,
+                           static_cast<const int8_t*>(a8), static_cast<const float*>(a_scales_f32),
+                           static_cast<const uint8_t*>(w4_gu), static_cast<const uint16_t*>(w_scales_gu_f16),
+                           static_cast<int8_t*>(out_mid_q8), static_cast<float*>(out_mid_q8_scales), M, I, K);
+        const hipError_t err = hipGetLastError();
+        if (err == hipSuccess) {
+            g_dflash_fuse_q8_w14_launches.fetch_add(1u, std::memory_order_relaxed);
+            q4_dflash_fuse_p27_bump_launch_for_internal();
         }
         return static_cast<int32_t>(err);
     }
@@ -2712,13 +3107,14 @@ int32_t launch_dflash_block_attn_q8(void* hip_stream, const void* q_rot_bf16, co
                            num_q_heads, num_kv_heads, head_dim, ring_cap, window, eff_splits, attn_scale_log2,
                            static_cast<const W16StepParams*>(d_step_params), is_causal);
     } else {
-        hipLaunchKernelGGL((k_w16_block_attn_s1_q8), dim3(num_kv_heads * gqa_chunks, eff_splits, r_tiles), dim3(256u, 1u, 1u),
-                           0, st, static_cast<const uint16_t*>(q_rot_bf16), static_cast<const uint16_t*>(kv_k_ring),
-                           static_cast<const uint16_t*>(kv_v_ring), static_cast<float2*>(scratch_ml),
-                           static_cast<float*>(scratch_acc), static_cast<uint16_t*>(out_attn_bf16_or_null),
-                           static_cast<int8_t*>(a8), static_cast<float*>(a_scales_f32), T, mpad, pos0, valid_pos_lo,
-                           num_q_heads, num_kv_heads, head_dim, ring_cap, window, eff_splits, attn_scale_log2,
-                           static_cast<const W16StepParams*>(d_step_params), is_causal);
+        hipLaunchKernelGGL((k_w16_block_attn_s1_q8<false>), dim3(num_kv_heads * gqa_chunks, eff_splits, r_tiles),
+                           dim3(256u, 1u, 1u), 0, st, static_cast<const uint16_t*>(q_rot_bf16),
+                           static_cast<const uint16_t*>(kv_k_ring), static_cast<const uint16_t*>(kv_v_ring),
+                           static_cast<float2*>(scratch_ml), static_cast<float*>(scratch_acc),
+                           static_cast<uint16_t*>(out_attn_bf16_or_null), static_cast<int8_t*>(a8),
+                           static_cast<float*>(a_scales_f32), T, mpad, pos0, valid_pos_lo, num_q_heads, num_kv_heads,
+                           head_dim, ring_cap, window, eff_splits, attn_scale_log2,
+                           static_cast<const W16StepParams*>(d_step_params), is_causal, static_cast<uint32_t*>(nullptr));
     }
     hipError_t err = hipGetLastError();
     if (err == hipSuccess && eff_splits > 1u) {
@@ -2738,6 +3134,67 @@ int32_t launch_dflash_block_attn_q8(void* hip_stream, const void* q_rot_bf16, co
     if (err == hipSuccess) {
         g_dflash_fuse_w16_launches.fetch_add(1u, std::memory_order_relaxed);
         if (p25_attn) g_dflash_kern_p25_launches.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return static_cast<int32_t>(err);
+}
+
+// [P29W4] (1A) == launch_dflash_block_attn_q8 (same arguments, same outputs bit for bit) + `counters_u32` (u32
+// [counters_cap], ALL ZERO before the first call, self-resetting: every completed launch leaves them zero). One launch
+// (k_w16_block_attn_s1_q8<true>) instead of s1 + comb when MAGNETO_Q4_DF_ATTN_1PASS_P29W4 is on, MAGNETO_Q4_DF_KERN_P25 is off,
+// the effective split count is > 1, counters_u32 != nullptr and counters_cap >= num_kv_heads * ceil(gqa / 4) * ceil(T / 8)
+// (k_dflash_p29w4::p29w4_attn_counters_needed); otherwise it CALLS the legacy launcher (same bytes, same counters, same
+// error codes). A one-pass launch bumps the W16 counter (it replaces that launcher's call) and the P29W4 attention counter.
+int32_t launch_dflash_block_attn_q8_p29w4(void* hip_stream, const void* q_rot_bf16, const void* kv_k_ring,
+                                          const void* kv_v_ring, void* scratch_ml, void* scratch_acc,
+                                          void* out_attn_bf16_or_null, void* a8, void* a_scales_f32, uint32_t T,
+                                          uint32_t pos0, uint32_t valid_pos_lo, uint32_t num_q_heads, uint32_t num_kv_heads,
+                                          uint32_t head_dim, uint32_t ring_cap, uint32_t window, uint32_t num_splits,
+                                          const void* d_step_params, bool is_causal, void* counters_u32,
+                                          uint32_t counters_cap) {
+    const auto legacy = [&]() {
+        return launch_dflash_block_attn_q8(hip_stream, q_rot_bf16, kv_k_ring, kv_v_ring, scratch_ml, scratch_acc,
+                                           out_attn_bf16_or_null, a8, a_scales_f32, T, pos0, valid_pos_lo, num_q_heads,
+                                           num_kv_heads, head_dim, ring_cap, window, num_splits, d_step_params, is_causal);
+    };
+    if (T == 0u || num_splits == 0u || counters_u32 == nullptr || !qwen4_df_attn_1pass_p29w4_enabled() ||
+        q4_dflash_kern_p25_enabled()) {
+        return legacy();
+    }
+    const uint32_t gqa = (num_kv_heads > 0u) ? (num_q_heads / num_kv_heads) : 0u;
+    // the legacy launcher's contract verbatim (a violation => legacy() returns hipErrorInvalidValue without launching)
+    if (head_dim != 128u || T > 16u || gqa == 0u || gqa > 8u || (num_q_heads % num_kv_heads) != 0u ||
+        ((num_q_heads * head_dim) % 512u) != 0u || window == 0u || ring_cap == 0u || q_rot_bf16 == nullptr ||
+        kv_k_ring == nullptr || kv_v_ring == nullptr || scratch_ml == nullptr || scratch_acc == nullptr || a8 == nullptr ||
+        a_scales_f32 == nullptr || !w15_aligned(a8, 16u) || !w15_aligned(a_scales_f32, 4u) ||
+        (!is_causal && gqa <= 4u && gqa * T == 32u)) {
+        return legacy();
+    }
+    const uint32_t mpad       = ceil_div_u32(T, kMTile) * kMTile;
+    const uint32_t r_tiles    = ceil_div_u32(T, 8u);
+    const uint32_t gqa_chunks = (gqa + 3u) >> 2u;
+    uint32_t       eff_splits = num_splits;
+    if (d_step_params == nullptr) {
+        const uint32_t win_lo = (pos0 > (window - 1u)) ? (pos0 - (window - 1u)) : 0u;
+        const uint32_t ctx_lo = (win_lo > valid_pos_lo) ? win_lo : valid_pos_lo;
+        const uint32_t tot_k  = ((pos0 + T) > ctx_lo) ? ((pos0 + T) - ctx_lo) : 0u;
+        eff_splits            = w16_choose_splits(tot_k, T, num_kv_heads * gqa_chunks);
+    }
+    const uint64_t groups = uint64_t(num_kv_heads) * gqa_chunks * r_tiles;
+    if (eff_splits <= 1u || groups > counters_cap || !w15_aligned(counters_u32, 4u)) return legacy();
+
+    const float attn_scale_log2 = (1.0f / sqrtf(static_cast<float>(head_dim))) * 1.4426950408889634f;  // == legacy
+    hipLaunchKernelGGL((k_w16_block_attn_s1_q8<true>), dim3(num_kv_heads * gqa_chunks, eff_splits, r_tiles), dim3(256u, 1u, 1u),
+                       0, static_cast<hipStream_t>(hip_stream), static_cast<const uint16_t*>(q_rot_bf16),
+                       static_cast<const uint16_t*>(kv_k_ring), static_cast<const uint16_t*>(kv_v_ring),
+                       static_cast<float2*>(scratch_ml), static_cast<float*>(scratch_acc),
+                       static_cast<uint16_t*>(out_attn_bf16_or_null), static_cast<int8_t*>(a8),
+                       static_cast<float*>(a_scales_f32), T, mpad, pos0, valid_pos_lo, num_q_heads, num_kv_heads, head_dim,
+                       ring_cap, window, eff_splits, attn_scale_log2, static_cast<const W16StepParams*>(d_step_params),
+                       is_causal, static_cast<uint32_t*>(counters_u32));
+    const hipError_t err = hipGetLastError();
+    if (err == hipSuccess) {
+        g_dflash_fuse_w16_launches.fetch_add(1u, std::memory_order_relaxed);
+        g_df_attn_1pass_p29w4_launches.fetch_add(1u, std::memory_order_relaxed);
     }
     return static_cast<int32_t>(err);
 }

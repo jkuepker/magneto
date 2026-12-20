@@ -26,23 +26,25 @@
 
 namespace magneto {
 
-enum class ModelArch : uint8_t { Inkling2 = 0, Qwen4 = 1 };
-inline constexpr uint32_t kNumModelArchs = 2;
+enum class ModelArch : uint8_t { Inkling2 = 0, Qwen4 = 1, NemoChonk = 2 };
+inline constexpr uint32_t kNumModelArchs = 3;
 
 enum class CheckpointKind : uint8_t { Dynamo = 0, Fitq = 1, HfSafetensors = 2 };
 
 // Stable lower-case names (Prometheus `magneto_model_arch{arch=...}`, `/server_info`, CLI `--arch`).
 constexpr std::string_view model_arch_name(ModelArch arch) noexcept {
     switch (arch) {
-        case ModelArch::Inkling2: return "inkling2";
-        case ModelArch::Qwen4:    return "qwen4";
+        case ModelArch::Inkling2:  return "inkling2";
+        case ModelArch::Qwen4:     return "qwen4";
+        case ModelArch::NemoChonk: return "nemochonk";
     }
     return "unknown";
 }
 
 constexpr bool parse_model_arch(std::string_view name, ModelArch* out) noexcept {
-    if (name == "inkling2") { *out = ModelArch::Inkling2; return true; }
-    if (name == "qwen4")    { *out = ModelArch::Qwen4;    return true; }
+    if (name == "inkling2")  { *out = ModelArch::Inkling2;  return true; }
+    if (name == "qwen4")     { *out = ModelArch::Qwen4;     return true; }
+    if (name == "nemochonk") { *out = ModelArch::NemoChonk; return true; }
     return false;
 }
 

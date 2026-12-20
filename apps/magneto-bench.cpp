@@ -20,6 +20,10 @@
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
 #include "magneto/safetensors.hpp"
+#include "nemochonk/config.hpp"
+#include "nemochonk/constants.hpp"
+#include "nemochonk/nemochonk_tokenizer.hpp"
+#include "nemochonk/register_model.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 #include "../models/inkling2/src/inkling_graph.hpp"
@@ -177,13 +181,22 @@ bool probe_is_qwen4(const std::string& model_path) {
     return magneto::probe_model(model_path, &probe).ok() && probe.arch == magneto::ModelArch::Qwen4;
 }
 
-// Arch-specific prompt framing. Nothing arch-specific is hardcoded in `PromptBuilder` itself: inkling2's ids are
-// only ever installed by `inkling2_specials()`, qwen4's come from the loaded tokenizer.
+// True when `model_path` probes as a nemochonk checkpoint (Mistral `params.json` + `tekken.json`).
+bool probe_is_nemochonk(const std::string& model_path) {
+    if (model_path.empty()) return false;
+    magneto::ModelProbe probe{};
+    return magneto::probe_model(model_path, &probe).ok() && probe.arch == magneto::ModelArch::NemoChonk;
+}
+
+// Arch-specific prompt framing. Nothing arch-specific is hardcoded in `PromptBuilder` itself: inkling2's / nemochonk's
+// synthetic ids are only ever installed by `inkling2_specials()` / `nemochonk_specials()`, the tokenizer-backed
+// framing comes from the loaded tokenizer.
 struct PromptSpecials {
     std::vector<int32_t> synthetic_prefix;  // leading ids of a synthetic prompt (may be empty)
     int32_t              first_id = -1;     // sole token of a 1-token prompt (-1: none -> synthetic filler)
     std::vector<int32_t> suffix;            // trailing ids closing the user turn
-    uint32_t             synthetic_vocab = 50100u;  // synthetic ids are drawn from [100, synthetic_vocab)
+    uint32_t             synthetic_base  = 100u;    // synthetic ids are drawn from [synthetic_base, synthetic_vocab)
+    uint32_t             synthetic_vocab = 50100u;
 };
 
 PromptSpecials inkling2_specials() {
@@ -194,17 +207,28 @@ PromptSpecials inkling2_specials() {
     return sp;
 }
 
+// Mistral instruct framing `<s>[INST] ... [/INST]`; synthetic filler stays above the tekken control-id range.
+PromptSpecials nemochonk_specials() {
+    PromptSpecials sp;
+    sp.synthetic_prefix = {magneto::nemochonk::kTokBos, magneto::nemochonk::kTokInst};
+    sp.first_id         = magneto::nemochonk::kTokBos;
+    sp.suffix           = {magneto::nemochonk::kTokInstEnd};
+    sp.synthetic_base   = magneto::nemochonk::kNumSpecialTokens;
+    sp.synthetic_vocab  = magneto::nemochonk::kNumSpecialTokens + 50000u;
+    return sp;
+}
+
 std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed, const PromptSpecials& sp) {
     std::vector<int32_t> ids;
     ids.reserve(n_tokens);
     for (const int32_t t : sp.synthetic_prefix) {
         if (ids.size() < n_tokens) ids.push_back(t);
     }
-    const uint64_t span_ids = sp.synthetic_vocab > 100u ? (sp.synthetic_vocab - 100u) : 1u;
+    const uint64_t span_ids = sp.synthetic_vocab > sp.synthetic_base ? (sp.synthetic_vocab - sp.synthetic_base) : 1u;
     uint64_t x = seed * 6364136223846793005ULL + 1442695040888963407ULL;
     for (size_t i = ids.size(); i < n_tokens; ++i) {
         x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-        const int32_t tok = static_cast<int32_t>(100 + ((x >> 32) % span_ids));
+        const int32_t tok = static_cast<int32_t>(sp.synthetic_base + ((x >> 32) % span_ids));
         ids.push_back(tok);
     }
     return ids;
@@ -232,18 +256,23 @@ std::string bench_fixed_prompt_text(const std::string& s) {
 }
 
 std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::string& model_path) {
-    auto looks_valid = [](const std::filesystem::path& p) -> bool {
+    // nemochonk accepts only `tekken.json` (never another arch's tokenizer files, e.g. via MAGNETO_TOKENIZER_DIR).
+    const bool is_nemochonk = probe_is_nemochonk(model_path);
+    auto looks_valid = [is_nemochonk](const std::filesystem::path& p) -> bool {
         if (p.empty() || !std::filesystem::exists(p)) return false;
+        if (is_nemochonk) return std::filesystem::exists(p / "tekken.json");
         return std::filesystem::exists(p / "tokenizer.json") ||
                std::filesystem::exists(p / "tiktoken" / "tokenizer.model") ||
-               std::filesystem::exists(p / "tiktoken.model");
+               std::filesystem::exists(p / "tiktoken.model") ||
+               std::filesystem::exists(p / "tekken.json");
     };
     if (!explicit_dir.empty() && looks_valid(explicit_dir)) return explicit_dir;
     if (const char* env = std::getenv("MAGNETO_TOKENIZER_DIR"); env && env[0] != '\0') {
         if (looks_valid(env)) return std::string(env);
     }
-    if (probe_is_qwen4(model_path)) {
-        // A qwen4 checkpoint directory carries its own tokenizer; never fall back to the Inkling directories.
+    if (is_nemochonk || probe_is_qwen4(model_path)) {
+        // A qwen4 / nemochonk checkpoint directory carries its own tokenizer; never fall back to the Inkling
+        // directories.
         const std::filesystem::path mp(model_path);
         if (std::filesystem::is_directory(mp) && looks_valid(mp)) return mp.string();
         // FITQ passed as a regular `.fitq` file: tokenizer files sit next to it.
@@ -264,15 +293,23 @@ std::string resolve_tokenizer_dir(const std::string& explicit_dir, const std::st
     return "";
 }
 
-// Loads the tokenizer for a bench run. qwen4 (probe says Qwen4, or `tiktoken.model` sits at the directory root
-// without a `tiktoken/` subdirectory) -> `Qwen4Tokenizer`; everything else -> the inkling2 `Tokenizer`.
+// Loads the tokenizer for a bench run. nemochonk (probe says NemoChonk, or `tekken.json` sits in the directory)
+// -> `TekkenTokenizer`; qwen4 (probe says Qwen4, or `tiktoken.model` sits at the directory root without a
+// `tiktoken/` subdirectory) -> `Qwen4Tokenizer`; everything else -> the inkling2 `Tokenizer`.
 magneto::Status load_bench_tokenizer(const std::string& dir, const std::string& model_path,
-                                     std::unique_ptr<magneto::ITokenizer>* out, bool* is_qwen4) {
+                                     std::unique_ptr<magneto::ITokenizer>* out, magneto::ModelArch* tok_arch) {
     const std::filesystem::path d(dir);
+    if (probe_is_nemochonk(model_path) || std::filesystem::exists(d / "tekken.json")) {
+        if (tok_arch != nullptr) *tok_arch = magneto::ModelArch::NemoChonk;
+        std::unique_ptr<magneto::nemochonk::TekkenTokenizer> tok;
+        magneto::Status st = magneto::nemochonk::TekkenTokenizer::load(dir, &tok);
+        if (st.ok()) *out = std::move(tok);
+        return st;
+    }
     const bool root_tiktoken = std::filesystem::exists(d / "tiktoken.model") &&
                                !std::filesystem::exists(d / "tiktoken" / "tokenizer.model");
     const bool q4 = probe_is_qwen4(model_path) || root_tiktoken;
-    if (is_qwen4 != nullptr) *is_qwen4 = q4;
+    if (tok_arch != nullptr) *tok_arch = q4 ? magneto::ModelArch::Qwen4 : magneto::ModelArch::Inkling2;
     if (q4) {
         std::unique_ptr<magneto::qwen4::Qwen4Tokenizer> tok;
         magneto::Status st = magneto::qwen4::Qwen4Tokenizer::load(dir, &tok);
@@ -293,8 +330,9 @@ public:
               const std::string& model_path,
               const std::string& requested_style) {
         // Synthetic fallback framing follows the probed architecture.
-        const bool model_is_qwen4 = probe_is_qwen4(model_path);
-        specials_ = model_is_qwen4 ? PromptSpecials{} : inkling2_specials();
+        const bool model_is_qwen4     = probe_is_qwen4(model_path);
+        const bool model_is_nemochonk = !model_is_qwen4 && probe_is_nemochonk(model_path);
+        specials_ = model_is_qwen4 ? PromptSpecials{} : model_is_nemochonk ? nemochonk_specials() : inkling2_specials();
         if (requested_style == "synthetic") {
             style_ = "synthetic";
             return;
@@ -305,8 +343,8 @@ public:
             return;
         }
         std::unique_ptr<magneto::ITokenizer> tok;
-        bool tok_is_qwen4 = false;
-        const magneto::Status st = load_bench_tokenizer(dir, model_path, &tok, &tok_is_qwen4);
+        magneto::ModelArch tok_arch = magneto::ModelArch::Inkling2;
+        const magneto::Status st = load_bench_tokenizer(dir, model_path, &tok, &tok_arch);
         if (!st.ok() || !tok) {
             style_ = "synthetic";
             return;
@@ -314,9 +352,23 @@ public:
         tok_       = std::move(tok);
         tok_dir_   = dir;
         style_     = (requested_style == "code" || requested_style == "edit") ? requested_style : "realistic";
-        specials_.synthetic_vocab = std::min<uint32_t>(std::max<uint32_t>(tok_->vocab_size(), 101u), 50100u);
+        specials_.synthetic_vocab = std::min<uint32_t>(
+            std::max<uint32_t>(tok_->vocab_size(), specials_.synthetic_base + 1u), specials_.synthetic_base + 50000u);
 
-        if (tok_is_qwen4) {
+        if (tok_arch == magneto::ModelArch::NemoChonk) {
+            // Mistral instruct user turn `<s>[INST]` ... `[/INST]` (BOS 1, [INST] 3, [/INST] 4), matching
+            // `NemoChonkChatEncoder`: no assistant header, generation starts right after [/INST].
+            (void)tok_->encode("<s>[INST]", /*allow_special=*/true, &chat_prefix_);
+            (void)tok_->encode("[/INST]", /*allow_special=*/true, &specials_.suffix);
+            if (chat_prefix_ != std::vector<int32_t>{magneto::nemochonk::kTokBos, magneto::nemochonk::kTokInst} ||
+                specials_.suffix != std::vector<int32_t>{magneto::nemochonk::kTokInstEnd}) {
+                tok_.reset();
+                specials_ = nemochonk_specials();
+                style_    = "synthetic";
+                return;
+            }
+            specials_.first_id = chat_prefix_.front();
+        } else if (tok_arch == magneto::ModelArch::Qwen4) {
             // ChatML user-turn opener / assistant turn opener (non-thinking mode matching Qwen4ChatEncoder).
             (void)tok_->encode("<|im_start|>user\n", /*allow_special=*/true, &chat_prefix_);
             (void)tok_->encode("<|im_end|>\n<|im_start|>assistant\n<think></think>", /*allow_special=*/true,
@@ -1108,7 +1160,7 @@ void print_usage() {
         << "Usage: magneto-bench <subcommand> [options]\n"
         << "       magneto-bench --mode <subcommand> [options]\n"
         << "\nSubcommands:\n"
-        << "  info            Inspect `.dynamo` v1 bundle header, flags, dims & tensor alignment\n"
+        << "  info            Inspect `.dynamo` v1 bundle header, flags, dims & tensor alignment (nemochonk: params.json)\n"
         << "  tiny-check      Run Gate G1 `inkling2-tiny` FP32/BF16/chunked/decode parity check\n"
         << "  qwen4-check     Gate G1-Q `qwen4-tiny` per-layer / logits / prefill==decode check (`--tiny-dir`, `--tp`)\n"
         << "  golden-dump     Dump teacher-forced `prompt_logprobs` JSON for `tools/verify_golden.py`\n"
@@ -1129,11 +1181,11 @@ void print_usage() {
         << "  --top-k <N>                  Top-K logprobs per position (default: 20)\n"
         << "  --device <id>                R9700 device index (default: 0)\n"
         << "  --ep <1|2> / --ep-peer-device <id>  Expert parallel GPU pair (default: 1 / device+1)\n"
-        << "  --tp <1|2> / --tp-peer-device <id>  Tensor parallel GPU pair, qwen4 (default: 1 / device+1)\n"
-        << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
+        << "  --tp <1|2> / --tp-peer-device <id>  Tensor parallel GPU pair, qwen4/nemochonk (default: 1 / device+1)\n"
+        << "  --kv-dtype bf16|fp8|q8|wht_q8|wht_q4   (fp8 = nemochonk E4M3FN KV)\n"
         << "  --kv-budget-mb <N>           KV VRAM budget in MiB (0 = auto)\n"
         << "  --pinned-staging-mb <N>      Pinned pool cap in MiB (default: 512)\n"
-        << "  --spec off|suffix|dspark|cascade|dflash|dflash-tree|mtp   (mtp: qwen4 only, --spec-k 1..3)\n"
+        << "  --spec off|suffix|dspark|cascade|dflash|dflash-tree|mtp   (mtp: qwen4 / nemochonk, --spec-k 1..3)\n"
         << "  --draft-tier bf16|fp8|nvfp4_sidecar  --spec-k <N>  --max-tree-rows <N>  --cut <f>  --no-adaptive-cut\n"
         << "  --contexts <csv>             Prompt lengths (alias: `--sizes`; decode: 128,1024,4096,16384)\n"
         << "  --batch <csv>                Batch/concurrency list (alias: --concurrency, e.g. 1,4,16)\n"
@@ -1230,7 +1282,10 @@ BenchCli parse_cli(int argc, char** argv) {
             }
             c.engine_cfg.tp_peer_device_id = pdev;
         } else if (a == "--kv-dtype") {
-            c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
+            const std::string kvd = need(i, "--kv-dtype");
+            // fp8: OCP E4M3FN KV + per-row F32 scales (nemochonk DSA cache); the KVDtype enum stays BF16.
+            c.engine_cfg.kv_fp8   = kvd == "fp8" || kvd == "fp8_e4m3" || kvd == "fp8-e4m3";
+            c.engine_cfg.kv_dtype = c.engine_cfg.kv_fp8 ? magneto::KVDtype::BF16 : parse_kv_dtype(kvd);
         } else if (a == "--kv-budget-mb") {
             c.engine_cfg.kv_budget_mb = static_cast<uint32_t>(std::stoul(need(i, "--kv-budget-mb")));
         } else if (a == "--pinned-staging-mb") {
@@ -1358,14 +1413,18 @@ BenchCli parse_cli(int argc, char** argv) {
 
     // qwen4: MTP replaces DFlash2 as the native drafter; K is 1..7 (default 3 when `--spec-k` omitted).
     const bool model_is_qwen4 = c.mode != "qwen4-check" && probe_is_qwen4(c.engine_cfg.model_path);
+    const bool model_is_nc    = !model_is_qwen4 && c.mode != "qwen4-check" && c.mode != "tiny-check" &&
+                             !c.engine_cfg.model_path.empty() && probe_is_nemochonk(c.engine_cfg.model_path);
     constexpr uint32_t kQwen4MtpMaxK     = 7u;
     constexpr uint32_t kQwen4MtpDefaultK = 3u;
-    if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp && !model_is_qwen4) {
-        throw std::invalid_argument("--spec mtp requires a qwen4 checkpoint (--model probe did not detect qwen4)");
+    constexpr uint32_t kNemoChonkMtpMaxK = 3u;   // built-in depth-3 MTP
+    if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp && !model_is_qwen4 && !model_is_nc) {
+        throw std::invalid_argument("--spec mtp requires a qwen4 or nemochonk checkpoint (--model probe detected neither)");
     }
     if (c.engine_cfg.spec.mode == magneto::SpecMode::Mtp) {
-        if (have_raw_spec_k && (raw_spec_k < 1u || raw_spec_k > kQwen4MtpMaxK)) {
-            throw std::invalid_argument("--spec-k must be 1..7 for --spec mtp");
+        const uint32_t mtp_max_k = model_is_nc ? kNemoChonkMtpMaxK : kQwen4MtpMaxK;
+        if (have_raw_spec_k && (raw_spec_k < 1u || raw_spec_k > mtp_max_k)) {
+            throw std::invalid_argument("--spec-k must be 1.." + std::to_string(mtp_max_k) + " for --spec mtp");
         }
         c.engine_cfg.spec.max_draft_k = have_raw_spec_k
                                             ? raw_spec_k
@@ -1398,8 +1457,12 @@ BenchCli parse_cli(int argc, char** argv) {
             const bool  qwen4_dflash = model_is_qwen4 && (!c.engine_cfg.dflash_model_dir.empty() ||
                                                           (df_env != nullptr && df_env[0] != '\0'));
             c.engine_cfg.spec.mode = model_is_qwen4 ? (qwen4_dflash ? magneto::SpecMode::DFlash2 : magneto::SpecMode::Mtp)
+                                     : model_is_nc  ? magneto::SpecMode::Mtp
                                                     : magneto::SpecMode::DFlash2;
-            if (qwen4_dflash) {
+            if (model_is_nc) {
+                c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, kNemoChonkMtpMaxK)
+                                                                : kNemoChonkMtpMaxK;
+            } else if (qwen4_dflash) {
                 c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, 15u) : 0u;
             } else if (model_is_qwen4) {
                 c.engine_cfg.spec.max_draft_k = have_raw_spec_k
@@ -1443,6 +1506,31 @@ int run_info_mode(const std::string& model_path) {
     if (!std::filesystem::exists(model_path)) {
         std::cerr << "Model file not found: " << model_path << "\n";
         return 2;
+    }
+    // nemochonk: Mistral consolidated directory (`params.json` + `consolidated*.safetensors`), not FITQ / .dynamo.
+    if (magneto::ModelProbe probe{}; magneto::probe_model(model_path, &probe).ok() &&
+                                     probe.arch == magneto::ModelArch::NemoChonk) {
+        magneto::nemochonk::NemoChonkConfig nc;
+        const magneto::Status st = magneto::nemochonk::NemoChonkConfig::load_file(probe.root, &nc);
+        if (!st.ok()) {
+            std::cerr << "nemochonk params.json info/validation failed: " << st.message << "\n";
+            return 3;
+        }
+        const magneto::Status tp2 = nc.validate_tp(2u);
+        std::cout << "INFO PASS format=" << magneto::checkpoint_kind_name(probe.kind)
+                  << " arch=nemochonk model_type=" << probe.model_type
+                  << " dim=" << nc.dim
+                  << " vocab=" << nc.vocab_size
+                  << " sublayers=" << nc.n_layers
+                  << " blocks=" << nc.num_blocks()
+                  << " (gdp=" << nc.num_gdp_blocks() << " dsa=" << nc.num_dsa_blocks()
+                  << " moe=" << nc.num_moe_blocks() << " dense_ffn=" << nc.num_dense_ffn() << ")"
+                  << " experts=" << nc.moe.num_experts << " topk=" << nc.moe.topk
+                  << " mtp_depth=" << nc.mtp_depth
+                  << " tp2=" << (tp2.ok() ? "ok" : "unsupported")
+                  << " path=" << probe.root << "\n";
+        if (!tp2.ok()) std::cerr << "  tp=2 check: " << tp2.message << "\n";
+        return 0;
     }
     bool looks_fitq = std::filesystem::is_directory(model_path) ||
                       (model_path.size() >= 5 && model_path.compare(model_path.size() - 5, 5, ".fitq") == 0);
@@ -2717,6 +2805,7 @@ int run_g0_smoke(magneto::Engine& engine, const PromptBuilder& pb) {
 int main(int argc, char** argv) {
     magneto::inkling2::register_model(magneto::ModelRegistry::global());
     magneto::qwen4::register_model(magneto::ModelRegistry::global());
+    magneto::nemochonk::register_model(magneto::ModelRegistry::global());
     try {
         BenchCli cli = parse_cli(argc, argv);
         if (cli.mode == "info") {

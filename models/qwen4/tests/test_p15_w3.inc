@@ -319,8 +319,8 @@
     std::printf("  ok   p16-w5 defaults: HS_WMMA_V2=%d HS_TOP16_2BIT=%d (env unset => 1 / 0)\n",
                 mk::exl3_hs_wmma_v2_active() ? 1 : 0, mk::exl3_hs_top16_2bit_active() ? 1 : 0);
 
-    // [P16-W7] `exl3_hs_top16_2bit_for_vocab`: override > explicit env ("0" / other non-empty) > `V >= 200000`
-    // (1x 248,320 -> true, TP=2 124,160 -> false). The env is cached once per process, so the env branch is chosen from the
+    // [P16-W7] / [P29-W4] `exl3_hs_top16_2bit_for_vocab`: override > explicit env ("0" / other non-empty) > `V >= 100000`
+    // (1x 248,320 -> true, TP=2 124,160 -> true). The env is cached once per process, so the env branch is chosen from the
     // CURRENT process environment instead of setenv() (which could not re-trigger the cached read).
     {
         constexpr uint32_t kV1x = 248320u, kVtp = 124160u;
@@ -328,11 +328,11 @@
         mk::exl3_hs_set_mode_override_for_test(-1, -1);
         bool exp_1x = false, exp_tp = false, exp_edge = false;
         if (e == nullptr || *e == '\0') {
-            exp_1x   = true;   // unset: V >= 200000
-            exp_tp   = false;
-            exp_edge = true;   // V == 200000 sits exactly on the threshold
+            exp_1x   = true;   // unset: V >= 100000
+            exp_tp   = true;
+            exp_edge = true;   // V == 100000 sits exactly on the threshold
             CHECK(!mk::exl3_hs_top16_2bit_active());  // the env-only helper keeps its old default (off)
-            CHECK(!mk::exl3_hs_top16_2bit_for_vocab(199999u));
+            CHECK(!mk::exl3_hs_top16_2bit_for_vocab(99999u));
         } else if (e[0] == '0') {
             exp_1x = exp_tp = exp_edge = false;
         } else {
@@ -340,7 +340,7 @@
         }
         CHECK(mk::exl3_hs_top16_2bit_for_vocab(kV1x) == exp_1x);
         CHECK(mk::exl3_hs_top16_2bit_for_vocab(kVtp) == exp_tp);
-        CHECK(mk::exl3_hs_top16_2bit_for_vocab(200000u) == exp_edge);
+        CHECK(mk::exl3_hs_top16_2bit_for_vocab(100000u) == exp_edge);
         mk::exl3_hs_set_mode_override_for_test(0, -1);  // test hook beats env AND the vocab default, both ways
         CHECK(!mk::exl3_hs_top16_2bit_for_vocab(kV1x));
         CHECK(!mk::exl3_hs_top16_2bit_for_vocab(kVtp));

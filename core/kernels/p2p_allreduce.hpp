@@ -61,6 +61,8 @@
 //     seq line kP2PCtrlSeq1wgShardOffset): the two indices {2 t, 2 t + 1} of token t share data region t (each pushes a HALF) and BOTH wait
 //     on both flags. Only shard calls (always 2 WGs / token) advance that seq line, so seq_shard[2 t] == seq_shard[2 t + 1] holds
 //     unconditionally and shard / legacy 1wg (modes 1 / 2 / 4) / main-channel calls interleave freely, no reset needed.
+//     [P29] MAGNETO_Q4_P2P_1WG_OPT_P29 (default on) swaps the shard KERNEL for a barrier-lean twin with the identical wire protocol
+//     (see `p2p_1wg_opt_p29_enabled`): same sub-channel, same flags / epochs / seq words, so P29 and legacy shard calls interleave.
 //   - [P16-W4] Prefill hc_write modes (MAGNETO_Q4_P2P_PREFILL_MODE, `launch_p2p_allreduce_hc_write`, wire_bf16, T >= 256):
 //       0 = legacy single-slice wbf16 kernel (main channel);
 //       1 = chunked wbf16 kernel: the same main-channel data slots / seq / parity (ONE epoch per call, so it interleaves
@@ -244,8 +246,10 @@ inline constexpr uint64_t kP2PBulkFlagsOffsetU64  = kP2PChunkFlagsOffsetU64 + ui
 inline constexpr uint64_t kP2PBulkPipeFlagsOffsetU64 = kP2PBulkFlagsOffsetU64 + 2ULL * kP2PFlagStrideU64;
 // [P18-W4] bank 5 = 1wg SHARD flags [2 parity][kP2P1wgMaxIndices] (64 B words, +4 KiB), appended LAST so every older offset is unchanged.
 inline constexpr uint64_t kP2P1wgShardFlagsOffsetU64 = kP2PBulkPipeFlagsOffsetU64 + 2ULL * kP2PChunks * kP2PFlagStrideU64;
-inline constexpr uint64_t kP2PFlagsBytes          =
-    (kP2P1wgShardFlagsOffsetU64 + 2ULL * kP2P1wgMaxIndices * kP2PFlagStrideU64) * sizeof(uint64_t);
+// [P30] bank 6 = pull-SDMA flags [READY, ACK] (64 B words, +128 B), appended LAST so every older offset is unchanged (every
+// user of kP2PFlagsBytes compares with >=; the flags buffer just grows by two lines).
+inline constexpr uint64_t kP2PPullFlagsOffsetU64 = kP2P1wgShardFlagsOffsetU64 + 2ULL * kP2P1wgMaxIndices * kP2PFlagStrideU64;
+inline constexpr uint64_t kP2PFlagsBytes          = (kP2PPullFlagsOffsetU64 + 2ULL * kP2PFlagStrideU64) * sizeof(uint64_t);
 // ctrl: seq[kP2PMaxBlocks] (512 B) | error word (256 B line) | seq1wg[kP2P1wgMaxIndices] (256 B line) | bulk line (256 B: word 0 =
 // mode-2 / 3 call counter, [P16-W8] u32 block-arrival counter at byte kP2PBulkArriveOffset) | [P16-W6 / W7] pipe line (256 B: word 0 = mode-4 call counter, u32 arrive[kP2PChunks] at byte kP2PPipeArriveOffset).
 inline constexpr uint64_t kP2PCtrlSeqBytes     = kP2PMaxBlocks * sizeof(uint64_t);       // 512 B
@@ -255,6 +259,10 @@ inline constexpr uint64_t kP2PCtrlBulkPipeOffset = kP2PCtrlBulkOffset + kP2PSlot
 // [P18-W4] 1wg SHARD seq line (seq1wg_shard[kP2P1wgMaxIndices], 256 B), appended LAST (older offsets unchanged).
 inline constexpr uint64_t kP2PCtrlSeq1wgShardOffset = kP2PCtrlBulkPipeOffset + kP2PSlotAlign;
 inline constexpr uint64_t kP2PCtrlBytes        = kP2PCtrlSeq1wgShardOffset + kP2PSlotAlign;
+// [P30] pull-SDMA call counter: one u64 in the otherwise unused tail of the error-word line (the error word is the line's first
+// 4 B and the only other user of the line). kP2PCtrlBytes is UNCHANGED (test_p18_w4 static_asserts its value).
+inline constexpr uint64_t kP2PCtrlPullP30Offset = kP2PCtrlSeqBytes + 128u;
+static_assert(kP2PCtrlPullP30Offset + sizeof(uint64_t) <= kP2PCtrlSeq1wgOffset, "pull counter must stay inside the error line");
 // [P16-W7] byte offset (inside the pipe line) of the per-chunk u32 block-arrival counters of the fused mode-4 kernels.
 inline constexpr uint64_t kP2PPipeArriveOffset = 64;
 // [P16-W8] byte offset (inside the bulk line) of the u32 block-arrival counter of the fused mode-3 reduce + ack kernel.
@@ -305,6 +313,13 @@ struct P2PAllReduceState {
     std::array<std::unique_ptr<HipEvent>, kP2PChunks> pack_ev;
     std::unique_ptr<HipEvent>                         copy_done_ev;
     bool                                              pipe_connected = false;
+    // [P31] multi-WG decode hc_write_norm sub-channel (MAGNETO_Q4_DEC_P2P_MWG_P31): ONE fine-grained buffer of kP2PMwgBytes per rank
+    // ([flags, written only by the peer][seq words, local only][2 parity data slots, written only by the peer]), allocated by
+    // p2p_allreduce_create (an allocation failure just leaves it empty: the knob then falls back to the 1wg kernels on BOTH ranks,
+    // `mwg_connected` is symmetric). Disjoint from every other channel, so mwg / 1wg / shard / main / bulk calls interleave freely.
+    DeviceBuffer mwg;
+    DeviceView   peer_mwg;          // peer.mwg (P2P pointer)
+    bool         mwg_connected = false;
 
     bool created() const noexcept { return recv.valid() && flags.valid() && ctrl.valid() && num_blocks > 0; }
     bool connected() const noexcept { return created() && peer_recv.valid() && peer_flags.valid(); }
@@ -699,6 +714,106 @@ void p2p_set_1wg_wide_p20_override_for_test(int mode) noexcept;  // -1 = env / d
 // Exact dispatch decision of launch_p2p_allreduce_hc_write_norm(s, T): true iff it launches the wide kernel.
 bool p2p_hc_write_norm_uses_1wg_wide(const P2PAllReduceState& s, uint32_t num_tokens) noexcept;
 
+// ---- [P29] -------------------------------------------------------------------------------------------------------------------
+// MAGNETO_Q4_P2P_1WG_OPT_P29 (default 1; exactly "0" = the legacy shard kernel `k_p2p_allreduce_hc_write_norm_1wg<R, W, 2, true>`):
+// every [P18-W4] 1wg SHARD dispatch of `launch_p2p_allreduce_hc_write_norm` (1wg mode 2 + MAGNETO_Q4_P2P_1WG_SHARD_P18, T = 1..16,
+// 2 WGs / token x 256 threads, H = 2048, hc = 4; the [P25] kernel keeps precedence when it is selected) runs
+// `k_p2p_allreduce_hc_write_norm_1wg_shard_p29` instead: 2 workgroup barriers instead of 4.
+//   - Protocol: the legacy shard protocol byte for byte (same sub-channel: shard data slots / flag bank 5 / seq line kP2PCtrlSeq1wgShardOffset,
+//     same pushed half / flag index / epoch / parity / seq advance, SYSTEM release before the signal, SYSTEM acquire after the wait,
+//     the [P23] trailing warm-up blocks, done_buf zeroing). P29 and legacy shard calls therefore interleave freely on a live state.
+//   - Waits: every wave polls both flags {2 t, 2 t + 1} itself (relaxed SYSTEM loads, the p2p_spin_flag spin_limit / spin_sleep
+//     semantics) and issues its own SYSTEM acquire -- no thread-0-only poll + LDS publish barrier. A bounded-spin timeout of any
+//     wave sets the error word and the whole block skips its h / hn stores (as legacy: h / hn untouched).
+//   - Numerics: per stream the k_rmsnorm<256> / k_hc_norm_w32_x sum-of-squares order (fmaf chain of virtual thread v over elements
+//     256 k + v, k ascending; wave32 xor 1..16 butterfly; the 8 wave sums added ascending) is reproduced with a thread -> 16 B vector
+//     PERMUTATION (wave w owns exactly the 256 elements of virtual wave w) so the transpose is wave-private (no s_barrier); the
+//     element-wise expressions (fixed rank order x_rank0 + x_rank1, hc_update_bf16x8, the hn expression) are the legacy ones.
+//     => h' / hn 0-bit-diff vs the legacy shard kernel (and vs every other 1wg / multi-block kernel), rank0 == rank1 bit-exact.
+// NOTE: MAGNETO_Q4_P2P_1WG_SHARD_P18 is opt-in (pruned to "=1" in [P18]), so with the shipped defaults no production dispatch reaches
+// the shard kernel and this knob changes nothing until SHARD_P18 is enabled. Both ranks must use the same value (same process env).
+// Read once and cached; the test override wins; the choice is baked into a captured graph (kernel node).
+// Launch counter: host enqueues of the P29 kernel (a captured graph counts once, replays never).
+bool     p2p_1wg_opt_p29_enabled() noexcept;
+void     p2p_set_1wg_opt_p29_override_for_test(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on
+int      p2p_get_1wg_opt_p29_override_for_test() noexcept;           // -1 / 0 / 1
+uint64_t p2p_1wg_opt_p29_launches_for_test() noexcept;
+void     p2p_reset_1wg_opt_p29_launches_for_test() noexcept;
+// Exact dispatch decision of launch_p2p_allreduce_hc_write_norm(s, T): true iff it launches the P29 shard kernel.
+bool     p2p_hc_write_norm_uses_1wg_opt_p29(const P2PAllReduceState& s, uint32_t num_tokens) noexcept;
+
+// ---- [P29-W2] -------------------------------------------------------------------------------------------------------------------
+// MAGNETO_Q4_P2P_1WG_G1_P29W2 (opt-in default 0 after P29-W2 A/B; exactly "1" enables; 0 = legacy NON-shard kernels `k_p2p_allreduce_hc_write_norm_1wg<R, W, G, false>`,
+// G = 1 | 2): every NON-shard 1wg dispatch of `launch_p2p_allreduce_hc_write_norm` with G = 1 or 2 workgroups per token -- the
+// production TP = 2 decode / verify slot with the shipped defaults (MAGNETO_P2P_HC_NORM_P25, MAGNETO_Q4_P2P_1WG_WIDE_P20 and
+// MAGNETO_Q4_P2P_1WG_SHARD_P18 are opt-in): 1wg mode 2 at T = 1..4 (G = 2: plain decode R = 1) and T = 5..16 (G = 1: DFlash2 R = 8
+// verify), every mode-1 T and mode 4 above kP2P1wg4MaxTokens -- runs `k_p2p_allreduce_hc_write_norm_1wg_opt_p29w2<R, W, G>` instead:
+// 2 workgroup barriers instead of 4 (the [P29] shard recipe applied to the non-shard kernel).
+//   - Protocol: the legacy non-shard protocol byte for byte (same 1wg channel: recv tail data region i / flags bank 1 flag i / seq1wg[i],
+//     the same full-token push with the same thread -> 16 B store mapping, epoch / parity / seq advance, SYSTEM release before the
+//     signal, SYSTEM acquire after the wait, the [P23] trailing warm-up blocks, done_buf zeroing). P29W2 and legacy (and wide / mode-4 /
+//     shard / main-channel) calls therefore interleave freely on a live state, and a P29W2 rank interoperates with a legacy rank.
+//   - Waits: every wave polls its block's flag itself (relaxed SYSTEM loads, p2p_spin_flag spin_limit / spin_sleep semantics) and
+//     issues its own SYSTEM acquire -- no thread-0-only poll + LDS publish barrier. A bounded-spin timeout of any wave sets the error
+//     word and the whole block skips its h / hn stores (as legacy: h / hn untouched; done_buf zeroed and seq1wg advanced as legacy).
+//   - Numerics: the k_rmsnorm<256> / k_hc_norm_w32_x per-stream sum-of-squares order is reproduced with the [P29] thread -> 16 B vector
+//     PERMUTATION (wave w owns exactly the 256 elements of virtual wave w -> wave-private transpose, no s_barrier); the element-wise
+//     expressions (fixed rank order x_rank0 + x_rank1 [+ 1x BF16 RNE], hc_update_bf16x8, the hn expression) are the legacy ones.
+//     => h' / hn 0-bit-diff vs legacy (G = 1 and G = 2), rank0 == rank1 bit-exact, rows_exact.
+// Precedence: [P25] (opt-in) > WIDE_P20 (opt-in) > SHARD_P18 (+ [P29]) > P29W2 > legacy. G = 4 (mode 4, T <= kP2P1wg4MaxTokens) keeps the
+// legacy kernel. Both ranks should use the same value (same process env; mixing is protocol-safe). Read once and cached; the test
+// override wins; the choice is baked into a captured graph (kernel node). Launch counter: host enqueues of the P29W2 kernel (a
+// captured graph counts once, replays never); enqueues with [P23] warm-up blocks also bump p2p_dec_mhc_p2p_p23_warm_launches_for_test.
+bool     p2p_1wg_g1_p29w2_enabled() noexcept;
+void     set_p2p_1wg_g1_p29w2_override_for_test(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on (stored as 1)
+int      get_p2p_1wg_g1_p29w2_override_for_test() noexcept;           // -1 / 0 / 1
+uint64_t p2p_1wg_g1_p29w2_launches_for_test() noexcept;
+void     reset_p2p_1wg_g1_p29w2_launches_for_test() noexcept;
+// Exact dispatch decision of launch_p2p_allreduce_hc_write_norm(s, T): true iff it launches the P29W2 non-shard kernel.
+bool     p2p_hc_write_norm_uses_1wg_g1_p29w2(const P2PAllReduceState& s, uint32_t num_tokens) noexcept;
+
+// ---- [P32] -------------------------------------------------------------------------------------------------------------------
+// MAGNETO_Q4_P2P_VEC8_FAST_P32 (default 1; exactly "0" disables). Removes the main-channel `k_p2p_allreduce_hc_write_vec8` launches of
+// F32-wire `launch_p2p_allreduce_hc_write` calls (all results 0-bit-diff vs vec8, rank0 == rank1):
+//   * eager (not capturing), hidden % 8 == 0, T >= kP2PVec8ChunkMinTokens (64) calls that would run vec8 now take the pipelined
+//     copy-engine BulkF32 route (T >= 256 and the symmetric bulk channel + payload <= slot, i.e. `p2p_hc_write_bulk_f32_supported`
+//     with a 256-token floor) or else the Vec8Chunked route (chunk channel present);
+//   * 1 <= T <= kP2P1wgMaxTokens, hidden == 2048, hc == 4 (captured or eager: the decision never reads the capture status) calls on a
+//     multi-block state run `k_p2p_allreduce_hc_write_1wg_p32` (route Vec8FastP32): grid = T workgroups x 256 threads, workgroup t
+//     pushes / waits for / reduces token t only. LOCKSTEP: it runs the MAIN-channel epoch / parity protocol of vec8 -- every one of
+//     the state's `num_blocks` seq words advances on every call (workgroup t owns indices t, t + T, t + 2T, ... < num_blocks and
+//     posts their peer flags / advances their seq words, one thread per index; only index t carries data = token t at byte
+//     t * hidden * 4 of the parity slot) -- so it interleaves freely with vec8 / chunked / wbf16 / norm calls on a live state.
+//     Numerics: the vec8 expressions on the same elements (p2p_reduce8_f32, hc_update_bf16x8) -> 0-bit-diff. PRIV = 0, VSP = 0, SSP = 0,
+//     LDS-only barriers, no extra global_inv (one SYSTEM acquire per wave, as vec8).
+// The knob YIELDS (default on only) while a legacy route test override is pinned (vec8_chunk / bulk_attn_p19 / 8k_bulk_p20 / prefill
+// mode / bulk_opt / sdma_bulk / pf_bulk_all_p31 / pipe_chunks), so the pre-P32 route suites keep their exact routes; the test override
+// (1 = forced on, 0 = off, -1 = env / default) always wins. Read once and cached. Both ranks must agree (same process env).
+// MAGNETO_Q4_P2P_ROUTE_LOG_P20=1 (exactly "1") additionally logs, once per distinct (T, wire_bf16, recurrent, capturing, route), every
+// call that still reaches Vec8 / Vec8FastP32 (host-side diagnostic, nothing enqueued).
+// Counters: `launches` = host enqueues of the 1wg_p32 kernel (a captured graph counts once, replays never); `reroutes` = host
+// launches that took the BulkF32 / Vec8Chunked route instead of vec8 because of this knob.
+bool     p2p_vec8_fast_p32() noexcept;  // knob value (override / env); route decisions also apply the yield rule above
+void     p2p_set_vec8_fast_p32_override_for_test(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on (stored as 1)
+int      p2p_get_vec8_fast_p32_override_for_test() noexcept;           // -1 / 0 / 1
+uint64_t p2p_vec8_fast_p32_launches_for_test() noexcept;
+void     p2p_reset_vec8_fast_p32_launches_for_test() noexcept;
+uint64_t p2p_vec8_fast_p32_reroutes_for_test() noexcept;
+void     p2p_reset_vec8_fast_p32_reroutes_for_test() noexcept;
+
+// MAGNETO_Q4_P2P_1WG_OPT_P32 (opt-in default 0 after P32 Slot 1 showed +2.7 us regression on legacy `k_p2p_allreduce_hc_write_norm_1wg<R, W, G>`; only "1" enables): every NON-shard
+// 1wg dispatch of `launch_p2p_allreduce_hc_write_norm` that would launch that legacy kernel (not P25 / wide / shard / P29 / P29W2 / mwg)
+// runs its [P32] instantiation instead: the same kernel body and wire protocol (same 1wg channel region / flag / seq1wg index ->
+// interleaves freely with every other 1wg call, and a P32 rank interoperates with a legacy rank), but waves 1..7 ALWAYS prefetch h,
+// norm_w, `inj` and (F32 wire) the local partial before the LDS barrier that waits for wave 0's flag poll, so only the peer's recv
+// loads follow the acquire. Same LDS-only barriers, PRIV = 0, h' / hn 0-bit-diff vs legacy. Read once and cached; the test override wins.
+// Launch counter: host enqueues of the P32 instantiation (a captured graph counts once).
+bool     p2p_1wg_opt_p32_enabled() noexcept;
+void     p2p_set_1wg_opt_p32_override_for_test(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on (stored as 1)
+int      p2p_get_1wg_opt_p32_override_for_test() noexcept;           // -1 / 0 / 1
+uint64_t p2p_1wg_opt_p32_launches_for_test() noexcept;
+void     p2p_reset_1wg_opt_p32_launches_for_test() noexcept;
+
 // MAGNETO_Q4_P2P_8K_BULK_P20 (default 1; "0" disables = the exact pre-P20 F32-wire dispatch): an EAGER F32-wire
 // `launch_p2p_allreduce_hc_write` call with hidden % 8 == 0 and T >= kP2PBulkF32MinTokens that the [P19-W2] copy-engine route
 // (`p2p_hc_write_bulk_f32_supported`) REJECTS although MAGNETO_Q4_P2P_BULK_ATTN_P19 is on (i.e. the state has no symmetric bulk channel
@@ -727,6 +842,8 @@ enum class P2PHcWriteRoute : uint8_t {
     BulkI8,        // prefill mode 3
     BulkPipeI8,    // prefill mode 4
     Wi8,           // prefill mode 5
+    BulkPipeP31,   // [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31: 4-chunk pipelined copy-engine hc_write (F32 / BF16 / INT8 wire, see below)
+    Vec8FastP32,   // [P32] k_p2p_allreduce_hc_write_1wg_p32 (F32 wire, T = 1..16, H = 2048, hc = 4, main channel, 1 WG / token)
 };
 P2PHcWriteRoute p2p_hc_write_route(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a) noexcept;
 const char*     p2p_hc_write_route_name(P2PHcWriteRoute r) noexcept;
@@ -828,5 +945,209 @@ Status launch_p2p_bulk_i8_out_pipe(HipStream& stream, const P2PAllReduceState& s
     Status sf = launch_p2p_bulk_i8_pipe_finish(stream, s, h);
     return first.ok() ? sf : first;
 }
+
+// ---- [P30] MAGNETO_Q4_P2P_SDMA_PULL_P30: lossless ZERO-CU PULL SDMA AllReduce (2-slice pipelined, eager prefill only) ------------
+// MAGNETO_Q4_P2P_SDMA_PULL_P30 (default 1; exactly "0" disables; env read ONCE, the test override wins). Like the WHT6 knob it is a
+// MODEL-PATH knob: `p2p_pull_sdma_p30_supported` includes it, the launch functions return Unsupported (nothing enqueued) when it is
+// false, and no existing launch function changes behaviour.
+//
+// Values (LOSSLESS: no WHT6 / INT8 / BF16 re-quantization of the partials on the wire): the PEER's partial is pulled byte for byte
+// and both ranks compute
+//     y = f32(x_rank0) + f32(x_rank1)        (one IEEE F32 add in the FIXED rank order: rank 0's operand first, on BOTH ranks)
+//     y_out = out_bf16 ? bf16_rne(y) : y     (one RNE)
+// so y_out is bit-identical on both ranks and bit-identical to the host reference sum of the two partials (BF16 or F32 input).
+//
+// Transport (no new VRAM: the caller owns every byte): the copy engine of THIS device reads the PEER's partial `peer_input` directly
+// (P2P read, `copy_peer_async(peer_input -> landing)`) on the state's PRIVATE non-blocking copy stream. No pack kernel, no bulk region,
+// no ack-gated region reuse: the only shared resources are the two flag words of bank 6 (kP2PPullFlagsOffsetU64: READY, ACK; written
+// only by the peer) and the pull call counter (ctrl + kP2PCtrlPullP30Offset, n = counter + 1). Sequence of call n on rank r
+// (`hs` = the caller's stream, `cs` = the state's copy stream):
+//   hs : K_ready  (1 thread)  SYSTEM release fence, peer.READY = n            ("my partial is complete in VRAM")
+//   hs : K_wait   (1 wave)    wait own READY >= n (s_sleep between polls)   ("the peer's partial is complete")
+//   hs : record pack_ev[0]
+//   cs : wait pack_ev[0] (SAME-device event) -> copy slice 0 -> record pack_ev[1] -> copy slice 1
+//        -> K_ack (1 thread) peer.ACK = n (RELEASE, SYSTEM: "I finished reading your partial") -> record copy_done_ev
+//   hs : wait pack_ev[1] -> reduce slice 0 [-> caller body(0)]            (overlaps the SDMA copy of slice 1)
+//   hs : wait copy_done_ev -> reduce slice 1 [-> caller body(1)]
+//   hs : K_fin    (1 wave)    wait own ACK >= n (the peer finished reading OUR partial), counter = n
+// The copy stream NEVER spins on the peer (same-device event waits, copies and one posted store only). Every wait sits on `hs` and
+// depends only on the peer's K_ready (posted first, unconditionally) or on the peer's cs, which depends only on the peer's own
+// K_wait -> our K_ready: no wait cycle for ANY host enqueue order of the two ranks (also loopback, peer == self, one stream).
+// After K_fin returns, `input` may be overwritten by later work on `hs`. Repeated / interleaved calls: call n + 1's K_ready is
+// stream-ordered after call n's K_fin; bank 6 / the pull counter are touched by nothing else, so pull calls interleave freely with
+// every main-channel / 1wg / bulk / pipe / WHT6 / row-exchange call on the same state.
+// Eager only (never inside a HipGraph capture: copies + events), `stream` != the state's copy stream, the state must carry its
+// private copy stream + same-device events (`pipe_connected`). Both ranks must issue the same sequence of pull calls (same T /
+// hidden / dtypes); a spin timeout (spin_limit) sets the state's error word, skips the reduce and still advances the counter.
+struct P2PPullSdmaArgs {
+    DeviceView input;       // own partial [num_tokens * hidden] (in_dtype, 16 B aligned); must stay unmodified until the call ended
+                            // on `stream` (the PEER reads it until its ACK, which K_fin waits for)
+    DeviceView peer_input;  // the PEER rank's partial of the same call (same shape / dtype; P2P-readable from this device;
+                            // loopback: == input)
+    DeviceView landing;     // own scratch (>= num_tokens * hidden * in_bytes, 16 B aligned) receiving the pulled peer partial.
+                            // Null view => land in y_out (requires in_dtype BF16 == out_bf16 or F32 == !out_bf16: in-place reduce)
+    DeviceView y_out;       // [num_tokens * hidden] BF16 (out_bf16) or F32, 16 B aligned; must NOT overlap input (the peer may
+                            // still be reading input while we store y_out)
+    uint32_t   num_tokens = 0;      // >= 1 (any T; two token slices: [0, ceil(T / 2)), [ceil(T / 2), T))
+    uint32_t   hidden     = 0;      // non-zero multiple of 8 (16 B rows)
+    P2PDType   in_dtype   = P2PDType::BF16;
+    bool       out_bf16   = true;
+};
+
+inline constexpr uint32_t kP2PPullSlices = 2u;
+
+bool     p2p_sdma_pull_p30_enabled() noexcept;
+void     p2p_set_sdma_pull_p30_override_for_test(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on
+int      p2p_get_sdma_pull_p30_override_for_test() noexcept;
+uint64_t p2p_sdma_pull_p30_launches_for_test() noexcept;              // successful pull calls (begin)
+void     p2p_reset_sdma_pull_p30_launches_for_test() noexcept;
+
+// Exact dispatch predicate (identical on both ranks: static knob, shapes, symmetric state, both eager). Decide with it BEFORE
+// enqueuing anything of the call. Argument / overlap validation is done by the launch functions (InvalidArgument).
+bool p2p_pull_sdma_p30_supported(HipStream& stream, const P2PAllReduceState& s, uint32_t num_tokens, uint32_t hidden) noexcept;
+
+// Host-side bookkeeping of ONE in-flight pull call (plain value; the device-side epoch lives in the state's ctrl).
+struct P2PPullSdmaHandle {
+    const P2PAllReduceState*              state      = nullptr;
+    void*                                 stream     = nullptr;
+    const void*                           input      = nullptr;
+    const void*                           landing    = nullptr;
+    void*                                 y_out      = nullptr;
+    uint32_t                              num_tokens = 0;
+    uint32_t                              hidden     = 0;
+    uint32_t                              next       = 0;  // next slice slice_reduce accepts (in order)
+    bool                                  in_bf16    = true;
+    bool                                  out_bf16   = true;
+    bool                                  active     = false;
+    std::array<uint32_t, kP2PPullSlices>  tok_off{};
+    std::array<uint32_t, kP2PPullSlices>  tok_cnt{};
+};
+
+// K_ready, K_wait, and the whole copy-stream side of call n. Unsupported / InvalidArgument (nothing enqueued, handle inactive) on
+// any rejected call.
+Status launch_p2p_pull_sdma_p30_begin(HipStream& stream, const P2PAllReduceState& s, const P2PPullSdmaArgs& args,
+                                      P2PPullSdmaHandle* handle);
+// Reduce slice q (== handle.next) into its y_out rows; afterwards those rows are final on `stream` (a consumer may run).
+Status launch_p2p_pull_sdma_p30_slice(HipStream& stream, const P2PAllReduceState& s, P2PPullSdmaHandle& handle, uint32_t q);
+// Reduces every slice not reduced yet (in order), enqueues K_fin and closes the handle. Ok on an inactive handle (no-op).
+Status launch_p2p_pull_sdma_p30_finish(HipStream& stream, const P2PAllReduceState& s, P2PPullSdmaHandle& handle);
+
+// begin + both slices + finish.
+Status launch_p2p_allreduce_pull_sdma_bf16_p30(HipStream& stream, const P2PAllReduceState& s, const P2PPullSdmaArgs& args);
+
+// Convenience: the pull AllReduce with `body(slice, tok_offset, tok_count) -> Status` enqueued on `stream` right after each slice
+// reduce (e.g. a token-independent consumer of y_out, which then overlaps the SDMA pull of slice 1). A body error stops further
+// bodies, but the remaining slices are still reduced and K_fin is still enqueued (the channel stays in sync); the first error is
+// returned. Unsupported calls return the begin error and run no body.
+template <class Body>
+Status launch_p2p_allreduce_pull_sdma_p30_pipe(HipStream& stream, const P2PAllReduceState& s, const P2PPullSdmaArgs& args,
+                                               Body&& body) {
+    P2PPullSdmaHandle h;
+    if (Status st = launch_p2p_pull_sdma_p30_begin(stream, s, args, &h); !st.ok()) return st;
+    Status first = Status::Ok();
+    for (uint32_t q = 0; q < kP2PPullSlices; ++q) {
+        Status sr = launch_p2p_pull_sdma_p30_slice(stream, s, h, q);
+        if (!sr.ok()) {
+            first = sr;
+            break;
+        }
+        if (first.ok() && h.tok_cnt[q] != 0u) {
+            Status sb = body(q, h.tok_off[q], h.tok_cnt[q]);
+            if (!sb.ok()) first = sb;
+        }
+    }
+    Status sf = launch_p2p_pull_sdma_p30_finish(stream, s, h);
+    return first.ok() ? sf : first;
+}
+
+// ---- [P31] MAGNETO_Q4_PF_P2P_BULK_ALL_P31: 4-chunk pipelined copy-engine AllReduce + hc_write for EVERY eager prefill call ---------
+// ROOT CAUSE this closes (read off `hc_write_route_impl`): the ONLY pipelined hc_write channel (mode 4, `launch_hc_write_bulk_pipe`)
+// is reachable only through `p2p_hc_write_prefill_mode`, which returns 0 for every F32-wire call (`wire_bf16 == false`) and which the
+// shipped default resolves to the UNPIPELINED mode 3 (BulkI8) for BF16-wire calls. F32-wire calls fall through to BulkF32 (copy engine,
+// serial gate -> copy -> wait -> reduce -> ack; T >= kP2PBulkF32MinTokens and a bulk channel only), else to Vec8Chunked (gated by TWO
+// knobs that are both pruned to opt-in: MAGNETO_Q4_P2P_VEC8_CHUNK_P18 / MAGNETO_Q4_P2P_8K_BULK_P20), else to the single-slice
+// `k_p2p_allreduce_hc_write_vec8` BAR-push kernel. So every F32-wire call with T < kP2PBulkF32MinTokens (16 < T < 64 non-recurrent
+// prefill tails -- `p2p_reduce_wire_bf16` keeps T < 64 on F32 -- and every recurrent call above the 1wg limit) lands on the
+// single-slice vec8 kernel, whose duration is dominated by its flag spin (the peer's arrival), not by its <= 4 MiB payload.
+//
+// The P31 route (`P2PHcWriteRoute::BulkPipeP31`, taken INSIDE `launch_p2p_allreduce_hc_write`, so no call site changes): an eager
+// (not captured), non-`recurrent` call with T >= p2p_pf_p2p_bulk_all_p31_min_tokens() (default kP2PPrefillMinTokens), hidden % 8 == 0
+// (INT8: % 64), on a state with the symmetric bulk channel + pipe (`pipe_connected`), `stream` != the state's copy stream and every
+// chunk's wire blob <= one bulk quarter, runs the [P16-W7] mode-4 PIPE protocol VERBATIM with C = kP2PChunks = 4 chunks (same pipe
+// flag bank: DATA per chunk index, ACK per quarter; same pipe call counter / arrival counters; same cross-mode guards against the
+// mode-2 / 3 channel; same private copy stream + SAME-DEVICE events only, never a cross-device event, never inside a HipGraph), so P31
+// calls interleave freely with mode-4 / P21 pipe-mHC / bulk / WHT6 / row-exchange / main-channel / 1wg calls. Per chunk c the copy of
+// chunk c + 1 is in flight while the fused reduce + hc_write + ack kernel of chunk c runs (the relay kernel of mode 4).
+// The WIRE of a P31 call (identical on both ranks: knob + args):
+//   mode 1 (default, "exact"): the caller's wire. wire_bf16 -> BF16 partials (h 0-bit-diff vs Wbf16 / Wbf16Chunked / BulkBf16);
+//          F32 -> the exact F32 partial copied straight from `input` (no pack kernel; h 0-bit-diff vs vec8 / vec8_chunked / BulkF32);
+//   mode 2 ("compact"): wire_bf16 calls take the mode-3 INT8 wire (h 0-bit-diff vs BulkI8 / BulkPipeI8; needs hidden % 64 == 0, else
+//          BF16); F32-wire callers keep the exact F32 wire (an F32 caller is never quantized).
+// rank0 == rank1 bit-exact in every mode (fixed rank order, both ranks reduce the same wire bytes).
+// Env: MAGNETO_Q4_PF_P2P_BULK_ALL_P31 unset / empty / "1" -> 1, "0" -> 0, "2" -> 2 (anything else -> 1); read once and cached.
+// Test override: -1 = env / default, 0 = off, 1 = exact, >= 2 = compact. With the override at -1 the env / default engages only when
+// NO legacy prefill-route test override is pinned (PREFILL_MODE, BULK_OPT, SDMA_BULK_P17, VEC8_CHUNK_P18, BULK_ATTN_P19, 8K_BULK_P20,
+// PIPE_CHUNKS), so the pre-P31 suites keep their exact routes. MAGNETO_Q4_PF_P2P_BULK_ALL_MIN_T_P31 (default 256, clamped to >= 4)
+// moves the T threshold (sweep knob). Counters: successful P31 enqueues (total and per wire: 0 = F32, 1 = BF16, 2 = INT8).
+int      p2p_pf_p2p_bulk_all_p31_mode() noexcept;  // the mode in effect for an unpinned dispatch: 0, 1 or 2
+void     p2p_set_pf_p2p_bulk_all_p31_override_for_test(int mode) noexcept;
+int      p2p_get_pf_p2p_bulk_all_p31_override_for_test() noexcept;  // -1 / 0 / 1 / 2
+uint32_t p2p_pf_p2p_bulk_all_p31_min_tokens() noexcept;
+uint64_t p2p_pf_p2p_bulk_all_p31_launches_for_test() noexcept;
+uint64_t p2p_pf_p2p_bulk_all_p31_wire_launches_for_test(uint32_t wire) noexcept;  // wire 0 = F32, 1 = BF16, 2 = INT8
+void     p2p_reset_pf_p2p_bulk_all_p31_launches_for_test() noexcept;
+// The wire `launch_p2p_allreduce_hc_write` would use for this call on the P31 route: 0 = F32, 1 = BF16, 2 = INT8, -1 = not P31.
+int      p2p_hc_write_p31_wire(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceHcWriteArgs& a) noexcept;
+
+// ---- [P31] MAGNETO_Q4_DEC_P2P_MWG_P31: multi-WG (4 WGs / token, one stream each) decode AllReduce + hc_write + RMSNorm -------------
+// Why: the production TP = 2 decode / verify slot is the legacy `k_p2p_allreduce_hc_write_norm_1wg<R, W, G>` (P25 / WIDE_P20 / SHARD_P18 /
+// G1_P29W2 are opt-in), i.e. G = 1 WG / token for T = 5..16 (one 256-thread WG pushes, waits for, reduces and RMSNorms all 4 streams
+// of its token: 16-64 KiB of payload across only T WGs) and G = 2 (each WG pushes the FULL token = 2x wire) for T <= 4.
+// `k_p2p_allreduce_hc_write_norm_mwg_p31` runs grid = 4 T WGs x 256 threads (+ the [P23] trailing L2 warm-up blocks when requested):
+// WG i = 4 t + j owns stream j of token t AND quarter j of the token's wire payload:
+//   1. push    : quarter j of y_local[t, :] (F32: 128 uint4 = 2 KiB; BF16 wire: the 64 thread-packed uint4 of threads [64 j, 64 j + 64))
+//                into the peer's token region t of parity epoch & 1 (1x PCIe wire bytes per token, like the P18 shard);
+//   2. release : per-wave SYSTEM release + LDS-only barrier;
+//   3. signal  : thread 0: peer flag[4 t + j] = epoch (RELEASE, SYSTEM posted write), seq[4 t + j] = epoch;
+//   4. wait    : thread 0 polls the 4 local flags {4 t .. 4 t + 3} (relaxed SYSTEM loads, spin_limit / spin_sleep semantics) -> LDS
+//                ok word -> LDS-only barrier (block-uniform timeout exit) -> every wave observes the 4 flags + ONE SYSTEM acquire;
+//                waves 1..7 prefetch h[t, j, :] / norm_w[j, :] during the wait;
+//   5..8.      : the kWgPerTok == 4 (kSpw == 1) body of the legacy 1wg kernel VERBATIM (full-token reduce in the fixed rank order,
+//                hc_update_bf16x8, LDS-staged k_rmsnorm<256> sum-of-squares order, p2p_hn8) -> h' / hn are 0-bit-diff vs the legacy
+//                G = 1 / 2 / 4 kernels (and vs k_hc_norm_w32_x), rank0 == rank1 bit-exact, rows_exact (per-token tree independent of T).
+// Channel: the state's own `mwg` buffer (flags [kP2PMwgIndices] x 64 B, NO parity: monotone epochs, the peer is at most one call ahead
+// and its next push targets the other data parity; seq words [kP2PMwgIndices] local; data [2 parity][kP2PMwgMaxTokens] x 8 KiB). Every
+// WG only ever waits on PEER WGs (never on a sibling of its own GPU), so the protocol needs no intra-GPU co-residency on TP = 2; the
+// grid is <= 64 + 64 blocks (all co-resident on a 64-CU R9700, which the single-GPU loopback / dual-rank-on-one-GPU tests rely on).
+// The epoch / parity live in device memory -> HipGraph-invariant (fixed kernel args), no cross-device event, no RMW over PCIe.
+// Lockstep invariant: seq[4 t + 0..3] are equal on every call (only this kernel touches the channel and always runs all 4 WGs of a
+// token), so the 4 WGs of a token use one epoch / parity. Both ranks must take the same decision (same knob, T, symmetric state).
+// Selection inside `launch_p2p_allreduce_hc_write_norm` (1wg dispatch only, H = 2048, hc = 4): override 1 forces it for every
+// T in [min_tokens, kP2PMwgMaxTokens] on a state with the channel (precedence over every 1wg kernel); override -1 + env on takes it
+// only where the dispatch would otherwise launch the legacy NON-shard G = 1 / 2 kernel (P25 / wide / shard / P29W2 keep precedence,
+// and any pinned 1wg-family test override keeps the legacy kernels, so the pre-P31 suites are unaffected).
+// Env: MAGNETO_Q4_DEC_P2P_MWG_P31 (default on; exactly "0" disables), MAGNETO_Q4_DEC_P2P_MWG_MIN_T_P31 (default 4, clamped 1..16).
+// Read once and cached; the overrides win. Counter: host enqueues of the mwg kernel (a captured graph counts once).
+inline constexpr uint32_t kP2PMwgWgPerTok    = 4u;                                    // one WG per mHC stream
+inline constexpr uint32_t kP2PMwgMaxTokens   = kP2P1wgMaxTokens;                      // 16
+inline constexpr uint32_t kP2PMwgIndices     = kP2PMwgWgPerTok * kP2PMwgMaxTokens;    // 64 flags / seq words
+inline constexpr uint64_t kP2PMwgFlagsBytes  = uint64_t(kP2PMwgIndices) * kP2PFlagStrideU64 * sizeof(uint64_t);  // 4 KiB
+inline constexpr uint64_t kP2PMwgSeqOffset   = kP2PMwgFlagsBytes;                     // 64 x u64 (512 B), local only
+inline constexpr uint64_t kP2PMwgDataOffset  = 8192u;                                 // data slots (256 B aligned)
+inline constexpr uint64_t kP2PMwgSlotBytes   = uint64_t(kP2PMwgMaxTokens) * kP2P1wgTokenBytes;  // 128 KiB / parity
+inline constexpr uint64_t kP2PMwgBytes       = kP2PMwgDataOffset + 2ULL * kP2PMwgSlotBytes;
+inline constexpr uint32_t kP2PMwgDefaultMinTokens = 4u;
+static_assert(kP2PMwgSeqOffset + kP2PMwgIndices * sizeof(uint64_t) <= kP2PMwgDataOffset, "mwg seq words must end before the data");
+static_assert(kP2PMwgIndices * kP2P1wgThreads / 32u <= 2048u - 64u, "mwg grid must stay below the 2048-wave stall band");
+
+bool     p2p_dec_mwg_p31_enabled() noexcept;                         // env / override (not the per-call decision)
+void     p2p_set_dec_mwg_p31_override_for_test(int mode) noexcept;   // -1 = env / default, 0 = off, other = forced on (stored 1)
+int      p2p_get_dec_mwg_p31_override_for_test() noexcept;
+uint32_t p2p_dec_mwg_p31_min_tokens() noexcept;                      // 1..16
+void     p2p_set_dec_mwg_p31_min_tokens_for_test(int t) noexcept;    // <= 0 = env / default, else clamped 1..16
+uint64_t p2p_dec_mwg_p31_launches_for_test() noexcept;
+void     p2p_reset_dec_mwg_p31_launches_for_test() noexcept;
+// Exact dispatch decision of launch_p2p_allreduce_hc_write_norm(s, T): true iff it launches the mwg kernel.
+bool     p2p_hc_write_norm_uses_mwg_p31(const P2PAllReduceState& s, uint32_t num_tokens) noexcept;
 
 } // namespace magneto::k_p2p
