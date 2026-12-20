@@ -44,7 +44,7 @@ inline bool valid_align16(const DeviceView& v) noexcept {
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 

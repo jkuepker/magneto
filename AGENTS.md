@@ -68,12 +68,13 @@ Authoritative docs: `docs/plans/2026-12-04-architecture.md` (spec), `STATE.md` (
 | Frozen contracts & build | `include/magneto/*.hpp`, `CMakeLists.txt`, `cmake/`, `docker/`, `scripts/` | Contract edits need an explicit plan entry |
 | `magneto_core_hip` | `core/hip/` | Discrete-VRAM HAL, streams, graphs, P2P, hipBLASLt |
 | `magneto_kernels_common_device` / `magneto_kernels_common` | `core/kernels/*.{cuh,hip}` / `core/kernels/*.cpp` | Arch-agnostic kernels (GEMV/WMMA GEMM, BF16 attention, RMSNorm, RoPE, sampler, KV ops, P2P). `.hip` compiles ONLY in `*_device` libs (`hip::device` PRIVATE); `.cpp` wrappers link them PRIVATE so `-x hip` never reaches GCC. Same split per model: `magneto_model_<arch>_device` |
-| `magneto_core_cache` | `core/cache/` | `IStatePool` (paged KV + per-slot recurrent/conv snapshots), `RadixTree`, `SsdStore` (`O_DIRECT`), `blake3` |
-| `magneto_core_tokenizer` | `core/tokenizer/` | `ITokenizer`: tiktoken BPE, HF BPE, chat encoders, reasoning/tool parsers, JSON grammar |
-| `magneto_core_runtime` | `core/runtime/` | `IModelGraph` registry + auto-detect, `Scheduler`, `ISpecDrafter` drivers, Mode B sampler host, `DpRouterEngine`, `Engine` |
+| `magneto_core_cache` | `core/cache/` | `IStatePool` (paged KV + per-slot recurrent/conv snapshots), `RadixTree`, `SsdStore` (`O_DIRECT`); `blake3.hpp` is a shim over `armature::cache` |
+| `magneto_core_tokenizer` | `core/tokenizer/` | Thin `ITokenizer` / `IChatEncoder` / `ReasoningStreamParser` / `JsonSchemaGrammar` adapters over `armature::tokenizer` (tiktoken BPE, HF BPE, chat templates, parsers, grammar all live in `third_party/armature`) |
+| `magneto_core_runtime` | `core/runtime/` | `IModelGraph` registry + auto-detect, `Scheduler`, `ISpecDrafter` drivers (suffix automaton + adaptive spec math from `armature::cache`), Mode B sampler host, `DpRouterEngine`, `Engine` |
 | `magneto_model_inkling2` | `models/inkling2/` | Inkling graph, `.dynamo`/FITQ loaders, `DFlash2`, inkling-only kernels |
 | `magneto_model_qwen4` | `models/qwen4/` | Qwen4 graph (mHC, PLE, GDN, GQA+QSA, FP8 MoE, MTP), safetensors loader, `Qwen4ChatEncoder`, qwen4-only kernels |
-| `magneto_server` | `core/server/` | Linux `epoll`+`eventfd` HTTP/SSE, OpenAI API, Prometheus `/metrics` |
+| `magneto_server` | `core/server/` | `magneto_server_bridge.cpp`: mounts `magneto::Engine` + `ITokenizer` on `armature::server` (HTTP/SSE, OpenAI API, Prometheus `/metrics` with `metric_prefix="magneto"`) |
+| `third_party/armature` | pinned git submodule | Shared pure-C++20 CPU serving runtime (tokenizers, templates, parsers, grammar, BLAKE3/suffix automaton/adaptive spec, HTTP/OpenAI/Prometheus). Built offline from magneto's `simdjson`/`llhttp`/`fmt` (`ARMATURE_ALLOW_FETCHCONTENT=OFF`, `ARMATURE_WERROR=ON`); never edit it from magneto |
 | Apps | `apps/magneto-serve.cpp`, `apps/magneto-bench.cpp` | Link `magneto_server` / `magneto_core_runtime` + all model modules |
 | Offline tools | `tools/` | Python 3.12+ golden/KL/HF-reference tooling only |
 

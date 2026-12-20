@@ -11,6 +11,8 @@
 // `core/` code must never depend on them; it reads dimensions from `IModelGraph::dims()` /
 // `StateLayout` (see `model.hpp`, `state_pool.hpp`).
 
+#include "armature/types.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -87,53 +89,16 @@ enum class SpecMode : uint8_t {
     Mtp         = 6,  // Stage 1: qwen4 native MTP head (`mtp.*`), K chained drafts
 };
 
-enum class FinishReason : uint8_t {
-    None      = 0,
-    Stop      = 1,
-    Length    = 2,
-    ToolCalls = 3,
-    Cancelled = 4,
-    Error     = 5,
-};
-
-enum class ErrorCode : int32_t {
-    Ok                  = 0,
-    InvalidArgument     = 1,
-    IoError             = 2,
-    FormatError         = 3,
-    OutOfMemory         = 4,
-    HipError            = 5,
-    ContextOverflow     = 6,
-    Cancelled           = 7,
-    Unsupported         = 8,
-    Busy                = 9,
-};
-
-struct Status {
-    ErrorCode   code = ErrorCode::Ok;
-    std::string message;
-
-    bool ok() const noexcept { return code == ErrorCode::Ok; }
-    static Status Ok() { return {}; }
-    static Status Err(ErrorCode c, std::string msg) { return {c, std::move(msg)}; }
-};
+// Shared CPU value types live in `armature` (third_party/armature). Numeric values are identical to the
+// former magneto definitions; the only rename is `ErrorCode::HipError` (5) -> `ErrorCode::BackendError` (5).
+using FinishReason = armature::FinishReason;
+using ErrorCode    = armature::ErrorCode;
+using Status       = armature::Status;
 
 // ============================================================================
 // Runtime Configuration & Sampling Structs
 // ============================================================================
-struct SamplingParams {
-    float    temperature = 0.0f;       // 0.0 = strictly deterministic greedy (lowest-id tie break)
-    float    top_p       = 1.0f;
-    int32_t  top_k       = 0;          // 0 = disabled
-    float    min_p       = 0.0f;
-    uint64_t seed        = 0;          // Philox4x32-10 PRNG seed (exact T>0 reproducibility)
-    bool     has_seed    = false;
-    uint32_t max_tokens  = 8192;
-    uint32_t min_tokens  = 0;
-    bool     ignore_eos  = false;
-    std::vector<int32_t> stop_token_ids;
-    std::vector<std::pair<int32_t, float>> logit_bias; // token_id -> additive bias before softmax
-};
+using SamplingParams = armature::SamplingParams;
 
 struct SpecConfig {
     SpecMode        mode                   = SpecMode::Off;
@@ -188,18 +153,6 @@ struct EngineConfig {
     bool        strict_rows_exact      = false;  // True enforces bitwise 1-row==R-row; False unlocks KV-sharing GQA Split-K
 };
 
-struct RequestMetrics {
-    uint32_t prompt_tokens      = 0;
-    uint32_t cached_tokens      = 0;
-    uint32_t completion_tokens  = 0;
-    uint32_t reasoning_tokens   = 0;
-    double   prompt_ms          = 0.0;
-    double   decode_ms          = 0.0;
-    double   ssd_load_ms        = 0.0;
-    uint64_t ssd_read_bytes     = 0;
-    uint32_t spec_proposed      = 0;
-    uint32_t spec_accepted      = 0;
-    uint32_t spec_steps         = 0;
-};
+using RequestMetrics = armature::RequestMetrics;
 
 } // namespace magneto

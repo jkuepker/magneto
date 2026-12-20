@@ -86,6 +86,7 @@ target_include_directories(magneto_headers INTERFACE
 )
 target_link_libraries(magneto_headers INTERFACE
     magneto_compile_opts
+    armature::headers
     Threads::Threads
 )
 if(MAGNETO_ENABLE_HIP)
@@ -147,6 +148,38 @@ endfunction()
 _magneto_find_dep(simdjson SIMDJSON simdjson simdjson  simdjson.h simdjson simdjson::simdjson simdjson::simdjson_static)
 _magneto_find_dep(fmt      FMT      fmt      fmt       fmt/core.h fmt      fmt::fmt)
 _magneto_find_dep(llhttp   LLHTTP   llhttp   libllhttp llhttp.h   llhttp   llhttp::llhttp_shared llhttp::llhttp llhttp::llhttp_static)
+
+# -----------------------------------------------------------------------------
+# Armature (pinned git submodule `third_party/armature`): shared pure-C++20 CPU serving runtime
+# (tokenizer / chat templates / stream parsers / JSON grammar, BLAKE3 + suffix automaton + adaptive spec,
+# HTTP/SSE + OpenAI API + Prometheus). Builds 100% offline inside `magneto-rocm-dev:rocm10.2.0`:
+#   - simdjson / llhttp / fmt are bridged from the `magneto::*` targets above (no FetchContent, no network),
+#   - armature is a plain C++20 CXX project: no HIP flags/includes leak into it (every HIP flag in magneto is
+#     target-scoped to `hip::host` / `hip::device`, never directory-scoped).
+# -----------------------------------------------------------------------------
+foreach(_pair IN ITEMS "SIMDJSON;simdjson" "LLHTTP;llhttp" "FMT;fmt")
+    list(GET _pair 0 _arm_name)
+    list(GET _pair 1 _mag_name)
+    if(NOT TARGET armature::${_arm_name})
+        if(NOT TARGET magneto::${_mag_name})
+            message(FATAL_ERROR "armature requires ${_mag_name} (magneto::${_mag_name} not found; "
+                                "FetchContent is disabled for offline builds)")
+        endif()
+        add_library(armature::${_arm_name} INTERFACE IMPORTED GLOBAL)
+        target_link_libraries(armature::${_arm_name} INTERFACE magneto::${_mag_name})
+        target_compile_definitions(armature::${_arm_name} INTERFACE ARMATURE_HAS_${_arm_name}=1)
+    endif()
+endforeach()
+set(ARMATURE_ALLOW_FETCHCONTENT OFF CACHE BOOL "magneto builds armature fully offline" FORCE)
+set(ARMATURE_BUILD_TESTS        OFF CACHE BOOL "magneto runs its own ctest suite"       FORCE)
+set(ARMATURE_BUILD_EXAMPLES     OFF CACHE BOOL "magneto does not build armature examples" FORCE)
+set(ARMATURE_WERROR             ON  CACHE BOOL "armature TUs build with -Wall -Wextra -Werror" FORCE)
+add_subdirectory(third_party/armature)
+foreach(_t IN ITEMS headers tokenizer cache server)
+    if(NOT TARGET armature::${_t})
+        message(FATAL_ERROR "third_party/armature did not define armature::${_t} (submodule not checked out?)")
+    endif()
+endforeach()
 
 # -----------------------------------------------------------------------------
 # Module helpers
@@ -285,7 +318,7 @@ magneto_add_host_library(magneto_core_cache
 # -----------------------------------------------------------------------------
 magneto_add_host_library(magneto_core_tokenizer
     SOURCE_DIRS core/tokenizer
-    PUBLIC_DEPS magneto::simdjson
+    PUBLIC_DEPS armature::tokenizer magneto::simdjson
     PRIVATE_INCLUDES "${_core}/tokenizer"
 )
 
@@ -296,6 +329,7 @@ magneto_add_host_library(magneto_core_tokenizer
 magneto_add_host_library(magneto_core_runtime
     SOURCE_DIRS core/runtime core/runtime/formats
     PUBLIC_DEPS magneto_core_cache magneto_core_tokenizer magneto_kernels_common magneto_core_hip magneto::simdjson
+                armature::cache
     PRIVATE_INCLUDES "${_core}/runtime"
 )
 
@@ -336,7 +370,7 @@ endforeach()
 magneto_add_host_library(magneto_server
     SOURCE_DIRS core/server
     PUBLIC_DEPS magneto_core_runtime magneto_core_tokenizer magneto_core_cache magneto_core_hip
-                magneto::llhttp magneto::fmt magneto::simdjson
+                armature::server magneto::llhttp magneto::fmt magneto::simdjson
     PRIVATE_INCLUDES "${_core}/server"
 )
 

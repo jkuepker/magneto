@@ -156,7 +156,7 @@ __global__ __launch_bounds__(512) void k_q4_argmax_f32(const float* __restrict__
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 

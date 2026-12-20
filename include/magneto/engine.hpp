@@ -14,6 +14,8 @@
 
 #include "magneto/types.hpp"
 
+#include "armature/engine.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -24,38 +26,16 @@
 
 namespace magneto {
 
-struct GenerationRequest {
-    uint64_t                           request_id     = 0;
-    std::vector<int32_t>               prompt_tokens;
-    SamplingParams                     sampling;
-    std::string                        json_schema;   // Non-empty enables constrained JSON grammar mask
-    bool                               stream         = true;
-    std::shared_ptr<std::atomic<bool>> cancel_flag;
-};
-
-struct TokenStreamEvent {
-    std::vector<int32_t> token_ids;          // 1..16 newly accepted tokens emitted this step
-    FinishReason         finish_reason = FinishReason::None;
-    RequestMetrics       metrics;            // Populated on final event (finish_reason != None)
-    std::string          error_message;
-};
-
-using TokenCallback = std::function<void(const TokenStreamEvent&)>;
-
-// Teacher-forced `POST /v1/completions` (`prompt_logprobs: K`) result for KL21 accuracy gate.
-struct LogprobEntry {
-    int32_t token_id = 0;
-    float   logprob  = 0.0f; // Raw temperature-1.0 log-softmax after the arch's final-logit softcap (inkling2: 30)
-    int32_t rank     = 0;    // 1-based rank
-};
-
-struct PromptLogprobsResult {
-    std::vector<int32_t>                   prompt_token_ids;
-    // Length == prompt_token_ids.size(); index 0 is empty (serialized as JSON `null`).
-    // Index j >= 1 holds top-K entries PLUS the actual prompt_token_ids[j] entry if outside top-K.
-    std::vector<std::vector<LogprobEntry>> rows;
-    double                                 eval_ms = 0.0;
-};
+// Shared CPU request/stream value types come from `armature` (identical field layouts).
+//   GenerationRequest::json_schema non-empty enables the constrained JSON grammar mask.
+//   TokenStreamEvent::token_ids carries 1..16 newly accepted tokens; `metrics` is set on the final event.
+//   PromptLogprobsResult::rows has length prompt_token_ids.size(); index 0 is empty (JSON `null`); index j >= 1
+//   holds top-K entries PLUS the actual prompt_token_ids[j] entry if outside top-K (teacher-forced KL21 gate).
+using GenerationRequest    = armature::GenerationRequest;
+using TokenStreamEvent     = armature::TokenStreamEvent;
+using TokenCallback        = armature::TokenCallback;
+using LogprobEntry         = armature::LogprobEntry;
+using PromptLogprobsResult = armature::PromptLogprobsResult;
 
 // Snapshot serialized verbatim by `GET /metrics` (`core/server/metrics.cpp`).
 // NOTE: When `spec_enabled == false`, server MUST OMIT `vllm:spec_decode_*` lines so `localeval`'s
@@ -96,14 +76,7 @@ struct PrometheusSnapshot {
 };
 
 // Per-slot snapshot serialized by `GET /slots` (llama.cpp-compatible idle check backup).
-struct SlotStatus {
-    uint32_t id             = 0;
-    bool     is_processing  = false;
-    uint32_t n_ctx          = 0;
-    uint32_t prompt_tokens  = 0;
-    uint32_t cached_tokens  = 0;
-    uint32_t decoded_tokens = 0;
-};
+using SlotStatus = armature::SlotStatus;
 
 // Redacted server metadata for `GET /server_info`, `GET /v1/models`, and `system_fingerprint`.
 struct ServerInfo {
@@ -135,34 +108,19 @@ struct ServerInfo {
 };
 
 // Stage-0 <5 us CPU Suffix-Automaton / Context-Copy Prompt-Lookup Drafter.
-class SuffixAutomaton {
-public:
-    virtual ~SuffixAutomaton() = default;
-
-    static std::unique_ptr<SuffixAutomaton> create(uint32_t min_ngram = 6,
-                                                   uint32_t confident_match = 24,
-                                                   uint32_t max_copy_k = 16,
-                                                   uint32_t cooldown_steps = 16);
-
-    virtual void reset() = 0;
-    virtual void ingest(const int32_t* tokens, size_t count) = 0;
-
-    // Proposes up to `max_k` continuation tokens if current suffix (>= min_ngram) appears earlier.
-    virtual uint32_t propose(int32_t* out_draft_ids, uint32_t max_k) const = 0;
-
-    // Feedback from verify step to enable hysteresis.
-    virtual void record_outcome(uint32_t proposed, uint32_t accepted) = 0;
-};
+// Implemented by `armature::cache` (`SuffixAutomaton::create(min_ngram, confident_match, max_copy_k, cooldown)`).
+using SuffixAutomaton = armature::SuffixAutomaton;
 
 // Online adaptive confidence cutoff controller (`cut(r) = clamp(1.34 * sqrt(r), 0.30, 0.80)`).
-struct AdaptiveSpecState {
-    double   t1_ms_ema      = 10.0;
-    double   row_slope_r    = 0.16;
-    float    current_cut    = 0.50f;
-    uint64_t samples        = 0;
-
-    void  update(uint32_t verify_rows, double verify_ms) noexcept;
-    float recommended_cut(const SpecConfig& cfg) const noexcept;
+// State + `update()` are `armature::AdaptiveSpecState`; only `recommended_cut()` is re-exposed over magneto's
+// `SpecConfig` (whose `SpecMode` / `DraftWeightTier` differ from armature's) and delegates to the armature math.
+struct AdaptiveSpecState : armature::AdaptiveSpecState {
+    float recommended_cut(const SpecConfig& cfg) const noexcept {
+        armature::SpecConfig a;
+        a.adaptive_cut = cfg.adaptive_cut;
+        a.fixed_cut    = cfg.fixed_cut;
+        return armature::AdaptiveSpecState::recommended_cut(a);
+    }
 };
 
 // Top-level inference engine facade called by `magneto-serve` HTTP server and `magneto-bench` CLI.

@@ -829,7 +829,7 @@ private:
         try {
             return fn(ctx);
         } catch (...) {
-            return Status::Err(ErrorCode::HipError, "nemochonk_graph: TP=2 launcher job threw");
+            return Status::Err(ErrorCode::BackendError, "nemochonk_graph: TP=2 launcher job threw");
         }
     }
 
@@ -2182,7 +2182,7 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
 
 Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts) {
     if (!mtp_on) return bad("mtp_forward: MTP is not enabled (mtp_depth == 0 or no MTP weights)");
-    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    if (poisoned) return Status::Err(ErrorCode::BackendError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
     NemoChonkStatePool&  pool = *g.pool_;
     const NemoChonkDims& D    = d();
     const uint32_t       S    = uint32_t(req.seqs.size());
@@ -2345,7 +2345,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
 // drafts are bit-identical to mtp_forward(req) + (K - 1) chained mtp_forward(h_row = -1, prev_seq = i) calls.
 Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t K, std::span<int32_t> out) {
     if (!mtp_on) return bad("mtp_forward_chain: MTP is not enabled (mtp_depth == 0 or no MTP weights)");
-    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    if (poisoned) return Status::Err(ErrorCode::BackendError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
     NemoChonkStatePool&  pool = *g.pool_;
     const NemoChonkDims& D    = d();
     const uint32_t       S    = uint32_t(req.seqs.size());
@@ -2608,7 +2608,7 @@ Status NemoChonkGraph::Impl::run_graphed(NcPairedGraph* pg, const std::function<
         const Status es = stream(r).end_capture(&pg->g[r]);
         if (cs.ok() && !es.ok()) cs = es;
         if (cs.ok() && (!pg->g[r] || !pg->g[r]->valid())) {
-            cs = Status::Err(ErrorCode::HipError, "nemochonk_graph: invalid graph exec");
+            cs = Status::Err(ErrorCode::BackendError, "nemochonk_graph: invalid graph exec");
         }
     }
     poisoned = was_poisoned;
@@ -2642,7 +2642,7 @@ Status NemoChonkGraph::Impl::ensure_host_logits() {
 // =====================================================================================================================
 Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResult* out) {
     if (out == nullptr) return bad("forward: null out");
-    if (poisoned) return Status::Err(ErrorCode::HipError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    if (poisoned) return Status::Err(ErrorCode::BackendError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
     NemoChonkStatePool&  pool = *g.pool_;
     const NemoChonkDims& D    = d();
     const uint32_t       S    = uint32_t(req.seqs.size());
@@ -2783,7 +2783,7 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
             const Status es = stream(r).end_capture(&pg->g[r]);
             if (cs.ok() && !es.ok()) cs = es;
             if (cs.ok() && (!pg->g[r] || !pg->g[r]->valid())) {
-                cs = Status::Err(ErrorCode::HipError, "nemochonk_graph: invalid graph exec");
+                cs = Status::Err(ErrorCode::BackendError, "nemochonk_graph: invalid graph exec");
             }
         }
         poisoned = was_poisoned;

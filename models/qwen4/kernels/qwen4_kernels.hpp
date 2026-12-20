@@ -6,7 +6,7 @@
 //
 // PURE C++20 (zero HIP headers, zero device code): `models/qwen4/src/*.cpp` include this file only. Every
 // tensor is a `DeviceView`; every launcher enqueues on `stream` and returns a `Status` (argument
-// validation -> InvalidArgument, `hipGetLastError` -> HipError). Launchers never synchronize, allocate
+// validation -> InvalidArgument, `hipGetLastError` -> BackendError). Launchers never synchronize, allocate
 // or read device memory on the host, so all of them are HipGraph-capturable: per-step values (positions,
 // slots, sequence lengths, routing) live in device arrays (`Q4Batch`), and the only host scalars are
 // shape capacities that are fixed for a captured graph.

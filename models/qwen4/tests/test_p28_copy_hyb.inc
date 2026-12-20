@@ -115,7 +115,7 @@ public:
     Status   wait_event(const HipEvent&) override { return Status::Ok(); }
     Status   synchronize() override {
         ++syncs;
-        return fail_sync ? Status::Err(ErrorCode::HipError, "p28 fake sync failure") : Status::Ok();
+        return fail_sync ? Status::Err(ErrorCode::BackendError, "p28 fake sync failure") : Status::Ok();
     }
     Status begin_capture() override { return Status::Ok(); }
     Status end_capture(std::unique_ptr<HipGraphExec>*) override { return Status::Ok(); }
@@ -301,7 +301,7 @@ inline bool run_sim(uint64_t seed, uint32_t gen, SimStats& st) {
         CHECK(hs.synchronize_spin(kQ4P28MaxSpinUs).ok() && fs.syncs == 3u);
         fs.fail_sync     = true;
         const Status bad = hs.synchronize_spin(2000u);
-        CHECK(!bad.ok() && bad.code == ErrorCode::HipError && fs.syncs == 4u);
+        CHECK(!bad.ok() && bad.code == ErrorCode::BackendError && fs.syncs == 4u);
         CHECK(!hs.synchronize_spin(0u).ok() && fs.syncs == 5u);
     }
 

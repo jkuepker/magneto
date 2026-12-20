@@ -185,7 +185,7 @@ public:
         }
         if ((reinterpret_cast<uintptr_t>(ptr) & (kDeviceArenaAlign - 1u)) != 0u) {
             (void)hipFree(ptr);
-            return Status::Err(ErrorCode::HipError,
+            return Status::Err(ErrorCode::BackendError,
                                "HipDevice::alloc_finegrained: allocation is not 256 B aligned");
         }
         hip_detail::add_device_accounting(caps_.device_id, bytes);

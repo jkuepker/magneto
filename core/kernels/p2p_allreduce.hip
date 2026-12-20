@@ -420,7 +420,7 @@ void launch_dispatch(hipStream_t stream, uint32_t num_blocks, const P2PKernelPar
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 

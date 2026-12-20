@@ -1224,7 +1224,7 @@ private:
             jobs.swap(plp_);
         }
         for (PendingRequest& p : queued) fire_terminal(p.cb, FinishReason::Error, p.req, why);
-        for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::HipError, why));
+        for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::BackendError, why));
         publish_slots();
     }
 

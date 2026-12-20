@@ -57,7 +57,7 @@ __device__ __forceinline__ v8f32 wmma_bf16(v8bf16 a, v8bf16 b, v8f32 c) {
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 

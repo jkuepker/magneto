@@ -420,7 +420,7 @@ Status DpRouterEngine::create_with_factory(const EngineConfig& base_cfg,
                                                  "DP replica " + std::to_string(i) + " (device " +
                                                      std::to_string(device_ids[i]) + "): " +
                                                      statuses[i].message)
-                                   : Status::Err(ErrorCode::HipError,
+                                   : Status::Err(ErrorCode::BackendError,
                                                  "DP replica " + std::to_string(i) + " (device " +
                                                      std::to_string(device_ids[i]) +
                                                      "): factory returned null engine");

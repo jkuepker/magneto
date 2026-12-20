@@ -353,7 +353,7 @@ public:
             return hip_detail::hip_status(err, "hipStreamEndCapture");
         }
         if (graph == nullptr) {
-            return Status::Err(ErrorCode::HipError, "hipStreamEndCapture returned null graph");
+            return Status::Err(ErrorCode::BackendError, "hipStreamEndCapture returned null graph");
         }
         if (out_exec == nullptr) {
             (void)hipGraphDestroy(graph);
@@ -374,7 +374,7 @@ public:
             if (err != hipSuccess) {
                 return hip_detail::hip_status(err, "hipGraphInstantiate");
             }
-            return Status::Err(ErrorCode::HipError, "hipGraphInstantiate returned null exec");
+            return Status::Err(ErrorCode::BackendError, "hipGraphInstantiate returned null exec");
         }
 
         *out_exec = std::make_unique<HipGraphExecImpl>(

@@ -268,7 +268,7 @@ public:
             while (pe.load() == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) std::this_thread::yield();
         }
         sh_->saw_peer[r] = pe.load() != 0;
-        if (sh_->fail_rank == r) return Status::Err(ErrorCode::HipError, "fake launch failure");
+        if (sh_->fail_rank == r) return Status::Err(ErrorCode::BackendError, "fake launch failure");
         if (sh_->fail_rank == 10 + r) throw 21;  // any exception type: the launcher catches (...)
         return exec.native_handle() == fake_handle(r) ? Status::Ok()
                                                       : Status::Err(ErrorCode::InvalidArgument, "fake: wrong exec");
@@ -328,7 +328,7 @@ Status rank_body(RankCtx& r) {
     if (k_dflash_q8::launch_quantize_act_q8_0(hs, r.x.dev_ptr(), r.a8.dev_ptr(), r.as.dev_ptr(), kTpM, kTpK) != 0 ||
         k_dflash_q8::launch_linear_q8_0(hs, r.a8.dev_ptr(), r.as.dev_ptr(), r.w8.dev_ptr(), r.ws.dev_ptr(), r.y.dev_ptr(), kTpM,
                                         kTpN, kTpK) != 0) {
-        return Status::Err(ErrorCode::HipError, "rank body launch failed");
+        return Status::Err(ErrorCode::BackendError, "rank body launch failed");
     }
     return Status::Ok();
 }

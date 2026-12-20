@@ -9358,7 +9358,7 @@ Status gqa_class_f_run(const GqaClassFArgs& a) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string("k_gqa_attn_wmma failed: ") + (name ? name : "unknown"));
 }
 
@@ -9736,7 +9736,7 @@ Status gqa_sparse_wmma_run_t(const GqaSparseWmmaArgs& a) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string("k_gqa_sparse_wmma failed: ") + (name ? name : "unknown"));
 }
 #undef Q4_SPARSE_LAUNCH

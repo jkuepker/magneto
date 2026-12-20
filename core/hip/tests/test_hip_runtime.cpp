@@ -1010,7 +1010,7 @@ int main() {
 #else
     if (!st.ok() || !dev) {
         // No usable GPU in this environment (no /dev/kfd, zero devices, driver failure): skip cleanly.
-        if (st.code == ErrorCode::HipError || st.code == ErrorCode::InvalidArgument ||
+        if (st.code == ErrorCode::BackendError || st.code == ErrorCode::InvalidArgument ||
             st.code == ErrorCode::Unsupported) {
             std::cout << "[SKIP] test_hip_runtime: no usable HIP device (code="
                       << static_cast<int32_t>(st.code) << " msg=\"" << st.message << "\")\n";

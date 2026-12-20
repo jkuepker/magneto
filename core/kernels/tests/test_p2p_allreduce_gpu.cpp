@@ -3520,7 +3520,7 @@ int main() {
     std::unique_ptr<HipDevice> d0;
     const Status st = HipDevice::create(0, kPinnedCap, &d0);
     if (!st.ok() || !d0) {
-        if (st.code == ErrorCode::HipError || st.code == ErrorCode::InvalidArgument ||
+        if (st.code == ErrorCode::BackendError || st.code == ErrorCode::InvalidArgument ||
             st.code == ErrorCode::Unsupported) {
             std::printf("[SKIP] test_p2p_allreduce_gpu: no usable HIP device (%s)\n", st.message.c_str());
             return 0;

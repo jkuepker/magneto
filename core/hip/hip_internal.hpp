@@ -45,7 +45,7 @@ inline ErrorCode hip_error_to_code(hipError_t err) noexcept {
     if (err == hipErrorInvalidValue) {
         return ErrorCode::InvalidArgument;
     }
-    return ErrorCode::HipError;
+    return ErrorCode::BackendError;
 }
 
 inline Status hip_status(hipError_t err, const char* op) {
@@ -78,7 +78,7 @@ inline const char* hipblas_status_name(hipblasStatus_t st) noexcept {
 
 inline Status hipblas_status(hipblasStatus_t st, const char* op) {
     if (st == HIPBLAS_STATUS_SUCCESS) return Status::Ok();
-    ErrorCode code = ErrorCode::HipError;
+    ErrorCode code = ErrorCode::BackendError;
     if (st == HIPBLAS_STATUS_ALLOC_FAILED) {
         code = ErrorCode::OutOfMemory;
     } else if (st == HIPBLAS_STATUS_INVALID_VALUE || st == HIPBLAS_STATUS_INVALID_ENUM) {

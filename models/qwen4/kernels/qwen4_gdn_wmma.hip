@@ -6627,7 +6627,7 @@ __global__ __launch_bounds__(256) void k_gdn_chunk_scan_w15(const float* __restr
 Status hip_err(hipError_t err, const char* op) {
     if (err == hipSuccess) return Status::Ok();
     const char* name = hipGetErrorName(err);
-    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::HipError,
+    return Status::Err(err == hipErrorOutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::BackendError,
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 

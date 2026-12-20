@@ -36,10 +36,11 @@
 // hipErrorInvalidValue WITHOUT launching (the caller keeps the unfused pair). Graph-capturable (pure kernel launch, fixed args).
 // ---------------------------------------------------------------------------------------------------------------------
 
+#include "magneto/types.hpp" // `magneto::Status` is an alias of `armature::Status` (cannot be forward-declared)
+
 #include <cstdint>
 
 namespace magneto {
-struct Status;
 class HipDevice;
 class HipStream;
 class HipGraphExec;

@@ -15,6 +15,8 @@
 
 #include "magneto/types.hpp"
 
+#include "armature/tokenizer.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,69 +31,31 @@ namespace magneto {
 // ============================================================================
 // 1. Chat message model (OpenAI-compatible)
 // ============================================================================
-struct ToolCallSpec {
-    std::string id;
-    std::string name;
-    std::string arguments_json; // Parsed object canonicalized to sorted compact JSON
-};
-
-struct ChatMessage {
-    std::string               role;              // "system" | "user" | "assistant" | "tool"
-    std::string               content;
-    std::string               reasoning_content; // Optional assistant reasoning history
-    std::string               name;              // Optional tool or assistant name
-    std::string               tool_call_id;      // For role == "tool"
-    std::vector<ToolCallSpec> tool_calls;        // For role == "assistant"
-};
-
-struct ToolDeclaration {
-    std::string type = "function";
-    std::string name;
-    std::string description;
-    std::string parameters_json; // JSON object string
-};
-
-struct ChatRenderOptions {
-    // Either named string ("none","minimal","low","medium","high","xhigh","max") or float in [0.0, 0.99].
-    std::optional<std::string>   reasoning_effort_str;
-    std::optional<double>        reasoning_effort_num;
-    std::vector<ToolDeclaration> tools;
-    // Generic switches (each encoder documents how it maps them; inkling2 ignores both):
-    bool                         add_generation_prompt = true;  // qwen4: append assistant header
-    std::optional<bool>          enable_thinking;               // qwen4: template `enable_thinking`
-};
+// These CPU value types are `armature::*` (third_party/armature); field names and order of every type except
+// `ChatRenderOptions` are identical to the former magneto definitions (that one only reorders `enable_thinking`
+// before `tools`; no magneto code uses positional aggregate init of it).
+//   ChatMessage::role: "system" | "user" | "assistant" | "tool"; `tool_calls` for role == "assistant";
+//   ToolCallSpec::arguments_json: parsed object canonicalized to sorted compact JSON;
+//   ChatRenderOptions: `reasoning_effort_str` ("none","minimal","low","medium","high","xhigh","max") or
+//   `reasoning_effort_num` in [0.0, 0.99]; `add_generation_prompt` / `enable_thinking` are generic switches
+//   (each encoder documents how it maps them; inkling2 ignores both).
+using ToolCallSpec      = armature::ToolCallSpec;
+using ChatMessage       = armature::ChatMessage;
+using ToolDeclaration   = armature::ToolDeclaration;
+using ChatRenderOptions = armature::ChatRenderOptions;
 
 // ============================================================================
 // 2. Streaming delta parsing (reasoning / content / tool-call channels)
 // ============================================================================
-enum class DeltaChannel : uint8_t {
-    None      = 0, // Control token swallowed (do NOT emit empty SSE chunk!)
-    Reasoning = 1, // delta.reasoning_content
-    Content   = 2, // delta.content
-    ToolCall  = 3, // delta.tool_calls (complete invocation)
-};
-
-struct ParsedStreamDelta {
-    DeltaChannel channel = DeltaChannel::None;
-    std::string  text;           // Valid UTF-8 piece (buffers incomplete multi-byte UTF-8 sequences!)
-    ToolCallSpec tool_call;      // Populated when channel == ToolCall (complete JSON invocation)
-    bool         is_reasoning_token = false;
-    uint32_t     tool_call_index    = 0; // OpenAI `tool_calls[].index` within this response
-};
-
-// Token-by-token state machine splitting generated ids into OpenAI SSE delta channels.
-class StreamDeltaParser {
-public:
-    virtual ~StreamDeltaParser() = default;
-
-    virtual void reset() = 0;
-
-    // Feed one generated token ID; appends 0 or more complete UTF-8 / tool deltas to `out_deltas`.
-    virtual void feed(int32_t token_id, std::vector<ParsedStreamDelta>* out_deltas) = 0;
-
-    // Flush any pending buffered bytes on stream termination.
-    virtual void flush(std::vector<ParsedStreamDelta>* out_deltas) = 0;
-};
+// DeltaChannel: None = control token swallowed (never emit an empty SSE chunk), Reasoning = delta.reasoning_content,
+// Content = delta.content, ToolCall = delta.tool_calls (complete invocation).
+// ParsedStreamDelta: `text` is a valid UTF-8 piece (incomplete multi-byte sequences are buffered);
+// `tool_call_index` is the OpenAI `tool_calls[].index` within the response.
+// StreamDeltaParser: token-by-token state machine splitting generated ids into OpenAI SSE delta channels
+// (`reset()`, `feed(token_id, out)`, `flush(out)`).
+using DeltaChannel      = armature::DeltaChannel;
+using ParsedStreamDelta = armature::ParsedStreamDelta;
+using StreamDeltaParser = armature::StreamDeltaParser;
 
 // ============================================================================
 // 3. Chat encoder & tokenizer interfaces

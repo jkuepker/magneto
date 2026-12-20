@@ -39,7 +39,7 @@ inline constexpr uint64_t kSsdFileAlign            = 16384; // 16 KiB alignment 
 inline constexpr char kSsdGlobalPageMagic[4] = {'I', 'D', 'K', 'P'}; // Global 256-tok page (.ips)
 inline constexpr char kSsdLeafTailMagic[4]   = {'I', 'D', 'K', 'T'}; // Prompt-boundary Leaf Tail (.idt)
 
-using Hash256 = std::array<uint8_t, 32>; // BLAKE3 content-addressed key
+using Hash256 = armature::Hash256; // BLAKE3 content-addressed key (std::array<uint8_t, 32>)
 
 #pragma pack(push, 1)
 

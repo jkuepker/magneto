@@ -714,11 +714,11 @@ Status InklingGraph::ep2_end_capture_insert(const HipGraphKey& key,
         end1 = ep2_->device->compute_stream().end_capture(&exec1);
         (void)device_.set_current();
     }
-    if (!ok_to_insert) return Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: capture body failed");
+    if (!ok_to_insert) return Status::Err(ErrorCode::BackendError, "ep2_end_capture_insert: capture body failed");
     if (!end0.ok()) return end0;
     if (!end1.ok()) return end1;
     if (!exec0 || !exec0->valid() || exec0->node_count() == 0u) {
-        return Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: empty primary graph");
+        return Status::Err(ErrorCode::BackendError, "ep2_end_capture_insert: empty primary graph");
     }
     if (ep2_ != nullptr && ep2_->graph_cache && exec1 && exec1->valid() && exec1->node_count() > 0u) {
         (void)ep2_->graph_cache->insert(key, std::move(exec1));
@@ -726,7 +726,7 @@ Status InklingGraph::ep2_end_capture_insert(const HipGraphKey& key,
     const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec0));
     if (out_exec != nullptr) *out_exec = ins;
     return (ins != nullptr) ? Status::Ok()
-                            : Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: insert failed");
+                            : Status::Err(ErrorCode::BackendError, "ep2_end_capture_insert: insert failed");
 }
 
 Status InklingGraph::ep2_launch_graph(const HipGraphKey& key, const HipGraphExec& exec0) {

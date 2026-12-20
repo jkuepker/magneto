@@ -530,7 +530,7 @@ Status wrap(const Status& s, const std::string& what) {
     return Status::Err(s.code, "qwen4_graph: " + what + ": " + s.message);
 }
 Status poisoned_err() {
-    return Status::Err(ErrorCode::HipError,
+    return Status::Err(ErrorCode::BackendError,
                        "qwen4_graph: graph is poisoned (an earlier device failure left the TP ranks out of step); "
                        "recreate it");
 }
@@ -966,7 +966,7 @@ public:
         try {
             th_ = std::thread([this]() { loop(); });
         } catch (...) {
-            return Status::Err(ErrorCode::HipError, "qwen4_graph: [P21] TP=2 rank-1 launcher thread could not be started");
+            return Status::Err(ErrorCode::BackendError, "qwen4_graph: [P21] TP=2 rank-1 launcher thread could not be started");
         }
         g_q4_tp2_ls_p21_activations.fetch_add(1u, std::memory_order_relaxed);
         return Status::Ok();
@@ -1023,7 +1023,7 @@ private:
         try {
             return fn(ctx);
         } catch (...) {
-            return Status::Err(ErrorCode::HipError, "qwen4_graph: [P21] TP=2 launcher job threw");
+            return Status::Err(ErrorCode::BackendError, "qwen4_graph: [P21] TP=2 launcher job threw");
         }
     }
 
@@ -1186,7 +1186,7 @@ Status qwen4_tp2_launcher_prepare(const void* owner) {
     if (!tp2_launch_sync_p21_enabled_impl()) return Status::Ok();
     return tp2_worker_get(owner, /*create=*/true) != nullptr
                ? Status::Ok()
-               : Status::Err(ErrorCode::HipError, "qwen4_graph: [P21] TP=2 rank-1 launcher unavailable (serial launches)");
+               : Status::Err(ErrorCode::BackendError, "qwen4_graph: [P21] TP=2 rank-1 launcher unavailable (serial launches)");
 }
 
 void qwen4_tp2_launcher_prewake(const void* owner) noexcept {
@@ -6196,7 +6196,7 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
         (void)devices_[r]->set_current();
         const Status es = stream(r).end_capture(&pg.g[r]);
         if (cs.ok() && !es.ok()) cs = es;
-        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid graph exec");
     }
     // Nothing ran on the devices during capture, so a capture-time failure can never unbalance the ranks.
     poisoned_ = was_poisoned;
@@ -6313,7 +6313,7 @@ Status Qwen4Graph::run_mtp_draft_graphed(uint32_t B, const std::function<Status(
         (void)devices_[r]->set_current();
         const Status es = stream(r).end_capture(&pg.g[r]);
         if (cs.ok() && !es.ok()) cs = es;
-        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid graph exec");
     }
     poisoned_ = was_poisoned;  // nothing ran on the devices during capture
     if (!cs.ok()) {
@@ -6457,7 +6457,7 @@ Status Qwen4Graph::prewarm_graphs() {
             if (es.ok() && ar_large_.size() == 2u) es = k_p2p::p2p_allreduce_read_error(stream(r), ar_large_[r], &el);
             if (!es.ok()) return mark_poisoned(es);
             if (e != 0u || et != 0u || el != 0u) {
-                return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
+                return mark_poisoned(Status::Err(ErrorCode::BackendError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                           std::to_string(r) + " (prewarm)"));
             }
         }
@@ -6705,7 +6705,7 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
                 }
                 if (!es.ok()) return mark_poisoned(es);
                 if (e != 0u || et != 0u || el != 0u) {
-                    return mark_poisoned(Status::Err(ErrorCode::HipError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
+                    return mark_poisoned(Status::Err(ErrorCode::BackendError, "qwen4_graph: P2P AllReduce spin timeout on rank " +
                                                                               std::to_string(r)));
                 }
             }
@@ -7160,10 +7160,10 @@ Status Qwen4Graph::dump_hessians(const std::string& out_dir) {
             h_down.data(), h_down.size() * sizeof(float)));
 
         for (float v : h_in) {
-            if (!std::isfinite(v)) return Status::Err(ErrorCode::HipError, "dump_hessians: non-finite H_in");
+            if (!std::isfinite(v)) return Status::Err(ErrorCode::BackendError, "dump_hessians: non-finite H_in");
         }
         for (float v : h_down) {
-            if (!std::isfinite(v)) return Status::Err(ErrorCode::HipError, "dump_hessians: non-finite H_down");
+            if (!std::isfinite(v)) return Status::Err(ErrorCode::BackendError, "dump_hessians: non-finite H_down");
         }
 
         char fname[64];

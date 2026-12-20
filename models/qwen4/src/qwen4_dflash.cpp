@@ -179,7 +179,7 @@ Status fmt_err(const std::string& m) { return err(ErrorCode::FormatError, m); }
 // `hipGetLastError()` code returned by a `k_dflash_q8::launch_*` (0 == hipSuccess) -> Status.
 Status launch_err(int32_t code, const char* what) {
     if (code == 0) return Status::Ok();
-    return err(ErrorCode::HipError, std::string(what) + ": kernel launch failed (hipError_t " + std::to_string(code) + ")");
+    return err(ErrorCode::BackendError, std::string(what) + ": kernel launch failed (hipError_t " + std::to_string(code) + ")");
 }
 
 // [P14-W3] Per-rank EXL3 top-16 head `Qwen4Graph::project_lm_head_top16_exl3_rank(r, hidden_bf16_r, k, out_ids,
@@ -2278,7 +2278,7 @@ Status Qwen4DFlashDrafter::ingest_graphed(uint32_t slot, uint32_t pos0, uint32_t
         const Status bs = ingest_body(slot, pos0, rows, tap_row, dsp);
         const Status es = s0.end_capture(&exec);  // always end a begun capture, even if the body failed
         cs = !bs.ok() ? bs : es;
-        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid graph exec");
     }
     if (!cs.ok()) {
         ++stats_.ingest_graph_capture_failures;
@@ -2537,13 +2537,13 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
         (void)g_.device(0).set_current();
         const Status es = s0.end_capture(&exec);
         if (cs.ok()) cs = es;
-        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::HipError, "invalid graph exec");
+        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid graph exec");
     }
     if (begun1) {
         (void)g_.device(1).set_current();
         const Status es = g_.stream(1).end_capture(&exec1);
         if (cs.ok()) cs = es;
-        if (cs.ok() && (!exec1 || !exec1->valid())) cs = Status::Err(ErrorCode::HipError, "invalid rank-1 graph exec");
+        if (cs.ok() && (!exec1 || !exec1->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid rank-1 graph exec");
     }
     if (paired) {
         const Status d0 = g_.device(0).set_current();
@@ -3401,7 +3401,7 @@ Status Qwen4DFlashDrafter::p2p_check_errors() {
     }
     if (Status st = g_.device(0).set_current(); !st.ok()) return st;
     if ((ew[0] | ew[1]) == 0u) return Status::Ok();
-    const Status e = err(ErrorCode::HipError, "TP=2 P2P wait timed out (ctrl error words: rank0=" +
+    const Status e = err(ErrorCode::BackendError, "TP=2 P2P wait timed out (ctrl error words: rank0=" +
                                                   std::to_string(ew[0]) + ", rank1=" + std::to_string(ew[1]) + ")");
     return p2p_fail(e);
 }
@@ -4534,7 +4534,7 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
         uint64_t ew0 = 0u, ew1 = 0u;
         Status   cs = p21_read_ctrl_err(g_, pin_, &ew0, &ew1);
         if (cs.ok() && (ew0 | ew1) != 0u) {
-            cs = p2p_fail(err(ErrorCode::HipError, "TP=2 P2P wait timed out (ctrl error words: rank0=" + std::to_string(ew0) +
+            cs = p2p_fail(err(ErrorCode::BackendError, "TP=2 P2P wait timed out (ctrl error words: rank0=" + std::to_string(ew0) +
                                                        ", rank1=" + std::to_string(ew1) + ")"));
         }
         return cs;
@@ -4706,7 +4706,7 @@ Status Qwen4DFlashDrafter::propose_collect(std::span<const ProposeTicket> ticket
             uint64_t ew0 = 0u, ew1 = 0u;
             if (Status rs = p21_read_ctrl_err(g_, pin_, &ew0, &ew1); !rs.ok()) return rs;
             if ((ew0 | ew1) != 0u) {
-                return p2p_fail(err(ErrorCode::HipError, "TP=2 P2P wait timed out (ctrl error words: rank0=" + std::to_string(ew0) +
+                return p2p_fail(err(ErrorCode::BackendError, "TP=2 P2P wait timed out (ctrl error words: rank0=" + std::to_string(ew0) +
                                                              ", rank1=" + std::to_string(ew1) + ")"));
             }
         } else if (Status ce = p2p_check_errors(); !ce.ok()) {

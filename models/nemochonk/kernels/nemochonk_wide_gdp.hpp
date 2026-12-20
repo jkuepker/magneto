@@ -5,7 +5,7 @@
 // kernels (gfx1201 wave32). Spec: docs/plans/2026-12-18-nemochonk-architecture.md §2.
 //
 // PURE C++20 (zero HIP headers, zero device code). Every tensor is a `DeviceView`; every launcher enqueues on `stream`
-// and returns a `Status` (argument validation -> InvalidArgument, `hipGetLastError` -> HipError). Launchers never
+// and returns a `Status` (argument validation -> InvalidArgument, `hipGetLastError` -> BackendError). Launchers never
 // synchronize, allocate or read device memory on the host, so all of them are HipGraph-capturable.
 //
 // Conventions:
