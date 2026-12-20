@@ -39,10 +39,12 @@ Status format_err(const std::string& path, const std::string& what) {
     return Status::Err(ErrorCode::FormatError, "safetensors '" + path + "': " + what);
 }
 
-uint64_t read_u64_le(const uint8_t* p) noexcept {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; --i) v = (v << 8) | static_cast<uint64_t>(p[i]);
-    return v;
+// Re-labels an `armature::format` error ("safetensors: <what>") with the shard path, keeping its code.
+Status with_path(const std::string& path, const Status& st) {
+    constexpr std::string_view kPrefix = "safetensors: ";
+    std::string_view           what    = st.message;
+    if (what.substr(0, kPrefix.size()) == kPrefix) what.remove_prefix(kPrefix.size());
+    return Status::Err(st.code, "safetensors '" + path + "': " + std::string(what));
 }
 
 // Full read of `n` bytes at `offset`; retries EINTR / short reads. Returns false on error or EOF.
@@ -99,133 +101,46 @@ Status parse_shard(const std::string& path, uint32_t file_index, ParsedShard* ou
     const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
     if (file_bytes < 8) return format_err(path, "file shorter than the 8-byte header length prefix");
 
-    uint8_t len_buf[8];
+    // Prefix + header JSON are validated and parsed by `armature::format` over in-memory bytes; the length
+    // is bounds-checked against the true file size BEFORE the header buffer is allocated.
+    uint8_t prefix[8];
     int     err = 0;
-    if (!pread_full(fd, len_buf, 8, 0, &err)) {
+    if (!pread_full(fd, prefix, sizeof(prefix), 0, &err)) {
         return Status::Err(ErrorCode::IoError, "safetensors: cannot read header length of '" + path + "'");
     }
-    const uint64_t N = read_u64_le(len_buf);
-    if (N == 0 || N > kSafetensorsMaxHeaderBytes) {
-        return format_err(path, "header length " + std::to_string(N) + " out of bounds");
-    }
-    if (N > file_bytes - 8) {
-        return format_err(path, "header length " + std::to_string(N) + " exceeds file size");
+    uint64_t N = 0;
+    if (Status s = armature::format::parse_safetensors_prefix(prefix, file_bytes, &N); !s.ok()) {
+        return with_path(path, s);
     }
 
-    std::string header(static_cast<size_t>(N), '\0');
-    if (!pread_full(fd, header.data(), N, 8, &err)) {
+    std::vector<uint8_t> head(sizeof(prefix) + static_cast<size_t>(N));
+    std::memcpy(head.data(), prefix, sizeof(prefix));
+    if (!pread_full(fd, head.data() + sizeof(prefix), N, sizeof(prefix), &err)) {
         return Status::Err(ErrorCode::IoError, "safetensors: cannot read header of '" + path + "'");
     }
 
-    const uint64_t data_offset = 8 + N;
-    const uint64_t data_bytes  = file_bytes - data_offset;
+    armature::format::SafetensorsInfo parsed;
+    if (Status s = armature::format::parse_safetensors(head, file_bytes, &parsed); !s.ok()) {
+        return with_path(path, s);
+    }
 
     ParsedShard shard;
     shard.file.path         = path;
-    shard.file.file_bytes   = file_bytes;
-    shard.file.header_bytes = N;
-    shard.file.data_offset  = data_offset;
-
-    std::set<std::string> seen;
-    try {
-        simdjson::ondemand::parser parser;
-        simdjson::padded_string    json(header.data(), header.size());
-        simdjson::ondemand::document doc = parser.iterate(json);
-        simdjson::ondemand::object   root = doc.get_object();
-
-        for (auto field : root) {
-            std::string_view key_sv = field.unescaped_key();
-            const std::string key(key_sv);
-            simdjson::ondemand::value val = field.value();
-
-            if (key == "__metadata__") {
-                simdjson::ondemand::object md = val.get_object();
-                for (auto mf : md) {
-                    std::string_view mk = mf.unescaped_key();
-                    const std::string mkey(mk);
-                    std::string_view mv = mf.value().get_string();
-                    shard.file.metadata[mkey] = std::string(mv);
-                }
-                continue;
-            }
-
-            if (!seen.insert(key).second) {
-                return format_err(path, "duplicate tensor name '" + key + "' in header");
-            }
-
-            simdjson::ondemand::object t = val.get_object();
-            SafetensorsTensorInfo info;
-            info.name       = key;
-            info.file_index = file_index;
-
-            std::string_view dtype_sv = t.find_field_unordered("dtype").get_string();
-            info.dtype = parse_safetensors_dtype(dtype_sv);
-            if (info.dtype == SafetensorsDType::Unknown) {
-                return format_err(path, "tensor '" + key + "' has unknown dtype '" + std::string(dtype_sv) + "'");
-            }
-
-            simdjson::ondemand::array shape = t.find_field_unordered("shape").get_array();
-            for (auto d : shape) {
-                const uint64_t dim = d.get_uint64();
-                info.shape.push_back(dim);
-            }
-
-            simdjson::ondemand::array offs = t.find_field_unordered("data_offsets").get_array();
-            std::vector<uint64_t> ov;
-            for (auto o : offs) {
-                const uint64_t v = o.get_uint64();
-                ov.push_back(v);
-            }
-            if (ov.size() != 2) {
-                return format_err(path, "tensor '" + key + "' data_offsets must have exactly 2 entries");
-            }
-            info.data_begin = ov[0];
-            info.data_end   = ov[1];
-
-            if (info.data_end < info.data_begin) {
-                return format_err(path, "tensor '" + key + "' has data_offsets end < begin");
-            }
-            if (info.data_end > data_bytes) {
-                return format_err(path, "tensor '" + key + "' data_offsets exceed the data section");
-            }
-
-            // end - begin must equal numel * dtype_size (overflow-checked).
-            uint64_t numel = 1;
-            bool     overflow = false;
-            for (uint64_t dim : info.shape) {
-                if (dim != 0 && numel > std::numeric_limits<uint64_t>::max() / dim) {
-                    overflow = true;
-                    break;
-                }
-                numel *= dim;
-            }
-            const uint64_t esz = safetensors_dtype_size(info.dtype);
-            if (overflow || (esz != 0 && numel > std::numeric_limits<uint64_t>::max() / esz) ||
-                numel * esz != info.data_end - info.data_begin) {
-                return format_err(path, "tensor '" + key + "' data_offsets size != numel * dtype_size");
-            }
-
-            info.file_offset = data_offset + info.data_begin;
-            shard.tensors.push_back(std::move(info));
-        }
-    } catch (const simdjson::simdjson_error& e) {
-        return format_err(path, std::string("malformed JSON header: ") + e.what());
-    } catch (const std::exception& e) {
-        return format_err(path, std::string("header parse failure: ") + e.what());
-    }
-
-    // Offsets must be non-overlapping (sorted by data_begin; empty tensors may share an offset).
-    std::sort(shard.tensors.begin(), shard.tensors.end(),
-              [](const SafetensorsTensorInfo& a, const SafetensorsTensorInfo& b) {
-                  if (a.data_begin != b.data_begin) return a.data_begin < b.data_begin;
-                  return a.data_end < b.data_end;
-              });
-    uint64_t prev_end = 0;
-    for (const auto& t : shard.tensors) {
-        if (t.data_begin < prev_end) {
-            return format_err(path, "tensor '" + t.name + "' overlaps a previous tensor");
-        }
-        prev_end = std::max(prev_end, t.data_end);
+    shard.file.file_bytes   = parsed.file_bytes;
+    shard.file.header_bytes = parsed.header_bytes;
+    shard.file.data_offset  = parsed.data_offset;
+    for (auto& [k, v] : parsed.metadata) shard.file.metadata[k] = std::move(v);  // later duplicate keys win
+    shard.tensors.reserve(parsed.tensors.size());
+    for (auto& t : parsed.tensors) {
+        SafetensorsTensorInfo info;
+        info.name        = std::move(t.name);
+        info.dtype       = t.dtype;
+        info.shape       = std::move(t.shape);
+        info.file_index  = file_index;
+        info.data_begin  = t.data_begin;
+        info.data_end    = t.data_end;
+        info.file_offset = t.file_offset;
+        shard.tensors.push_back(std::move(info));
     }
 
     shard.file.num_tensors = static_cast<uint32_t>(shard.tensors.size());

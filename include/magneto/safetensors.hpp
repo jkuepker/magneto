@@ -15,6 +15,7 @@
 // GPU tensors stream `pread -> PinnedPool staging (64 MiB) -> hipMemcpyAsync`; files are never left
 // `mmap`-resident. Host-RAM-only data (qwen4 PLE tables) is `pread` into an anonymous host arena.
 
+#include "armature/format.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
 
@@ -28,79 +29,15 @@
 
 namespace magneto {
 
-enum class SafetensorsDType : uint8_t {
-    BOOL    = 0,
-    U8      = 1,
-    I8      = 2,
-    U16     = 3,
-    I16     = 4,
-    U32     = 5,
-    I32     = 6,
-    U64     = 7,
-    I64     = 8,
-    F16     = 9,
-    BF16    = 10,
-    F32     = 11,
-    F64     = 12,
-    F8_E4M3 = 13,  // "F8_E4M3" (float8_e4m3fn)
-    F8_E5M2 = 14,  // "F8_E5M2"
-    Unknown = 255,
-};
-
-// Exact header spelling for each dtype ("" for Unknown).
-constexpr std::string_view safetensors_dtype_name(SafetensorsDType dt) noexcept {
-    switch (dt) {
-        case SafetensorsDType::BOOL:    return "BOOL";
-        case SafetensorsDType::U8:      return "U8";
-        case SafetensorsDType::I8:      return "I8";
-        case SafetensorsDType::U16:     return "U16";
-        case SafetensorsDType::I16:     return "I16";
-        case SafetensorsDType::U32:     return "U32";
-        case SafetensorsDType::I32:     return "I32";
-        case SafetensorsDType::U64:     return "U64";
-        case SafetensorsDType::I64:     return "I64";
-        case SafetensorsDType::F16:     return "F16";
-        case SafetensorsDType::BF16:    return "BF16";
-        case SafetensorsDType::F32:     return "F32";
-        case SafetensorsDType::F64:     return "F64";
-        case SafetensorsDType::F8_E4M3: return "F8_E4M3";
-        case SafetensorsDType::F8_E5M2: return "F8_E5M2";
-        case SafetensorsDType::Unknown: return "";
-    }
-    return "";
-}
-
-// Parses a header dtype string. Returns Unknown for anything not listed (caller MUST fail the load).
-constexpr SafetensorsDType parse_safetensors_dtype(std::string_view s) noexcept {
-    for (uint8_t i = 0; i <= static_cast<uint8_t>(SafetensorsDType::F8_E5M2); ++i) {
-        const auto dt = static_cast<SafetensorsDType>(i);
-        if (safetensors_dtype_name(dt) == s) return dt;
-    }
-    return SafetensorsDType::Unknown;
-}
-
-// Element size in bytes (0 for Unknown).
-constexpr size_t safetensors_dtype_size(SafetensorsDType dt) noexcept {
-    switch (dt) {
-        case SafetensorsDType::BOOL:
-        case SafetensorsDType::U8:
-        case SafetensorsDType::I8:
-        case SafetensorsDType::F8_E4M3:
-        case SafetensorsDType::F8_E5M2: return 1;
-        case SafetensorsDType::U16:
-        case SafetensorsDType::I16:
-        case SafetensorsDType::F16:
-        case SafetensorsDType::BF16:    return 2;
-        case SafetensorsDType::U32:
-        case SafetensorsDType::I32:
-        case SafetensorsDType::F32:     return 4;
-        case SafetensorsDType::U64:
-        case SafetensorsDType::I64:
-        case SafetensorsDType::F64:     return 8;
-        case SafetensorsDType::Unknown: return 0;
-    }
-    return 0;
-}
+// Dtype enum, exact header spelling (`safetensors_dtype_name`), header-string parser
+// (`parse_safetensors_dtype`: Unknown for anything not listed -- caller MUST fail the load), element size
+// (`safetensors_dtype_size`) and the 100 MiB header cap live in `armature::format` (third_party/armature);
+// aliased here so every magneto call site is unchanged.
+using armature::format::SafetensorsDType;
+using armature::format::safetensors_dtype_name;
+using armature::format::parse_safetensors_dtype;
+using armature::format::safetensors_dtype_size;
+using armature::format::kSafetensorsMaxHeaderBytes;
 
 // Maps to the `.dynamo` `DType` where an exact equivalent exists. Returns false for
 // BOOL / U16 / I16 / I64 / F64 / Unknown (no `.dynamo` equivalent; never extend `DType` for these).
@@ -119,8 +56,6 @@ constexpr bool safetensors_to_dtype(SafetensorsDType st, DType* out) noexcept {
         default:                        return false;
     }
 }
-
-inline constexpr uint64_t kSafetensorsMaxHeaderBytes = 100ULL << 20; // reject absurd header lengths (100 MiB)
 
 struct SafetensorsTensorInfo {
     std::string           name;
