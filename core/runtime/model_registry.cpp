@@ -38,6 +38,10 @@ bool arch_from_model_type(std::string_view model_type, ModelArch* out) noexcept 
         *out = ModelArch::NemoChonk;
         return true;
     }
+    if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") {
+        *out = ModelArch::MuseGlimmer;
+        return true;
+    }
     return false;
 }
 

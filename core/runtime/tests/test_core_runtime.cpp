@@ -285,7 +285,22 @@ void test_registry_and_engine_create(const fs::path& root) {
     ModelArch parsed{};
     CHECK(parse_model_arch("qwen4", &parsed) && parsed == ModelArch::Qwen4);
     CHECK(parse_model_arch("nemochonk", &parsed) && parsed == ModelArch::NemoChonk);
+    CHECK(model_arch_name(ModelArch::MuseGlimmer) == "muse_glimmer");
+    CHECK(parse_model_arch("muse_glimmer", &parsed) && parsed == ModelArch::MuseGlimmer);
     CHECK(!parse_model_arch("llama", &parsed));
+
+    // muse_glimmer config.json: top-level or nested text_config model_type; no engine is registered for it yet.
+    const fs::path mg_dir = root / "muse_glimmer_dir";
+    for (const char* json : {"{\"model_type\": \"muse_glimmer\"}",
+                             "{\"model_type\": \"wrapper\", \"text_config\": {\"model_type\": \"muse_glimmer_text\"}}"}) {
+        write_file(mg_dir / "config.json", json);
+        ModelProbe mg_probe;
+        CHECK(probe_model(mg_dir.string(), &mg_probe).ok());
+        CHECK(mg_probe.arch == ModelArch::MuseGlimmer);
+        CHECK(mg_probe.kind == CheckpointKind::HfSafetensors);
+        std::unique_ptr<Engine> mg_engine;
+        CHECK(reg.create_engine(mg_probe, EngineConfig{}, &mg_engine).code == ErrorCode::Unsupported);
+    }
 
     // params.json (Mistral consolidated NemoChonk probe)
     const fs::path nc_dir = root / "nemochonk_dir";

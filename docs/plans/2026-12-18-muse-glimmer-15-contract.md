@@ -129,3 +129,15 @@ Skipped (text-only v1): `model.vision_tower.*`, `model.vision_adapter.*`, `model
 - Kernel prefixes: `mg_*` under `src/models/muse_glimmer/kernels/`.
 - Release build with `-DSTATOR_WERROR=ON` (`-j4` on Sparks): **0 host warnings, 0 nvcc warnings**.
 - Every bug fixed gets a property test under `tests/property/` or `tools/tests/`.
+
+---
+
+## 7. `magneto` Adaptation (config / loader scaffold, 2026-12-23)
+
+Sections 1-5 describe the model and apply as written. Paths, enum names and section 6 are `stator` (CUDA) specific; in `magneto`:
+
+- **Frozen-contract edit:** `ModelArch::MuseGlimmer = 3` in `include/magneto/model.hpp` (the registry is indexed by a dense enum, so not `4`). `probe_model()` maps `model_type` `muse_glimmer` / `muse_glimmer_text`. These two strings follow HF naming and are **not yet checked against the published `config.json`**.
+- **Module:** `models/muse_glimmer/` (config, CPU NVFP4 reference codec, load plan with TP=1/2 windows). HF safetensors are read directly; there is no bundle format.
+- **Not implemented:** VRAM streaming, kernels, graph, tokenizer wiring, DFlash-2. No engine is registered, so `Engine::create()` returns `Unsupported`.
+- **Scale convention:** `weight_scale_2` is a direct multiplier. `nv_global_scale` in `core/kernels/common.cuh` takes an `amax` and divides by `2688`; do not pass `weight_scale_2` as `amax` with the default denominator.
+- **Still open from section 2:** run `verify_nvfp4_dequant()` on the real shards.

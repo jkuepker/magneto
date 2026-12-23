@@ -5,6 +5,8 @@
 **Target Hardware:** 1x and 2x AMD Radeon AI PRO R9700 (`gfx1201`, RDNA 4, 32 GiB GDDR6/card, 640 GB/s spec) on `tatooine`, PCIe Gen5 P2P (`--devices 0` / `--dp 2` / `--ep 2` / `--tp 2`).  
 **Predecessor:** `/opt/code/inkling-2-mini-magneto` `v0.5.0` (code `b856a9c`, archived at `191ec9d`), frozen as the zero-regression `inkling2` baseline.
 
+**`muse_glimmer` (scaffold, 2026-12-23):** CPU-only config validation, NVFP4 reference codec and load plan in `models/muse_glimmer/`; no kernels, graph or registered engine. Tested on synthetic checkpoints on `endor` only: not built on `tatooine`, not run on the real checkpoint. Scope and open items: section 7 of [`docs/plans/2026-12-18-muse-glimmer-15-contract.md`](docs/plans/2026-12-18-muse-glimmer-15-contract.md).
+
 ---
 
 ## 1. Verified `tatooine` Environment Summary
