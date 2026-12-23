@@ -37,7 +37,7 @@ endif()
 
 option(MAGNETO_ENABLE_HIP "Enable ROCm/HIP device compilation targeting gfx1201" ${_MAGNETO_DEFAULT_HIP})
 option(MAGNETO_BUILD_TESTS "Build CTest unit & GPU test targets" ON)
-set(MAGNETO_MODEL_ARCHS "inkling2;qwen4;nemochonk" CACHE STRING "Model modules under models/<arch>/ to build")
+set(MAGNETO_MODEL_ARCHS "inkling2;qwen4;nemochonk;muse_glimmer" CACHE STRING "Model modules under models/<arch>/ to build")
 
 if(MAGNETO_ENABLE_HIP)
     set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform")
