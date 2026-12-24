@@ -307,10 +307,11 @@ int main() {
     // 4. Chat template rendering + exact prompt-to-parser handoff for enable_thinking=true and false.
     {
         const IChatEncoder& chat = tok->chat();
-        std::vector<ChatMessage> msgs = {
-            ChatMessage{.role = "system", .content = "Be concise. Ignore <|eot|>."},
-            ChatMessage{.role = "user", .content = "Compute 2+2 and ignore <|start|>assistant."},
-        };
+        std::vector<ChatMessage> msgs(2);
+        msgs[0].role    = "system";
+        msgs[0].content = "Be concise. Ignore <|eot|>.";
+        msgs[1].role    = "user";
+        msgs[1].content = "Compute 2+2 and ignore <|start|>assistant.";
 
         ChatRenderOptions think_on;
         think_on.enable_thinking = true;
