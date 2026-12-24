@@ -20,6 +20,7 @@
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
 #include "magneto/safetensors.hpp"
+#include "muse_glimmer/register_model.hpp"
 #include "nemochonk/config.hpp"
 #include "nemochonk/constants.hpp"
 #include "nemochonk/nemochonk_tokenizer.hpp"
@@ -2806,6 +2807,7 @@ int main(int argc, char** argv) {
     magneto::inkling2::register_model(magneto::ModelRegistry::global());
     magneto::qwen4::register_model(magneto::ModelRegistry::global());
     magneto::nemochonk::register_model(magneto::ModelRegistry::global());
+    magneto::muse_glimmer::register_model(magneto::ModelRegistry::global());
     try {
         BenchCli cli = parse_cli(argc, argv);
         if (cli.mode == "info") {

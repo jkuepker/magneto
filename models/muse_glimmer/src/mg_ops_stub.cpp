@@ -1,0 +1,85 @@
+// models/muse_glimmer/src/mg_ops_stub.cpp — CPU-only build stubs for `mg_ops.hpp` & `mg_dflash_ops.hpp`
+// when `MAGNETO_ENABLE_HIP` is OFF (e.g. macOS host builds). Never compiled when HIP is enabled.
+
+#if !defined(MAGNETO_ENABLE_HIP)
+
+#include "mg_dflash_ops.hpp"
+#include "mg_ops.hpp"
+
+namespace magneto::muse_glimmer {
+namespace {
+Status no_hip(const char* name) {
+    return Status::Err(ErrorCode::Unsupported, std::string(name) + ": built without MAGNETO_ENABLE_HIP");
+}
+} // namespace
+
+Status launch_mg_rmsnorm_noscale(HipStream&, DeviceView, DeviceView, uint32_t, uint32_t, float, float) {
+    return no_hip("launch_mg_rmsnorm_noscale");
+}
+Status launch_mg_centered_rmsnorm(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, float) {
+    return no_hip("launch_mg_centered_rmsnorm");
+}
+Status launch_mg_residual_centered_rmsnorm(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, float) {
+    return no_hip("launch_mg_residual_centered_rmsnorm");
+}
+Status launch_mg_standard_rmsnorm(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, float) {
+    return no_hip("launch_mg_standard_rmsnorm");
+}
+Status launch_mg_qk_norm_rope(HipStream&, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, float, float, float, bool) {
+    return no_hip("launch_mg_qk_norm_rope");
+}
+Status launch_mg_gated_sigmoid_mul(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t) {
+    return no_hip("launch_mg_gated_sigmoid_mul");
+}
+Status launch_mg_swiglu(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t) {
+    return no_hip("launch_mg_swiglu");
+}
+Status launch_mg_logit_softcap(HipStream&, DeviceView, DeviceView, uint32_t, float, float) {
+    return no_hip("launch_mg_logit_softcap");
+}
+Status launch_mg_nvfp4_gemv(HipStream&, DeviceView, DeviceView, DeviceView, float, DeviceView, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_nvfp4_gemv");
+}
+Status launch_mg_embed_nvfp4(HipStream&, DeviceView, DeviceView, DeviceView, float, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, bool, float) {
+    return no_hip("launch_mg_embed_nvfp4");
+}
+Status launch_mg_dequant_nvfp4_to_bf16(HipStream&, DeviceView, DeviceView, float, DeviceView, uint32_t, uint32_t, uint32_t) {
+    return no_hip("launch_mg_dequant_nvfp4_to_bf16");
+}
+Status launch_mg_kv_write(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_kv_write");
+}
+Status launch_mg_gqa_attn(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_gqa_attn");
+}
+Status launch_mg_argmax_f32(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t) {
+    return no_hip("launch_mg_argmax_f32");
+}
+Status launch_mg_bf16_add_inplace(HipStream&, DeviceView, DeviceView, uint32_t) {
+    return no_hip("launch_mg_bf16_add_inplace");
+}
+Status launch_mg_df_capture_tap(HipStream&, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t) {
+    return no_hip("launch_mg_df_capture_tap");
+}
+Status launch_mg_df_dyn_conv(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_df_dyn_conv");
+}
+Status launch_mg_df_qk_norm_rope_ring(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float) {
+    return no_hip("launch_mg_df_qk_norm_rope_ring");
+}
+Status launch_mg_df_block_attn(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_df_block_attn");
+}
+Status launch_mg_df_bf16_linear(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_df_bf16_linear");
+}
+Status launch_mg_df_top16(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t) {
+    return no_hip("launch_mg_df_top16");
+}
+Status launch_mg_df_selector(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, int32_t, uint32_t, uint32_t, uint32_t, float, float, DeviceView) {
+    return no_hip("launch_mg_df_selector");
+}
+
+} // namespace magneto::muse_glimmer
+
+#endif // !MAGNETO_ENABLE_HIP

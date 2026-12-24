@@ -9,6 +9,8 @@
 #include "magneto/tokenizer.hpp"
 #include "inkling2/constants.hpp"
 #include "inkling2/register_model.hpp"
+#include "muse_glimmer/muse_glimmer_tokenizer.hpp"
+#include "muse_glimmer/register_model.hpp"
 #include "nemochonk/nemochonk_tokenizer.hpp"
 #include "nemochonk/register_model.hpp"
 #include "qwen4/qwen4_tokenizer.hpp"
@@ -91,7 +93,7 @@ const char* kv_dtype_str(magneto::KVDtype dt) noexcept {
 }
 
 void print_version() {
-    fmt::print("magneto-serve {} (magneto multi-arch C++20/ROCm HIP: inkling2, qwen4, nemochonk; gfx1201)\n",
+    fmt::print("magneto-serve {} (magneto multi-arch C++20/ROCm HIP: inkling2, qwen4, nemochonk, muse_glimmer; gfx1201)\n",
                kMagnetoServeVersion);
 }
 
@@ -307,6 +309,7 @@ int main(int argc, char** argv) {
     magneto::inkling2::register_model(magneto::ModelRegistry::global());
     magneto::qwen4::register_model(magneto::ModelRegistry::global());
     magneto::nemochonk::register_model(magneto::ModelRegistry::global());
+    magneto::muse_glimmer::register_model(magneto::ModelRegistry::global());
     magneto::EngineConfig engine_cfg;
     magneto::server::HttpServerConfig http_cfg;
     magneto::server::ServerLaunchMeta launch_meta;
@@ -690,13 +693,16 @@ int main(int argc, char** argv) {
             arch = probe.arch;
         }
     }
-    const bool is_qwen4     = arch == magneto::ModelArch::Qwen4;
-    const bool is_nemochonk = arch == magneto::ModelArch::NemoChonk;
+    const bool is_qwen4        = arch == magneto::ModelArch::Qwen4;
+    const bool is_nemochonk    = arch == magneto::ModelArch::NemoChonk;
+    const bool is_muse_glimmer = arch == magneto::ModelArch::MuseGlimmer;
     if (!served_model_name_explicit) {
         if (is_qwen4) {
             engine_cfg.served_model_name = "Qwen/Qwen4-35B-A3B";
         } else if (is_nemochonk) {
             engine_cfg.served_model_name = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        } else if (is_muse_glimmer) {
+            engine_cfg.served_model_name = "meta-models/Muse-Glimmer-1.5-30B-NVFP4";
         }
     }
     const bool is_mtp_mode = engine_cfg.spec.mode == magneto::SpecMode::Mtp;
@@ -932,6 +938,10 @@ int main(int argc, char** argv) {
         std::unique_ptr<magneto::nemochonk::TekkenTokenizer> tekken_tok;
         st = magneto::nemochonk::TekkenTokenizer::load(engine_cfg.tokenizer_dir, &tekken_tok);
         if (st.ok()) tok_base = std::move(tekken_tok);
+    } else if (is_muse_glimmer) {
+        std::unique_ptr<magneto::muse_glimmer::MuseGlimmerTokenizer> mg_tok;
+        st = magneto::muse_glimmer::MuseGlimmerTokenizer::load(engine_cfg.tokenizer_dir, &mg_tok);
+        if (st.ok()) tok_base = std::move(mg_tok);
     } else if (is_qwen4) {
         std::unique_ptr<magneto::qwen4::Qwen4Tokenizer> q4_tok;
         st = magneto::qwen4::Qwen4Tokenizer::load(engine_cfg.tokenizer_dir, &q4_tok);

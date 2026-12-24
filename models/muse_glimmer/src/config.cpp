@@ -195,7 +195,28 @@ Status MuseGlimmerConfig::parse(std::string_view json, MuseGlimmerConfig* out) {
         if (q["quant_algo"].get(a) == simdjson::SUCCESS && !a.is_null()) {
             std::string_view algo;
             if (a.get(algo) != simdjson::SUCCESS) return bad("quantization_config.quant_algo must be a string");
-            if (algo.find("NVFP4") == std::string_view::npos) {
+            if (algo == "MIXED_PRECISION") {
+                bool has_nvfp4 = false;
+                element ql_el;
+                object  ql_obj;
+                if (q["quantized_layers"].get(ql_el) == simdjson::SUCCESS && ql_el.get(ql_obj) == simdjson::SUCCESS) {
+                    for (auto field : ql_obj) {
+                        object layer_q;
+                        element la;
+                        std::string_view lalgo;
+                        if (field.value.get(layer_q) == simdjson::SUCCESS &&
+                            layer_q["quant_algo"].get(la) == simdjson::SUCCESS &&
+                            la.get(lalgo) == simdjson::SUCCESS &&
+                            lalgo.find("NVFP4") != std::string_view::npos) {
+                            has_nvfp4 = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_nvfp4) {
+                    return unsupported("quant_algo 'MIXED_PRECISION' has no NVFP4 quantized_layers");
+                }
+            } else if (algo.find("NVFP4") == std::string_view::npos) {
                 return unsupported("quant_algo '" + std::string(algo) + "' is not NVFP4");
             }
         }

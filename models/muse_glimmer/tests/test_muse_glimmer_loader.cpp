@@ -361,6 +361,47 @@ int main() {
     fs::create_directories(root);
     test_config();
     test_config_malformed();
+    // Regression: real multimodal Muse-Glimmer-1.5-30B-NVFP4 uses MIXED_PRECISION with NVFP4 language layers.
+    {
+        MuseGlimmerConfig ok_mp;
+        const std::string mixed_ok = R"({
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.vision_tower.layers.0.attn.q_proj": {"quant_algo": "MXFP8"},
+                    "model.language_model.layers.0.self_attn.q_proj": {"quant_algo": "W4A16_NVFP4"}
+                }
+            },
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "vocab_size": 32, "hidden_size": 32, "intermediate_size": 64,
+                "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "head_dim": 8, "sliding_window": 16, "max_position_embeddings": 64,
+                "layer_types": ["sliding_attention", "full_attention"]
+            }
+        })";
+        CHECK_OK(MuseGlimmerConfig::parse(mixed_ok, &ok_mp));
+
+        MuseGlimmerConfig bad_mp;
+        const std::string mixed_no_nvfp4 = R"({
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.self_attn.q_proj": {"quant_algo": "MXFP8"}
+                }
+            },
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "vocab_size": 32, "hidden_size": 32, "intermediate_size": 64,
+                "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "head_dim": 8, "sliding_window": 16, "max_position_embeddings": 64,
+                "layer_types": ["sliding_attention", "full_attention"]
+            }
+        })";
+        CHECK_STATUS(MuseGlimmerConfig::parse(mixed_no_nvfp4, &bad_mp), ErrorCode::Unsupported, "MIXED_PRECISION");
+    }
     test_load_plan(root);
     test_malformed_checkpoints(root);
     std::error_code ec;

@@ -1,0 +1,487 @@
+// models/muse_glimmer/tests/test_muse_glimmer_kernels_gpu.cpp — AMD R9700 (gfx1201) GPU parity tests
+// for Muse-Glimmer-1.5 target HIP kernels, DFlash-2 assistant HIP kernels, deferred-commit verify,
+// tiny-model GPU vs CPU oracle parity, and optional live 30B checkpoint + DFlash-2 T=0 bitwise parity.
+
+#include "check.hpp"
+#include "mg_device_weights.hpp"
+#include "mg_dflash_ops.hpp"
+#include "mg_graph.hpp"
+#include "mg_ops.hpp"
+
+#include "magneto/engine.hpp"
+#include "magneto/hip_ctx.hpp"
+#include "magneto/model.hpp"
+#include "muse_glimmer/mg_forward.hpp"
+#include "muse_glimmer/muse_glimmer_tokenizer.hpp"
+#include "muse_glimmer/nvfp4.hpp"
+#include "muse_glimmer/register_model.hpp"
+#include "muse_glimmer/weights_muse_glimmer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace magneto;
+using namespace magneto::muse_glimmer;
+
+namespace {
+
+uint16_t f32_to_bf16(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+std::vector<uint16_t> to_bf16(const std::vector<float>& src) {
+    std::vector<uint16_t> out(src.size());
+    for (size_t i = 0; i < src.size(); ++i) out[i] = f32_to_bf16(src[i]);
+    return out;
+}
+
+std::vector<float> from_bf16(const std::vector<uint16_t>& src) {
+    std::vector<float> out(src.size());
+    for (size_t i = 0; i < src.size(); ++i) out[i] = bf16_to_f32(src[i]);
+    return out;
+}
+
+bool approx(float a, float b, float tol) {
+    return std::fabs(a - b) <= tol * std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
+}
+
+void upload_vec(HipDevice& dev, const void* src, uint64_t bytes, DeviceBuffer* dst) {
+    CHECK_OK(dev.alloc_device(std::max<uint64_t>(bytes, 256u), dst));
+    if (bytes > 0) CHECK_OK(dev.compute_stream().upload_sync(src, dst->view(), bytes));
+}
+
+template <typename T>
+std::vector<T> download_vec(HipDevice& dev, const DeviceBuffer& src, size_t count) {
+    std::vector<T> out(count);
+    if (count > 0) CHECK_OK(dev.compute_stream().download_sync(src.view(), out.data(), count * sizeof(T)));
+    return out;
+}
+
+// ============================================================================
+// 1. Target HIP Kernel Parity Tests (non-256 cols, non-8 out_n, rows > 1, GQA)
+// ============================================================================
+void test_target_kernels(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xBEEF15u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    // 1a. All 3 RMSNorm variants + residual centered RMSNorm with cols=300 (not multiple of 256), rows=3.
+    {
+        const uint32_t R = 3, C = 300;
+        std::vector<float> hx(R * C), hw(C), hres(R * C);
+        for (float& v : hx) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        for (float& v : hw) v = bf16_to_f32(f32_to_bf16(dist(rng) * 0.2f));
+        for (float& v : hres) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+
+        auto bx = to_bf16(hx), bw = to_bf16(hw), bres = to_bf16(hres);
+        DeviceBuffer dx, dw, dout, dres;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        upload_vec(dev, bw.data(), bw.size() * 2, &dw);
+        upload_vec(dev, bres.data(), bres.size() * 2, &dres);
+        CHECK_OK(dev.alloc_device(bx.size() * 2, &dout));
+
+        // Weightless RMSNorm with qk_scale_factor.
+        CHECK_OK(launch_mg_rmsnorm_noscale(s, dx.view(), dout.view(), R, C, kRmsNormEps, kQkScaleFactor));
+        auto got_ns = from_bf16(download_vec<uint16_t>(dev, dout, R * C));
+        for (uint32_t r = 0; r < R; ++r) {
+            std::vector<float> ref(C);
+            mg_rmsnorm_noscale(std::span<const float>(hx.data() + r * C, C), kRmsNormEps, kQkScaleFactor, ref);
+            for (uint32_t c = 0; c < C; ++c) CHECK(approx(got_ns[r * C + c], ref[c], 2e-2f));
+        }
+
+        // Centered RMSNorm (1 + w, eps=1e-5) and Residual Centered RMSNorm (eps=1e-8).
+        CHECK_OK(launch_mg_centered_rmsnorm(s, dx.view(), dw.view(), dout.view(), R, C, kRmsNormEps));
+        auto got_c = from_bf16(download_vec<uint16_t>(dev, dout, R * C));
+        CHECK_OK(launch_mg_residual_centered_rmsnorm(s, dx.view(), dw.view(), dres.view(), R, C, kPostNormEps));
+        auto got_rc = from_bf16(download_vec<uint16_t>(dev, dres, R * C));
+        for (uint32_t r = 0; r < R; ++r) {
+            std::vector<float> ref_c(C), ref_p(C);
+            mg_centered_rmsnorm(std::span<const float>(hx.data() + r * C, C), hw, kRmsNormEps, ref_c);
+            mg_centered_rmsnorm(std::span<const float>(hx.data() + r * C, C), hw, kPostNormEps, ref_p);
+            for (uint32_t c = 0; c < C; ++c) {
+                CHECK(approx(got_c[r * C + c], ref_c[c], 2e-2f));
+                CHECK(approx(got_rc[r * C + c], hres[r * C + c] + ref_p[c], 2e-2f));
+            }
+        }
+
+        // Standard RMSNorm (w, NOT 1 + w).
+        CHECK_OK(launch_mg_standard_rmsnorm(s, dx.view(), dw.view(), dout.view(), R, C, kRmsNormEps));
+        auto got_s = from_bf16(download_vec<uint16_t>(dev, dout, R * C));
+        for (uint32_t r = 0; r < R; ++r) {
+            std::vector<float> ref_s(C);
+            mg_standard_rmsnorm(std::span<const float>(hx.data() + r * C, C), hw, kRmsNormEps, ref_s);
+            for (uint32_t c = 0; c < C; ++c) CHECK(approx(got_s[r * C + c], ref_s[c], 2e-2f));
+        }
+    }
+
+    // 1b. QK-Norm + NeoX RoPE (apply_rope=true vs false) across multiple rows & heads.
+    {
+        const uint32_t R = 3, Hq = 4, Dh = 32, pos0 = 7;
+        std::vector<float> hq(R * Hq * Dh);
+        for (float& v : hq) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        auto bq = to_bf16(hq);
+        DeviceBuffer dq;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        CHECK_OK(launch_mg_qk_norm_rope(s, dq.view(), R, Hq, Dh, pos0, kRmsNormEps, kQkScaleFactor, kRopeTheta, true));
+        auto got = from_bf16(download_vec<uint16_t>(dev, dq, R * Hq * Dh));
+        for (uint32_t r = 0; r < R; ++r) {
+            std::vector<float> ref(hq.begin() + r * Hq * Dh, hq.begin() + (r + 1) * Hq * Dh);
+            for (uint32_t h = 0; h < Hq; ++h) {
+                std::span<float> sp(ref.data() + h * Dh, Dh);
+                mg_rmsnorm_noscale(sp, kRmsNormEps, kQkScaleFactor, sp);
+            }
+            mg_apply_rope_neox(ref, Hq, Dh, pos0 + r, kRopeTheta);
+            for (size_t i = 0; i < ref.size(); ++i) CHECK(approx(got[r * Hq * Dh + i], ref[i], 3e-2f));
+        }
+    }
+
+    // 1c. NVFP4 GEMV (out_n=19 not divisible by 8, rows=3) + Dequant->BF16 + direct weight_scale_2!
+    {
+        const uint32_t M = 3, N = 19, K = 64;
+        std::vector<float> hx(M * K);
+        for (float& v : hx) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        std::vector<uint8_t> hw_u8(N * (K / 2)), hs_f8(N * (K / 16), 0x38u);
+        for (uint8_t& b : hw_u8) b = static_cast<uint8_t>(rng() & 0xFFu);
+        const float w_scale_2 = 0.03125f;
+
+        std::vector<float> hw_f32(N * K);
+        CHECK_OK(decode_nvfp4(hw_u8, hs_f8, w_scale_2, N, K, hw_f32));
+
+        auto bx = to_bf16(hx);
+        DeviceBuffer dx, dw, ds, dout_f32, ddeq;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        upload_vec(dev, hw_u8.data(), hw_u8.size(), &dw);
+        upload_vec(dev, hs_f8.data(), hs_f8.size(), &ds);
+        CHECK_OK(dev.alloc_device(M * N * sizeof(float), &dout_f32));
+        CHECK_OK(dev.alloc_device(N * K * sizeof(uint16_t), &ddeq));
+
+        CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), dw.view(), ds.view(), w_scale_2, dout_f32.view(), M, N, K, true));
+        auto got_gemv = download_vec<float>(dev, dout_f32, M * N);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::vector<float> ref_y(N);
+            mg_matvec_f32(hw_f32, std::span<const float>(hx.data() + m * K, K), N, K, ref_y);
+            for (uint32_t n = 0; n < N; ++n) CHECK(approx(got_gemv[m * N + n], ref_y[n], 2e-3f));
+        }
+
+        CHECK_OK(launch_mg_dequant_nvfp4_to_bf16(s, dw.view(), ds.view(), w_scale_2, ddeq.view(), 0, N, K));
+        auto got_deq = from_bf16(download_vec<uint16_t>(dev, ddeq, N * K));
+        for (size_t i = 0; i < hw_f32.size(); ++i) CHECK(approx(got_deq[i], hw_f32[i], 1e-2f));
+    }
+
+    // 1d. Causal GQA + fused sigmoid(gate): SWA window eviction vs Full causal attention + deferred step KV!
+    {
+        const uint32_t Hq = 4, Hkv = 2, Dh = 16, hist = 3, step_r = 2, window = 3;
+        const uint32_t total_t = hist + step_r;
+        std::vector<float> hq(step_r * Hq * Dh), hg(step_r * Hq * Dh);
+        std::vector<float> hk(total_t * Hkv * Dh), hv(total_t * Hkv * Dh);
+        for (float& v : hq) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        for (float& v : hg) v = bf16_to_f32(f32_to_bf16(dist(rng))); // nonzero gates!
+        for (float& v : hk) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        for (float& v : hv) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+
+        auto bq = to_bf16(hq), bg = to_bf16(hg);
+        auto bk_hist = to_bf16(std::vector<float>(hk.begin(), hk.begin() + hist * Hkv * Dh));
+        auto bv_hist = to_bf16(std::vector<float>(hv.begin(), hv.begin() + hist * Hkv * Dh));
+        auto bk_step = to_bf16(std::vector<float>(hk.begin() + hist * Hkv * Dh, hk.end()));
+        auto bv_step = to_bf16(std::vector<float>(hv.begin() + hist * Hkv * Dh, hv.end()));
+
+        DeviceBuffer dq, dg, dk_c, dv_c, dk_s, dv_s, dout;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        upload_vec(dev, bg.data(), bg.size() * 2, &dg);
+        upload_vec(dev, bk_step.data(), bk_step.size() * 2, &dk_s);
+        upload_vec(dev, bv_step.data(), bv_step.size() * 2, &dv_s);
+        CHECK_OK(dev.alloc_device(total_t * Hkv * Dh * 2, &dk_c));
+        CHECK_OK(dev.alloc_device(total_t * Hkv * Dh * 2, &dv_c));
+        CHECK_OK(dev.alloc_device(bq.size() * 2, &dout));
+
+        // Write hist tokens to cache via launch_mg_kv_write.
+        DeviceBuffer dk_h_in, dv_h_in;
+        upload_vec(dev, bk_hist.data(), bk_hist.size() * 2, &dk_h_in);
+        upload_vec(dev, bv_hist.data(), bv_hist.size() * 2, &dv_h_in);
+
+        for (bool is_full : {false, true}) {
+            const uint32_t cap = is_full ? total_t : window;
+            CHECK_OK(launch_mg_kv_write(s, dk_h_in.view(), dv_h_in.view(), dk_c.view(), dv_c.view(),
+                                        hist, Hkv, Dh, 0, cap, !is_full));
+            // Run twice to verify determinism (catches LDS races in attention reduction).
+            CHECK_OK(launch_mg_gqa_attn(s, dq.view(), dg.view(), dk_s.view(), dv_s.view(),
+                                        dk_c.view(), dv_c.view(), dout.view(),
+                                        step_r, Hq, Hkv, Dh, hist, cap, window, is_full));
+            auto got1 = from_bf16(download_vec<uint16_t>(dev, dout, step_r * Hq * Dh));
+            CHECK_OK(launch_mg_gqa_attn(s, dq.view(), dg.view(), dk_s.view(), dv_s.view(),
+                                        dk_c.view(), dv_c.view(), dout.view(),
+                                        step_r, Hq, Hkv, Dh, hist, cap, window, is_full));
+            auto got = from_bf16(download_vec<uint16_t>(dev, dout, step_r * Hq * Dh));
+            CHECK(got == got1);
+            for (uint32_t r = 0; r < step_r; ++r) {
+                std::vector<float> ref_o(Hq * Dh);
+                CHECK_OK(mg_gqa_gated_attention_step(
+                    std::span<const float>(hq.data() + r * Hq * Dh, Hq * Dh),
+                    std::span<const float>(hg.data() + r * Hq * Dh, Hq * Dh),
+                    std::span<const float>(hk.data(), (hist + r + 1) * Hkv * Dh),
+                    std::span<const float>(hv.data(), (hist + r + 1) * Hkv * Dh),
+                    hist + r + 1, Hq, Hkv, Dh, window, is_full, ref_o));
+                for (size_t i = 0; i < ref_o.size(); ++i) CHECK(approx(got[r * Hq * Dh + i], ref_o[i], 2e-2f));
+            }
+        }
+    }
+
+    // 1e. Argmax deterministic tie-break + NaN immunity + Softcap parity.
+    {
+        std::vector<float> hl = {
+            std::numeric_limits<float>::quiet_NaN(), 3.0f, 5.0f, 5.0f, -1.0f, 2.0f,
+            -50.0f, -50.0f, std::numeric_limits<float>::quiet_NaN(), -10.0f, -10.0f, -20.0f,
+        };
+        DeviceBuffer dl, did, dval, dcap;
+        upload_vec(dev, hl.data(), hl.size() * sizeof(float), &dl);
+        CHECK_OK(dev.alloc_device(2 * sizeof(int32_t), &did));
+        CHECK_OK(dev.alloc_device(2 * sizeof(float), &dval));
+        CHECK_OK(dev.alloc_device(hl.size() * sizeof(float), &dcap));
+        CHECK_OK(launch_mg_argmax_f32(s, dl.view(), did.view(), dval.view(), 2, 6, 100));
+        auto ids = download_vec<int32_t>(dev, did, 2);
+        auto vals = download_vec<float>(dev, dval, 2);
+        CHECK(ids[0] == 102 && vals[0] == 5.0f);  // lowest ID wins tie (col 2 < col 3), ignores NaN!
+        CHECK(ids[1] == 103 && vals[1] == -10.0f); // col 3 < col 4!
+
+        std::vector<float> fin = {-30.0f, 0.0f, 15.0f, 40.0f};
+        DeviceBuffer dfin, dfout;
+        upload_vec(dev, fin.data(), fin.size() * sizeof(float), &dfin);
+        CHECK_OK(dev.alloc_device(fin.size() * sizeof(float), &dfout));
+        CHECK_OK(launch_mg_logit_softcap(s, dfin.view(), dfout.view(), 4, kOutputMultiplier, kFinalSoftcap));
+        auto got_cap = download_vec<float>(dev, dfout, 4);
+        std::vector<float> ref_cap(4);
+        mg_final_logits_softcap(fin, kOutputMultiplier, kFinalSoftcap, ref_cap);
+        for (size_t i = 0; i < 4; ++i) CHECK(approx(got_cap[i], ref_cap[i], 1e-5f));
+    }
+}
+
+// ============================================================================
+// 2. DFlash-2 HIP Kernel Parity Tests (dyn_conv, top16, selector)
+// ============================================================================
+void test_dflash_kernels(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+
+    // 2a. Dynamic conv side 0 & side 1 + residual.
+    {
+        const uint32_t R = 2, H = 32, Kc = 2, Gg = 16, G = H / Gg;
+        std::vector<uint16_t> x(R * H, f32_to_bf16(2.0f));
+        std::vector<uint16_t> kp(R * 2 * Kc * G, f32_to_bf16(0.5f));
+        std::vector<uint16_t> base(2 * Kc * H, f32_to_bf16(1.0f));
+        DeviceBuffer dx, dkp, dbase, dout;
+        upload_vec(dev, x.data(), x.size() * 2, &dx);
+        upload_vec(dev, kp.data(), kp.size() * 2, &dkp);
+        upload_vec(dev, base.data(), base.size() * 2, &dbase);
+        CHECK_OK(dev.alloc_device(x.size() * 2, &dout));
+
+        CHECK_OK(launch_mg_df_dyn_conv(s, dx.view(), dkp.view(), dbase.view(), dout.view(), R, H, Kc, Gg, 0, false));
+        auto got = from_bf16(download_vec<uint16_t>(dev, dout, R * H));
+        // row 0: w0 = 1.0 + 0.5 = 1.5 -> 1.5 * 2.0 = 3.0; row 1: 1.5*2 + 1.5*2 = 6.0!
+        CHECK(approx(got[0], 3.0f, 1e-3f));
+        CHECK(approx(got[H], 6.0f, 1e-3f));
+    }
+
+    // 2b. Top-16 + Candidate Selector chain.
+    {
+        const uint32_t K = 2, V = 128, R = 16;
+        std::vector<float> logits(K * V, -5.0f);
+        logits[0 * V + 7]  = 10.0f;
+        logits[0 * V + 19] = 9.0f;
+        logits[1 * V + 42] = 12.0f;
+        logits[1 * V + 3]  = 11.0f;
+
+        DeviceBuffer dl, sids, svals, oids, ovals;
+        upload_vec(dev, logits.data(), logits.size() * sizeof(float), &dl);
+        CHECK_OK(dev.alloc_device(kMgDfTopChunks * K * kMgDfTopK * sizeof(int32_t), &sids));
+        CHECK_OK(dev.alloc_device(kMgDfTopChunks * K * kMgDfTopK * sizeof(float), &svals));
+        CHECK_OK(dev.alloc_device(K * kMgDfTopK * sizeof(int32_t), &oids));
+        CHECK_OK(dev.alloc_device(K * kMgDfTopK * sizeof(float), &ovals));
+
+        CHECK_OK(launch_mg_df_top16(s, dl.view(), sids.view(), svals.view(), oids.view(), ovals.view(), K, V, 0));
+        auto got_ids = download_vec<int32_t>(dev, oids, K * kMgDfTopK);
+        CHECK(got_ids[0] == 7 && got_ids[1] == 19);
+        CHECK(got_ids[kMgDfTopK + 0] == 42 && got_ids[kMgDfTopK + 1] == 3);
+
+        // Selector with zero codebooks must pick exact top-1 per step (7 then 42)!
+        std::vector<float> hp(K * R, 0.0f);
+        std::vector<uint16_t> cb(V * R, 0u);
+        DeviceBuffer dhp, dpcb, dscb, dpack;
+        upload_vec(dev, hp.data(), hp.size() * sizeof(float), &dhp);
+        upload_vec(dev, cb.data(), cb.size() * 2, &dpcb);
+        upload_vec(dev, cb.data(), cb.size() * 2, &dscb);
+        CHECK_OK(dev.alloc_device(33 * sizeof(int32_t), &dpack));
+        CHECK_OK(launch_mg_df_selector(s, dhp.view(), dpcb.view(), dscb.view(), oids.view(), ovals.view(),
+                                       /*anchor=*/1, K, V, R, kOutputMultiplier, kFinalSoftcap, dpack.view()));
+        auto pack = download_vec<int32_t>(dev, dpack, 33);
+        CHECK(pack[0] == 2 && pack[1] == 7 && pack[2] == 42);
+    }
+}
+
+// ============================================================================
+// 3. Optional Real 30B Checkpoint + DFlash-2 End-to-End Parity on tatooine
+// ============================================================================
+void test_real_checkpoint_if_configured() {
+    const char* model_dir = std::getenv("MAGNETO_MG_MODEL_DIR");
+    if (!model_dir || model_dir[0] == '\0') {
+        std::printf("[mg_gpu] MAGNETO_MG_MODEL_DIR unset; skipping live 30B checkpoint parity.\n");
+        return;
+    }
+    const char* dflash_dir = std::getenv("MAGNETO_MG_DFLASH_DIR");
+
+    // 3a. Validate real 5-shard safetensors contract + ModelOpt NVFP4 dequant stats.
+    MuseGlimmerCheckpoint ckpt;
+    MuseGlimmerOpenOptions opts;
+    opts.tp               = 1;
+    opts.require_contract = true;
+    Status st_open = open_muse_glimmer_checkpoint(model_dir, opts, &ckpt);
+    CHECK_OK(st_open);
+    if (!st_open.ok()) return;
+    CHECK_OK(verify_nvfp4_dequant(ckpt.index, ckpt.plan, /*max_rows=*/8));
+    std::printf("[mg_gpu] Real 30B checkpoint verified: %zu tensors, vision_skipped=%llu, text_bytes=%.2f GiB\n",
+                ckpt.plan.entries.size(), static_cast<unsigned long long>(ckpt.plan.vision_skipped),
+                double(ckpt.plan.text_bytes) / double(1ULL << 30));
+
+    // 3b. Real canonical 202,048-vocab tokenizer check.
+    std::unique_ptr<MuseGlimmerTokenizer> tok;
+    Status st_tok = MuseGlimmerTokenizer::load(model_dir, &tok);
+    CHECK_OK(st_tok);
+    if (!st_tok.ok() || !tok) return;
+    CHECK(tok->vocab_size() == kVocabSize);
+
+    std::vector<ChatMessage> msgs(2);
+    msgs[0].role    = "system";
+    msgs[0].content = "Answer concisely.";
+    msgs[1].role    = "user";
+    msgs[1].content = "Explain in 2 short sentences how sliding-window attention saves GPU memory.";
+    ChatRenderOptions ropts;
+    ropts.enable_thinking       = false;
+    ropts.add_generation_prompt = true;
+    std::vector<int32_t> prompt_ids;
+    CHECK_OK(tok->chat().render(msgs, ropts, &prompt_ids));
+    CHECK(!prompt_ids.empty() && prompt_ids.front() == 200000);
+
+    // 3c. Build real MuseGlimmerEngine (with DFlash-2 if MAGNETO_MG_DFLASH_DIR is set).
+    register_model(ModelRegistry::global());
+    EngineConfig ecfg;
+    ecfg.model_path       = model_dir;
+    ecfg.tokenizer_dir    = model_dir;
+    ecfg.max_model_len    = 4096;
+    ecfg.max_num_seqs     = 2;
+    ecfg.prefill_chunk    = 256;
+    ecfg.spec.max_draft_k = 15; // exercises full 16-row verify path (P0 #3 regression!)
+    if (dflash_dir && dflash_dir[0] != '\0') {
+        ecfg.dflash_model_dir = dflash_dir;
+        ecfg.spec.mode        = SpecMode::DFlash2;
+    }
+
+    std::unique_ptr<Engine> eng;
+    Status st_eng = Engine::create(ecfg, &eng);
+    CHECK_OK(st_eng);
+    if (!st_eng.ok() || !eng) return;
+    CHECK_OK(eng->start());
+
+    auto run_greedy = [&](bool enable_spec, uint32_t max_toks, RequestMetrics* out_m) {
+        CHECK_OK(eng->set_runtime_ab_flags(enable_spec, false, 0.0f));
+        GenerationRequest req;
+        req.request_id           = enable_spec ? 2u : 1u;
+        req.prompt_tokens        = prompt_ids;
+        req.sampling.temperature = 0.0f;
+        req.sampling.max_tokens  = max_toks;
+        req.sampling.ignore_eos  = false;
+
+        std::vector<int32_t> out_ids;
+        std::promise<void> done;
+        CHECK_OK(eng->submit(req, [&](const TokenStreamEvent& ev) {
+            out_ids.insert(out_ids.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != FinishReason::None) {
+                CHECK(ev.finish_reason != FinishReason::Error);
+                if (out_m) *out_m = ev.metrics;
+                done.set_value();
+            }
+        }));
+        done.get_future().wait();
+        return out_ids;
+    };
+
+    RequestMetrics m_off{}, m_df{};
+    auto ids_off = run_greedy(/*enable_spec=*/false, 48u, &m_off);
+    CHECK(ids_off.size() >= 16u);
+    const std::string text_off = tok->decode(ids_off, /*skip_special=*/false);
+    std::printf("[mg_gpu] spec=off  (%zu toks, prefill=%.1fms, decode=%.1fms, %.1f tok/s): %s\n",
+                ids_off.size(), m_off.prompt_ms, m_off.decode_ms,
+                m_off.decode_ms > 0.0 ? (1000.0 * ids_off.size() / m_off.decode_ms) : 0.0,
+                text_off.c_str());
+
+    if (dflash_dir && dflash_dir[0] != '\0') {
+        auto ids_df = run_greedy(/*enable_spec=*/true, 48u, &m_df);
+        const std::string text_df = tok->decode(ids_df, /*skip_special=*/false);
+        std::printf("[mg_gpu] spec=df15 (%zu toks, prefill=%.1fms, decode=%.1fms, %.1f tok/s, steps=%u, prop=%u, acc=%u, mean_emit=%.2f): %s\n",
+                    ids_df.size(), m_df.prompt_ms, m_df.decode_ms,
+                    m_df.decode_ms > 0.0 ? (1000.0 * ids_df.size() / m_df.decode_ms) : 0.0,
+                    m_df.spec_steps, m_df.spec_proposed, m_df.spec_accepted,
+                    m_df.spec_steps > 0 ? (double(m_df.spec_steps + m_df.spec_accepted) / double(m_df.spec_steps)) : 0.0,
+                    text_df.c_str());
+        // 100% bitwise exact T=0 parity between spec=off and spec=dflash (k=15 -> 16 verify rows)!
+        CHECK(ids_off == ids_df);
+        CHECK(m_df.spec_proposed > 0u);
+        CHECK(m_df.spec_accepted > 0u);
+        // Repeat once to prove zero LDS nondeterminism on real 52-layer 30B checkpoint.
+        RequestMetrics m_df2{};
+        auto ids_df2 = run_greedy(/*enable_spec=*/true, 48u, &m_df2);
+        CHECK(ids_off == ids_df2);
+    }
+
+    // 3d. Teacher-forced prompt_logprobs sanity check.
+    PromptLogprobsResult lp;
+    CHECK_OK(eng->eval_prompt_logprobs(prompt_ids, 5u, &lp));
+    CHECK(lp.rows.size() == prompt_ids.size());
+    CHECK(lp.rows[0].empty());
+    for (size_t i = 1; i < lp.rows.size(); ++i) {
+        CHECK(!lp.rows[i].empty());
+        CHECK(std::isfinite(lp.rows[i][0].logprob) && lp.rows[i][0].logprob <= 0.0f);
+    }
+    std::printf("[mg_gpu] eval_prompt_logprobs OK (%zu tokens in %.1fms)\n", lp.rows.size(), lp.eval_ms);
+
+    eng->stop();
+}
+
+} // namespace
+
+int main() {
+    std::unique_ptr<HipDevice> dev;
+    Status st = HipDevice::create(0, 64ULL << 20, &dev);
+    if (!st.ok()) {
+        std::printf("[mg_gpu] HipDevice::create failed: %s\n", st.message.c_str());
+        CHECK_OK(st);
+        return finish("test_muse_glimmer_kernels_gpu");
+    }
+    std::printf("[mg_gpu] Device 0: %s (%s, %.1f GiB)\n",
+                dev->caps().name.c_str(), dev->caps().gcn_arch_name.c_str(),
+                double(dev->caps().total_global_mem_bytes) / double(1ULL << 30));
+
+    test_target_kernels(*dev);
+    test_dflash_kernels(*dev);
+    test_real_checkpoint_if_configured();
+
+    return finish("test_muse_glimmer_kernels_gpu");
+}

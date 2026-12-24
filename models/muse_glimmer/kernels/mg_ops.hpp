@@ -52,4 +52,50 @@ Status launch_mg_nvfp4_gemv(HipStream& stream, DeviceView x_bf16, DeviceView wei
                             DeviceView block_scale_f8, float weight_scale_2, DeviceView out_buf,
                             uint32_t rows_m, uint32_t out_n, uint32_t in_k, bool out_is_f32);
 
+// NVFP4 embedding lookup: for each row r in [0, rows), looks up `token_ids[r]` in row-sharded
+// `embed_tokens` covering `[vocab_begin, vocab_begin + vocab_local)`. Out-of-shard tokens write 0
+// (so TP=2 can sum shards). When `apply_embed_norm` is true (target model), applies weightless
+// RMSNorm(eps) to each row; when false (DFlash-2 drafter), writes raw dequantized BF16 embeddings.
+Status launch_mg_embed_nvfp4(HipStream& stream, DeviceView token_ids_i32, DeviceView weight_u8,
+                             DeviceView block_scale_f8, float weight_scale_2, DeviceView out_bf16,
+                             uint32_t rows, uint32_t hidden_size, uint32_t vocab_begin,
+                             uint32_t vocab_local, bool apply_embed_norm, float rms_eps);
+
+// Dequantizes row slice `[row_begin, row_begin + nrows)` of NVFP4 weight[total_N, K] into dense
+// BF16 `out_bf16[nrows, K]` using direct ModelOpt `weight_scale_2` multiplication (for hipBLASLt GEMM).
+Status launch_mg_dequant_nvfp4_to_bf16(HipStream& stream, DeviceView weight_u8,
+                                       DeviceView block_scale_f8, float weight_scale_2,
+                                       DeviceView out_bf16, uint32_t row_begin, uint32_t nrows,
+                                       uint32_t in_k);
+
+// Writes `rows` K & V rows `[rows, num_kv_heads, head_dim]` into cache starting at logical position `pos0`.
+// When `is_ring` is true (SWA layers), writes at slot `(pos0 + r) % cache_cap`; else linear `pos0 + r`.
+Status launch_mg_kv_write(HipStream& stream, DeviceView k_step_bf16, DeviceView v_step_bf16,
+                          DeviceView k_cache_bf16, DeviceView v_cache_bf16, uint32_t rows,
+                          uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
+                          uint32_t cache_cap, bool is_ring);
+
+// Causal GQA attention + fused `sigmoid(gate)` output over historical KV cache + current step KV.
+// For row `r` (logical position `pos = pos0 + r`):
+//   - Historical keys `kp < pos0` are read from `k_cache/v_cache` (indexed `kp % cache_cap` if `!is_full`, else `kp`).
+//   - Current-step keys `pos0 <= kp <= pos` are read from `k_step/v_step[kp - pos0]` (so speculative verify never
+//     mutates the SWA ring before commit!).
+//   - Window: `[0, pos]` when `is_full`; `[max(0, pos + 1 - sliding_window), pos]` when `!is_full`.
+Status launch_mg_gqa_attn(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
+                          DeviceView k_step_bf16, DeviceView v_step_bf16,
+                          DeviceView k_cache_bf16, DeviceView v_cache_bf16,
+                          DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
+                          uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
+                          uint32_t cache_cap, uint32_t sliding_window, bool is_full);
+
+// Deterministic greedy argmax per row over F32 logits `[rows, vocab_local]` (NaN -> -inf, ties prefer lowest ID).
+// Writes global token ID `vocab_offset + best_col` into `out_ids_i32[rows]` and value into `out_vals_f32[rows]`.
+Status launch_mg_argmax_f32(HipStream& stream, DeviceView logits_f32, DeviceView out_ids_i32,
+                            DeviceView out_vals_f32, uint32_t rows, uint32_t vocab_local,
+                            uint32_t vocab_offset);
+
+// Elementwise BF16 add: dst[i] = bf16(f32(dst[i]) + f32(src[i])).
+Status launch_mg_bf16_add_inplace(HipStream& stream, DeviceView dst_bf16, DeviceView src_bf16,
+                                  uint32_t count);
+
 } // namespace magneto::muse_glimmer
