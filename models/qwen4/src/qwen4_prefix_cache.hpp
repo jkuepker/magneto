@@ -188,7 +188,7 @@ private:
     Q4PrefixCacheConfig cfg_;
     std::vector<PinnedBuffer> stage_;
     bool        ssd_enabled_ = false;
-    bool        force_buffered_io_ = false;
+    [[maybe_unused]] bool force_buffered_io_ = false; // only read where O_DIRECT exists
     std::string ssd_bucket_dir_;
 
     mutable std::mutex                                              mu_;

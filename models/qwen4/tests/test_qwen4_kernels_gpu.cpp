@@ -9625,7 +9625,8 @@ void test_kv_fp8_10b3_property() {
     check_bits("10b-3 kv_fp8 prefix_import decode 0-bit-diff", dec0.data(), dec1.data(), dec0.size() * 2u);
     check_close("10b-3 kv_fp8 decode vs bf16_kv", dec0, dec_bf, 5e-2, -1);
     std::printf("  ok   kv_fp8 T=%u+1 decode/WMMA/QSA/prefix passed (bytes=%zu vs bf16=%zu)\n", T_pre,
-                pool_f8->prefix_rank_bytes(T_pre), pool_bf->prefix_rank_bytes(T_pre));
+                static_cast<size_t>(pool_f8->prefix_rank_bytes(T_pre)),
+                static_cast<size_t>(pool_bf->prefix_rank_bytes(T_pre)));
 }
 
 // [11-1] Opt-in symmetric INT8 paged KV cache (`kv_q8=true`): BF16 parity, WMMA/QSA/ref dispatch, exact codec, prefix.
@@ -9836,7 +9837,8 @@ void test_kv_q8_11_1_property() {
         CHECK(rel < kQ8VsBf16RelL2);
     }
     std::printf("  ok   kv_q8 T=%u+1 decode/WMMA/QSA/ref/prefix/codec passed (bytes=%zu vs bf16=%zu)\n", T_pre,
-                pool_q8->prefix_rank_bytes(T_pre), pool_bf->prefix_rank_bytes(T_pre));
+                static_cast<size_t>(pool_q8->prefix_rank_bytes(T_pre)),
+                static_cast<size_t>(pool_bf->prefix_rank_bytes(T_pre)));
 }
 
 // [11-2] GDN fast prefill modes 1/2 (compact scaled-FP16 W/U/P) vs launch_gdn_chunk64_prefill_ref

@@ -108,13 +108,13 @@ inline Status wide_init(HipStream& st, const DeviceView& x, const DeviceView& st
     return launch_wide_residual_init(st, x, streams, T, S, dim);
 }
 
-inline Status wide_read_rmsnorm(HipStream& st, const DeviceView& streams, const DeviceView& read_logits,
+[[maybe_unused]] inline Status wide_read_rmsnorm(HipStream& st, const DeviceView& streams, const DeviceView& read_logits,
                                 const DeviceView& norm_w, const DeviceView& out, uint32_t T, uint32_t S, uint32_t dim,
                                 float eps) {
     return launch_wide_residual_read_rmsnorm(st, streams, read_logits, norm_w, out, T, S, dim, eps);
 }
 
-inline Status wide_write(HipStream& st, const DeviceView& streams, const DeviceView& update, const DeviceView& extra,
+[[maybe_unused]] inline Status wide_write(HipStream& st, const DeviceView& streams, const DeviceView& update, const DeviceView& extra,
                          const NcWideResidualViews& wr, float max_forget, uint32_t T, uint32_t S, uint32_t dim) {
     return launch_wide_residual_write(st, streams, update, extra, wr.write_logits, wr.retention_logits, max_forget, T,
                                       S, dim);
@@ -140,12 +140,12 @@ inline Status pack_qkv(HipStream& st, const DeviceView& q, const DeviceView& k, 
     return launch_pack_qkv_bf16(st, q, k, v, out, T, qd, kd, vd);
 }
 
-inline Status split_qkv(HipStream& st, const DeviceView& in, const DeviceView& q, const DeviceView& k,
+[[maybe_unused]] inline Status split_qkv(HipStream& st, const DeviceView& in, const DeviceView& q, const DeviceView& k,
                         const DeviceView& v, uint32_t T, uint32_t qd, uint32_t kd, uint32_t vd) {
     return launch_split_qkv_bf16(st, in, q, k, v, T, qd, kd, vd);
 }
 
-inline Status gdp_conv1d_silu(HipStream& st, const DeviceView& qkv, const NcBlockViews& b, const NcRecordView& cs,
+[[maybe_unused]] inline Status gdp_conv1d_silu(HipStream& st, const DeviceView& qkv, const NcBlockViews& b, const NcRecordView& cs,
                               const NcStepDesc& d, const DeviceView& out, uint32_t qd, uint32_t kd, uint32_t vd,
                               uint32_t K) {
     return launch_gdp_conv1d_silu(st, qkv, b.gdp_q_conv, b.gdp_k_conv, b.gdp_v_conv, out, slot_state(cs), d.cu_seqlens,

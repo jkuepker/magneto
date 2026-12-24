@@ -46,9 +46,11 @@ namespace {
 constexpr uint32_t kBatchSConvRingRows = kSConvHistory + kRingMargin; // 3 + 16 = 19
 constexpr float    kBatchSConvInvSqrt5 = 0.44721359549995793f;        // 5^-0.5
 
+#ifdef MAGNETO_ENABLE_HIP
 inline uint64_t align_up_256(uint64_t v) noexcept {
     return (v + kDeviceArenaAlign - 1ULL) & ~(kDeviceArenaAlign - 1ULL);
 }
+#endif
 
 uint32_t resolve_attn_max_rows(uint32_t requested_max_rows) noexcept {
     if (requested_max_rows >= 64u && requested_max_rows <= 8192u) {

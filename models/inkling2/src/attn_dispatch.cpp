@@ -23,12 +23,16 @@ constexpr uint64_t align_up(uint64_t n, uint64_t align = kDeviceArenaAlign) noex
     return (n + align - 1ULL) & ~(align - 1ULL);
 }
 
+#ifdef MAGNETO_ENABLE_HIP
 constexpr uint32_t ceil_div_u32(uint32_t a, uint32_t b) noexcept {
     return (a + b - 1u) / b;
 }
+#endif
 
 constexpr uint32_t kSConvRingRows = kSConvHistory + kRingMargin; // 3 + 16 = 19
+#ifdef MAGNETO_ENABLE_HIP
 constexpr float    kSConvInvSqrt5 = 0.44721359549995793f;        // 5^-0.5
+#endif
 constexpr uint32_t kSamplerChunks = 64u;
 constexpr uint32_t kPlpMaxTopK    = 64u;
 
@@ -42,6 +46,7 @@ constexpr uint64_t kv_visit_tok_bytes(KVDtype dt) noexcept {
     return kKVDim * 4ULL;
 }
 
+#ifdef MAGNETO_ENABLE_HIP
 constexpr uint64_t kv_k_tok_bytes(KVDtype dt) noexcept {
     return (dt == KVDtype::BF16) ? (kKVDim * 2ULL) : static_cast<uint64_t>(kKVDim);
 }
@@ -55,7 +60,9 @@ constexpr uint64_t kv_v_tok_bytes(KVDtype dt) noexcept {
     }
     return kKVDim * 2ULL;
 }
+#endif
 
+#ifdef MAGNETO_ENABLE_HIP
 // Avoid `ROCm/TheRock#8634` 2048-wave dispatch stall band (`2048 * k +/- 64`).
 inline bool hits_2048_wave_stall(uint32_t total_waves) noexcept {
     if (total_waves < 1984u) return false;
@@ -146,6 +153,7 @@ inline DecodeSplitPlan choose_decode_splits(const AttnDecodeFusedDispatch& p,
     }
     return {sp, shared_rb};
 }
+#endif
 
 // Compute the unified transient work_buf_ layout offsets for a given `T` (<= max_rows_).
 struct WorkLayout {

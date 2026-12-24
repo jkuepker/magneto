@@ -396,7 +396,7 @@ RawHttpResponse http_request(uint16_t port,
 // ============================================================================
 class MockEngine final : public magneto::Engine {
 public:
-    MockEngine(const magneto::Tokenizer& tok, std::string model_root) : tok_(tok) {
+    explicit MockEngine(std::string model_root) {
         info_.model_id = "inkling-2-mini";
         info_.model_root = std::move(model_root);
         info_.system_fingerprint = "magneto-test-p12-plain";
@@ -589,7 +589,6 @@ public:
     }
 
 private:
-    const magneto::Tokenizer& tok_;
     std::atomic<bool> ready_{true};
     std::atomic<bool> observed_cancel_{false};
     std::atomic<uint32_t> emitted_before_cancel_{0};
@@ -605,7 +604,7 @@ private:
 
 void test_http_server_contract(const magneto::Tokenizer& tok, const std::string& model_root) {
     fmt::print("[TEST] Full Linux epoll HTTP/1.1 & SSE OpenAI / localeval Server Contract...\n");
-    MockEngine engine(tok, model_root);
+    MockEngine engine(model_root);
     magneto::server::ServerLaunchMeta meta;
     meta.quant = "p12";
     meta.spec_cut = "adaptive";
@@ -2322,7 +2321,7 @@ private:
 void test_stream_parser_thinking_options_property(const magneto::Tokenizer& base_tok,
                                                   const std::string& tok_dir) {
     OptionsAwareTokenizer tok(base_tok);
-    MockEngine engine(base_tok, tok_dir);
+    MockEngine engine(tok_dir);
     magneto::server::OpenAiApiHandler api(engine, tok);
     magneto::server::HttpServerConfig cfg;
     cfg.host = "127.0.0.1";
