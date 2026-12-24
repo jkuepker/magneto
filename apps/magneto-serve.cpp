@@ -243,7 +243,8 @@ bool has_tekken_file(const std::filesystem::path& p) {
 }
 
 bool has_dflash_files(const std::filesystem::path& dir) {
-    return std::filesystem::exists(dir / "model.safetensors") &&
+    return (std::filesystem::exists(dir / "model.safetensors") ||
+            std::filesystem::exists(dir / "model.safetensors.index.json")) &&
            std::filesystem::exists(dir / "config.json");
 }
 

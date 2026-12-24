@@ -18,6 +18,32 @@ using kernels::bf2f;
 using kernels::f2bf_rne;
 using kernels::wave32_sum;
 
+typedef __bf16 df_v8bf16 __attribute__((ext_vector_type(8)));
+typedef float  df_v8f32  __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ df_v8bf16 df_u4_to_v8bf16(uint4 x) {
+    return __builtin_bit_cast(df_v8bf16, x);
+}
+
+__device__ __forceinline__ df_v8f32 df_wmma_bf16_16x16x16(df_v8bf16 a, df_v8bf16 b, df_v8f32 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ uint4 df_load_bf8(const uint16_t* p, bool aligned16) {
+    if (aligned16) return *reinterpret_cast<const uint4*>(p);
+    return make_uint4(
+        static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16),
+        static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16),
+        static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 16),
+        static_cast<uint32_t>(p[6]) | (static_cast<uint32_t>(p[7]) << 16));
+}
+
 __device__ __forceinline__ void df_lds_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -220,30 +246,162 @@ __global__ __launch_bounds__(128) void mg_df_block_attn_kernel(
 }
 
 // ============================================================================
-// 5. BF16 linear (wave per output row, 8 waves/block, 1 row per y-slice -> PRIV=0)
+// 5. BF16 linear: gfx1201 WMMA 16x16x16 (K_WAVES=4 Split-K, BM=16, BN=16) + SIMT fallback
 // ============================================================================
-__global__ __launch_bounds__(256) void mg_df_bf16_linear_kernel(
+__global__ __launch_bounds__(128) void mg_df_bf16_wmma_bm16_sk4_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
-    void* __restrict__ out, uint32_t rows, uint32_t out_n, uint32_t in_k, bool out_is_f32) {
+    void* __restrict__ out, uint32_t rows, uint32_t out_n, uint32_t in_k,
+    bool out_is_f32, bool x_a16, bool w_a16) {
+    constexpr uint32_t K_WAVES = 4u;
+    const uint32_t col_blk = blockIdx.x * 16u;
+    const uint32_t m0      = blockIdx.y * 16u;
+    if (col_blk >= out_n || m0 >= rows) return;
+    const uint32_t m_valid = (rows - m0 < 16u) ? (rows - m0) : 16u;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t kw    = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t h_hlf = lane >> 4;
+    const uint32_t l_idx = lane & 15u;
+    const uint32_t sub_r = lane >> 3; // 0..3
+    const uint32_t sub_c = lane & 7u; // 0..7 (each = 8 BF16 = 64 K total)
+
+    const bool      mr_ok     = (l_idx < m_valid);
+    const uint16_t* x_row_ptr = x + static_cast<size_t>(m0 + (mr_ok ? l_idx : 0u)) * in_k;
+
+    union SharedDfBf16 {
+        alignas(16) uint4 s_w[K_WAVES][16][8];
+        alignas(16) float s_red[K_WAVES][16][16];
+    };
+    __shared__ SharedDfBf16 sh;
+
+    df_v8f32 acc = df_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t k0 = kw * 64u; k0 < in_k; k0 += K_WAVES * 64u) {
+        const uint32_t kc_w = k0 + sub_c * 8u;
+        #pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t r_loc = q * 4u + sub_r;
+            const uint32_t n_cl  = (col_blk + r_loc < out_n) ? (col_blk + r_loc) : (out_n - 1u);
+            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+            if (kc_w + 8u <= in_k) {
+                wv = df_load_bf8(w + static_cast<size_t>(n_cl) * in_k + kc_w, w_a16);
+            }
+            sh.s_w[kw][r_loc][sub_c ^ (r_loc & 7u)] = wv;
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_wave_barrier();
+#endif
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+            const uint32_t  c_loc = ks * 2u + h_hlf;
+            const df_v8bf16 wf    = df_u4_to_v8bf16(sh.s_w[kw][l_idx][c_loc ^ (l_idx & 7u)]);
+            const uint32_t  kc    = k0 + ks * 16u + h_hlf * 8u;
+            const df_v8bf16 xf    = (mr_ok && kc + 8u <= in_k)
+                                        ? df_u4_to_v8bf16(df_load_bf8(x_row_ptr + kc, x_a16))
+                                        : df_u4_to_v8bf16(make_uint4(0u, 0u, 0u, 0u));
+            acc = df_wmma_bf16_16x16x16(wf, xf, acc);
+        }
+    }
+
+    df_lds_barrier();
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        sh.s_red[kw][l_idx][h_hlf * 8u + j] = acc[j];
+    }
+    df_lds_barrier();
+
+    if (kw != 0u || !mr_ok) return;
+    const uint32_t col0 = col_blk + h_hlf * 8u;
+    if (col0 >= out_n) return;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        if (col0 + j < out_n) {
+            const uint32_t col = h_hlf * 8u + j;
+            const float sum = (sh.s_red[0][l_idx][col] + sh.s_red[1][l_idx][col])
+                            + (sh.s_red[2][l_idx][col] + sh.s_red[3][l_idx][col]);
+            const size_t idx = static_cast<size_t>(m0 + l_idx) * out_n + (col0 + j);
+            if (out_is_f32) {
+                static_cast<float*>(out)[idx] = sum;
+            } else {
+                static_cast<uint16_t*>(out)[idx] = f2bf_rne(sum);
+            }
+        }
+    }
+}
+
+// SIMT BF16 linear fallback for in_k not multiple of 16.
+template <uint32_t kTileM>
+__global__ __launch_bounds__(256) void mg_df_bf16_linear_tiled_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    void* __restrict__ out, uint32_t rows, uint32_t out_n, uint32_t in_k,
+    bool out_is_f32, bool vec8_ok) {
+    static_assert(kTileM >= 1u && kTileM <= 16u);
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n    = blockIdx.x * 8u + wave;
-    const uint32_t r    = blockIdx.y;
-    if (n >= out_n || r >= rows) return;
+    const uint32_t r0   = blockIdx.y * kTileM;
+    if (n >= out_n || r0 >= rows) return;
 
-    const uint16_t* xr = x + static_cast<size_t>(r) * in_k;
     const uint16_t* wr = w + static_cast<size_t>(n) * in_k;
-    float acc = 0.0f;
-    for (uint32_t c = lane; c < in_k; c += 32u) {
-        acc = fmaf(bf2f(xr[c]), bf2f(wr[c]), acc);
+    float acc[kTileM];
+    #pragma unroll
+    for (uint32_t r = 0u; r < kTileM; ++r) acc[r] = 0.0f;
+
+    if (vec8_ok) {
+        const uint32_t nvec = in_k >> 3;
+        const uint4*   wv   = reinterpret_cast<const uint4*>(wr);
+        for (uint32_t g = lane; g < nvec; g += 32u) {
+            const uint4 w4 = wv[g];
+            const float w0 = bf2f(static_cast<uint16_t>(w4.x & 0xFFFFu));
+            const float w1 = bf2f(static_cast<uint16_t>(w4.x >> 16));
+            const float w2 = bf2f(static_cast<uint16_t>(w4.y & 0xFFFFu));
+            const float w3 = bf2f(static_cast<uint16_t>(w4.y >> 16));
+            const float w4f = bf2f(static_cast<uint16_t>(w4.z & 0xFFFFu));
+            const float w5 = bf2f(static_cast<uint16_t>(w4.z >> 16));
+            const float w6 = bf2f(static_cast<uint16_t>(w4.w & 0xFFFFu));
+            const float w7 = bf2f(static_cast<uint16_t>(w4.w >> 16));
+            #pragma unroll
+            for (uint32_t r = 0u; r < kTileM; ++r) {
+                if (r0 + r < rows) {
+                    const uint4 x4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + r) * in_k)[g];
+                    float a = acc[r];
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.x & 0xFFFFu)), w0, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.x >> 16)),     w1, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.y & 0xFFFFu)), w2, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.y >> 16)),     w3, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.z & 0xFFFFu)), w4f, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.z >> 16)),     w5, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.w & 0xFFFFu)), w6, a);
+                    a = fmaf(bf2f(static_cast<uint16_t>(x4.w >> 16)),     w7, a);
+                    acc[r] = a;
+                }
+            }
+        }
+    } else {
+        for (uint32_t c = lane; c < in_k; c += 32u) {
+            const float wv = bf2f(wr[c]);
+            #pragma unroll
+            for (uint32_t r = 0u; r < kTileM; ++r) {
+                if (r0 + r < rows) {
+                    acc[r] = fmaf(bf2f(x[static_cast<size_t>(r0 + r) * in_k + c]), wv, acc[r]);
+                }
+            }
+        }
     }
-    const float total = wave32_sum(acc);
-    if (lane == 0u) {
-        const size_t idx = static_cast<size_t>(r) * out_n + n;
-        if (out_is_f32) {
-            static_cast<float*>(out)[idx] = total;
-        } else {
-            static_cast<uint16_t*>(out)[idx] = f2bf_rne(total);
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < kTileM; ++r) {
+        if (r0 + r < rows) {
+            const float total = wave32_sum(acc[r]);
+            if (lane == 0u) {
+                const size_t idx = static_cast<size_t>(r0 + r) * out_n + n;
+                if (out_is_f32) {
+                    static_cast<float*>(out)[idx] = total;
+                } else {
+                    static_cast<uint16_t*>(out)[idx] = f2bf_rne(total);
+                }
+            }
         }
     }
 }
@@ -569,12 +727,34 @@ Status launch_mg_df_bf16_linear(HipStream& stream, DeviceView x_bf16, DeviceView
         x_bf16.size < x_bytes || w_bf16.size < w_bytes || out_buf.size < o_bytes) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_bf16_linear: buffer too small");
     }
-    const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 7u) / 8u, rows, 256u);
-    hipLaunchKernelGGL(mg_df_bf16_linear_kernel, dim3(gx, rows), dim3(256u), 0, raw_stream(stream),
-                       static_cast<const uint16_t*>(x_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(w_bf16.dev_ptr),
-                       out_buf.dev_ptr, rows, out_n, in_k, out_is_f32);
-    return hip_check("mg_df_bf16_linear_kernel");
+    if ((in_k % 16u) == 0u) {
+        const bool x_a16 = ((reinterpret_cast<uintptr_t>(x_bf16.dev_ptr) & 15u) == 0u);
+        const bool w_a16 = ((reinterpret_cast<uintptr_t>(w_bf16.dev_ptr) & 15u) == 0u);
+        const uint32_t gy = (rows + 15u) / 16u;
+        const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 15u) / 16u, gy, 128u);
+        hipLaunchKernelGGL(mg_df_bf16_wmma_bm16_sk4_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
+                           static_cast<const uint16_t*>(x_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(w_bf16.dev_ptr),
+                           out_buf.dev_ptr, rows, out_n, in_k, out_is_f32, x_a16, w_a16);
+        return hip_check("mg_df_bf16_wmma_bm16_sk4_kernel");
+    }
+    const bool vec8_ok = ((in_k & 7u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(x_bf16.dev_ptr) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(w_bf16.dev_ptr) & 15u) == 0u);
+    auto launch_tiled = [&]<uint32_t kTileM>() -> Status {
+        const uint32_t gy = (rows + kTileM - 1u) / kTileM;
+        const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 7u) / 8u, gy, 256u);
+        hipLaunchKernelGGL((mg_df_bf16_linear_tiled_kernel<kTileM>), dim3(gx, gy), dim3(256u), 0, raw_stream(stream),
+                           static_cast<const uint16_t*>(x_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(w_bf16.dev_ptr),
+                           out_buf.dev_ptr, rows, out_n, in_k, out_is_f32, vec8_ok);
+        return hip_check("mg_df_bf16_linear_tiled_kernel");
+    };
+    if (rows == 1u) return launch_tiled.template operator()<1u>();
+    if (rows <= 4u) return launch_tiled.template operator()<4u>();
+    if (rows <= 8u) return launch_tiled.template operator()<8u>();
+    if (rows <= 16u) return launch_tiled.template operator()<16u>();
+    return launch_tiled.template operator()<8u>();
 }
 
 Status launch_mg_df_top16(HipStream& stream, DeviceView logits_f32, DeviceView scratch_ids,

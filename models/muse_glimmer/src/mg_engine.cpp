@@ -21,7 +21,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -140,10 +143,12 @@ int32_t sample_logits(std::span<const float> logits, const SamplingParams& sp, s
 
 class MuseGlimmerEngine final : public Engine {
 public:
-    MuseGlimmerEngine(EngineConfig cfg, std::unique_ptr<HipDevice> dev,
+    MuseGlimmerEngine(EngineConfig cfg, std::unique_ptr<HipDevice> dev0,
+                      std::unique_ptr<HipDevice> dev1,
                       std::unique_ptr<MuseGlimmerGraph> graph, std::vector<int32_t> eos_ids)
         : cfg_(std::move(cfg)),
-          dev_(std::move(dev)),
+          dev_(std::move(dev0)),
+          dev1_(std::move(dev1)),
           graph_(std::move(graph)),
           eos_ids_(std::move(eos_ids)),
           spec_enabled_(cfg_.spec.mode == SpecMode::DFlash2 && graph_->has_dflash()) {}
@@ -296,7 +301,8 @@ public:
         snap.spec_accepted_total      = spec_accepted_tokens_.load(std::memory_order_relaxed);
         snap.spec_drafts_total        = spec_drafts_.load(std::memory_order_relaxed);
         snap.vram_used_bytes          = graph_->vram_bytes();
-        snap.vram_total_bytes         = dev_->caps().total_global_mem_bytes;
+        snap.vram_total_bytes         = dev_->caps().total_global_mem_bytes +
+                                        (dev1_ ? dev1_->caps().total_global_mem_bytes : 0ULL);
         snap.model_arch               = "muse_glimmer";
         snap.tp_size                  = cfg_.tp_size;
         return snap;
@@ -442,6 +448,11 @@ private:
         const uint32_t max_new = std::min<uint32_t>(sp.max_tokens, graph_->max_model_len() - P);
         uint32_t generated = 0;
 
+        const char* prof_env = std::getenv("MAGNETO_MG_PROFILE");
+        const bool  prof_on  = prof_env && prof_env[0] != '\0' && !(prof_env[0] == '0' && prof_env[1] == '\0');
+        double      prof_prop_ms = 0.0, prof_ver_ms = 0.0, prof_com_ms = 0.0, prof_ing_ms = 0.0;
+        std::vector<uint32_t> prof_acc;
+
         auto emit_tokens = [&](const std::vector<int32_t>& toks, FinishReason fr) {
             TokenStreamEvent ev;
             ev.token_ids     = toks;
@@ -450,6 +461,19 @@ private:
                 metrics.completion_tokens = generated;
                 metrics.decode_ms         = ms_since(t_decode_start);
                 ev.metrics                = metrics;
+                if (prof_on && metrics.spec_steps > 0u) {
+                    std::fprintf(stderr,
+                                 "[mg_prof] steps=%u prop=%u acc=%u | propose=%.1fms (%.2f/step) verify=%.1fms (%.2f/step) "
+                                 "commit=%.1fms ingest=%.1fms | acc_seq=[",
+                                 metrics.spec_steps, metrics.spec_proposed, metrics.spec_accepted,
+                                 prof_prop_ms, prof_prop_ms / metrics.spec_steps,
+                                 prof_ver_ms, prof_ver_ms / metrics.spec_steps,
+                                 prof_com_ms, prof_ing_ms);
+                    for (size_t i = 0; i < prof_acc.size(); ++i) {
+                        std::fprintf(stderr, "%s%u", i ? "," : "", prof_acc[i]);
+                    }
+                    std::fprintf(stderr, "]\n");
+                }
             }
             if (job.cb) job.cb(ev);
         };
@@ -483,11 +507,13 @@ private:
                 const uint32_t k_req = std::min<uint32_t>(
                     {spec_k, rem - 1u, graph_->max_model_len() - pos - 1u});
                 MgDFlashDraft draft;
+                const auto t_p0 = Clock::now();
                 Status st = graph_->dflash_propose(0u, pos, next_tok, k_req, &draft);
                 if (!st.ok()) {
                     emit_error(st.message);
                     return;
                 }
+                if (prof_on) prof_prop_ms += ms_since(t_p0);
 
                 if (draft.k > 0u) {
                     std::vector<int32_t> verify_toks;
@@ -496,6 +522,7 @@ private:
                     for (uint32_t i = 0; i < draft.k; ++i) verify_toks.push_back(draft.ids[i]);
 
                     MgStepOutput ver_out;
+                    const auto t_v0 = Clock::now();
                     st = graph_->forward_rows(
                         0u, verify_toks, pos,
                         /*commit_kv=*/false, /*want_logits_all=*/false, /*want_logits_last=*/false,
@@ -504,6 +531,7 @@ private:
                         emit_error(st.message);
                         return;
                     }
+                    if (prof_on) prof_ver_ms += ms_since(t_v0);
 
                     // Greedy exact acceptance: accept prefix where target argmax matches draft[i], plus bonus token!
                     uint32_t accepted = 0;
@@ -516,15 +544,22 @@ private:
                     }
 
                     const uint32_t n_commit = 1u + accepted;
+                    const auto t_c0 = Clock::now();
                     st = graph_->commit_verify_kv(0u, pos, n_commit);
                     if (!st.ok()) {
                         emit_error(st.message);
                         return;
                     }
+                    if (prof_on) prof_com_ms += ms_since(t_c0);
+                    const auto t_i0 = Clock::now();
                     st = graph_->dflash_ingest(0u, pos, n_commit);
                     if (!st.ok()) {
                         emit_error(st.message);
                         return;
+                    }
+                    if (prof_on) {
+                        prof_ing_ms += ms_since(t_i0);
+                        prof_acc.push_back(accepted);
                     }
                     pos += n_commit;
 
@@ -597,6 +632,7 @@ private:
 
     EngineConfig                      cfg_;
     std::unique_ptr<HipDevice>        dev_;
+    std::unique_ptr<HipDevice>        dev1_;
     std::unique_ptr<MuseGlimmerGraph> graph_;
     std::vector<int32_t>              eos_ids_;
 
@@ -624,8 +660,8 @@ private:
 
 Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
     if (!out) return Status::Err(ErrorCode::InvalidArgument, "create_muse_glimmer_engine: null out");
-    if (cfg.tp_size != 1u) {
-        return Status::Err(ErrorCode::Unsupported, "MuseGlimmerEngine: currently supports tp_size=1 (fits on 1x R9700)");
+    if (cfg.tp_size != 1u && cfg.tp_size != 2u) {
+        return Status::Err(ErrorCode::Unsupported, "MuseGlimmerEngine: supports tp_size=1 or tp_size=2");
     }
 
     MuseGlimmerOpenOptions open_opts;
@@ -634,17 +670,8 @@ Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engin
     MuseGlimmerCheckpoint ckpt;
     MGE_TRY(open_muse_glimmer_checkpoint(cfg.model_path, open_opts, &ckpt));
 
-    std::unique_ptr<HipDevice> dev;
-    MGE_TRY(HipDevice::create(cfg.device_id, uint64_t(cfg.pinned_staging_mb) << 20, &dev));
-
-    MgDeviceTargetWeights dev_w;
-    MGE_TRY(upload_muse_glimmer_weights(ckpt, /*rank=*/0u, *dev, &dev_w));
-
-    std::unique_ptr<MgDFlashDeviceWeights> df_w;
-    if (!cfg.dflash_model_dir.empty()) {
-        df_w = std::make_unique<MgDFlashDeviceWeights>();
-        MGE_TRY(load_muse_glimmer_dflash_weights(cfg.dflash_model_dir, *dev, df_w.get()));
-    }
+    std::unique_ptr<HipDevice> dev0;
+    MGE_TRY(HipDevice::create(cfg.device_id, uint64_t(cfg.pinned_staging_mb) << 20, &dev0));
 
     MgGraphOptions gopts;
     gopts.max_slots       = std::max(1u, std::min(cfg.max_num_seqs, 4u));
@@ -652,11 +679,50 @@ Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engin
     gopts.prefill_chunk   = std::clamp(cfg.prefill_chunk, 16u, 256u);
     gopts.max_verify_rows = 16u;
 
+    std::unique_ptr<HipDevice>        dev1;
     std::unique_ptr<MuseGlimmerGraph> graph;
-    MGE_TRY(MuseGlimmerGraph::create(*dev, std::move(dev_w), std::move(df_w), gopts, &graph));
+
+    if (cfg.tp_size == 1u) {
+        MgDeviceTargetWeights dev_w;
+        MGE_TRY(upload_muse_glimmer_weights(ckpt, /*rank=*/0u, *dev0, &dev_w));
+
+        std::unique_ptr<MgDFlashDeviceWeights> df_w;
+        if (!cfg.dflash_model_dir.empty()) {
+            MGE_TRY(dev0->set_current());
+            df_w = std::make_unique<MgDFlashDeviceWeights>();
+            MGE_TRY(load_muse_glimmer_dflash_weights(cfg.dflash_model_dir, *dev0, df_w.get()));
+        }
+        MGE_TRY(MuseGlimmerGraph::create(*dev0, std::move(dev_w), std::move(df_w), gopts, &graph));
+    } else {
+        const int32_t peer_id = (cfg.tp_peer_device_id >= 0) ? cfg.tp_peer_device_id : (cfg.device_id + 1);
+        if (peer_id == cfg.device_id) {
+            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerEngine: tp=2 peer device matches primary");
+        }
+        MGE_TRY(HipDevice::create(peer_id, uint64_t(cfg.pinned_staging_mb) << 20, &dev1));
+        MGE_TRY(dev0->enable_peer_access(peer_id));
+        MGE_TRY(dev1->enable_peer_access(cfg.device_id));
+
+        MgDeviceTargetWeights w0, w1;
+        auto f0 = std::async(std::launch::async, [&]() { return upload_muse_glimmer_weights(ckpt, 0u, *dev0, &w0); });
+        auto f1 = std::async(std::launch::async, [&]() { return upload_muse_glimmer_weights(ckpt, 1u, *dev1, &w1); });
+        Status s0 = f0.get();
+        Status s1 = f1.get();
+        if (!s0.ok()) return s0;
+        if (!s1.ok()) return s1;
+
+        std::unique_ptr<MgDFlashDeviceWeights> df_w;
+        if (!cfg.dflash_model_dir.empty()) {
+            MGE_TRY(dev0->set_current());
+            df_w = std::make_unique<MgDFlashDeviceWeights>();
+            MGE_TRY(load_muse_glimmer_dflash_weights(cfg.dflash_model_dir, *dev0, df_w.get()));
+        }
+        MGE_TRY(MuseGlimmerGraph::create_tp2(*dev0, *dev1, std::move(w0), std::move(w1),
+                                             std::move(df_w), gopts, &graph));
+    }
 
     std::vector<int32_t> eos_ids = {200001, 200008}; // <|end_of_text|>, <|eot|>
-    *out = std::make_unique<MuseGlimmerEngine>(cfg, std::move(dev), std::move(graph), std::move(eos_ids));
+    *out = std::make_unique<MuseGlimmerEngine>(cfg, std::move(dev0), std::move(dev1),
+                                               std::move(graph), std::move(eos_ids));
     return Status::Ok();
 }
 

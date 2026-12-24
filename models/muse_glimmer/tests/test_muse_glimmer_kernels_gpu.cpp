@@ -156,10 +156,11 @@ void test_target_kernels(HipDevice& dev) {
         }
     }
 
-    // 1c. NVFP4 GEMV (out_n=19 not divisible by 8, rows=3) + Dequant->BF16 + direct weight_scale_2!
+    // 1c. Multi-row shared-weight NVFP4 GEMV property & 0-ULP bitwise parity across M in {1..19}
+    //     (out_n=19 not divisible by 8) + Dequant->BF16 + direct weight_scale_2!
     {
-        const uint32_t M = 3, N = 19, K = 64;
-        std::vector<float> hx(M * K);
+        const uint32_t max_M = 19, N = 19, K = 64;
+        std::vector<float> hx(max_M * K);
         for (float& v : hx) v = bf16_to_f32(f32_to_bf16(dist(rng)));
         std::vector<uint8_t> hw_u8(N * (K / 2)), hs_f8(N * (K / 16), 0x38u);
         for (uint8_t& b : hw_u8) b = static_cast<uint8_t>(rng() & 0xFFu);
@@ -169,19 +170,34 @@ void test_target_kernels(HipDevice& dev) {
         CHECK_OK(decode_nvfp4(hw_u8, hs_f8, w_scale_2, N, K, hw_f32));
 
         auto bx = to_bf16(hx);
-        DeviceBuffer dx, dw, ds, dout_f32, ddeq;
+        DeviceBuffer dx, dw, ds, dout_f32, dout_r1, ddeq;
         upload_vec(dev, bx.data(), bx.size() * 2, &dx);
         upload_vec(dev, hw_u8.data(), hw_u8.size(), &dw);
         upload_vec(dev, hs_f8.data(), hs_f8.size(), &ds);
-        CHECK_OK(dev.alloc_device(M * N * sizeof(float), &dout_f32));
+        CHECK_OK(dev.alloc_device(max_M * N * sizeof(float), &dout_f32));
+        CHECK_OK(dev.alloc_device(N * sizeof(float), &dout_r1));
         CHECK_OK(dev.alloc_device(N * K * sizeof(uint16_t), &ddeq));
 
-        CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), dw.view(), ds.view(), w_scale_2, dout_f32.view(), M, N, K, true));
-        auto got_gemv = download_vec<float>(dev, dout_f32, M * N);
-        for (uint32_t m = 0; m < M; ++m) {
-            std::vector<float> ref_y(N);
-            mg_matvec_f32(hw_f32, std::span<const float>(hx.data() + m * K, K), N, K, ref_y);
-            for (uint32_t n = 0; n < N; ++n) CHECK(approx(got_gemv[m * N + n], ref_y[n], 2e-3f));
+        // Capture R=1 exact outputs per row to assert 0-ULP bitwise identity across every tiled M!
+        std::vector<std::vector<float>> exact_r1(max_M);
+        for (uint32_t m = 0; m < max_M; ++m) {
+            DeviceView x_row = dx.view(static_cast<uint64_t>(m) * K * sizeof(uint16_t), K * sizeof(uint16_t));
+            CHECK_OK(launch_mg_nvfp4_gemv(s, x_row, dw.view(), ds.view(), w_scale_2, dout_r1.view(), 1u, N, K, true));
+            exact_r1[m] = download_vec<float>(dev, dout_r1, N);
+        }
+
+        for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 19u}) {
+            CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), dw.view(), ds.view(), w_scale_2, dout_f32.view(), M, N, K, true));
+            auto got_gemv = download_vec<float>(dev, dout_f32, M * N);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> ref_y(N);
+                mg_matvec_f32(hw_f32, std::span<const float>(hx.data() + m * K, K), N, K, ref_y);
+                for (uint32_t n = 0; n < N; ++n) {
+                    CHECK(approx(got_gemv[m * N + n], ref_y[n], 2e-3f));
+                    // Bitwise 0-ULP parity between multi-row verify tile and R=1 decode!
+                    CHECK(got_gemv[m * N + n] == exact_r1[m][n]);
+                }
+            }
         }
 
         CHECK_OK(launch_mg_dequant_nvfp4_to_bf16(s, dw.view(), ds.view(), w_scale_2, ddeq.view(), 0, N, K));
@@ -335,6 +351,30 @@ void test_dflash_kernels(HipDevice& dev) {
         auto pack = download_vec<int32_t>(dev, dpack, 33);
         CHECK(pack[0] == 2 && pack[1] == 7 && pack[2] == 42);
     }
+
+    // 2c. Multi-row vectorized DFlash BF16 linear parity across M in {1, 4, 8, 15, 16}.
+    {
+        std::mt19937 rng(0xDF15u);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        const uint32_t max_M = 16, N = 13, K = 64;
+        std::vector<float> hx(max_M * K), hw(N * K);
+        for (float& v : hx) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        for (float& v : hw) v = bf16_to_f32(f32_to_bf16(dist(rng)));
+        auto bx = to_bf16(hx), bw = to_bf16(hw);
+        DeviceBuffer dx, dw, dout;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        upload_vec(dev, bw.data(), bw.size() * 2, &dw);
+        CHECK_OK(dev.alloc_device(max_M * N * sizeof(float), &dout));
+        for (uint32_t M : {1u, 4u, 8u, 15u, 16u}) {
+            CHECK_OK(launch_mg_df_bf16_linear(s, dx.view(), dw.view(), dout.view(), M, N, K, true));
+            auto got = download_vec<float>(dev, dout, M * N);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> ref(N);
+                mg_matvec_f32(hw, std::span<const float>(hx.data() + m * K, K), N, K, ref);
+                for (uint32_t n = 0; n < N; ++n) CHECK(approx(got[m * N + n], ref[n], 2e-3f));
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -463,6 +503,63 @@ void test_real_checkpoint_if_configured() {
     std::printf("[mg_gpu] eval_prompt_logprobs OK (%zu tokens in %.1fms)\n", lp.rows.size(), lp.eval_ms);
 
     eng->stop();
+    eng.reset();
+
+    // 3e. Optional TP=2 PCIe P2P end-to-end 30B + DFlash-2 parity & speed test across 2x R9700.
+    const char* tp2_env = std::getenv("MAGNETO_MG_TEST_TP2");
+    if (tp2_env && std::string(tp2_env) == "1") {
+        EngineConfig tp2_cfg = ecfg;
+        tp2_cfg.tp_size           = 2;
+        tp2_cfg.device_id         = 0;
+        tp2_cfg.tp_peer_device_id = 1;
+        std::unique_ptr<Engine> eng2;
+        Status st_tp2 = Engine::create(tp2_cfg, &eng2);
+        CHECK_OK(st_tp2);
+        if (st_tp2.ok() && eng2) {
+            CHECK_OK(eng2->start());
+            auto run_tp2 = [&](bool enable_spec, uint32_t max_toks, RequestMetrics* out_m) {
+                CHECK_OK(eng2->set_runtime_ab_flags(enable_spec, false, 0.0f));
+                GenerationRequest req;
+                req.request_id           = enable_spec ? 12u : 11u;
+                req.prompt_tokens        = prompt_ids;
+                req.sampling.temperature = 0.0f;
+                req.sampling.max_tokens  = max_toks;
+                req.sampling.ignore_eos  = false;
+                std::vector<int32_t> out_ids;
+                std::promise<void> done;
+                CHECK_OK(eng2->submit(req, [&](const TokenStreamEvent& ev) {
+                    out_ids.insert(out_ids.end(), ev.token_ids.begin(), ev.token_ids.end());
+                    if (ev.finish_reason != FinishReason::None) {
+                        CHECK(ev.finish_reason != FinishReason::Error);
+                        if (out_m) *out_m = ev.metrics;
+                        done.set_value();
+                    }
+                }));
+                done.get_future().wait();
+                return out_ids;
+            };
+            RequestMetrics m2_off{}, m2_df{};
+            auto ids2_off = run_tp2(false, 48u, &m2_off);
+            CHECK(ids2_off.size() >= 16u);
+            std::printf("[mg_gpu] TP=2 spec=off  (%zu toks, prefill=%.1fms, decode=%.1fms, %.1f tok/s): %s\n",
+                        ids2_off.size(), m2_off.prompt_ms, m2_off.decode_ms,
+                        m2_off.decode_ms > 0.0 ? (1000.0 * ids2_off.size() / m2_off.decode_ms) : 0.0,
+                        tok->decode(ids2_off, false).c_str());
+            if (dflash_dir && dflash_dir[0] != '\0') {
+                auto ids2_df = run_tp2(true, 48u, &m2_df);
+                std::printf("[mg_gpu] TP=2 spec=df15 (%zu toks, prefill=%.1fms, decode=%.1fms, %.1f tok/s, steps=%u, prop=%u, acc=%u, mean_emit=%.2f): %s\n",
+                            ids2_df.size(), m2_df.prompt_ms, m2_df.decode_ms,
+                            m2_df.decode_ms > 0.0 ? (1000.0 * ids2_df.size() / m2_df.decode_ms) : 0.0,
+                            m2_df.spec_steps, m2_df.spec_proposed, m2_df.spec_accepted,
+                            m2_df.spec_steps > 0 ? (double(m2_df.spec_steps + m2_df.spec_accepted) / double(m2_df.spec_steps)) : 0.0,
+                            tok->decode(ids2_df, false).c_str());
+                // 100% bitwise exact T=0 parity between TP=2 spec=off and TP=2 spec=df15!
+                CHECK(ids2_off == ids2_df);
+                CHECK(m2_df.spec_accepted > 0u);
+            }
+            eng2->stop();
+        }
+    }
 }
 
 } // namespace
