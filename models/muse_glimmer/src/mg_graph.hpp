@@ -1,7 +1,8 @@
 #pragma once
 
 // models/muse_glimmer/src/mg_graph.hpp — Muse-Glimmer-1.5 GPU forward graph & optional DFlash-2 drafter
-// for AMD RDNA 4 (gfx1201, ROCm/HIP), supporting both TP=1 (single R9700) and TP=2 (dual R9700 PCIe P2P).
+// for AMD RDNA 4 (gfx1201, ROCm/HIP), supporting both TP=1 (single R9700) and TP=2 (dual R9700 PCIe P2P),
+// Split-KV decode/verify attention, BF16 WMMA FlashAttention + fused NVFP4 prefill, and paired HipGraph capture.
 // Pure C++20 header (zero HIP runtime headers).
 
 #include "mg_device_weights.hpp"
@@ -15,8 +16,10 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace magneto::muse_glimmer {
@@ -24,7 +27,7 @@ namespace magneto::muse_glimmer {
 struct MgGraphOptions {
     uint32_t max_slots       = 4;
     uint32_t max_model_len   = 8192;
-    uint32_t prefill_chunk   = 256; // <= 256 rows per GPU chunk to bound scratch VRAM
+    uint32_t prefill_chunk   = 512; // <= 512 rows per GPU chunk (fused NVFP4 WMMA + FlashAttention)
     uint32_t max_verify_rows = 16;  // 1 anchor + up to 15 DFlash-2 draft tokens
 };
 
@@ -88,6 +91,9 @@ public:
         return std::min<uint32_t>({kDflashMaxDraftK, df_w_->cfg.block_size - 1u, opts_.max_verify_rows - 1u});
     }
     bool                     has_dflash() const noexcept { return df_w_ != nullptr; }
+    bool                     hip_graphs_enabled() const noexcept { return graphs_enabled_; }
+    uint64_t                 graph_hits() const noexcept { return graph_hits_; }
+    uint64_t                 graph_misses() const noexcept { return graph_misses_; }
     uint64_t                 vram_bytes() const noexcept { return total_vram_bytes_; }
 
 private:
@@ -100,8 +106,12 @@ private:
     Status nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin, DeviceView x_bf16, DeviceView out_buf,
                         uint32_t rows, bool out_is_f32, bool force_exact = false);
     Status p2p_allreduce_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
+    Status p2p_allreduce_f32(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
     Status p2p_allreduce_f32_to_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1,
                                      uint64_t num_elems);
+    Status upload_step_pos_and_tokens(uint32_t n_ranks, uint32_t pos0, std::span<const int32_t> tokens);
+    Status run_paired_graphed(const HipGraphKey& key, bool single_rank0,
+                              const std::function<Status()>& body, const char* what);
     Status sync_all_ranks();
 
     struct LayerKv {
@@ -114,48 +124,59 @@ private:
         std::vector<LayerKv> layers;   // [num_layers]
         std::vector<LayerKv> df_rings; // [df_num_layers] (rank 0 only when DFlash-2 enabled)
     };
+    struct MgPairedGraph {
+        std::array<std::unique_ptr<HipGraphExec>, 2> g;
+        uint32_t seen     = 0;
+        bool     disabled = false;
+    };
     struct RankState {
         MgDeviceTargetWeights     w;
         std::vector<SlotState>    slots;
 
-        DeviceBuffer              d_tokens;       // [prefill_chunk] i32
-        DeviceBuffer              d_h;            // [prefill_chunk, H] bf16
-        DeviceBuffer              d_x;            // [prefill_chunk, H] bf16
-        DeviceBuffer              d_q;            // [prefill_chunk, q_local] bf16
-        DeviceBuffer              d_gate_attn;    // [prefill_chunk, q_local] bf16
-        DeviceBuffer              d_k_tmp;        // [prefill_chunk, kv_local] bf16
-        DeviceBuffer              d_v_tmp;        // [prefill_chunk, kv_local] bf16
-        DeviceBuffer              d_attn_out;     // [prefill_chunk, q_local] bf16
-        DeviceBuffer              d_o_out;        // [prefill_chunk, H] bf16 (tp=1) or f32 (tp=2)
-        DeviceBuffer              d_mlp_gate;     // [prefill_chunk, I_local] bf16
-        DeviceBuffer              d_mlp_up;       // [prefill_chunk, I_local] bf16
-        DeviceBuffer              d_mlp_down;     // [prefill_chunk, H] bf16 (tp=1) or f32 (tp=2)
-        DeviceBuffer              d_dequant_tile; // [tile_n, max_k] bf16 for hipBLASLt GEMM prefill
-        DeviceBuffer              d_logits_f32;   // [max_verify_rows, vocab_local] f32
-        DeviceBuffer              d_argmax_ids;   // [max_verify_rows] i32
-        DeviceBuffer              d_argmax_vals;  // [max_verify_rows] f32
+        DeviceBuffer              d_pos0;          // [1] u32 (fixed-address HipGraph step pos0)
+        DeviceBuffer              d_tokens;        // [prefill_chunk] i32
+        DeviceBuffer              d_h;             // [prefill_chunk, H] bf16
+        DeviceBuffer              d_x;             // [prefill_chunk, H] bf16
+        DeviceBuffer              d_q;             // [prefill_chunk, q_local] bf16
+        DeviceBuffer              d_gate_attn;     // [prefill_chunk, q_local] bf16
+        DeviceBuffer              d_k_tmp;         // [prefill_chunk, kv_local] bf16
+        DeviceBuffer              d_v_tmp;         // [prefill_chunk, kv_local] bf16
+        DeviceBuffer              d_attn_out;      // [prefill_chunk, q_local] bf16
+        DeviceBuffer              d_attn_split;    // [max_verify_rows, Hq_loc, kMgAttnMaxSplits, 130] f32
+        DeviceBuffer              d_o_out;         // [prefill_chunk, H] bf16
+        DeviceBuffer              d_mlp_gate;      // [prefill_chunk, I_local] bf16
+        DeviceBuffer              d_mlp_up;        // [prefill_chunk, I_local] bf16
+        DeviceBuffer              d_mlp_down;      // [prefill_chunk, H] bf16
+        DeviceBuffer              d_logits_f32;    // [max_verify_rows, vocab_local] f32
+        DeviceBuffer              d_argmax_ids;    // [max_verify_rows] i32
+        DeviceBuffer              d_argmax_vals;   // [max_verify_rows] f32
 
-        std::vector<DeviceBuffer> d_verify_k;     // [num_layers][max_verify_rows, kv_local] bf16
-        std::vector<DeviceBuffer> d_verify_v;     // [num_layers][max_verify_rows, kv_local] bf16
+        PinnedBuffer              h_upload_ring;   // 16 x 256 B pinned staging ring for async pos0 + tokens
+        PinnedBuffer              h_download_buf;  // 512 B pinned staging for argmax + df_pack readback
 
-        // DFlash-2 buffers (full set on rank 0; subset on rank 1 for TP=2 embed + lm_head + top-16).
-        DeviceBuffer              d_taps;         // [prefill_chunk, num_taps * H] bf16 (rank 0)
-        DeviceBuffer              d_df_h;         // [prefill_chunk, H] bf16 (both ranks for TP=2 embed)
-        DeviceBuffer              d_df_nin;       // [prefill_chunk, H] bf16 (both ranks for TP=2 lm_head)
-        DeviceBuffer              d_df_conv_in;   // [prefill_chunk, H] bf16 (rank 0)
-        DeviceBuffer              d_df_kp;        // [16, 2*Kc*G] bf16 (rank 0)
-        DeviceBuffer              d_df_q;         // [16, df_q_dim] bf16 (rank 0)
-        DeviceBuffer              d_df_q_rot;     // [16, df_q_dim] bf16 (rank 0)
-        DeviceBuffer              d_df_k;         // [prefill_chunk, df_kv_dim] bf16 (rank 0)
-        DeviceBuffer              d_df_v;         // [prefill_chunk, df_kv_dim] bf16 (rank 0)
-        DeviceBuffer              d_df_attn;      // [16, df_q_dim] bf16 (rank 0)
-        DeviceBuffer              d_df_o;         // [16, H] bf16 (rank 0)
-        DeviceBuffer              d_df_hp;        // [15, rank] f32 (rank 0)
-        DeviceBuffer              d_df_top_sids;  // [64 * 15 * 16] i32 (both ranks)
-        DeviceBuffer              d_df_top_svals; // [64 * 15 * 16] f32 (both ranks)
-        DeviceBuffer              d_df_top_ids;   // [15 * 16] i32 (both ranks)
-        DeviceBuffer              d_df_top_vals;  // [15 * 16] f32 (both ranks)
-        DeviceBuffer              d_df_pack_out;  // [33] i32 (rank 0)
+        std::vector<DeviceBuffer> d_verify_k;      // [num_layers][max_verify_rows, kv_local] bf16
+        std::vector<DeviceBuffer> d_verify_v;      // [num_layers][max_verify_rows, kv_local] bf16
+
+        // DFlash-2 buffers (full set on rank 0; subset on rank 1 for TP=2 embed + lm_head + top-16 P2P).
+        DeviceBuffer              d_taps;          // [prefill_chunk, num_taps * H] bf16 (rank 0)
+        DeviceBuffer              d_df_h;          // [prefill_chunk, H] bf16 (both ranks for TP=2 embed)
+        DeviceBuffer              d_df_nin;        // [prefill_chunk, H] bf16 (both ranks for TP=2 lm_head)
+        DeviceBuffer              d_df_conv_in;    // [prefill_chunk, H] bf16 (rank 0)
+        DeviceBuffer              d_df_kp;         // [16, 2*Kc*G] bf16 (rank 0)
+        DeviceBuffer              d_df_q;          // [16, df_q_dim] bf16 (rank 0)
+        DeviceBuffer              d_df_q_rot;      // [16, df_q_dim] bf16 (rank 0)
+        DeviceBuffer              d_df_k;          // [prefill_chunk, df_kv_dim] bf16 (rank 0)
+        DeviceBuffer              d_df_v;          // [prefill_chunk, df_kv_dim] bf16 (rank 0)
+        DeviceBuffer              d_df_attn;       // [16, df_q_dim] bf16 (rank 0)
+        DeviceBuffer              d_df_attn_split; // [16, df_q_heads, kMgDfAttnMaxSplits, 130] f32 (rank 0)
+        DeviceBuffer              d_df_o;          // [16, H] bf16 (rank 0)
+        DeviceBuffer              d_df_hp;         // [15, rank] f32 (rank 0)
+        DeviceBuffer              d_df_top_sids;   // [64 * 15 * 16] i32 (both ranks)
+        DeviceBuffer              d_df_top_svals;  // [64 * 15 * 16] f32 (both ranks)
+        DeviceBuffer              d_df_top_ids;    // [15 * 16] i32 (both ranks)
+        DeviceBuffer              d_df_top_vals;   // [15 * 16] f32 (both ranks)
+        DeviceBuffer              d_df_top_p2p;    // [4 * 15 * 16] f32 (both ranks, TP=2 P2P merge)
+        DeviceBuffer              d_df_pack_out;   // [33] i32 (rank 0)
     };
 
     uint32_t                               tp_ = 1;
@@ -165,8 +186,13 @@ private:
     MgGraphOptions                         opts_;
     uint64_t                               total_vram_bytes_ = 0;
     uint32_t                               last_verify_rows_ = 0;
+    uint32_t                               upload_ring_seq_  = 0;
     bool                                   p2p_poisoned_     = false;
+    bool                                   graphs_enabled_   = true;
+    uint64_t                               graph_hits_       = 0;
+    uint64_t                               graph_misses_     = 0;
     std::vector<int32_t>                   tap_slot_for_layer_; // [num_layers] -> -1 or [0..num_taps-1]
+    std::unordered_map<HipGraphKey, MgPairedGraph, HipGraphKeyHash> graph_cache_;
 
 #if defined(MAGNETO_ENABLE_HIP)
     std::array<k_p2p::P2PAllReduceState, 2> ar_{};

@@ -7,6 +7,7 @@
 #include "mg_dflash_ops.hpp"
 #include "mg_graph.hpp"
 #include "mg_ops.hpp"
+#include "mg_prefill_wmma.hpp"
 
 #include "magneto/engine.hpp"
 #include "magneto/hip_ctx.hpp"
@@ -378,6 +379,254 @@ void test_dflash_kernels(HipDevice& dev) {
 }
 
 // ============================================================================
+// 2b. Phase 3 Kernel Parity & Property Tests (Split-KV, FlashAttn WMMA, NVFP4 Prefill WMMA, P2P Top16)
+// ============================================================================
+void test_phase3_kernels(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xFA5715u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    // A. Split-KV GQA Decode/Verify Attention (Dh=128): parity vs exact + 0-bit-diff R=1 == R=16 + d_pos0!
+    {
+        const uint32_t Hq = 16, Hkv = 1, Dh = 128, window = 2048;
+        const uint32_t max_pos = 4120, max_rows = 16;
+        std::vector<uint16_t> bk_all(max_pos * Hkv * Dh), bv_all(max_pos * Hkv * Dh);
+        for (auto& v : bk_all) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bv_all) v = f32_to_bf16(dist(rng) * 0.5f);
+        std::vector<uint16_t> bq(max_rows * Hq * Dh), bg(max_rows * Hq * Dh);
+        for (auto& v : bq) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bg) v = f32_to_bf16(dist(rng));
+
+        DeviceBuffer dq, dg, dk_c, dv_c, dk_s, dv_s, dsplit, dout_sk, dout_ref, dpos0;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        upload_vec(dev, bg.data(), bg.size() * 2, &dg);
+        CHECK_OK(dev.alloc_device(max_pos * Hkv * Dh * 2, &dk_c));
+        CHECK_OK(dev.alloc_device(max_pos * Hkv * Dh * 2, &dv_c));
+        CHECK_OK(dev.alloc_device(max_rows * Hkv * Dh * 2, &dk_s));
+        CHECK_OK(dev.alloc_device(max_rows * Hkv * Dh * 2, &dv_s));
+        CHECK_OK(dev.alloc_device(max_rows * Hq * kMgAttnMaxSplits * kMgAttnSplitStrideF * sizeof(float), &dsplit));
+        CHECK_OK(dev.alloc_device(max_rows * Hq * Dh * 2, &dout_sk));
+        CHECK_OK(dev.alloc_device(max_rows * Hq * Dh * 2, &dout_ref));
+        CHECK_OK(dev.alloc_device(sizeof(uint32_t), &dpos0));
+
+        for (bool is_full : {false, true}) {
+            const uint32_t cap = is_full ? max_pos : window;
+            // Populate KV cache up to pos0 = 4096.
+            DeviceBuffer dk_in, dv_in;
+            upload_vec(dev, bk_all.data(), 4096ULL * Hkv * Dh * 2, &dk_in);
+            upload_vec(dev, bv_all.data(), 4096ULL * Hkv * Dh * 2, &dv_in);
+            for (uint32_t pos0 : {0u, 63u, 128u, 1024u, 2100u, 4096u}) {
+                if (pos0 > 0u) {
+                    CHECK_OK(launch_mg_kv_write(s, dk_in.view(), dv_in.view(), dk_c.view(), dv_c.view(),
+                                                pos0, Hkv, Dh, 0u, cap, !is_full));
+                }
+                const uint32_t R = 16u;
+                CHECK_OK(s.upload_sync(bk_all.data() + static_cast<size_t>(pos0) * Hkv * Dh, dk_s.view(),
+                                       static_cast<uint64_t>(R) * Hkv * Dh * 2));
+                CHECK_OK(s.upload_sync(bv_all.data() + static_cast<size_t>(pos0) * Hkv * Dh, dv_s.view(),
+                                       static_cast<uint64_t>(R) * Hkv * Dh * 2));
+                CHECK_OK(s.upload_sync(&pos0, dpos0.view(), sizeof(uint32_t)));
+
+                // Run Split-KV with d_pos0 (host pos0 intentionally passed as 0 to prove device read!).
+                CHECK_OK(launch_mg_gqa_attn_splitk(s, dq.view(), dg.view(), dk_s.view(), dv_s.view(),
+                                                   dk_c.view(), dv_c.view(), dsplit.view(), dout_sk.view(),
+                                                   R, Hq, Hkv, Dh, /*pos0=*/0u, cap, window, is_full, dpos0.view()));
+                auto got_sk_u16 = download_vec<uint16_t>(dev, dout_sk, R * Hq * Dh);
+
+                // Compare against exact serial reference.
+                CHECK_OK(launch_mg_gqa_attn(s, dq.view(), dg.view(), dk_s.view(), dv_s.view(),
+                                            dk_c.view(), dv_c.view(), dout_ref.view(),
+                                            R, Hq, Hkv, Dh, pos0, cap, window, is_full));
+                auto ref_f = from_bf16(download_vec<uint16_t>(dev, dout_ref, R * Hq * Dh));
+                auto got_f = from_bf16(got_sk_u16);
+                for (size_t i = 0; i < ref_f.size(); ++i) {
+                    CHECK(std::isfinite(got_f[i]));
+                    CHECK(approx(got_f[i], ref_f[i], 2e-2f));
+                }
+
+                // 0-bit-diff rows-exact property: R=1 decode at pos0+r == row r of R=16 verify!
+                if (pos0 == 128u || pos0 == 4096u) {
+                    for (uint32_t r = 0; r < R; ++r) {
+                        const uint32_t pr = pos0 + r;
+                        if (r > 0u) {
+                            DeviceView k_prev = dk_s.view(static_cast<uint64_t>(r - 1u) * Hkv * Dh * 2, Hkv * Dh * 2);
+                            DeviceView v_prev = dv_s.view(static_cast<uint64_t>(r - 1u) * Hkv * Dh * 2, Hkv * Dh * 2);
+                            CHECK_OK(launch_mg_kv_write(s, k_prev, v_prev, dk_c.view(), dv_c.view(),
+                                                        1u, Hkv, Dh, pr - 1u, cap, !is_full));
+                        }
+                        CHECK_OK(s.upload_sync(&pr, dpos0.view(), sizeof(uint32_t)));
+                        DeviceView qr = dq.view(static_cast<uint64_t>(r) * Hq * Dh * 2, Hq * Dh * 2);
+                        DeviceView gr = dg.view(static_cast<uint64_t>(r) * Hq * Dh * 2, Hq * Dh * 2);
+                        DeviceView kr = dk_s.view(static_cast<uint64_t>(r) * Hkv * Dh * 2, Hkv * Dh * 2);
+                        DeviceView vr = dv_s.view(static_cast<uint64_t>(r) * Hkv * Dh * 2, Hkv * Dh * 2);
+                        CHECK_OK(launch_mg_gqa_attn_splitk(s, qr, gr, kr, vr, dk_c.view(), dv_c.view(),
+                                                           dsplit.view(), dout_ref.view(),
+                                                           1u, Hq, Hkv, Dh, 0u, cap, window, is_full, dpos0.view()));
+                        auto r1_u16 = download_vec<uint16_t>(dev, dout_ref, Hq * Dh);
+                        for (size_t j = 0; j < Hq * Dh; ++j) {
+                            CHECK(got_sk_u16[static_cast<size_t>(r) * Hq * Dh + j] == r1_u16[j]);
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("[mg_gpu] Phase 3 Split-KV GQA (Dh=128, SWA+Full, pos0<=4096, 0-bit R=1==R=16) PASS\n");
+    }
+
+    // B. Split-KV DFlash-2 Block Attention (Dh=128, non-causal + causal, d_pos0).
+    {
+        const uint32_t R = 16, Hq = 32, Hkv = 8, Dh = 128, window = 2048, ring_cap = 2064;
+        std::vector<uint16_t> bq(R * Hq * Dh), bkr(ring_cap * Hkv * Dh), bvr(ring_cap * Hkv * Dh);
+        for (auto& v : bq) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bkr) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bvr) v = f32_to_bf16(dist(rng) * 0.5f);
+        DeviceBuffer dq, dkr, dvr, dsplit, dout_sk, dout_ref, dpos0;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        upload_vec(dev, bkr.data(), bkr.size() * 2, &dkr);
+        upload_vec(dev, bvr.data(), bvr.size() * 2, &dvr);
+        CHECK_OK(dev.alloc_device(R * Hq * kMgDfAttnMaxSplits * kMgDfSplitStrideF * sizeof(float), &dsplit));
+        CHECK_OK(dev.alloc_device(R * Hq * Dh * 2, &dout_sk));
+        CHECK_OK(dev.alloc_device(R * Hq * Dh * 2, &dout_ref));
+        CHECK_OK(dev.alloc_device(sizeof(uint32_t), &dpos0));
+
+        for (bool is_causal : {false, true}) {
+            for (uint32_t pos0 : {0u, 128u, 2060u}) {
+                CHECK_OK(s.upload_sync(&pos0, dpos0.view(), sizeof(uint32_t)));
+                CHECK_OK(launch_mg_df_block_attn_splitk(s, dq.view(), dkr.view(), dvr.view(),
+                                                        dsplit.view(), dout_sk.view(), R, Hq, Hkv, Dh,
+                                                        0u, ring_cap, window, is_causal, dpos0.view()));
+                CHECK_OK(launch_mg_df_block_attn(s, dq.view(), dkr.view(), dvr.view(), dout_ref.view(),
+                                                 R, Hq, Hkv, Dh, pos0, ring_cap, window, is_causal));
+                auto got = from_bf16(download_vec<uint16_t>(dev, dout_sk, R * Hq * Dh));
+                auto ref = from_bf16(download_vec<uint16_t>(dev, dout_ref, R * Hq * Dh));
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    CHECK(std::isfinite(got[i]));
+                    CHECK(approx(got[i], ref[i], 2e-2f));
+                }
+            }
+        }
+        std::printf("[mg_gpu] Phase 3 Split-KV DFlash Block Attn (Dh=128, non-causal+causal) PASS\n");
+    }
+
+    // C. BF16 WMMA FlashAttention Prefill (Dh=128, SWA+Full, non-64 rows + historical KV).
+    {
+        const uint32_t Hq = 16, Hkv = 1, Dh = 128, window = 2048, max_cap = 2560, max_r = 256;
+        std::vector<uint16_t> bq(max_r * Hq * Dh), bg(max_r * Hq * Dh);
+        std::vector<uint16_t> bks(max_r * Hkv * Dh), bvs(max_r * Hkv * Dh);
+        std::vector<uint16_t> bkc(max_cap * Hkv * Dh), bvc(max_cap * Hkv * Dh);
+        for (auto& v : bq) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bg) v = f32_to_bf16(dist(rng));
+        for (auto& v : bks) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bvs) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bkc) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bvc) v = f32_to_bf16(dist(rng) * 0.5f);
+
+        DeviceBuffer dq, dg, dks, dvs, dkc, dvc, dout_fa, dout_ref;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        upload_vec(dev, bg.data(), bg.size() * 2, &dg);
+        upload_vec(dev, bks.data(), bks.size() * 2, &dks);
+        upload_vec(dev, bvs.data(), bvs.size() * 2, &dvs);
+        upload_vec(dev, bkc.data(), bkc.size() * 2, &dkc);
+        upload_vec(dev, bvc.data(), bvc.size() * 2, &dvc);
+        CHECK_OK(dev.alloc_device(max_r * Hq * Dh * 2, &dout_fa));
+        CHECK_OK(dev.alloc_device(max_r * Hq * Dh * 2, &dout_ref));
+
+        for (bool is_full : {false, true}) {
+            const uint32_t cap = is_full ? max_cap : window;
+            for (uint32_t pos0 : {0u, 128u, 2050u}) {
+                for (uint32_t R : {32u, 97u, 256u}) {
+                    CHECK_OK(launch_mg_gqa_prefill_wmma(s, dq.view(), dg.view(), dks.view(), dvs.view(),
+                                                        dkc.view(), dvc.view(), dout_fa.view(),
+                                                        R, Hq, Hkv, Dh, pos0, cap, window, is_full));
+                    CHECK_OK(launch_mg_gqa_attn(s, dq.view(), dg.view(), dks.view(), dvs.view(),
+                                                dkc.view(), dvc.view(), dout_ref.view(),
+                                                R, Hq, Hkv, Dh, pos0, cap, window, is_full));
+                    auto got = from_bf16(download_vec<uint16_t>(dev, dout_fa, R * Hq * Dh));
+                    auto ref = from_bf16(download_vec<uint16_t>(dev, dout_ref, R * Hq * Dh));
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        CHECK(std::isfinite(got[i]));
+                        CHECK(approx(got[i], ref[i], 3e-2f));
+                    }
+                }
+            }
+        }
+        std::printf("[mg_gpu] Phase 3 BF16 WMMA FlashAttention Prefill (SWA+Full, R={32,97,256}) PASS\n");
+    }
+
+    // D. Fused NVFP4 -> BF16 WMMA Prefill GEMM (non-64 M/N + BF16/F32 outputs).
+    {
+        for (auto [M, N, K] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{{73, 195, 128}, {128, 256, 256}}) {
+            std::vector<uint16_t> bx(M * K);
+            for (auto& v : bx) v = f32_to_bf16(dist(rng) * 0.5f);
+            std::vector<uint8_t> wu8(N * (K / 2)), sf8(N * (K / 16), 0x38u);
+            for (auto& b : wu8) b = static_cast<uint8_t>(rng() & 0xFFu);
+            const float sc2 = 0.0625f;
+
+            DeviceBuffer dx, dw, ds, dout_p, dout_r;
+            upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+            upload_vec(dev, wu8.data(), wu8.size(), &dw);
+            upload_vec(dev, sf8.data(), sf8.size(), &ds);
+            CHECK_OK(dev.alloc_device(M * N * sizeof(float), &dout_p));
+            CHECK_OK(dev.alloc_device(M * N * sizeof(float), &dout_r));
+
+            for (bool f32_out : {false, true}) {
+                CHECK_OK(launch_mg_nvfp4_prefill_wmma(s, dx.view(), dw.view(), ds.view(), sc2,
+                                                      dout_p.view(), M, N, K, f32_out));
+                CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), dw.view(), ds.view(), sc2,
+                                              dout_r.view(), M, N, K, f32_out));
+                if (f32_out) {
+                    auto got = download_vec<float>(dev, dout_p, M * N);
+                    auto ref = download_vec<float>(dev, dout_r, M * N);
+                    for (size_t i = 0; i < ref.size(); ++i) CHECK(approx(got[i], ref[i], 2e-3f));
+                } else {
+                    auto got = from_bf16(download_vec<uint16_t>(dev, dout_p, M * N));
+                    auto ref = from_bf16(download_vec<uint16_t>(dev, dout_r, M * N));
+                    for (size_t i = 0; i < ref.size(); ++i) CHECK(approx(got[i], ref[i], 2e-2f));
+                }
+            }
+        }
+        std::printf("[mg_gpu] Phase 3 Fused NVFP4 BF16-WMMA Prefill GEMM PASS\n");
+    }
+
+    // E. TP=2 P2P Top-16 Pack & Merge (vocab IDs up to 202047, ties prefer lower ID, NaN-safe).
+    {
+        const uint32_t R = 2, cnt = R * kMgDfTopK;
+        std::vector<int32_t> id0(cnt, -1), id1(cnt, -1);
+        std::vector<float>   v0(cnt, -100.0f), v1(cnt, -100.0f);
+        // Row 0: tie at 10.0f between rank0 id=50 and rank1 id=202047 -> id=50 must come first!
+        id0[0] = 50;  v0[0] = 10.0f; id0[1] = 10; v0[1] = 8.0f;
+        id1[0] = 202047; v1[0] = 10.0f; id1[1] = 101024; v1[1] = 9.0f;
+        // Row 1: NaN in rank0 must lose to finite in rank1.
+        id0[16] = 7; v0[16] = std::numeric_limits<float>::quiet_NaN();
+        id1[16] = 200001; v1[16] = -5.0f;
+
+        DeviceBuffer did0, dv0, did1, dv1, dp0, dp1, dout_id, dout_v;
+        upload_vec(dev, id0.data(), id0.size() * 4, &did0);
+        upload_vec(dev, v0.data(), v0.size() * 4, &dv0);
+        upload_vec(dev, id1.data(), id1.size() * 4, &did1);
+        upload_vec(dev, v1.data(), v1.size() * 4, &dv1);
+        CHECK_OK(dev.alloc_device(4u * cnt * sizeof(float), &dp0));
+        CHECK_OK(dev.alloc_device(4u * cnt * sizeof(float), &dp1));
+        CHECK_OK(dev.alloc_device(cnt * sizeof(int32_t), &dout_id));
+        CHECK_OK(dev.alloc_device(cnt * sizeof(float), &dout_v));
+
+        CHECK_OK(launch_mg_df_top16_pack_p2p(s, did0.view(), dv0.view(), dp0.view(), R, 0u));
+        CHECK_OK(launch_mg_df_top16_pack_p2p(s, did1.view(), dv1.view(), dp1.view(), R, 1u));
+        // Simulate P2P F32 sum on host for single-GPU unit test.
+        auto hp0 = download_vec<float>(dev, dp0, 4u * cnt);
+        auto hp1 = download_vec<float>(dev, dp1, 4u * cnt);
+        for (size_t i = 0; i < hp0.size(); ++i) hp0[i] += hp1[i];
+        CHECK_OK(s.upload_sync(hp0.data(), dp0.view(), hp0.size() * sizeof(float)));
+
+        CHECK_OK(launch_mg_df_top16_merge_tp2(s, dp0.view(), dout_id.view(), dout_v.view(), R));
+        auto mid = download_vec<int32_t>(dev, dout_id, cnt);
+        CHECK(mid[0] == 50 && mid[1] == 202047 && mid[2] == 101024 && mid[3] == 10);
+        CHECK(mid[16] == 200001);
+        std::printf("[mg_gpu] Phase 3 TP=2 P2P Top-16 Pack & Merge PASS\n");
+    }
+}
+
+// ============================================================================
 // 3. Optional Real 30B Checkpoint + DFlash-2 End-to-End Parity on tatooine
 // ============================================================================
 void test_real_checkpoint_if_configured() {
@@ -425,9 +674,9 @@ void test_real_checkpoint_if_configured() {
     EngineConfig ecfg;
     ecfg.model_path       = model_dir;
     ecfg.tokenizer_dir    = model_dir;
-    ecfg.max_model_len    = 4096;
+    ecfg.max_model_len    = 8192;
     ecfg.max_num_seqs     = 2;
-    ecfg.prefill_chunk    = 256;
+    ecfg.prefill_chunk    = 512;
     ecfg.spec.max_draft_k = 15; // exercises full 16-row verify path (P0 #3 regression!)
     if (dflash_dir && dflash_dir[0] != '\0') {
         ecfg.dflash_model_dir = dflash_dir;
@@ -556,6 +805,48 @@ void test_real_checkpoint_if_configured() {
                 // 100% bitwise exact T=0 parity between TP=2 spec=off and TP=2 spec=df15!
                 CHECK(ids2_off == ids2_df);
                 CHECK(m2_df.spec_accepted > 0u);
+
+                // Long-context (~4K) TP=2 T=0 bitwise parity & speed check (exercises Split-KV >2048 + FlashAttn + HipGraph)!
+                std::vector<int32_t> long_prompt;
+                long_prompt.reserve(4096);
+                while (long_prompt.size() + prompt_ids.size() <= 4096) {
+                    long_prompt.insert(long_prompt.end(), prompt_ids.begin(), prompt_ids.end());
+                }
+                auto run_tp2_prompt = [&](const std::vector<int32_t>& ptoks, bool enable_spec, uint32_t max_toks,
+                                          RequestMetrics* out_m) {
+                    CHECK_OK(eng2->set_runtime_ab_flags(enable_spec, false, 0.0f));
+                    GenerationRequest req;
+                    req.request_id           = enable_spec ? 22u : 21u;
+                    req.prompt_tokens        = ptoks;
+                    req.sampling.temperature = 0.0f;
+                    req.sampling.max_tokens  = max_toks;
+                    req.sampling.ignore_eos  = true;
+                    std::vector<int32_t> out_ids;
+                    std::promise<void> done;
+                    CHECK_OK(eng2->submit(req, [&](const TokenStreamEvent& ev) {
+                        out_ids.insert(out_ids.end(), ev.token_ids.begin(), ev.token_ids.end());
+                        if (ev.finish_reason != FinishReason::None) {
+                            CHECK(ev.finish_reason != FinishReason::Error);
+                            if (out_m) *out_m = ev.metrics;
+                            done.set_value();
+                        }
+                    }));
+                    done.get_future().wait();
+                    return out_ids;
+                };
+                RequestMetrics m4k_off{}, m4k_df{};
+                auto ids4k_off = run_tp2_prompt(long_prompt, false, 64u, &m4k_off);
+                auto ids4k_df  = run_tp2_prompt(long_prompt, true,  64u, &m4k_df);
+                std::printf("[mg_gpu] TP=2 4K (%zu prompt): off pf=%.1fms (%.0f tok/s) dec=%.1f tok/s | "
+                            "df15 pf=%.1fms (%.0f tok/s) dec=%.1f tok/s (acc=%u/%u)\n",
+                            long_prompt.size(),
+                            m4k_off.prompt_ms, 1000.0 * long_prompt.size() / std::max(1e-3, m4k_off.prompt_ms),
+                            1000.0 * ids4k_off.size() / std::max(1e-3, m4k_off.decode_ms),
+                            m4k_df.prompt_ms, 1000.0 * long_prompt.size() / std::max(1e-3, m4k_df.prompt_ms),
+                            1000.0 * ids4k_df.size() / std::max(1e-3, m4k_df.decode_ms),
+                            m4k_df.spec_accepted, m4k_df.spec_proposed);
+                CHECK(ids4k_off == ids4k_df);
+                CHECK(m4k_df.spec_accepted > 0u);
             }
             eng2->stop();
         }
@@ -578,6 +869,7 @@ int main() {
 
     test_target_kernels(*dev);
     test_dflash_kernels(*dev);
+    test_phase3_kernels(*dev);
     test_real_checkpoint_if_configured();
 
     return finish("test_muse_glimmer_kernels_gpu");

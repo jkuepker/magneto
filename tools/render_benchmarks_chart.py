@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_PNG = ROOT / "docs" / "assets" / "benchmarks.png"
 
 W = 1280
-H = 950
+H = 1080
 
 BG = "#0F172A"
 CARD_BG = "#162032"
@@ -83,6 +83,13 @@ PREFILL_GROUPS = [
         ],
     ),
     (
+        "MUSE-GLIMMER-1.5-30B-NVFP4 · 2× TP=2 (PHASE 3 vs PHASE 2)",
+        [
+            ("2× TP=2 DFlash-2 k=15 (P3)", 1960, 1936, "1,960 / 1,936", "marg 2,404 / 2,005 · 2.09s TTFT"),
+            ("2× TP=2 DFlash-2 k=15 (P2)", 297, 0, "297* / —", "serial KV · 12.20s 4K TTFT"),
+        ],
+    ),
+    (
         "INKLING-2-MINI · ZERO REGRESSION (8B / 6H / P4C)",
         [
             ("2× EP=2 FITQ 2.89 (native 8B)", 8565, 7904, "8,565 / 7,904", "100% HG · 12/12 T=0"),
@@ -108,6 +115,13 @@ DECODE_GROUPS = [
         [
             ("2× TP=2 FP8+MTP k=3 (c=16* / c=1)", 509.6, 247.4, "509.6*", "247.4 c=1 · 446.9 c=4 · 4K 213.4 · 16K 190.7"),
             ("2× TP=2 FP8+MXFP4 off (c=16 / c=1)", 633.1, 132.2, "633.1", "385.9 c=4 · 132.2 c=1 · 16K 120.2"),
+        ],
+    ),
+    (
+        "MUSE-GLIMMER-1.5-30B-NVFP4 · 2× TP=2 (PHASE 3 vs PHASE 2)",
+        [
+            ("2× TP=2 DFlash-2 k=15 (P3)", 172.8, 91.0, "172.8", "BB 91.0 · 4K 52.6 (3.7×) · 0.960"),
+            ("2× TP=2 DFlash-2 k=15 (P2)", 113.7, 14.4, "113.7", "1K 38.9 · 4K 14.4 · serial KV"),
         ],
     ),
     (
@@ -138,10 +152,10 @@ def render_svg() -> str:
         f'  <circle cx="48" cy="36" r="3.5" fill="{DECODE_C16}" />',
         f'  <text x="60" y="40" font-family=\'{MONO}\' font-size="10.5" font-weight="600" letter-spacing="0.05em" fill="{TEXT_SECONDARY}">AMD RADEON AI PRO R9700 · RDNA 4 (GFX1201) · ROCM 10.2</text>',
         f'  <text x="32" y="82" font-family=\'{SANS}\' font-size="30" font-weight="700" letter-spacing="-0.02em" fill="{TEXT_PRIMARY}">magneto</text>',
-        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Dual R9700 · Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B &amp; Inkling-2-Mini</text>',
-        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · Qwen4 BB 401.8 pk (TP=2) / 333.5 (1×) · NemoChonk 95B 247.4 MTP / 7.2K PF</text>',
+        f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Dual R9700 · Qwen4-35B, NemoChonk-95B, Muse-Glimmer-1.5-30B &amp; Inkling-2-Mini</text>',
+        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · Qwen4 BB 401.8 · NemoChonk 95B 247.4 MTP / 7.2K PF · Muse-Glimmer BB 91.0</text>',
         f'  <rect x="892" y="32" width="356" height="26" rx="6" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
-        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 4,824 KERNELS 0 SPILLS</text>',
+        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 4,832 KERNELS 0 SPILLS</text>',
         f'  <text x="1248" y="82" text-anchor="end" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">0.960 GSM8K (ALL TIERS) · 100% T=0 BITWISE PARITY</text>',
         f'  <text x="1248" y="102" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× R9700 · 2× TP=2 · 2× EP=2 · 2× DP=2</text>',
     ])
@@ -163,7 +177,7 @@ def render_svg() -> str:
 
     # Panels
     panel_y = 234
-    panel_h = 668
+    panel_h = 798
     panel_w = 600
     left_x = 32
     right_x = 648
@@ -193,14 +207,15 @@ def render_svg() -> str:
         cur_y += 20
         for label, v4, v16, main_txt, note_txt in rows:
             w4 = max(4.0, (v4 / prefill_max) * bar_w)
-            w16 = max(4.0, (v16 / prefill_max) * bar_w)
+            w16 = max(4.0, (v16 / prefill_max) * bar_w) if v16 > 0 else 0.0
             parts.extend([
                 f'  <text x="{bar_x}" y="{cur_y}" font-family=\'{SANS}\' font-size="12.5" font-weight="500" fill="{TEXT_PRIMARY}">{esc(label)}</text>',
                 f'  <text x="{bar_x + bar_w}" y="{cur_y}" text-anchor="end" font-family=\'{MONO}\' font-size="11.5" font-weight="600" fill="{PREFILL_4K}">{esc(main_txt)} <tspan font-weight="400" fill="{TEXT_MUTED}">({esc(note_txt)})</tspan></text>',
                 f'  <rect x="{bar_x}" y="{cur_y + 7}" width="{bar_w}" height="15" rx="3" fill="{TRACK_BG}" />',
                 f'  <rect x="{bar_x}" y="{cur_y + 7}" width="{w4:.1f}" height="7" rx="2" fill="{PREFILL_4K}" />',
-                f'  <rect x="{bar_x}" y="{cur_y + 16}" width="{w16:.1f}" height="6" rx="2" fill="{PREFILL_16K}" />',
             ])
+            if w16 > 0.0:
+                parts.append(f'  <rect x="{bar_x}" y="{cur_y + 16}" width="{w16:.1f}" height="6" rx="2" fill="{PREFILL_16K}" />')
             cur_y += 50
 
     # Right panel: Decode
@@ -239,8 +254,8 @@ def render_svg() -> str:
 
     # Footer
     parts.extend([
-        f'  <text x="32" y="928" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Zero Python · Zero RCCL · 7/7 CPU &amp; 12/12 GPU PASS · 100% T=0 &amp; GSM8K 0.960</text>',
-        f'  <text x="1248" y="928" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: uv run tools/render_benchmarks_chart.py</text>',
+        f'  <text x="32" y="1058" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">Zero Python · Zero RCCL · 11/11 CPU &amp; 13/13 GPU PASS · 100% T=0 &amp; GSM8K 0.960</text>',
+        f'  <text x="1248" y="1058" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× &amp; 2× R9700 (32 GiB GDDR6) · Regenerate: uv run tools/render_benchmarks_chart.py</text>',
         "</svg>",
         "",
     ])

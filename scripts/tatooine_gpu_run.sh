@@ -123,6 +123,11 @@ fi
 RENDER_GID="\$(getent group render | cut -d: -f3)"
 VIDEO_GID="\$(getent group video | cut -d: -f3)"
 
+EXTRA_MOUNT=""
+if [[ -d /mnt/models ]]; then
+    EXTRA_MOUNT="-v /mnt/models:/mnt/models:ro"
+fi
+
 echo "[magneto-gpu] Launching container (HIP_VISIBLE_DEVICES=${GPU_VISIBLE})..." >&2
 docker run --rm \
     --device /dev/kfd \
@@ -139,6 +144,7 @@ docker run --rm \
     -v "${REMOTE_DIR}:/workspace" \
     -v "${MODELS_MAGNETO}:/models/magneto:ro" \
     -v "${MODELS_INTARSIA}:/models/intarsia:ro" \
+    \${EXTRA_MOUNT} \
     -w /workspace \
     "${DOCKER_IMAGE}" \
     bash -lc ${CONTAINER_CMD_QUOTED}

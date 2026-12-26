@@ -1,13 +1,20 @@
 // models/muse_glimmer/src/mg_graph.cpp — Muse-Glimmer-1.5 GPU forward graph & DFlash-2 drafter
-// supporting both TP=1 (1x R9700) and TP=2 (2x R9700 PCIe P2P via k_p2p::launch_p2p_allreduce).
+// supporting both TP=1 (1x R9700) and TP=2 (2x R9700 PCIe P2P via k_p2p::launch_p2p_allreduce),
+// Split-KV wave32 decode/verify attention, BF16 WMMA FlashAttention + fused NVFP4 prefill, and
+// paired single-device HipGraph capture/replay.
 
 #include "mg_graph.hpp"
 
 #include "mg_dflash_ops.hpp"
 #include "mg_ops.hpp"
+#include "mg_prefill_wmma.hpp"
+
+#include "magneto/model.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -22,9 +29,15 @@ namespace magneto::muse_glimmer {
 
 namespace {
 
-constexpr uint32_t kGemmRowThreshold = 16u;   // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> GEMM
-constexpr uint32_t kDequantTileRows  = 2048u; // 2048 * 19968 * 2 B ~= 78 MiB max tile scratch
-constexpr uint32_t kMgP2pBlocks      = 8u;    // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
+constexpr uint32_t kGemmRowThreshold  = 16u;  // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> WMMA prefill
+constexpr uint32_t kMgP2pBlocks       = 8u;   // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
+constexpr uint32_t kUploadRingDepth   = 16u;  // 16 x 256 B pinned slots -> race-free back-to-back async H2D
+constexpr uint64_t kUploadSlotBytes   = 256u; // [0..3]=pos0, [16..79]=tokens[16]
+constexpr uint64_t kUploadTokensOff   = 16u;
+constexpr uint64_t kDownloadBufBytes  = 512u; // [0..63]=argmax_ids, [64..127]=argmax_vals, [128..259]=df_pack[33]
+constexpr uint64_t kDownloadValsOff   = 64u;
+constexpr uint64_t kDownloadPackOff   = 128u;
+constexpr uint32_t kGraphWarmupSteps  = 1u;
 
 inline bool host_arg_better(float va, int32_t ia, float vb, int32_t ib) noexcept {
     if (ia < 0) return false;
@@ -34,15 +47,27 @@ inline bool host_arg_better(float va, int32_t ia, float vb, int32_t ib) noexcept
     return (fa > fb) || (fa == fb && ia < ib);
 }
 
+bool env_flag_disabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
 } // namespace
 
 MuseGlimmerGraph::MuseGlimmerGraph(uint32_t tp, std::array<HipDevice*, 2> devs,
                                    std::array<MgDeviceTargetWeights, 2> weights,
                                    std::unique_ptr<MgDFlashDeviceWeights> dflash_weights,
                                    const MgGraphOptions& opts)
-    : tp_(tp), devs_(devs), df_w_(std::move(dflash_weights)), opts_(opts) {
+    : tp_(tp),
+      devs_(devs),
+      df_w_(std::move(dflash_weights)),
+      opts_(opts),
+      graphs_enabled_(!env_flag_disabled("MAGNETO_MG_NO_GRAPHS")) {
     for (uint32_t r = 0; r < tp_; ++r) {
         ranks_[r].w = std::move(weights[r]);
+    }
+    if (ranks_[0].w.cfg.head_dim != 128u) {
+        graphs_enabled_ = false; // tiny synthetic unit-test models stay eager
     }
 }
 
@@ -57,7 +82,7 @@ Status MuseGlimmerGraph::create(HipDevice& device, MgDeviceTargetWeights weights
     }
     MgGraphOptions eff = opts;
     eff.max_slots       = std::max(1u, eff.max_slots);
-    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 256u);
+    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 1024u);
     eff.max_verify_rows = std::clamp(eff.max_verify_rows, 1u, 16u);
     eff.max_model_len   = std::max(eff.max_model_len, weights.cfg.sliding_window);
 
@@ -93,7 +118,7 @@ Status MuseGlimmerGraph::create_tp2(HipDevice& dev0, HipDevice& dev1,
     }
     MgGraphOptions eff = opts;
     eff.max_slots       = std::max(1u, eff.max_slots);
-    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 256u);
+    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 1024u);
     eff.max_verify_rows = std::clamp(eff.max_verify_rows, 1u, 16u);
     eff.max_model_len   = std::max(eff.max_model_len, weights0.cfg.sliding_window);
 
@@ -112,6 +137,7 @@ Status MuseGlimmerGraph::init_buffers() {
     const auto& cfg = ranks_[0].w.cfg;
     const uint64_t H        = cfg.hidden_size;
     const uint64_t I_local  = cfg.intermediate_size / tp_;
+    const uint64_t Hq_local = cfg.num_heads / tp_;
     const uint64_t Q_local  = cfg.q_dim() / tp_;
     const uint64_t KV_local = cfg.kv_dim() / tp_;
     const uint64_t P        = opts_.prefill_chunk;
@@ -129,12 +155,13 @@ Status MuseGlimmerGraph::init_buffers() {
         return Status::Ok();
     };
 
-    // Allocate core activation & staging buffers on every rank.
+    // Allocate core activation, split-KV scratch & pinned step-staging buffers on every rank.
     for (uint32_t r = 0; r < tp_; ++r) {
         MGG_TRY(devs_[r]->set_current());
         RankState& rs = ranks_[r];
         const uint64_t V_local = rs.w.vocab_local;
 
+        MGG_TRY(alloc_on(r, sizeof(uint32_t), &rs.d_pos0));
         MGG_TRY(alloc_on(r, P * sizeof(int32_t), &rs.d_tokens));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_h));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_x));
@@ -143,6 +170,8 @@ Status MuseGlimmerGraph::init_buffers() {
         MGG_TRY(alloc_on(r, P * KV_local * sizeof(uint16_t), &rs.d_k_tmp));
         MGG_TRY(alloc_on(r, P * KV_local * sizeof(uint16_t), &rs.d_v_tmp));
         MGG_TRY(alloc_on(r, P * Q_local * sizeof(uint16_t), &rs.d_attn_out));
+        MGG_TRY(alloc_on(r, MVR * Hq_local * kMgAttnMaxSplits * kMgAttnSplitStrideF * sizeof(float),
+                         &rs.d_attn_split));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_o_out));
         // On rank 0 with DFlash-2, DFlash MLP runs unsharded at full `cfg.intermediate_size`.
         const uint64_t mlp_scratch_i = (r == 0u && df_w_) ? std::max<uint64_t>(I_local, df_w_->cfg.intermediate_size)
@@ -151,17 +180,14 @@ Status MuseGlimmerGraph::init_buffers() {
         MGG_TRY(alloc_on(r, P * mlp_scratch_i * sizeof(uint16_t), &rs.d_mlp_up));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_mlp_down));
 
-        uint64_t max_k = std::max({H, I_local, Q_local});
-        if (r == 0u && df_w_) {
-            max_k = std::max<uint64_t>({max_k, df_w_->cfg.target_layer_ids.size() * H,
-                                        df_w_->cfg.intermediate_size});
-        }
-        const uint64_t tile_n = std::min<uint64_t>(kDequantTileRows, std::max({H, I_local, Q_local, V_local}));
-        MGG_TRY(alloc_on(r, tile_n * max_k * sizeof(uint16_t), &rs.d_dequant_tile));
-
         MGG_TRY(alloc_on(r, MVR * V_local * sizeof(float), &rs.d_logits_f32));
         MGG_TRY(alloc_on(r, MVR * sizeof(int32_t), &rs.d_argmax_ids));
         MGG_TRY(alloc_on(r, MVR * sizeof(float), &rs.d_argmax_vals));
+
+        MGG_TRY(devs_[r]->alloc_pinned(kUploadRingDepth * kUploadSlotBytes, &rs.h_upload_ring));
+        MGG_TRY(devs_[r]->alloc_pinned(kDownloadBufBytes, &rs.h_download_buf));
+        std::memset(rs.h_upload_ring.host_ptr(), 0, static_cast<size_t>(rs.h_upload_ring.size()));
+        std::memset(rs.h_download_buf.host_ptr(), 0, static_cast<size_t>(rs.h_download_buf.size()));
 
         rs.d_verify_k.resize(cfg.num_layers);
         rs.d_verify_v.resize(cfg.num_layers);
@@ -184,7 +210,6 @@ Status MuseGlimmerGraph::init_buffers() {
         const uint64_t df_kv  = static_cast<uint64_t>(dc.num_kv_heads) * dc.head_dim;
         const uint64_t kpn    = 2u * dc.conv_kernel_size * (H / dc.conv_group_size);
 
-        // Rank 0 owns full DFlash-2 scratch; rank 1 owns only the minimal embed/lm_head/top-16 slices for TP=2.
         for (uint32_t r = 0; r < tp_; ++r) {
             MGG_TRY(devs_[r]->set_current());
             RankState& rs = ranks_[r];
@@ -194,6 +219,7 @@ Status MuseGlimmerGraph::init_buffers() {
             MGG_TRY(alloc_on(r, kMgDfTopChunks * 15u * kMgDfTopK * sizeof(float), &rs.d_df_top_svals));
             MGG_TRY(alloc_on(r, 15u * kMgDfTopK * sizeof(int32_t), &rs.d_df_top_ids));
             MGG_TRY(alloc_on(r, 15u * kMgDfTopK * sizeof(float), &rs.d_df_top_vals));
+            MGG_TRY(alloc_on(r, 4u * 15u * kMgDfTopK * sizeof(float), &rs.d_df_top_p2p));
             if (r == 0u) {
                 MGG_TRY(alloc_on(r, P * n_taps * H * sizeof(uint16_t), &rs.d_taps));
                 MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_df_conv_in));
@@ -203,6 +229,8 @@ Status MuseGlimmerGraph::init_buffers() {
                 MGG_TRY(alloc_on(r, P * df_kv * sizeof(uint16_t), &rs.d_df_k));
                 MGG_TRY(alloc_on(r, P * df_kv * sizeof(uint16_t), &rs.d_df_v));
                 MGG_TRY(alloc_on(r, 16u * df_q * sizeof(uint16_t), &rs.d_df_attn));
+                MGG_TRY(alloc_on(r, 16u * dc.num_q_heads * kMgDfAttnMaxSplits * kMgDfSplitStrideF * sizeof(float),
+                                 &rs.d_df_attn_split));
                 MGG_TRY(alloc_on(r, 16u * H * sizeof(uint16_t), &rs.d_df_o));
                 MGG_TRY(alloc_on(r, 15u * dc.selector_rank * sizeof(float), &rs.d_df_hp));
                 MGG_TRY(alloc_on(r, 33u * sizeof(int32_t), &rs.d_df_pack_out));
@@ -213,7 +241,9 @@ Status MuseGlimmerGraph::init_buffers() {
     // Initialize PCIe P2P AllReduce states when TP=2.
 #if defined(MAGNETO_ENABLE_HIP)
     if (tp_ == 2u) {
-        const uint64_t max_payload = std::max<uint64_t>(P, MVR) * H * sizeof(float);
+        const uint64_t max_payload = std::max<uint64_t>(
+            std::max<uint64_t>(P, MVR) * H * sizeof(float),
+            4u * 15u * kMgDfTopK * sizeof(float));
         for (uint32_t r = 0; r < 2u; ++r) {
             MGG_TRY(devs_[r]->set_current());
             MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), max_payload,
@@ -299,6 +329,93 @@ Status MuseGlimmerGraph::sync_all_ranks() {
     return Status::Ok();
 }
 
+Status MuseGlimmerGraph::upload_step_pos_and_tokens(uint32_t n_ranks, uint32_t pos0,
+                                                    std::span<const int32_t> tokens) {
+    const uint32_t slot = (upload_ring_seq_++) & (kUploadRingDepth - 1u);
+    const uint64_t off  = static_cast<uint64_t>(slot) * kUploadSlotBytes;
+    const uint64_t tok_bytes = static_cast<uint64_t>(tokens.size()) * sizeof(int32_t);
+    for (uint32_t r = 0; r < n_ranks; ++r) {
+        MGG_TRY(devs_[r]->set_current());
+        RankState& rs = ranks_[r];
+        auto* base = static_cast<uint8_t*>(rs.h_upload_ring.host_ptr()) + off;
+        std::memcpy(base, &pos0, sizeof(uint32_t));
+        MGG_TRY(devs_[r]->compute_stream().upload_async(
+            rs.h_upload_ring.view(off, sizeof(uint32_t)), rs.d_pos0.view(), sizeof(uint32_t)));
+        if (tok_bytes > 0u) {
+            std::memcpy(base + kUploadTokensOff, tokens.data(), static_cast<size_t>(tok_bytes));
+            MGG_TRY(devs_[r]->compute_stream().upload_async(
+                rs.h_upload_ring.view(off + kUploadTokensOff, tok_bytes), rs.d_tokens.view(), tok_bytes));
+        }
+    }
+    return Status::Ok();
+}
+
+Status MuseGlimmerGraph::run_paired_graphed(const HipGraphKey& key, bool single_rank0,
+                                            const std::function<Status()>& body, const char* what) {
+    const uint32_t n_ranks = single_rank0 ? 1u : tp_;
+    auto replay = [&](const MgPairedGraph& pg) -> Status {
+        for (uint32_t r = 0; r < n_ranks; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            Status ls = devs_[r]->compute_stream().launch_graph(*pg.g[r]);
+            if (!ls.ok()) {
+                if (!single_rank0 && tp_ > 1u) p2p_poisoned_ = true;
+                return ls;
+            }
+        }
+        return Status::Ok();
+    };
+
+    if (!graphs_enabled_) {
+        ++graph_misses_;
+        return body();
+    }
+
+    MgPairedGraph& pg = graph_cache_[key];
+    if (pg.g[0]) {
+        MGG_TRY(replay(pg));
+        ++graph_hits_;
+        return Status::Ok();
+    }
+    if (pg.disabled || pg.seen < kGraphWarmupSteps) {
+        MGG_TRY(body());
+        if (!pg.disabled) ++pg.seen;
+        ++graph_misses_;
+        return Status::Ok();
+    }
+
+    // Paired single-device stream capture (nothing executes during capture, so P2P spin-waits cannot hang).
+    const bool was_poisoned = p2p_poisoned_;
+    uint32_t   begun        = 0;
+    Status     cs           = Status::Ok();
+    for (uint32_t r = 0; r < n_ranks && cs.ok(); ++r) {
+        cs = devs_[r]->set_current();
+        if (cs.ok()) cs = devs_[r]->compute_stream().begin_capture();
+        if (cs.ok()) ++begun;
+    }
+    if (cs.ok()) cs = body();
+    for (uint32_t r = 0; r < begun; ++r) {
+        (void)devs_[r]->set_current();
+        const Status es = devs_[r]->compute_stream().end_capture(&pg.g[r]);
+        if (cs.ok() && !es.ok()) cs = es;
+        if (cs.ok() && (!pg.g[r] || !pg.g[r]->valid())) {
+            cs = Status::Err(ErrorCode::BackendError, "mg_graph: invalid captured HipGraphExec");
+        }
+    }
+    p2p_poisoned_ = was_poisoned;
+
+    if (cs.ok()) {
+        MGG_TRY(replay(pg));
+        ++graph_hits_;
+        return Status::Ok();
+    }
+    std::fprintf(stderr, "[mg_graph] HipGraph capture failed (%s: %s); staying eager for this shape\n",
+                 what, cs.message.c_str());
+    for (auto& e : pg.g) e.reset();
+    pg.disabled = true;
+    ++graph_misses_;
+    return body();
+}
+
 Status MuseGlimmerGraph::p2p_allreduce_bf16(DeviceView in0, DeviceView out0,
                                             DeviceView in1, DeviceView out1, uint64_t num_elems) {
 #if !defined(MAGNETO_ENABLE_HIP)
@@ -326,6 +443,46 @@ Status MuseGlimmerGraph::p2p_allreduce_bf16(DeviceView in0, DeviceView out0,
     a1.num_elems = num_elems;
     a1.in_dtype  = k_p2p::P2PDType::BF16;
     a1.out_dtype = k_p2p::P2PDType::BF16;
+
+    MGG_TRY(devs_[0]->set_current());
+    MGG_TRY(k_p2p::launch_p2p_allreduce(devs_[0]->compute_stream(), ar_[0], a0));
+    Status st1 = devs_[1]->set_current();
+    if (st1.ok()) st1 = k_p2p::launch_p2p_allreduce(devs_[1]->compute_stream(), ar_[1], a1);
+    if (!st1.ok()) {
+        p2p_poisoned_ = true;
+        return st1;
+    }
+    return Status::Ok();
+#endif
+}
+
+Status MuseGlimmerGraph::p2p_allreduce_f32(DeviceView in0, DeviceView out0,
+                                           DeviceView in1, DeviceView out1, uint64_t num_elems) {
+#if !defined(MAGNETO_ENABLE_HIP)
+    (void)in0; (void)out0; (void)in1; (void)out1; (void)num_elems;
+    return Status::Err(ErrorCode::Unsupported, "p2p_allreduce_f32: built without HIP");
+#else
+    if (p2p_poisoned_) {
+        return Status::Err(ErrorCode::BackendError, "p2p_allreduce_f32: graph poisoned by prior P2P launch error");
+    }
+    const uint64_t bytes = num_elems * sizeof(float);
+    if (!in0.dev_ptr || !out0.dev_ptr || !in1.dev_ptr || !out1.dev_ptr ||
+        in0.size < bytes || out0.size < bytes || in1.size < bytes || out1.size < bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "p2p_allreduce_f32: invalid buffer/size");
+    }
+    k_p2p::P2PAllReduceArgs a0{};
+    a0.input     = in0;
+    a0.output    = out0;
+    a0.num_elems = num_elems;
+    a0.in_dtype  = k_p2p::P2PDType::F32;
+    a0.out_dtype = k_p2p::P2PDType::F32;
+
+    k_p2p::P2PAllReduceArgs a1{};
+    a1.input     = in1;
+    a1.output    = out1;
+    a1.num_elems = num_elems;
+    a1.in_dtype  = k_p2p::P2PDType::F32;
+    a1.out_dtype = k_p2p::P2PDType::F32;
 
     MGG_TRY(devs_[0]->set_current());
     MGG_TRY(k_p2p::launch_p2p_allreduce(devs_[0]->compute_stream(), ar_[0], a0));
@@ -387,25 +544,9 @@ Status MuseGlimmerGraph::nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin
         return launch_mg_nvfp4_gemv(s, x_bf16, lin.weight.view(), lin.block_scale.view(), lin.scale_2,
                                     out_buf, rows, lin.rows, lin.cols, out_is_f32);
     }
-
-    // Prefill path (rows > 16): tile-dequantize NVFP4 weights -> BF16 with scale 1.0f (exact E2M1*E4M3)
-    // and pass `lin.scale_2` as hipBLASLt GEMM `alpha` to avoid BF16 weight_scale_2 rounding.
-    DeviceBuffer& tile = ranks_[r].d_dequant_tile;
-    const uint32_t max_tile_n = static_cast<uint32_t>(
-        std::min<uint64_t>(lin.rows, tile.size() / (static_cast<uint64_t>(lin.cols) * sizeof(uint16_t))));
-    if (max_tile_n >= lin.rows) {
-        MGG_TRY(launch_mg_dequant_nvfp4_to_bf16(s, lin.weight.view(), lin.block_scale.view(), 1.0f,
-                                                tile.view(), 0u, lin.rows, lin.cols));
-        if (out_is_f32) {
-            return devs_[r]->blaslt().gemm_bf16_to_f32(s, x_bf16, tile.view(), out_buf,
-                                                       rows, lin.rows, lin.cols, false, true, lin.scale_2, 0.0f);
-        }
-        return devs_[r]->blaslt().gemm_bf16_to_bf16(s, x_bf16, tile.view(), out_buf,
-                                                    rows, lin.rows, lin.cols, false, true, lin.scale_2, 0.0f);
-    }
-
-    return launch_mg_nvfp4_gemv(s, x_bf16, lin.weight.view(), lin.block_scale.view(), lin.scale_2,
-                                out_buf, rows, lin.rows, lin.cols, out_is_f32);
+    // Fused NVFP4 -> BF16 WMMA prefill GEMM (BM=64, BN=64, BK=64, zero VRAM dequantization round-trip).
+    return launch_mg_nvfp4_prefill_wmma(s, x_bf16, lin.weight.view(), lin.block_scale.view(), lin.scale_2,
+                                        out_buf, rows, lin.rows, lin.cols, out_is_f32);
 }
 
 Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t> tokens, uint32_t pos0,
@@ -435,135 +576,196 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     const uint32_t Hkv_loc = cfg.num_kv_heads / tp_;
     const uint32_t V       = cfg.vocab_size;
 
-    // 1. Upload token IDs to all ranks BEFORE queuing any P2P kernels.
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        MGG_TRY(devs_[r]->compute_stream().upload_sync(
-            tokens.data(), ranks_[r].d_tokens.view(), static_cast<uint64_t>(rows) * sizeof(int32_t)));
+    const bool use_dh128_fast = (cfg.head_dim == 128u);
+    const bool is_prefill_wmma = commit_kv && (rows > kGemmRowThreshold) && use_dh128_fast;
+    const bool can_graph = graphs_enabled_ && use_dh128_fast && (rows <= opts_.max_verify_rows) && !want_logits_all;
+    const bool need_head = (out != nullptr);
+    const bool all_rows  = want_logits_all || want_argmax_all;
+    const uint32_t head_rows   = all_rows ? rows : 1u;
+    const uint64_t h_off_bytes = all_rows ? 0ULL : static_cast<uint64_t>(rows - 1u) * H * sizeof(uint16_t);
+
+    // 1. Upload pos0 + token IDs BEFORE graph launch / P2P kernels.
+    if (can_graph) {
+        MGG_TRY(upload_step_pos_and_tokens(tp_, pos0, tokens));
+    } else {
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            MGG_TRY(devs_[r]->compute_stream().upload_sync(
+                tokens.data(), ranks_[r].d_tokens.view(), static_cast<uint64_t>(rows) * sizeof(int32_t)));
+        }
     }
 
-    // Embed lookup + weightless embed_norm(1e-5).
-    if (tp_ == 1u) {
-        MGG_TRY(devs_[0]->set_current());
-        RankState& rs = ranks_[0];
-        MGG_TRY(launch_mg_embed_nvfp4(devs_[0]->compute_stream(), rs.d_tokens.view(),
-                                      rs.w.embed_tokens.weight.view(), rs.w.embed_tokens.block_scale.view(),
-                                      rs.w.embed_tokens.scale_2, rs.d_h.view(), rows, H,
-                                      rs.w.vocab_begin, rs.w.vocab_local,
-                                      /*apply_embed_norm=*/true, cfg.rms_norm_eps));
-    } else {
-        for (uint32_t r = 0; r < 2u; ++r) {
-            MGG_TRY(devs_[r]->set_current());
-            RankState& rs = ranks_[r];
-            MGG_TRY(launch_mg_embed_nvfp4(devs_[r]->compute_stream(), rs.d_tokens.view(),
+    const bool force_exact = !commit_kv;
+    auto body = [&]() -> Status {
+        // Embed lookup + weightless embed_norm(1e-5).
+        if (tp_ == 1u) {
+            MGG_TRY(devs_[0]->set_current());
+            RankState& rs = ranks_[0];
+            MGG_TRY(launch_mg_embed_nvfp4(devs_[0]->compute_stream(), rs.d_tokens.view(),
                                           rs.w.embed_tokens.weight.view(), rs.w.embed_tokens.block_scale.view(),
                                           rs.w.embed_tokens.scale_2, rs.d_h.view(), rows, H,
                                           rs.w.vocab_begin, rs.w.vocab_local,
-                                          /*apply_embed_norm=*/false, cfg.rms_norm_eps));
-        }
-        MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_h.view(), ranks_[0].d_h.view(),
-                                   ranks_[1].d_h.view(), ranks_[1].d_h.view(),
-                                   static_cast<uint64_t>(rows) * H));
-        for (uint32_t r = 0; r < 2u; ++r) {
-            MGG_TRY(devs_[r]->set_current());
-            MGG_TRY(launch_mg_rmsnorm_noscale(devs_[r]->compute_stream(), ranks_[r].d_h.view(),
-                                              ranks_[r].d_h.view(), rows, H, cfg.rms_norm_eps, 1.0f));
-        }
-    }
-
-    // 2. 52 Transformer layers (force exact WMMA on speculative verify for 100% T=0 parity with R=1 decode).
-    // TP=2 uses BF16 partials + BF16 P2P AllReduce (half PCIe bytes, identical to Stator default).
-    const bool force_exact = !commit_kv;
-    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-        const bool is_full = cfg.is_full(l);
-
-        // 2a. Attention half-layer up to o_proj on each rank in lockstep.
-        for (uint32_t r = 0; r < tp_; ++r) {
-            MGG_TRY(devs_[r]->set_current());
-            HipStream&  s       = devs_[r]->compute_stream();
-            RankState&  rs      = ranks_[r];
-            const auto& lw      = rs.w.layers[l];
-            const auto& kv_slot = rs.slots[slot_id].layers[l];
-
-            MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.input_ln.view(), rs.d_x.view(),
-                                               rows, H, cfg.rms_norm_eps));
-
-            DeviceView k_step = commit_kv ? rs.d_k_tmp.view() : rs.d_verify_k[l].view();
-            DeviceView v_step = commit_kv ? rs.d_v_tmp.view() : rs.d_verify_v[l].view();
-            MGG_TRY(nvfp4_linear(r, lw.q_proj, rs.d_x.view(), rs.d_q.view(), rows, false, force_exact));
-            MGG_TRY(nvfp4_linear(r, lw.gate_proj_attn, rs.d_x.view(), rs.d_gate_attn.view(), rows, false, force_exact));
-            MGG_TRY(nvfp4_linear(r, lw.k_proj, rs.d_x.view(), k_step, rows, false, force_exact));
-            MGG_TRY(nvfp4_linear(r, lw.v_proj, rs.d_x.view(), v_step, rows, false, force_exact));
-
-            MGG_TRY(launch_mg_qk_norm_rope(s, rs.d_q.view(), rows, Hq_loc, cfg.head_dim, pos0,
-                                           cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.rope_theta, !is_full));
-            MGG_TRY(launch_mg_qk_norm_rope(s, k_step, rows, Hkv_loc, cfg.head_dim, pos0,
-                                           cfg.rms_norm_eps, 1.0f, cfg.rope_theta, !is_full));
-
-            MGG_TRY(launch_mg_gqa_attn(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
-                                       kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_out.view(),
-                                       rows, Hq_loc, Hkv_loc, cfg.head_dim, pos0,
-                                       kv_slot.cap, cfg.sliding_window, is_full));
-
-            if (commit_kv) {
-                MGG_TRY(launch_mg_kv_write(s, k_step, v_step, kv_slot.k.view(), kv_slot.v.view(),
-                                           rows, Hkv_loc, cfg.head_dim, pos0, kv_slot.cap, kv_slot.is_ring));
+                                          /*apply_embed_norm=*/true, cfg.rms_norm_eps));
+        } else {
+            for (uint32_t r = 0; r < 2u; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                RankState& rs = ranks_[r];
+                MGG_TRY(launch_mg_embed_nvfp4(devs_[r]->compute_stream(), rs.d_tokens.view(),
+                                              rs.w.embed_tokens.weight.view(), rs.w.embed_tokens.block_scale.view(),
+                                              rs.w.embed_tokens.scale_2, rs.d_h.view(), rows, H,
+                                              rs.w.vocab_begin, rs.w.vocab_local,
+                                              /*apply_embed_norm=*/false, cfg.rms_norm_eps));
             }
-
-            MGG_TRY(nvfp4_linear(r, lw.o_proj, rs.d_attn_out.view(), rs.d_o_out.view(),
-                                 rows, false, force_exact));
-        }
-
-        if (tp_ == 2u) {
-            MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_o_out.view(), ranks_[0].d_x.view(),
-                                       ranks_[1].d_o_out.view(), ranks_[1].d_x.view(),
+            MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_h.view(), ranks_[0].d_h.view(),
+                                       ranks_[1].d_h.view(), ranks_[1].d_h.view(),
                                        static_cast<uint64_t>(rows) * H));
-        }
-
-        // 2b. Post-attn residual norm + MLP half-layer up to mlp_down_proj.
-        for (uint32_t r = 0; r < tp_; ++r) {
-            MGG_TRY(devs_[r]->set_current());
-            HipStream&  s  = devs_[r]->compute_stream();
-            RankState&  rs = ranks_[r];
-            const auto& lw = rs.w.layers[l];
-
-            DeviceView attn_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_o_out.view();
-            MGG_TRY(launch_mg_residual_centered_rmsnorm(s, attn_proj_bf16, lw.post_attn_ln.view(),
-                                                        rs.d_h.view(), rows, H, cfg.post_norm_eps));
-
-            MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.pre_ffn_ln.view(), rs.d_x.view(),
-                                               rows, H, cfg.rms_norm_eps));
-            MGG_TRY(nvfp4_linear(r, lw.mlp_gate_proj, rs.d_x.view(), rs.d_mlp_gate.view(), rows, false, force_exact));
-            MGG_TRY(nvfp4_linear(r, lw.mlp_up_proj, rs.d_x.view(), rs.d_mlp_up.view(), rows, false, force_exact));
-            MGG_TRY(launch_mg_swiglu(s, rs.d_mlp_gate.view(), rs.d_mlp_up.view(), rs.d_mlp_gate.view(),
-                                     rows * I_local));
-            MGG_TRY(nvfp4_linear(r, lw.mlp_down_proj, rs.d_mlp_gate.view(), rs.d_mlp_down.view(),
-                                 rows, false, force_exact));
-        }
-
-        if (tp_ == 2u) {
-            MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_mlp_down.view(), ranks_[0].d_x.view(),
-                                       ranks_[1].d_mlp_down.view(), ranks_[1].d_x.view(),
-                                       static_cast<uint64_t>(rows) * H));
-        }
-
-        // 2c. Post-FFN residual norm + optional DFlash-2 tap capture on rank 0.
-        for (uint32_t r = 0; r < tp_; ++r) {
-            MGG_TRY(devs_[r]->set_current());
-            HipStream&  s  = devs_[r]->compute_stream();
-            RankState&  rs = ranks_[r];
-            const auto& lw = rs.w.layers[l];
-
-            DeviceView mlp_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_mlp_down.view();
-            MGG_TRY(launch_mg_residual_centered_rmsnorm(s, mlp_proj_bf16, lw.post_ffn_ln.view(),
-                                                        rs.d_h.view(), rows, H, cfg.post_norm_eps));
-
-            if (r == 0u && want_taps && df_w_ && tap_slot_for_layer_[l] >= 0) {
-                MGG_TRY(launch_mg_df_capture_tap(s, rs.d_h.view(), rs.d_taps.view(), rows, H,
-                                                 static_cast<uint32_t>(tap_slot_for_layer_[l]),
-                                                 static_cast<uint32_t>(df_w_->cfg.target_layer_ids.size())));
+            for (uint32_t r = 0; r < 2u; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                MGG_TRY(launch_mg_rmsnorm_noscale(devs_[r]->compute_stream(), ranks_[r].d_h.view(),
+                                                  ranks_[r].d_h.view(), rows, H, cfg.rms_norm_eps, 1.0f));
             }
         }
+
+        // 52 Transformer layers.
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const bool is_full = cfg.is_full(l);
+
+            for (uint32_t r = 0; r < tp_; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                HipStream&  s       = devs_[r]->compute_stream();
+                RankState&  rs      = ranks_[r];
+                const auto& lw      = rs.w.layers[l];
+                const auto& kv_slot = rs.slots[slot_id].layers[l];
+                const DeviceView d_pos_v = can_graph ? rs.d_pos0.view() : DeviceView{};
+
+                MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.input_ln.view(), rs.d_x.view(),
+                                                   rows, H, cfg.rms_norm_eps));
+
+                DeviceView k_step = commit_kv ? rs.d_k_tmp.view() : rs.d_verify_k[l].view();
+                DeviceView v_step = commit_kv ? rs.d_v_tmp.view() : rs.d_verify_v[l].view();
+                MGG_TRY(nvfp4_linear(r, lw.q_proj, rs.d_x.view(), rs.d_q.view(), rows, false, force_exact));
+                MGG_TRY(nvfp4_linear(r, lw.gate_proj_attn, rs.d_x.view(), rs.d_gate_attn.view(), rows, false, force_exact));
+                MGG_TRY(nvfp4_linear(r, lw.k_proj, rs.d_x.view(), k_step, rows, false, force_exact));
+                MGG_TRY(nvfp4_linear(r, lw.v_proj, rs.d_x.view(), v_step, rows, false, force_exact));
+
+                MGG_TRY(launch_mg_qk_norm_rope(s, rs.d_q.view(), rows, Hq_loc, cfg.head_dim, pos0,
+                                               cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.rope_theta, !is_full, d_pos_v));
+                MGG_TRY(launch_mg_qk_norm_rope(s, k_step, rows, Hkv_loc, cfg.head_dim, pos0,
+                                               cfg.rms_norm_eps, 1.0f, cfg.rope_theta, !is_full, d_pos_v));
+
+                if (is_prefill_wmma) {
+                    MGG_TRY(launch_mg_gqa_prefill_wmma(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
+                                                       kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_out.view(),
+                                                       rows, Hq_loc, Hkv_loc, cfg.head_dim, pos0,
+                                                       kv_slot.cap, cfg.sliding_window, is_full));
+                } else if (use_dh128_fast && rows <= opts_.max_verify_rows) {
+                    MGG_TRY(launch_mg_gqa_attn_splitk(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
+                                                      kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_split.view(),
+                                                      rs.d_attn_out.view(), rows, Hq_loc, Hkv_loc, cfg.head_dim,
+                                                      pos0, kv_slot.cap, cfg.sliding_window, is_full, d_pos_v));
+                } else {
+                    MGG_TRY(launch_mg_gqa_attn(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
+                                               kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_out.view(),
+                                               rows, Hq_loc, Hkv_loc, cfg.head_dim, pos0,
+                                               kv_slot.cap, cfg.sliding_window, is_full));
+                }
+
+                if (commit_kv) {
+                    MGG_TRY(launch_mg_kv_write(s, k_step, v_step, kv_slot.k.view(), kv_slot.v.view(),
+                                               rows, Hkv_loc, cfg.head_dim, pos0, kv_slot.cap, kv_slot.is_ring, d_pos_v));
+                }
+
+                MGG_TRY(nvfp4_linear(r, lw.o_proj, rs.d_attn_out.view(), rs.d_o_out.view(),
+                                     rows, false, force_exact));
+            }
+
+            if (tp_ == 2u) {
+                MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_o_out.view(), ranks_[0].d_x.view(),
+                                           ranks_[1].d_o_out.view(), ranks_[1].d_x.view(),
+                                           static_cast<uint64_t>(rows) * H));
+            }
+
+            for (uint32_t r = 0; r < tp_; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                HipStream&  s  = devs_[r]->compute_stream();
+                RankState&  rs = ranks_[r];
+                const auto& lw = rs.w.layers[l];
+
+                DeviceView attn_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_o_out.view();
+                MGG_TRY(launch_mg_residual_centered_rmsnorm(s, attn_proj_bf16, lw.post_attn_ln.view(),
+                                                            rs.d_h.view(), rows, H, cfg.post_norm_eps));
+
+                MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.pre_ffn_ln.view(), rs.d_x.view(),
+                                                   rows, H, cfg.rms_norm_eps));
+                MGG_TRY(nvfp4_linear(r, lw.mlp_gate_proj, rs.d_x.view(), rs.d_mlp_gate.view(), rows, false, force_exact));
+                MGG_TRY(nvfp4_linear(r, lw.mlp_up_proj, rs.d_x.view(), rs.d_mlp_up.view(), rows, false, force_exact));
+                MGG_TRY(launch_mg_swiglu(s, rs.d_mlp_gate.view(), rs.d_mlp_up.view(), rs.d_mlp_gate.view(),
+                                         rows * I_local));
+                MGG_TRY(nvfp4_linear(r, lw.mlp_down_proj, rs.d_mlp_gate.view(), rs.d_mlp_down.view(),
+                                     rows, false, force_exact));
+            }
+
+            if (tp_ == 2u) {
+                MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_mlp_down.view(), ranks_[0].d_x.view(),
+                                           ranks_[1].d_mlp_down.view(), ranks_[1].d_x.view(),
+                                           static_cast<uint64_t>(rows) * H));
+            }
+
+            for (uint32_t r = 0; r < tp_; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                HipStream&  s  = devs_[r]->compute_stream();
+                RankState&  rs = ranks_[r];
+                const auto& lw = rs.w.layers[l];
+
+                DeviceView mlp_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_mlp_down.view();
+                MGG_TRY(launch_mg_residual_centered_rmsnorm(s, mlp_proj_bf16, lw.post_ffn_ln.view(),
+                                                            rs.d_h.view(), rows, H, cfg.post_norm_eps));
+
+                if (r == 0u && want_taps && df_w_ && tap_slot_for_layer_[l] >= 0) {
+                    MGG_TRY(launch_mg_df_capture_tap(s, rs.d_h.view(), rs.d_taps.view(), rows, H,
+                                                     static_cast<uint32_t>(tap_slot_for_layer_[l]),
+                                                     static_cast<uint32_t>(df_w_->cfg.target_layer_ids.size())));
+                }
+            }
+        }
+
+        if (need_head) {
+            for (uint32_t r = 0; r < tp_; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                HipStream& s  = devs_[r]->compute_stream();
+                RankState& rs = ranks_[r];
+                DeviceView h_head = rs.d_h.view(h_off_bytes, static_cast<uint64_t>(head_rows) * H * sizeof(uint16_t));
+                MGG_TRY(launch_mg_standard_rmsnorm(s, h_head, rs.w.final_norm.view(), rs.d_x.view(),
+                                                   head_rows, H, cfg.rms_norm_eps));
+                MGG_TRY(nvfp4_linear(r, rs.w.lm_head, rs.d_x.view(), rs.d_logits_f32.view(),
+                                     head_rows, /*out_is_f32=*/true, force_exact));
+                MGG_TRY(launch_mg_argmax_f32(s, rs.d_logits_f32.view(), rs.d_argmax_ids.view(),
+                                             rs.d_argmax_vals.view(), head_rows,
+                                             rs.w.vocab_local, rs.w.vocab_begin));
+                if (want_logits_all || want_logits_last) {
+                    MGG_TRY(launch_mg_logit_softcap(s, rs.d_logits_f32.view(), rs.d_logits_f32.view(),
+                                                    head_rows * rs.w.vocab_local,
+                                                    cfg.output_multiplier, cfg.final_softcap));
+                }
+            }
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = commit_kv ? GraphMode::Decode : GraphMode::VerifyChain;
+        key.num_rows = static_cast<uint16_t>(rows);
+        key.flags    = static_cast<uint8_t>((commit_kv ? 1u : 0u) |
+                                            (want_taps ? 2u : 0u) |
+                                            (want_logits_last ? 4u : 0u) |
+                                            (want_argmax_all ? 8u : 0u) |
+                                            (need_head ? 16u : 0u));
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body, commit_kv ? "decode" : "verify"));
+    } else {
+        MGG_TRY(body());
     }
 
     if (!commit_kv) {
@@ -571,46 +773,31 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     }
 
     if (!out) {
-        return sync_all_ranks();
+        // Intermediate prefill chunk: no host sync needed (streams stay pipelined!).
+        return Status::Ok();
     }
 
-    // 3. Final StandardRMSNorm (`x * w`) + sharded LM head + local argmax / optional softcap.
-    const bool all_rows = want_logits_all || want_argmax_all;
-    const uint32_t head_rows = all_rows ? rows : 1u;
-    const uint64_t h_off_bytes = all_rows ? 0ULL : static_cast<uint64_t>(rows - 1u) * H * sizeof(uint16_t);
-
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        HipStream& s  = devs_[r]->compute_stream();
-        RankState& rs = ranks_[r];
-        DeviceView h_head = rs.d_h.view(h_off_bytes, static_cast<uint64_t>(head_rows) * H * sizeof(uint16_t));
-        MGG_TRY(launch_mg_standard_rmsnorm(s, h_head, rs.w.final_norm.view(), rs.d_x.view(),
-                                           head_rows, H, cfg.rms_norm_eps));
-        MGG_TRY(nvfp4_linear(r, rs.w.lm_head, rs.d_x.view(), rs.d_logits_f32.view(),
-                             head_rows, /*out_is_f32=*/true, force_exact));
-        MGG_TRY(launch_mg_argmax_f32(s, rs.d_logits_f32.view(), rs.d_argmax_ids.view(),
-                                     rs.d_argmax_vals.view(), head_rows,
-                                     rs.w.vocab_local, rs.w.vocab_begin));
-        if (want_logits_all || want_logits_last) {
-            MGG_TRY(launch_mg_logit_softcap(s, rs.d_logits_f32.view(), rs.d_logits_f32.view(),
-                                            head_rows * rs.w.vocab_local,
-                                            cfg.output_multiplier, cfg.final_softcap));
-        }
-    }
-
-    // Download local argmax (and merge across TP ranks if tp == 2).
+    // Download local argmax via pinned staging + low-latency spin wait, and merge across TP ranks.
     out->argmax_ids.assign(head_rows, -1);
     out->argmax_vals.assign(head_rows, -std::numeric_limits<float>::infinity());
-    std::vector<int32_t> local_ids(head_rows);
-    std::vector<float>   local_vals(head_rows);
+    const uint64_t ids_bytes  = static_cast<uint64_t>(head_rows) * sizeof(int32_t);
+    const uint64_t vals_bytes = static_cast<uint64_t>(head_rows) * sizeof(float);
+
     for (uint32_t r = 0; r < tp_; ++r) {
         MGG_TRY(devs_[r]->set_current());
         HipStream& s  = devs_[r]->compute_stream();
         RankState& rs = ranks_[r];
-        MGG_TRY(s.download_sync(rs.d_argmax_ids.view(), local_ids.data(),
-                                static_cast<uint64_t>(head_rows) * sizeof(int32_t)));
-        MGG_TRY(s.download_sync(rs.d_argmax_vals.view(), local_vals.data(),
-                                static_cast<uint64_t>(head_rows) * sizeof(float)));
+        MGG_TRY(s.download_async(rs.d_argmax_ids.view(), rs.h_download_buf.view(0u, ids_bytes), ids_bytes));
+        MGG_TRY(s.download_async(rs.d_argmax_vals.view(), rs.h_download_buf.view(kDownloadValsOff, vals_bytes),
+                                 vals_bytes));
+    }
+    for (uint32_t r = 0; r < tp_; ++r) {
+        MGG_TRY(devs_[r]->set_current());
+        MGG_TRY(devs_[r]->compute_stream().synchronize_spin());
+        RankState& rs = ranks_[r];
+        const auto* local_ids  = reinterpret_cast<const int32_t*>(rs.h_download_buf.host_ptr());
+        const auto* local_vals = reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(rs.h_download_buf.host_ptr()) + kDownloadValsOff);
         for (uint32_t row = 0; row < head_rows; ++row) {
             if (host_arg_better(local_vals[row], local_ids[row], out->argmax_vals[row], out->argmax_ids[row])) {
                 out->argmax_ids[row]  = local_ids[row];
@@ -659,20 +846,40 @@ Status MuseGlimmerGraph::commit_verify_kv(uint32_t slot_id, uint32_t pos0, uint3
     }
     const auto& cfg        = ranks_[0].w.cfg;
     const uint32_t Hkv_loc = cfg.num_kv_heads / tp_;
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        HipStream& s    = devs_[r]->compute_stream();
-        RankState& rs   = ranks_[r];
-        SlotState& slot = rs.slots[slot_id];
-        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-            const auto& kv_slot = slot.layers[l];
-            MGG_TRY(launch_mg_kv_write(s, rs.d_verify_k[l].view(), rs.d_verify_v[l].view(),
-                                       kv_slot.k.view(), kv_slot.v.view(),
-                                       n_commit, Hkv_loc, cfg.head_dim, pos0,
-                                       kv_slot.cap, kv_slot.is_ring));
-        }
+    const bool can_graph   = graphs_enabled_ && (n_commit <= opts_.max_verify_rows);
+
+    if (can_graph) {
+        MGG_TRY(upload_step_pos_and_tokens(tp_, pos0, {}));
     }
-    return Status::Ok();
+
+    auto body = [&]() -> Status {
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            HipStream& s    = devs_[r]->compute_stream();
+            RankState& rs   = ranks_[r];
+            SlotState& slot = rs.slots[slot_id];
+            const DeviceView d_pos_v = can_graph ? rs.d_pos0.view() : DeviceView{};
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const auto& kv_slot = slot.layers[l];
+                MGG_TRY(launch_mg_kv_write(s, rs.d_verify_k[l].view(), rs.d_verify_v[l].view(),
+                                           kv_slot.k.view(), kv_slot.v.view(),
+                                           n_commit, Hkv_loc, cfg.head_dim, pos0,
+                                           kv_slot.cap, kv_slot.is_ring, d_pos_v));
+            }
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = GraphMode::Custom;
+        key.num_rows = static_cast<uint16_t>(n_commit);
+        key.flags    = 1u;
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        return run_paired_graphed(key, /*single_rank0=*/false, body, "commit_verify_kv");
+    }
+    return body();
 }
 
 Status MuseGlimmerGraph::dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t n_rows) {
@@ -681,29 +888,49 @@ Status MuseGlimmerGraph::dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t
     if (n_rows == 0u) return Status::Ok();
     if (n_rows > opts_.prefill_chunk) return Status::Err(ErrorCode::InvalidArgument, "dflash_ingest: n_rows too large");
 
-    MGG_TRY(devs_[0]->set_current());
-    HipStream& s  = devs_[0]->compute_stream();
-    RankState& rs = ranks_[0];
-    const auto& dc = df_w_->cfg;
-    const uint32_t H = dc.hidden_size;
+    const auto& dc       = df_w_->cfg;
+    const uint32_t H     = dc.hidden_size;
+    const bool can_graph = graphs_enabled_ && (n_rows <= opts_.max_verify_rows);
 
-    MGG_TRY(nvfp4_linear(0u, df_w_->fc, rs.d_taps.view(), rs.d_df_h.view(), n_rows, false));
-    MGG_TRY(launch_mg_standard_rmsnorm(s, rs.d_df_h.view(), df_w_->hidden_norm.view(), rs.d_df_nin.view(),
-                                       n_rows, H, dc.rms_norm_eps));
-
-    SlotState& slot = rs.slots[slot_id];
-    for (uint32_t l = 0; l < dc.num_layers; ++l) {
-        const auto& L    = df_w_->layers[l];
-        const auto& ring = slot.df_rings[l];
-        MGG_TRY(nvfp4_linear(0u, L.k_proj, rs.d_df_nin.view(), rs.d_df_k.view(), n_rows, false));
-        MGG_TRY(nvfp4_linear(0u, L.v_proj, rs.d_df_nin.view(), rs.d_df_v.view(), n_rows, false));
-        MGG_TRY(launch_mg_df_qk_norm_rope_ring(s, DeviceView{}, rs.d_df_k.view(), rs.d_df_v.view(),
-                                               DeviceView{}, L.k_norm.view(), DeviceView{},
-                                               ring.k.view(), ring.v.view(),
-                                               n_rows, /*q_heads=*/0u, dc.num_kv_heads, dc.head_dim,
-                                               pos0, ring.cap, dc.rms_norm_eps, dc.rope_theta));
+    if (can_graph) {
+        MGG_TRY(upload_step_pos_and_tokens(1u, pos0, {}));
     }
-    return Status::Ok();
+
+    auto body = [&]() -> Status {
+        MGG_TRY(devs_[0]->set_current());
+        HipStream& s  = devs_[0]->compute_stream();
+        RankState& rs = ranks_[0];
+        const DeviceView d_pos_v = can_graph ? rs.d_pos0.view() : DeviceView{};
+
+        MGG_TRY(nvfp4_linear(0u, df_w_->fc, rs.d_taps.view(), rs.d_df_h.view(), n_rows, false));
+        MGG_TRY(launch_mg_standard_rmsnorm(s, rs.d_df_h.view(), df_w_->hidden_norm.view(), rs.d_df_nin.view(),
+                                           n_rows, H, dc.rms_norm_eps));
+
+        SlotState& slot = rs.slots[slot_id];
+        for (uint32_t l = 0; l < dc.num_layers; ++l) {
+            const auto& L    = df_w_->layers[l];
+            const auto& ring = slot.df_rings[l];
+            MGG_TRY(nvfp4_linear(0u, L.k_proj, rs.d_df_nin.view(), rs.d_df_k.view(), n_rows, false));
+            MGG_TRY(nvfp4_linear(0u, L.v_proj, rs.d_df_nin.view(), rs.d_df_v.view(), n_rows, false));
+            MGG_TRY(launch_mg_df_qk_norm_rope_ring(s, DeviceView{}, rs.d_df_k.view(), rs.d_df_v.view(),
+                                                   DeviceView{}, L.k_norm.view(), DeviceView{},
+                                                   ring.k.view(), ring.v.view(),
+                                                   n_rows, /*q_heads=*/0u, dc.num_kv_heads, dc.head_dim,
+                                                   pos0, ring.cap, dc.rms_norm_eps, dc.rope_theta, d_pos_v));
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = GraphMode::Custom;
+        key.num_rows = static_cast<uint16_t>(n_rows);
+        key.flags    = 2u;
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        return run_paired_graphed(key, /*single_rank0=*/true, body, "dflash_ingest");
+    }
+    return body();
 }
 
 Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
@@ -727,154 +954,215 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
     block_tokens[0] = anchor_token;
     MGG_TRY(validate_dflash_draft_block(draft_k, block_tokens, /*target=*/true, /*drafter=*/false));
 
-    // 1. Upload draft block tokens and run raw un-normed target embed_tokens (sharded across TP ranks).
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        RankState& rs = ranks_[r];
-        MGG_TRY(devs_[r]->compute_stream().upload_sync(
-            block_tokens.data(), rs.d_tokens.view(), static_cast<uint64_t>(B) * sizeof(int32_t)));
-    }
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        RankState& rs = ranks_[r];
-        MGG_TRY(launch_mg_embed_nvfp4(devs_[r]->compute_stream(), rs.d_tokens.view(),
-                                      rs.w.embed_tokens.weight.view(), rs.w.embed_tokens.block_scale.view(),
-                                      rs.w.embed_tokens.scale_2, rs.d_df_h.view(), B, H,
-                                      rs.w.vocab_begin, rs.w.vocab_local,
-                                      /*apply_embed_norm=*/false, dc.rms_norm_eps));
-    }
-    if (tp_ == 2u) {
-        MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_df_h.view(), ranks_[0].d_df_h.view(),
-                                   ranks_[1].d_df_h.view(), ranks_[1].d_df_h.view(),
-                                   static_cast<uint64_t>(B) * H));
+    const bool use_splitk_df = (dc.head_dim == 128u);
+    const bool use_p2p_merge = (tp_ == 2u) && (ranks_[0].w.cfg.vocab_size <= (1u << 24));
+    const bool can_graph     = graphs_enabled_ && use_splitk_df && (tp_ == 1u || use_p2p_merge);
+
+    // 1. Upload anchor_pos + block tokens BEFORE graph launch.
+    if (can_graph) {
+        MGG_TRY(upload_step_pos_and_tokens(tp_, anchor_pos, block_tokens));
+    } else {
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            RankState& rs = ranks_[r];
+            MGG_TRY(devs_[r]->compute_stream().upload_sync(
+                block_tokens.data(), rs.d_tokens.view(), static_cast<uint64_t>(B) * sizeof(int32_t)));
+        }
     }
 
-    // 2. 5 DFlash-2 drafter layers on rank 0 (non-causal sliding-window block attention + dynamic convs).
-    MGG_TRY(devs_[0]->set_current());
-    HipStream& s0  = devs_[0]->compute_stream();
-    RankState& rs0 = ranks_[0];
-    SlotState& slot0 = rs0.slots[slot_id];
-    for (uint32_t l = 0; l < dc.num_layers; ++l) {
-        const auto& L    = df_w_->layers[l];
-        const auto& ring = slot0.df_rings[l];
+    auto body = [&]() -> Status {
+        // Raw un-normed target embed_tokens (sharded across TP ranks).
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            RankState& rs = ranks_[r];
+            MGG_TRY(launch_mg_embed_nvfp4(devs_[r]->compute_stream(), rs.d_tokens.view(),
+                                          rs.w.embed_tokens.weight.view(), rs.w.embed_tokens.block_scale.view(),
+                                          rs.w.embed_tokens.scale_2, rs.d_df_h.view(), B, H,
+                                          rs.w.vocab_begin, rs.w.vocab_local,
+                                          /*apply_embed_norm=*/false, dc.rms_norm_eps));
+        }
+        if (tp_ == 2u) {
+            MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_df_h.view(), ranks_[0].d_df_h.view(),
+                                       ranks_[1].d_df_h.view(), ranks_[1].d_df_h.view(),
+                                       static_cast<uint64_t>(B) * H));
+        }
 
-        MGG_TRY(launch_mg_standard_rmsnorm(s0, rs0.d_df_h.view(), L.input_ln.view(), rs0.d_df_nin.view(),
-                                           B, H, dc.rms_norm_eps));
-        MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), L.attn_conv_kp.view(), rs0.d_df_kp.view(),
-                                         B, kpn, H, false));
-        MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_nin.view(), rs0.d_df_kp.view(), L.attn_conv_base.view(),
-                                      rs0.d_df_conv_in.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
-                                      /*side=*/0u, /*add_to_res=*/false));
-
-        MGG_TRY(nvfp4_linear(0u, L.q_proj, rs0.d_df_conv_in.view(), rs0.d_df_q.view(), B, false));
-        MGG_TRY(nvfp4_linear(0u, L.k_proj, rs0.d_df_conv_in.view(), rs0.d_df_k.view(), B, false));
-        MGG_TRY(nvfp4_linear(0u, L.v_proj, rs0.d_df_conv_in.view(), rs0.d_df_v.view(), B, false));
-
-        MGG_TRY(launch_mg_df_qk_norm_rope_ring(s0, rs0.d_df_q.view(), rs0.d_df_k.view(), rs0.d_df_v.view(),
-                                               L.q_norm.view(), L.k_norm.view(), rs0.d_df_q_rot.view(),
-                                               ring.k.view(), ring.v.view(), B, dc.num_q_heads,
-                                               dc.num_kv_heads, dc.head_dim, anchor_pos, ring.cap,
-                                               dc.rms_norm_eps, dc.rope_theta));
-        MGG_TRY(launch_mg_df_block_attn(s0, rs0.d_df_q_rot.view(), ring.k.view(), ring.v.view(),
-                                        rs0.d_df_attn.view(), B, dc.num_q_heads, dc.num_kv_heads,
-                                        dc.head_dim, anchor_pos, ring.cap, dc.sliding_window, dc.is_causal));
-
-        MGG_TRY(nvfp4_linear(0u, L.o_proj, rs0.d_df_attn.view(), rs0.d_df_o.view(), B, false));
-        MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_o.view(), rs0.d_df_kp.view(), L.attn_conv_base.view(),
-                                      rs0.d_df_h.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
-                                      /*side=*/1u, /*add_to_res=*/true));
-
-        MGG_TRY(launch_mg_standard_rmsnorm(s0, rs0.d_df_h.view(), L.post_attn_ln.view(), rs0.d_df_nin.view(),
-                                           B, H, dc.rms_norm_eps));
-        MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), L.mlp_conv_kp.view(), rs0.d_df_kp.view(),
-                                         B, kpn, H, false));
-        MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_nin.view(), rs0.d_df_kp.view(), L.mlp_conv_base.view(),
-                                      rs0.d_df_conv_in.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
-                                      /*side=*/0u, /*add_to_res=*/false));
-
-        MGG_TRY(nvfp4_linear(0u, L.mlp_gate_proj, rs0.d_df_conv_in.view(), rs0.d_mlp_gate.view(), B, false));
-        MGG_TRY(nvfp4_linear(0u, L.mlp_up_proj, rs0.d_df_conv_in.view(), rs0.d_mlp_up.view(), B, false));
-        MGG_TRY(launch_mg_swiglu(s0, rs0.d_mlp_gate.view(), rs0.d_mlp_up.view(), rs0.d_mlp_gate.view(), B * I));
-        MGG_TRY(nvfp4_linear(0u, L.mlp_down_proj, rs0.d_mlp_gate.view(), rs0.d_df_o.view(), B, false));
-        MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_o.view(), rs0.d_df_kp.view(), L.mlp_conv_base.view(),
-                                      rs0.d_df_h.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
-                                      /*side=*/1u, /*add_to_res=*/true));
-    }
-
-    // 3. Final drafter StandardRMSNorm on draft rows [1..B-1], target lm_head -> top-16 -> candidate_selector.
-    DeviceView h_draft = rs0.d_df_h.view(static_cast<uint64_t>(H) * sizeof(uint16_t),
-                                         static_cast<uint64_t>(draft_k) * H * sizeof(uint16_t));
-    MGG_TRY(launch_mg_standard_rmsnorm(s0, h_draft, df_w_->final_norm.view(), rs0.d_df_nin.view(),
-                                       draft_k, H, dc.rms_norm_eps));
-    MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), df_w_->sel_hidden_proj.view(), rs0.d_df_hp.view(),
-                                     draft_k, dc.selector_rank, H, /*out_is_f32=*/true));
-
-    if (tp_ == 2u) {
-        // Broadcast rank-0 `d_df_nin` [draft_k, H] to rank 1 via P2P AllReduce with rank-1 zeros.
-        const uint64_t nin_elems = static_cast<uint64_t>(draft_k) * H;
-        MGG_TRY(devs_[1]->set_current());
-        MGG_TRY(devs_[1]->compute_stream().memset_async(ranks_[1].d_df_nin.view(), 0u,
-                                                        nin_elems * sizeof(uint16_t)));
-        MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_df_nin.view(), ranks_[0].d_df_nin.view(),
-                                   ranks_[1].d_df_nin.view(), ranks_[1].d_df_nin.view(), nin_elems));
-    }
-
-    for (uint32_t r = 0; r < tp_; ++r) {
-        MGG_TRY(devs_[r]->set_current());
-        HipStream& s  = devs_[r]->compute_stream();
-        RankState& rs = ranks_[r];
-        MGG_TRY(nvfp4_linear(r, rs.w.lm_head, rs.d_df_nin.view(), rs.d_logits_f32.view(),
-                             draft_k, /*out_is_f32=*/true));
-        MGG_TRY(launch_mg_df_top16(s, rs.d_logits_f32.view(), rs.d_df_top_sids.view(),
-                                   rs.d_df_top_svals.view(), rs.d_df_top_ids.view(),
-                                   rs.d_df_top_vals.view(), draft_k,
-                                   rs.w.vocab_local, rs.w.vocab_begin));
-    }
-
-    if (tp_ == 2u) {
-        // Merge the 2x16 per-rank sorted top-16 candidates (only 1.9 KiB per rank!) into global top-16.
-        const size_t cnt = static_cast<size_t>(draft_k) * kMgDfTopK;
-        std::vector<int32_t> id0(cnt), id1(cnt), merged_id(cnt);
-        std::vector<float>   val0(cnt), val1(cnt), merged_val(cnt);
+        // 5 DFlash-2 drafter layers on rank 0 (Split-KV wave32 non-causal block attention + dynamic convs).
         MGG_TRY(devs_[0]->set_current());
-        MGG_TRY(devs_[0]->compute_stream().download_sync(ranks_[0].d_df_top_ids.view(), id0.data(), cnt * sizeof(int32_t)));
-        MGG_TRY(devs_[0]->compute_stream().download_sync(ranks_[0].d_df_top_vals.view(), val0.data(), cnt * sizeof(float)));
-        MGG_TRY(devs_[1]->set_current());
-        MGG_TRY(devs_[1]->compute_stream().download_sync(ranks_[1].d_df_top_ids.view(), id1.data(), cnt * sizeof(int32_t)));
-        MGG_TRY(devs_[1]->compute_stream().download_sync(ranks_[1].d_df_top_vals.view(), val1.data(), cnt * sizeof(float)));
+        HipStream&       s0      = devs_[0]->compute_stream();
+        RankState&       rs0     = ranks_[0];
+        SlotState&       slot0   = rs0.slots[slot_id];
+        const DeviceView d_pos0  = can_graph ? rs0.d_pos0.view() : DeviceView{};
+        for (uint32_t l = 0; l < dc.num_layers; ++l) {
+            const auto& L    = df_w_->layers[l];
+            const auto& ring = slot0.df_rings[l];
 
-        for (uint32_t row = 0; row < draft_k; ++row) {
-            uint32_t p0 = 0, p1 = 0;
-            const size_t base = static_cast<size_t>(row) * kMgDfTopK;
-            for (uint32_t k = 0; k < kMgDfTopK; ++k) {
-                const bool take0 = (p1 >= kMgDfTopK) ||
-                                   (p0 < kMgDfTopK && host_arg_better(val0[base + p0], id0[base + p0],
-                                                                      val1[base + p1], id1[base + p1]));
-                if (take0) {
-                    merged_id[base + k]  = id0[base + p0];
-                    merged_val[base + k] = val0[base + p0];
-                    ++p0;
-                } else {
-                    merged_id[base + k]  = id1[base + p1];
-                    merged_val[base + k] = val1[base + p1];
-                    ++p1;
+            MGG_TRY(launch_mg_standard_rmsnorm(s0, rs0.d_df_h.view(), L.input_ln.view(), rs0.d_df_nin.view(),
+                                               B, H, dc.rms_norm_eps));
+            MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), L.attn_conv_kp.view(), rs0.d_df_kp.view(),
+                                             B, kpn, H, false));
+            MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_nin.view(), rs0.d_df_kp.view(), L.attn_conv_base.view(),
+                                          rs0.d_df_conv_in.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
+                                          /*side=*/0u, /*add_to_res=*/false));
+
+            MGG_TRY(nvfp4_linear(0u, L.q_proj, rs0.d_df_conv_in.view(), rs0.d_df_q.view(), B, false));
+            MGG_TRY(nvfp4_linear(0u, L.k_proj, rs0.d_df_conv_in.view(), rs0.d_df_k.view(), B, false));
+            MGG_TRY(nvfp4_linear(0u, L.v_proj, rs0.d_df_conv_in.view(), rs0.d_df_v.view(), B, false));
+
+            MGG_TRY(launch_mg_df_qk_norm_rope_ring(s0, rs0.d_df_q.view(), rs0.d_df_k.view(), rs0.d_df_v.view(),
+                                                   L.q_norm.view(), L.k_norm.view(), rs0.d_df_q_rot.view(),
+                                                   ring.k.view(), ring.v.view(), B, dc.num_q_heads,
+                                                   dc.num_kv_heads, dc.head_dim, anchor_pos, ring.cap,
+                                                   dc.rms_norm_eps, dc.rope_theta, d_pos0));
+            if (use_splitk_df) {
+                MGG_TRY(launch_mg_df_block_attn_splitk(s0, rs0.d_df_q_rot.view(), ring.k.view(), ring.v.view(),
+                                                       rs0.d_df_attn_split.view(), rs0.d_df_attn.view(),
+                                                       B, dc.num_q_heads, dc.num_kv_heads, dc.head_dim,
+                                                       anchor_pos, ring.cap, dc.sliding_window, dc.is_causal, d_pos0));
+            } else {
+                MGG_TRY(launch_mg_df_block_attn(s0, rs0.d_df_q_rot.view(), ring.k.view(), ring.v.view(),
+                                                rs0.d_df_attn.view(), B, dc.num_q_heads, dc.num_kv_heads,
+                                                dc.head_dim, anchor_pos, ring.cap, dc.sliding_window, dc.is_causal));
+            }
+
+            MGG_TRY(nvfp4_linear(0u, L.o_proj, rs0.d_df_attn.view(), rs0.d_df_o.view(), B, false));
+            MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_o.view(), rs0.d_df_kp.view(), L.attn_conv_base.view(),
+                                          rs0.d_df_h.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
+                                          /*side=*/1u, /*add_to_res=*/true));
+
+            MGG_TRY(launch_mg_standard_rmsnorm(s0, rs0.d_df_h.view(), L.post_attn_ln.view(), rs0.d_df_nin.view(),
+                                               B, H, dc.rms_norm_eps));
+            MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), L.mlp_conv_kp.view(), rs0.d_df_kp.view(),
+                                             B, kpn, H, false));
+            MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_nin.view(), rs0.d_df_kp.view(), L.mlp_conv_base.view(),
+                                          rs0.d_df_conv_in.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
+                                          /*side=*/0u, /*add_to_res=*/false));
+
+            MGG_TRY(nvfp4_linear(0u, L.mlp_gate_proj, rs0.d_df_conv_in.view(), rs0.d_mlp_gate.view(), B, false));
+            MGG_TRY(nvfp4_linear(0u, L.mlp_up_proj, rs0.d_df_conv_in.view(), rs0.d_mlp_up.view(), B, false));
+            MGG_TRY(launch_mg_swiglu(s0, rs0.d_mlp_gate.view(), rs0.d_mlp_up.view(), rs0.d_mlp_gate.view(), B * I));
+            MGG_TRY(nvfp4_linear(0u, L.mlp_down_proj, rs0.d_mlp_gate.view(), rs0.d_df_o.view(), B, false));
+            MGG_TRY(launch_mg_df_dyn_conv(s0, rs0.d_df_o.view(), rs0.d_df_kp.view(), L.mlp_conv_base.view(),
+                                          rs0.d_df_h.view(), B, H, dc.conv_kernel_size, dc.conv_group_size,
+                                          /*side=*/1u, /*add_to_res=*/true));
+        }
+
+        // Final drafter StandardRMSNorm on draft rows [1..B-1], target lm_head -> top-16 -> P2P merge -> selector.
+        DeviceView h_draft = rs0.d_df_h.view(static_cast<uint64_t>(H) * sizeof(uint16_t),
+                                             static_cast<uint64_t>(draft_k) * H * sizeof(uint16_t));
+        MGG_TRY(launch_mg_standard_rmsnorm(s0, h_draft, df_w_->final_norm.view(), rs0.d_df_nin.view(),
+                                           draft_k, H, dc.rms_norm_eps));
+        MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), df_w_->sel_hidden_proj.view(), rs0.d_df_hp.view(),
+                                         draft_k, dc.selector_rank, H, /*out_is_f32=*/true));
+
+        if (tp_ == 2u) {
+            const uint64_t nin_elems = static_cast<uint64_t>(draft_k) * H;
+            MGG_TRY(devs_[1]->set_current());
+            MGG_TRY(devs_[1]->compute_stream().memset_async(ranks_[1].d_df_nin.view(), 0u,
+                                                            nin_elems * sizeof(uint16_t)));
+            MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_df_nin.view(), ranks_[0].d_df_nin.view(),
+                                       ranks_[1].d_df_nin.view(), ranks_[1].d_df_nin.view(), nin_elems));
+        }
+
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            HipStream& s  = devs_[r]->compute_stream();
+            RankState& rs = ranks_[r];
+            MGG_TRY(nvfp4_linear(r, rs.w.lm_head, rs.d_df_nin.view(), rs.d_logits_f32.view(),
+                                 draft_k, /*out_is_f32=*/true));
+            MGG_TRY(launch_mg_df_top16(s, rs.d_logits_f32.view(), rs.d_df_top_sids.view(),
+                                       rs.d_df_top_svals.view(), rs.d_df_top_ids.view(),
+                                       rs.d_df_top_vals.view(), draft_k,
+                                       rs.w.vocab_local, rs.w.vocab_begin));
+        }
+
+        if (tp_ == 2u && use_p2p_merge) {
+            for (uint32_t r = 0; r < 2u; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                RankState& rs = ranks_[r];
+                MGG_TRY(launch_mg_df_top16_pack_p2p(devs_[r]->compute_stream(), rs.d_df_top_ids.view(),
+                                                    rs.d_df_top_vals.view(), rs.d_df_top_p2p.view(), draft_k, r));
+            }
+            const uint64_t p2p_elems = static_cast<uint64_t>(4u) * draft_k * kMgDfTopK;
+            MGG_TRY(p2p_allreduce_f32(ranks_[0].d_df_top_p2p.view(), ranks_[0].d_df_top_p2p.view(),
+                                      ranks_[1].d_df_top_p2p.view(), ranks_[1].d_df_top_p2p.view(), p2p_elems));
+            MGG_TRY(devs_[0]->set_current());
+            MGG_TRY(launch_mg_df_top16_merge_tp2(s0, rs0.d_df_top_p2p.view(), rs0.d_df_top_ids.view(),
+                                                 rs0.d_df_top_vals.view(), draft_k));
+        }
+
+        if (tp_ == 1u || use_p2p_merge) {
+            MGG_TRY(devs_[0]->set_current());
+            MGG_TRY(launch_mg_df_selector(s0, rs0.d_df_hp.view(), df_w_->sel_pred_codebook.view(),
+                                          df_w_->sel_succ_codebook.view(), rs0.d_df_top_ids.view(),
+                                          rs0.d_df_top_vals.view(), anchor_token, draft_k, rs0.w.cfg.vocab_size,
+                                          dc.selector_rank, rs0.w.cfg.output_multiplier, rs0.w.cfg.final_softcap,
+                                          rs0.d_df_pack_out.view(),
+                                          can_graph ? rs0.d_tokens.view() : DeviceView{}));
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = GraphMode::DFlashDraft;
+        key.num_rows = static_cast<uint16_t>(draft_k);
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body, "dflash_propose"));
+    } else {
+        MGG_TRY(body());
+        if (tp_ == 2u && !use_p2p_merge) {
+            // Host fallback only if vocab > 2^24.
+            const size_t cnt = static_cast<size_t>(draft_k) * kMgDfTopK;
+            std::vector<int32_t> id0(cnt), id1(cnt), merged_id(cnt);
+            std::vector<float>   val0(cnt), val1(cnt), merged_val(cnt);
+            MGG_TRY(devs_[0]->set_current());
+            MGG_TRY(devs_[0]->compute_stream().download_sync(ranks_[0].d_df_top_ids.view(), id0.data(), cnt * sizeof(int32_t)));
+            MGG_TRY(devs_[0]->compute_stream().download_sync(ranks_[0].d_df_top_vals.view(), val0.data(), cnt * sizeof(float)));
+            MGG_TRY(devs_[1]->set_current());
+            MGG_TRY(devs_[1]->compute_stream().download_sync(ranks_[1].d_df_top_ids.view(), id1.data(), cnt * sizeof(int32_t)));
+            MGG_TRY(devs_[1]->compute_stream().download_sync(ranks_[1].d_df_top_vals.view(), val1.data(), cnt * sizeof(float)));
+            for (uint32_t row = 0; row < draft_k; ++row) {
+                uint32_t p0 = 0, p1 = 0;
+                const size_t base = static_cast<size_t>(row) * kMgDfTopK;
+                for (uint32_t k = 0; k < kMgDfTopK; ++k) {
+                    const bool take0 = (p1 >= kMgDfTopK) ||
+                                       (p0 < kMgDfTopK && host_arg_better(val0[base + p0], id0[base + p0],
+                                                                          val1[base + p1], id1[base + p1]));
+                    if (take0) {
+                        merged_id[base + k]  = id0[base + p0];
+                        merged_val[base + k] = val0[base + p0];
+                        ++p0;
+                    } else {
+                        merged_id[base + k]  = id1[base + p1];
+                        merged_val[base + k] = val1[base + p1];
+                        ++p1;
+                    }
                 }
             }
+            MGG_TRY(devs_[0]->set_current());
+            MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_id.data(), ranks_[0].d_df_top_ids.view(), cnt * sizeof(int32_t)));
+            MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_val.data(), ranks_[0].d_df_top_vals.view(), cnt * sizeof(float)));
+            MGG_TRY(launch_mg_df_selector(devs_[0]->compute_stream(), ranks_[0].d_df_hp.view(),
+                                          df_w_->sel_pred_codebook.view(), df_w_->sel_succ_codebook.view(),
+                                          ranks_[0].d_df_top_ids.view(), ranks_[0].d_df_top_vals.view(),
+                                          anchor_token, draft_k, ranks_[0].w.cfg.vocab_size,
+                                          dc.selector_rank, ranks_[0].w.cfg.output_multiplier,
+                                          ranks_[0].w.cfg.final_softcap, ranks_[0].d_df_pack_out.view()));
         }
-        MGG_TRY(devs_[0]->set_current());
-        MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_id.data(), ranks_[0].d_df_top_ids.view(), cnt * sizeof(int32_t)));
-        MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_val.data(), ranks_[0].d_df_top_vals.view(), cnt * sizeof(float)));
     }
 
     MGG_TRY(devs_[0]->set_current());
-    MGG_TRY(launch_mg_df_selector(s0, rs0.d_df_hp.view(), df_w_->sel_pred_codebook.view(),
-                                  df_w_->sel_succ_codebook.view(), rs0.d_df_top_ids.view(),
-                                  rs0.d_df_top_vals.view(), anchor_token, draft_k, rs0.w.cfg.vocab_size,
-                                  dc.selector_rank, rs0.w.cfg.output_multiplier, rs0.w.cfg.final_softcap,
-                                  rs0.d_df_pack_out.view()));
+    RankState& rs0 = ranks_[0];
+    HipStream& s0  = devs_[0]->compute_stream();
+    MGG_TRY(s0.download_async(rs0.d_df_pack_out.view(),
+                              rs0.h_download_buf.view(kDownloadPackOff, 33u * sizeof(int32_t)),
+                              33u * sizeof(int32_t)));
+    MGG_TRY(s0.synchronize_spin());
 
-    int32_t pack[33] = {};
-    MGG_TRY(s0.download_sync(rs0.d_df_pack_out.view(), pack, sizeof(pack)));
+    const auto* pack = reinterpret_cast<const int32_t*>(
+        static_cast<const uint8_t*>(rs0.h_download_buf.host_ptr()) + kDownloadPackOff);
     const uint32_t nk = static_cast<uint32_t>(std::clamp(pack[0], 0, static_cast<int32_t>(draft_k)));
     out->k = nk;
     out->ids.resize(nk);

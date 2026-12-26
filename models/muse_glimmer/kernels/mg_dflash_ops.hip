@@ -144,7 +144,8 @@ __global__ __launch_bounds__(128) void mg_df_qk_norm_rope_ring_kernel(
     const uint16_t* __restrict__ k_norm, uint16_t* __restrict__ q_out,
     uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring,
     uint32_t rows, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
-    uint32_t pos0, uint32_t ring_cap, float eps, float log_rope_theta) {
+    uint32_t pos0_val, const uint32_t* __restrict__ d_pos0, uint32_t ring_cap,
+    float eps, float log_rope_theta) {
     const uint32_t hd = blockIdx.x;
     const uint32_t r  = blockIdx.y;
     if (hd >= q_heads + kv_heads || r >= rows) return;
@@ -156,6 +157,7 @@ __global__ __launch_bounds__(128) void mg_df_qk_norm_rope_ring_kernel(
     const uint32_t wave = d >> 5;
     const bool     isq  = hd < q_heads;
     const uint32_t kvh  = isq ? 0u : (hd - q_heads);
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_val;
     const uint32_t pos  = pos0 + r;
     const uint32_t half = head_dim >> 1;
 
@@ -243,6 +245,144 @@ __global__ __launch_bounds__(128) void mg_df_block_attn_kernel(
     if (active) {
         out_buf[q_off + tid] = f2bf_rne((l_run > 0.0f) ? (o_acc / l_run) : 0.0f);
     }
+}
+
+__device__ __forceinline__ float4 df_ld_bf4_u2(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(bf2f(static_cast<uint16_t>(u.x & 0xFFFFu)),
+                       bf2f(static_cast<uint16_t>(u.x >> 16)),
+                       bf2f(static_cast<uint16_t>(u.y & 0xFFFFu)),
+                       bf2f(static_cast<uint16_t>(u.y >> 16)));
+}
+
+__device__ __forceinline__ void df_st_bf4_u2(uint16_t* p, float4 v) {
+    const uint32_t lo = static_cast<uint32_t>(f2bf_rne(v.x)) | (static_cast<uint32_t>(f2bf_rne(v.y)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(f2bf_rne(v.z)) | (static_cast<uint32_t>(f2bf_rne(v.w)) << 16);
+    *reinterpret_cast<uint2*>(p) = make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ uint32_t df_splitk_active(uint32_t n_vis) {
+    const uint32_t want = (n_vis + 63u) >> 6;
+    if (want <= 1u) return 1u;
+    return (want < kMgDfAttnMaxSplits) ? want : kMgDfAttnMaxSplits;
+}
+
+// IEEE-strict Wave32 Split-KV DFlash-2 Block Attention (`head_dim == 128`, 4 Q-heads per block).
+// Zero LDS barriers in KV loop, HipGraph-invariant via `d_pos0`.
+__global__ __launch_bounds__(128) void mg_df_block_attn_splitk_dh128_kernel(
+    const uint16_t* __restrict__ q_buf, const uint16_t* __restrict__ k_ring,
+    const uint16_t* __restrict__ v_ring, float* __restrict__ partial_f32,
+    uint32_t rows, uint32_t q_heads, uint32_t kv_heads, uint32_t pos0_val,
+    const uint32_t* __restrict__ d_pos0, uint32_t ring_cap, uint32_t window, bool is_causal) {
+    constexpr uint32_t kDh = 128u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h    = blockIdx.x * 4u + wave;
+    const uint32_t r    = blockIdx.y;
+    const uint32_t sp   = blockIdx.z;
+    if (h >= q_heads || r >= rows || sp >= kMgDfAttnMaxSplits) return;
+
+    const uint32_t pos0    = d_pos0 ? *d_pos0 : pos0_val;
+    const uint32_t pos_r   = pos0 + r;
+    const uint32_t lo_all  = (pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
+    const uint32_t hi_excl = is_causal ? (pos_r + 1u) : (pos0 + rows);
+    const uint32_t n_vis   = (hi_excl > lo_all) ? (hi_excl - lo_all) : 0u;
+    const uint32_t active  = df_splitk_active(n_vis);
+    if (sp >= active) return;
+
+    const uint32_t chunk = (n_vis + active - 1u) / active;
+    const uint32_t lo    = lo_all + sp * chunk;
+    const uint32_t hi    = (lo + chunk < hi_excl) ? (lo + chunk) : hi_excl;
+
+    const uint32_t kvh    = h / (q_heads / kv_heads);
+    const size_t   kv_dim = static_cast<size_t>(kv_heads) * kDh;
+    const uint32_t d0     = lane * 4u;
+    const size_t   q_off  = (static_cast<size_t>(r) * q_heads + h) * kDh + d0;
+    const float4   qv     = df_ld_bf4_u2(q_buf + q_off);
+    constexpr float kLog2E = 1.44269504088896340736f;
+    const float    scale_log2 = (1.0f / sqrtf(static_cast<float>(kDh))) * kLog2E;
+
+    float  m_run = df_neg_inf();
+    float  l_run = 0.0f;
+    float4 o_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint32_t kp = lo; kp < hi; ++kp) {
+        const size_t c_off = static_cast<size_t>(kp % ring_cap) * kv_dim + static_cast<size_t>(kvh) * kDh + d0;
+        const float4 kv    = df_ld_bf4_u2(k_ring + c_off);
+        const float4 vv    = df_ld_bf4_u2(v_ring + c_off);
+        const float  prod  = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+        const float  score = wave32_sum(prod) * scale_log2;
+        if (score > m_run) {
+            const float alpha = (m_run == df_neg_inf()) ? 0.0f : exp2f(m_run - score);
+            l_run   *= alpha;
+            o_acc.x *= alpha;
+            o_acc.y *= alpha;
+            o_acc.z *= alpha;
+            o_acc.w *= alpha;
+            m_run    = score;
+        }
+        const float p = exp2f(score - m_run);
+        l_run   += p;
+        o_acc.x  = fmaf(p, vv.x, o_acc.x);
+        o_acc.y  = fmaf(p, vv.y, o_acc.y);
+        o_acc.z  = fmaf(p, vv.z, o_acc.z);
+        o_acc.w  = fmaf(p, vv.w, o_acc.w);
+    }
+
+    const size_t p_off = ((static_cast<size_t>(r) * q_heads + h) * kMgDfAttnMaxSplits + sp) * kMgDfSplitStrideF;
+    *reinterpret_cast<float4*>(partial_f32 + p_off + d0) = o_acc;
+    if (lane == 0u) {
+        partial_f32[p_off + kDh]      = m_run;
+        partial_f32[p_off + kDh + 1u] = l_run;
+    }
+}
+
+__global__ __launch_bounds__(128) void mg_df_block_attn_combine_dh128_kernel(
+    const float* __restrict__ partial_f32, uint16_t* __restrict__ out_buf,
+    uint32_t rows, uint32_t q_heads, uint32_t pos0_val, const uint32_t* __restrict__ d_pos0,
+    uint32_t window, bool is_causal) {
+    constexpr uint32_t kDh = 128u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h    = blockIdx.x * 4u + wave;
+    const uint32_t r    = blockIdx.y;
+    if (h >= q_heads || r >= rows) return;
+
+    const uint32_t pos0    = d_pos0 ? *d_pos0 : pos0_val;
+    const uint32_t pos_r   = pos0 + r;
+    const uint32_t lo_all  = (pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
+    const uint32_t hi_excl = is_causal ? (pos_r + 1u) : (pos0 + rows);
+    const uint32_t n_vis   = (hi_excl > lo_all) ? (hi_excl - lo_all) : 0u;
+    const uint32_t active  = df_splitk_active(n_vis);
+
+    const uint32_t d0   = lane * 4u;
+    const size_t   base = (static_cast<size_t>(r) * q_heads + h) * kMgDfAttnMaxSplits * kMgDfSplitStrideF;
+
+    float  m_acc = df_neg_inf();
+    float  l_acc = 0.0f;
+    float4 o_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint32_t sp = 0u; sp < active; ++sp) {
+        const size_t p_off = base + static_cast<size_t>(sp) * kMgDfSplitStrideF;
+        const float  ms    = partial_f32[p_off + kDh];
+        const float  ls    = partial_f32[p_off + kDh + 1u];
+        if (ls <= 0.0f) continue;
+        const float4 os    = *reinterpret_cast<const float4*>(partial_f32 + p_off + d0);
+        const float  m_new = fmaxf(m_acc, ms);
+        const float  a_old = (m_acc == df_neg_inf()) ? 0.0f : exp2f(m_acc - m_new);
+        const float  a_new = exp2f(ms - m_new);
+        l_acc   = fmaf(l_acc, a_old, ls * a_new);
+        o_acc.x = fmaf(o_acc.x, a_old, os.x * a_new);
+        o_acc.y = fmaf(o_acc.y, a_old, os.y * a_new);
+        o_acc.z = fmaf(o_acc.z, a_old, os.z * a_new);
+        o_acc.w = fmaf(o_acc.w, a_old, os.w * a_new);
+        m_acc   = m_new;
+    }
+
+    const float  inv_l = (l_acc > 0.0f) ? (1.0f / l_acc) : 0.0f;
+    const size_t q_off = (static_cast<size_t>(r) * q_heads + h) * kDh + d0;
+    df_st_bf4_u2(out_buf + q_off,
+                 make_float4(o_acc.x * inv_l, o_acc.y * inv_l, o_acc.z * inv_l, o_acc.w * inv_l));
 }
 
 // ============================================================================
@@ -499,12 +639,65 @@ __global__ __launch_bounds__(256) void mg_df_top16_merge_kernel(
 }
 
 // ============================================================================
+// 6b. TP=2 P2P Top-16 Pack & Merge (enables single paired HipGraph for DFlash-2)
+// ============================================================================
+__global__ __launch_bounds__(256) void mg_df_top16_pack_p2p_kernel(
+    const int32_t* __restrict__ ids, const float* __restrict__ vals,
+    float* __restrict__ p2p_f32, uint32_t cnt, uint32_t rank) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= cnt) return;
+    if (rank == 0u) {
+        p2p_f32[i]               = df_sanitize(vals[i]);
+        p2p_f32[cnt + i]         = static_cast<float>(ids[i]);
+        p2p_f32[2u * cnt + i]    = 0.0f;
+        p2p_f32[3u * cnt + i]    = 0.0f;
+    } else {
+        p2p_f32[i]               = 0.0f;
+        p2p_f32[cnt + i]         = 0.0f;
+        p2p_f32[2u * cnt + i]    = df_sanitize(vals[i]);
+        p2p_f32[3u * cnt + i]    = static_cast<float>(ids[i]);
+    }
+}
+
+__global__ __launch_bounds__(32) void mg_df_top16_merge_tp2_kernel(
+    const float* __restrict__ p2p_f32, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals, uint32_t rows) {
+    const uint32_t row = blockIdx.x * 32u + threadIdx.x;
+    if (row >= rows) return;
+    const uint32_t cnt  = rows * kMgDfTopK;
+    const uint32_t base = row * kMgDfTopK;
+    const float*   v0   = p2p_f32 + base;
+    const float*   i0   = p2p_f32 + cnt + base;
+    const float*   v1   = p2p_f32 + 2u * cnt + base;
+    const float*   i1   = p2p_f32 + 3u * cnt + base;
+
+    uint32_t p0 = 0u, p1 = 0u;
+    for (uint32_t k = 0u; k < kMgDfTopK; ++k) {
+        const float   fv0   = (p0 < kMgDfTopK) ? df_sanitize(v0[p0]) : df_neg_inf();
+        const int32_t id0   = (p0 < kMgDfTopK) ? static_cast<int32_t>(i0[p0]) : -1;
+        const float   fv1   = (p1 < kMgDfTopK) ? df_sanitize(v1[p1]) : df_neg_inf();
+        const int32_t id1   = (p1 < kMgDfTopK) ? static_cast<int32_t>(i1[p1]) : -1;
+        const bool    take0 = (p1 >= kMgDfTopK) || (p0 < kMgDfTopK && df_better(fv0, id0, fv1, id1));
+        if (take0) {
+            out_ids[base + k]  = id0;
+            out_vals[base + k] = fv0;
+            ++p0;
+        } else {
+            out_ids[base + k]  = id1;
+            out_vals[base + k] = fv1;
+            ++p1;
+        }
+    }
+}
+
+// ============================================================================
 // 7. Sequential candidate selector (1 block of 256 threads)
 // ============================================================================
 __global__ __launch_bounds__(256) void mg_df_selector_kernel(
     const float* __restrict__ hp, const uint16_t* __restrict__ pcb,
     const uint16_t* __restrict__ scb, const int32_t* __restrict__ cid,
-    const float* __restrict__ cval, int32_t anchor, uint32_t draft_k, uint32_t vocab_size,
+    const float* __restrict__ cval, int32_t anchor_val, const int32_t* __restrict__ d_anchor,
+    uint32_t draft_k, uint32_t vocab_size,
     uint32_t rank, float mult, float cap, int32_t* __restrict__ out) {
     __shared__ float   ph[kMgDfMaxRank];
     __shared__ float   lj[kMgDfTopK];
@@ -519,7 +712,7 @@ __global__ __launch_bounds__(256) void mg_df_selector_kernel(
 
     for (uint32_t i = tid; i < 33u; i += 256u) out[i] = 0;
     if (tid == 0u) {
-        prev_s = anchor;
+        prev_s = d_anchor ? d_anchor[0] : anchor_val;
         stop_s = 0;
         nk_s   = 0;
     }
@@ -652,11 +845,14 @@ Status launch_mg_df_qk_norm_rope_ring(HipStream& stream, DeviceView q_in_bf16, D
                                       DeviceView k_ring_bf16, DeviceView v_ring_bf16,
                                       uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
                                       uint32_t head_dim, uint32_t pos0, uint32_t ring_cap,
-                                      float eps, float rope_theta) {
+                                      float eps, float rope_theta, DeviceView d_pos0) {
     if (rows == 0u) return Status::Ok();
     if (kv_heads == 0u || head_dim == 0u || head_dim > 128u || (head_dim & 1u) != 0u || ring_cap == 0u ||
         !std::isfinite(rope_theta) || !(rope_theta > 0.0f)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_qk_norm_rope_ring: invalid geometry");
+    }
+    if (d_pos0.dev_ptr && d_pos0.size < sizeof(uint32_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_qk_norm_rope_ring: d_pos0 too small");
     }
     const uint64_t kv_bytes   = static_cast<uint64_t>(rows) * kv_heads * head_dim * sizeof(uint16_t);
     const uint64_t ring_bytes = static_cast<uint64_t>(ring_cap) * kv_heads * head_dim * sizeof(uint16_t);
@@ -684,7 +880,9 @@ Status launch_mg_df_qk_norm_rope_ring(HipStream& stream, DeviceView q_in_bf16, D
                        static_cast<uint16_t*>(q_out_bf16.dev_ptr),
                        static_cast<uint16_t*>(k_ring_bf16.dev_ptr),
                        static_cast<uint16_t*>(v_ring_bf16.dev_ptr),
-                       rows, q_heads, kv_heads, head_dim, pos0, ring_cap, eps, std::log(rope_theta));
+                       rows, q_heads, kv_heads, head_dim, pos0,
+                       static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       ring_cap, eps, std::log(rope_theta));
     return hip_check("mg_df_qk_norm_rope_ring_kernel");
 }
 
@@ -713,6 +911,60 @@ Status launch_mg_df_block_attn(HipStream& stream, DeviceView q_bf16, DeviceView 
                        static_cast<uint16_t*>(out_bf16.dev_ptr),
                        rows, q_heads, kv_heads, head_dim, pos0, ring_cap, window, is_causal);
     return hip_check("mg_df_block_attn_kernel");
+}
+
+Status launch_mg_df_block_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceView k_ring_bf16,
+                                      DeviceView v_ring_bf16, DeviceView split_partial_f32,
+                                      DeviceView out_bf16, uint32_t rows, uint32_t q_heads,
+                                      uint32_t kv_heads, uint32_t head_dim, uint32_t pos0,
+                                      uint32_t ring_cap, uint32_t window, bool is_causal,
+                                      DeviceView d_pos0) {
+    if (rows == 0u) return Status::Ok();
+    if (head_dim != 128u || q_heads == 0u || kv_heads == 0u || (q_heads % kv_heads) != 0u ||
+        ring_cap == 0u || window == 0u ||
+        static_cast<uint64_t>(window) + rows > static_cast<uint64_t>(ring_cap) + 1ULL) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_block_attn_splitk: requires head_dim==128");
+    }
+    if (d_pos0.dev_ptr && d_pos0.size < sizeof(uint32_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_block_attn_splitk: d_pos0 too small");
+    }
+    const uint64_t q_bytes     = static_cast<uint64_t>(rows) * q_heads * head_dim * sizeof(uint16_t);
+    const uint64_t ring_bytes  = static_cast<uint64_t>(ring_cap) * kv_heads * head_dim * sizeof(uint16_t);
+    const uint64_t split_bytes = static_cast<uint64_t>(rows) * q_heads * kMgDfAttnMaxSplits *
+                                 kMgDfSplitStrideF * sizeof(float);
+    if (!q_bf16.dev_ptr || !k_ring_bf16.dev_ptr || !v_ring_bf16.dev_ptr ||
+        !split_partial_f32.dev_ptr || !out_bf16.dev_ptr ||
+        q_bf16.size < q_bytes || out_bf16.size < q_bytes ||
+        k_ring_bf16.size < ring_bytes || v_ring_bf16.size < ring_bytes ||
+        split_partial_f32.size < split_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_block_attn_splitk: buffer too small");
+    }
+    if (((reinterpret_cast<uintptr_t>(q_bf16.dev_ptr) | reinterpret_cast<uintptr_t>(k_ring_bf16.dev_ptr) |
+          reinterpret_cast<uintptr_t>(v_ring_bf16.dev_ptr) | reinterpret_cast<uintptr_t>(out_bf16.dev_ptr)) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(split_partial_f32.dev_ptr) & 15u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_block_attn_splitk: misaligned buffers");
+    }
+
+    const uint32_t hgroups = (q_heads + 3u) / 4u;
+    const uint32_t gx1     = kernels::avoid_2048_wave_stall(hgroups, rows * kMgDfAttnMaxSplits, 128u);
+    hipLaunchKernelGGL(mg_df_block_attn_splitk_dh128_kernel, dim3(gx1, rows, kMgDfAttnMaxSplits), dim3(128u), 0,
+                       raw_stream(stream),
+                       static_cast<const uint16_t*>(q_bf16.dev_ptr),
+                       static_cast<const uint16_t*>(k_ring_bf16.dev_ptr),
+                       static_cast<const uint16_t*>(v_ring_bf16.dev_ptr),
+                       static_cast<float*>(split_partial_f32.dev_ptr),
+                       rows, q_heads, kv_heads, pos0,
+                       static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       ring_cap, window, is_causal);
+    if (Status st = hip_check("mg_df_block_attn_splitk_dh128_kernel"); !st.ok()) return st;
+
+    const uint32_t gx2 = kernels::avoid_2048_wave_stall(hgroups, rows, 128u);
+    hipLaunchKernelGGL(mg_df_block_attn_combine_dh128_kernel, dim3(gx2, rows), dim3(128u), 0, raw_stream(stream),
+                       static_cast<const float*>(split_partial_f32.dev_ptr),
+                       static_cast<uint16_t*>(out_bf16.dev_ptr),
+                       rows, q_heads, pos0, static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       window, is_causal);
+    return hip_check("mg_df_block_attn_combine_dh128_kernel");
 }
 
 Status launch_mg_df_bf16_linear(HipStream& stream, DeviceView x_bf16, DeviceView w_bf16,
@@ -786,13 +1038,53 @@ Status launch_mg_df_top16(HipStream& stream, DeviceView logits_f32, DeviceView s
     return hip_check("mg_df_top16_merge_kernel");
 }
 
+Status launch_mg_df_top16_pack_p2p(HipStream& stream, DeviceView ids_i32, DeviceView vals_f32,
+                                   DeviceView p2p_f32, uint32_t rows, uint32_t rank) {
+    if (rows == 0u) return Status::Ok();
+    if (rank > 1u) return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_top16_pack_p2p: rank > 1");
+    const uint32_t cnt = rows * kMgDfTopK;
+    if (!ids_i32.dev_ptr || !vals_f32.dev_ptr || !p2p_f32.dev_ptr ||
+        ids_i32.size < static_cast<uint64_t>(cnt) * sizeof(int32_t) ||
+        vals_f32.size < static_cast<uint64_t>(cnt) * sizeof(float) ||
+        p2p_f32.size < static_cast<uint64_t>(cnt) * 4u * sizeof(float)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_top16_pack_p2p: buffer too small");
+    }
+    const uint32_t gx = kernels::avoid_2048_wave_stall((cnt + 255u) / 256u, 1u, 256u);
+    hipLaunchKernelGGL(mg_df_top16_pack_p2p_kernel, dim3(gx), dim3(256u), 0, raw_stream(stream),
+                       static_cast<const int32_t*>(ids_i32.dev_ptr),
+                       static_cast<const float*>(vals_f32.dev_ptr),
+                       static_cast<float*>(p2p_f32.dev_ptr), cnt, rank);
+    return hip_check("mg_df_top16_pack_p2p_kernel");
+}
+
+Status launch_mg_df_top16_merge_tp2(HipStream& stream, DeviceView p2p_f32, DeviceView out_ids_i32,
+                                    DeviceView out_vals_f32, uint32_t rows) {
+    if (rows == 0u) return Status::Ok();
+    const uint32_t cnt = rows * kMgDfTopK;
+    if (!p2p_f32.dev_ptr || !out_ids_i32.dev_ptr || !out_vals_f32.dev_ptr ||
+        p2p_f32.size < static_cast<uint64_t>(cnt) * 4u * sizeof(float) ||
+        out_ids_i32.size < static_cast<uint64_t>(cnt) * sizeof(int32_t) ||
+        out_vals_f32.size < static_cast<uint64_t>(cnt) * sizeof(float)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_top16_merge_tp2: buffer too small");
+    }
+    const uint32_t gx = (rows + 31u) / 32u;
+    hipLaunchKernelGGL(mg_df_top16_merge_tp2_kernel, dim3(gx), dim3(32u), 0, raw_stream(stream),
+                       static_cast<const float*>(p2p_f32.dev_ptr),
+                       static_cast<int32_t*>(out_ids_i32.dev_ptr),
+                       static_cast<float*>(out_vals_f32.dev_ptr), rows);
+    return hip_check("mg_df_top16_merge_tp2_kernel");
+}
+
 Status launch_mg_df_selector(HipStream& stream, DeviceView hp_f32, DeviceView pcb_bf16,
                              DeviceView scb_bf16, DeviceView cand_ids_i32, DeviceView cand_vals_f32,
                              int32_t anchor_token, uint32_t draft_k, uint32_t vocab_size,
                              uint32_t rank, float output_multiplier, float softcap,
-                             DeviceView out_pack_i32) {
+                             DeviceView out_pack_i32, DeviceView d_anchor_token) {
     if (draft_k == 0u || draft_k > 15u || rank == 0u || rank > kMgDfMaxRank || vocab_size == 0u) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_selector: invalid geometry");
+    }
+    if (d_anchor_token.dev_ptr && d_anchor_token.size < sizeof(int32_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_selector: d_anchor_token too small");
     }
     const uint64_t hp_bytes = static_cast<uint64_t>(draft_k) * rank * sizeof(float);
     const uint64_t cb_bytes = static_cast<uint64_t>(vocab_size) * rank * sizeof(uint16_t);
@@ -811,7 +1103,8 @@ Status launch_mg_df_selector(HipStream& stream, DeviceView hp_f32, DeviceView pc
                        static_cast<const uint16_t*>(scb_bf16.dev_ptr),
                        static_cast<const int32_t*>(cand_ids_i32.dev_ptr),
                        static_cast<const float*>(cand_vals_f32.dev_ptr),
-                       anchor_token, draft_k, vocab_size, rank, output_multiplier, softcap,
+                       anchor_token, static_cast<const int32_t*>(d_anchor_token.dev_ptr),
+                       draft_k, vocab_size, rank, output_multiplier, softcap,
                        static_cast<int32_t*>(out_pack_i32.dev_ptr));
     return hip_check("mg_df_selector_kernel");
 }

@@ -334,7 +334,7 @@ public:
         info.busy_chunk         = graph_->prefill_chunk();
         info.spec_max_k         = std::min<uint32_t>(cfg_.spec.max_draft_k, kDflashMaxDraftK);
         info.device_id          = cfg_.device_id;
-        info.hip_graphs_enabled = false;
+        info.hip_graphs_enabled = graph_->hip_graphs_enabled();
         info.model_arch         = "muse_glimmer";
         info.model_type         = "muse_glimmer";
         info.tp_size            = cfg_.tp_size;
@@ -676,7 +676,7 @@ Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engin
     MgGraphOptions gopts;
     gopts.max_slots       = std::max(1u, std::min(cfg.max_num_seqs, 4u));
     gopts.max_model_len   = std::max(cfg.max_model_len, ckpt.config.sliding_window);
-    gopts.prefill_chunk   = std::clamp(cfg.prefill_chunk, 16u, 256u);
+    gopts.prefill_chunk   = std::clamp(cfg.prefill_chunk, 16u, 1024u);
     gopts.max_verify_rows = 16u;
 
     std::unique_ptr<HipDevice>        dev1;

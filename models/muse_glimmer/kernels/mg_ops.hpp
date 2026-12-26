@@ -10,6 +10,9 @@
 
 namespace magneto::muse_glimmer {
 
+inline constexpr uint32_t kMgAttnMaxSplits    = 16u;
+inline constexpr uint32_t kMgAttnSplitStrideF = 130u; // 128 O dims + m + l
+
 // Weightless RMSNorm on BF16 rows: out[r, i] = bf16((x[r, i] / sqrt(mean(x^2) + eps)) * scale).
 Status launch_mg_rmsnorm_noscale(HipStream& stream, DeviceView x_bf16, DeviceView out_bf16,
                                  uint32_t rows, uint32_t cols, float eps, float scale);
@@ -29,9 +32,10 @@ Status launch_mg_standard_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceVi
                                   DeviceView out_bf16, uint32_t rows, uint32_t cols, float eps);
 
 // Fused weightless QK RMSNorm (with optional qk_scale_factor on Q) + conditional NeoX RoPE (SWA layers only).
+// When `d_pos0` is valid, reads `*d_pos0` on the device (HipGraph-invariant); otherwise uses host `pos0`.
 Status launch_mg_qk_norm_rope(HipStream& stream, DeviceView x_bf16, uint32_t rows, uint32_t num_heads,
                               uint32_t head_dim, uint32_t pos0, float eps, float qk_scale,
-                              float rope_theta, bool apply_rope);
+                              float rope_theta, bool apply_rope, DeviceView d_pos0 = {});
 
 // Gated attention output: out[i] = bf16(f32(attn[i]) * sigmoid(f32(gate[i]))).
 Status launch_mg_gated_sigmoid_mul(HipStream& stream, DeviceView attn_bf16, DeviceView gate_bf16,
@@ -70,10 +74,11 @@ Status launch_mg_dequant_nvfp4_to_bf16(HipStream& stream, DeviceView weight_u8,
 
 // Writes `rows` K & V rows `[rows, num_kv_heads, head_dim]` into cache starting at logical position `pos0`.
 // When `is_ring` is true (SWA layers), writes at slot `(pos0 + r) % cache_cap`; else linear `pos0 + r`.
+// When `d_pos0` is valid, reads `*d_pos0` on the device (HipGraph-invariant).
 Status launch_mg_kv_write(HipStream& stream, DeviceView k_step_bf16, DeviceView v_step_bf16,
                           DeviceView k_cache_bf16, DeviceView v_cache_bf16, uint32_t rows,
                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
-                          uint32_t cache_cap, bool is_ring);
+                          uint32_t cache_cap, bool is_ring, DeviceView d_pos0 = {});
 
 // Causal GQA attention + fused `sigmoid(gate)` output over historical KV cache + current step KV.
 // For row `r` (logical position `pos = pos0 + r`):
@@ -87,6 +92,19 @@ Status launch_mg_gqa_attn(HipStream& stream, DeviceView q_bf16, DeviceView gate_
                           DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
                           uint32_t cache_cap, uint32_t sliding_window, bool is_full);
+
+// IEEE-strict Split-KV Wave32 GQA decode/verify attention + fused `sigmoid(gate)` (`head_dim == 128`).
+// Zero LDS barriers in KV loop, 4 Q-heads per block sharing L0 KV loads, fixed upper-bound `kMgAttnMaxSplits`
+// grid with 1-instruction early exit (HipGraph-invariant via `d_pos0`). Split boundaries depend ONLY on
+// `(start_kp, pos)` -> 100% 0-bit-diff rows-exact between `R=1` decode and `R=2..16` speculative verify!
+// `split_partial_f32` must hold `rows * num_heads * kMgAttnMaxSplits * kMgAttnSplitStrideF` floats.
+Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
+                                 DeviceView k_step_bf16, DeviceView v_step_bf16,
+                                 DeviceView k_cache_bf16, DeviceView v_cache_bf16,
+                                 DeviceView split_partial_f32, DeviceView out_bf16,
+                                 uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads,
+                                 uint32_t head_dim, uint32_t pos0, uint32_t cache_cap,
+                                 uint32_t sliding_window, bool is_full, DeviceView d_pos0 = {});
 
 // Deterministic greedy argmax per row over F32 logits `[rows, vocab_local]` (NaN -> -inf, ties prefer lowest ID).
 // Writes global token ID `vocab_offset + best_col` into `out_ids_i32[rows]` and value into `out_vals_f32[rows]`.
