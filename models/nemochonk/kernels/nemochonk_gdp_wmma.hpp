@@ -73,4 +73,70 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
                                            uint32_t num_heads, uint32_t num_householder, uint32_t dk, uint32_t dv,
                                            float l2_eps);
 
+// =====================================================================================================================
+// [NC-W5] 2-pass chunk-parallel WY prefill (H_r = 3, dk = 128, dv = 64)
+// =====================================================================================================================
+// The 1-pass kernel above serializes every chunk of a (seq, head) in one block, so a single-sequence prefill only fills
+// num_heads blocks. W5 moves everything that does not depend on S into a chunk-parallel pass:
+//
+//   pass 1  k_nc_gdp_wy_prep : grid (chunk slots [+ stall padding], nh), 128 threads, one (chunk, head) per block
+//   pass 2  k_nc_gdp_wy_scan : grid (nh * 4 [+ stall padding], num_seqs), 128 threads, one (seq, head, 16 v rows) per block
+//
+// Chunks are 16 tokens (M = 48 sub-steps), aligned to the start of each sequence; only the last one may be short. With G,
+// L and A = (I + L)^{-1} as above, B = diag(beta), D = diag(e^G rk) and P the q x k output coupling:
+//   R  = V_raw - D (K_raw S^T)                       (subtract BEFORE the solve, like the recurrent step's v - S k)
+//   V' = (A B) R        O = diag(e^{G_jt} rq / sqrt(dk)) (Q_raw S^T) + (P A B) R
+//   S^T <- e^{G_last} S^T + K_raw^T diag(e^{G_last - G_i} rk_i) V'
+// Pass 1 therefore stores only the stacked [A B ; P A B] (64 x 48: 9 non-zero 16 x 16 F32 tiles) plus G [16], rk [48] and
+// rq [16]: kNcGdpW5RecordBytes per (chunk, head). There is no W, U or scaled-K buffer (F32 W + U + P alone would be 39,936 B);
+// pass 2 rereads raw BF16 k / q / v.
+//
+// Precision: an FP32 operand x is split as x = hi + mi + lo with three BF16 parts, which is exact for normal floats (8 bits
+// each). Products with raw BF16 k / q are then exact, and F32 x F32 products keep the 6 leading terms (~2^-26 relative), so
+// the FP32 accumulation is the dominant rounding error. The 1-pass kernel keeps ~16 operand bits (hi, lo).
+//
+// tok_state_out: chunk boundaries never move. V' is causal (row i depends only on sub-steps <= i), so the state after token
+// t of a chunk is the same update truncated to sub-steps i <= 3 t + 2 with G_last replaced by G_t. Every marked token costs
+// one extra state update in pass 2. In-place records (seq_state_in[s] == tok_state_out[t]) are safe: each wave reads its
+// own state elements before it writes them. seq_state_in < 0 starts from zero.
+
+inline constexpr uint32_t kNcGdpW5ChunkTokens = 16u;    // tokens per chunk (48 sub-steps)
+inline constexpr uint32_t kNcGdpW5VSplits     = 4u;     // pass-2 blocks per (seq, head), 16 state rows each
+inline constexpr uint64_t kNcGdpW5RecordBytes = 9600u;  // per (chunk slot, head): 9 x 1024 B tiles + 320 B gates, 64 B aligned
+
+inline constexpr bool nc_gdp_wmma_w5_supported(uint32_t num_householder, uint32_t dk, uint32_t dv) noexcept {
+    return dk == 128u && dv == 64u && num_householder == 3u;
+}
+
+// Upper bound of sum_s ceil(len_s / 16) over any split of num_tokens tokens into num_seqs sequences.
+inline constexpr uint64_t nc_gdp_wy_w5_chunk_slots(uint32_t num_tokens, uint32_t num_seqs) noexcept {
+    return (uint64_t(num_tokens) + uint64_t(kNcGdpW5ChunkTokens - 1u) * num_seqs) / kNcGdpW5ChunkTokens;
+}
+
+// Device workspace for any launch with num_tokens <= max_tokens, num_heads <= max_nh and num_seqs <= max_seqs. Contents are
+// scratch (no initialization needed, nothing survives a launch), so one buffer per device can serve every GDP layer.
+//   (2048, 12, 1) = 14,745,600 B (14.06 MiB)      (2048, 24, 1) = 29,491,200 B (28.13 MiB)
+inline constexpr uint64_t nc_gdp_wy_w5_workspace_bytes(uint32_t max_tokens, uint32_t max_nh, uint32_t max_seqs) noexcept {
+    return nc_gdp_wy_w5_chunk_slots(max_tokens, max_seqs) * max_nh * kNcGdpW5RecordBytes;
+}
+static_assert(nc_gdp_wy_w5_workspace_bytes(2048u, 12u, 1u) == 14745600u);
+static_assert(nc_gdp_wy_w5_workspace_bytes(2048u, 24u, 1u) == 29491200u);
+
+// MAGNETO_NC_GDP_WMMA_W5 (default 1; exactly "0" = off, read once). Off: launch_nc_gdp_prefill_wmma_w5 returns Unsupported
+// before enqueuing anything, so callers fall back to launch_gdp_householder_step.
+bool nc_gdp_wmma_w5_enabled() noexcept;
+// Test override: < 0 = environment / default, 0 = off, > 0 = on.
+void nc_set_gdp_wmma_w5_override_for_test(int mode) noexcept;
+
+// Same tensors, layouts and state contract as launch_gdp_householder_step, plus a 16 B aligned workspace of at least
+// nc_gdp_wy_w5_workspace_bytes(num_tokens, num_heads, num_seqs) bytes that overlaps no other argument. Enqueues both passes
+// on `stream`; HipGraph-capturable (fixed grids, no host reads). Unsupported: knob off or geometry; InvalidArgument: small /
+// unaligned views. Neither enqueues any work. num_tokens == 0 is a no-op.
+Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, DeviceView k_bf16, DeviceView v_bf16,
+                                     DeviceView decay_bf16, DeviceView beta_bf16, DeviceView a_log_f32,
+                                     DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
+                                     DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
+                                     DeviceView workspace, uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
+                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps);
+
 } // namespace magneto::nemochonk

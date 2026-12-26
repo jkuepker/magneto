@@ -4,6 +4,8 @@
 #include "nemochonk_state.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -380,6 +382,201 @@ bool NemoChonkStatePool::has_snapshot(uint32_t slot) const noexcept {
 
 uint32_t NemoChonkStatePool::snapshot_len(uint32_t slot) const noexcept {
     return slot < cfg_.num_slots ? slots_[slot].snap_len : 0u;
+}
+
+// ============================================================================
+// Prefix export / import
+// ============================================================================
+namespace {
+
+// Streams device <-> host copies of one rank through its pinned staging buffer: copies are queued back to back on the
+// stream and drained (synchronize + memcpy) whenever the buffer fills up and at finish().
+class StagedCopy {
+public:
+    StagedCopy(HipStream& st, PinnedBuffer& stage) : st_(st), stage_(stage) {}
+
+    Status download(DeviceView src, uint8_t* dst, uint64_t bytes) {
+        while (bytes > 0u) {
+            if (used_ == stage_.size() || n_ == kMaxPending) {
+                if (Status s = finish(); !s.ok()) return s;
+            }
+            const uint64_t n = std::min<uint64_t>(bytes, stage_.size() - used_);
+            if (Status s = st_.download_async(src.slice(0, n), stage_.view(used_, n), n); !s.ok()) return s;
+            pend_[n_++] = Pending{dst, used_, n};
+            used_ += n;
+            src = src.slice(n, src.size - n);
+            dst += n;
+            bytes -= n;
+        }
+        return Status::Ok();
+    }
+
+    Status upload(const uint8_t* src, DeviceView dst, uint64_t bytes) {
+        while (bytes > 0u) {
+            if (used_ == stage_.size()) {
+                if (Status s = finish(); !s.ok()) return s;
+            }
+            const uint64_t   n  = std::min<uint64_t>(bytes, stage_.size() - used_);
+            const PinnedView pv = stage_.view(used_, n);
+            std::memcpy(pv.host_ptr, src, n);
+            if (Status s = st_.upload_async(pv, dst.slice(0, n), n); !s.ok()) return s;
+            used_ += n;
+            src += n;
+            dst = dst.slice(n, dst.size - n);
+            bytes -= n;
+        }
+        return Status::Ok();
+    }
+
+    Status finish() {
+        if (Status s = st_.synchronize(); !s.ok()) return s;
+        for (uint32_t i = 0; i < n_; ++i) std::memcpy(pend_[i].dst, stage_.view(pend_[i].off).host_ptr, pend_[i].bytes);
+        n_    = 0;
+        used_ = 0;
+        return Status::Ok();
+    }
+
+private:
+    struct Pending {
+        uint8_t* dst   = nullptr;
+        uint64_t off   = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr uint32_t kMaxPending = 64;
+    HipStream&                       st_;
+    PinnedBuffer&                    stage_;
+    std::array<Pending, kMaxPending> pend_{};
+    uint32_t                         n_    = 0;
+    uint64_t                         used_ = 0;
+};
+
+// One per-row KV array of a DSA layer: slab offset inside `RankBuffers::kv` and bytes per cached row.
+struct KvKind {
+    uint64_t slab      = 0;
+    uint64_t row_bytes = 0;
+};
+
+} // namespace
+
+uint64_t NemoChonkStatePool::prefix_payload_bytes(uint32_t len) const noexcept {
+    const uint64_t row = 2ull * cfg_.dsa_kv_heads * cfg_.dsa_head_dim * cfg_.kv_elem_bytes() +
+                         uint64_t(cfg_.index_head_dim) * cfg_.kv_elem_bytes() + (cfg_.kv_fp8 ? 12u : 0u);
+    return cfg_.tp * (cfg_.gdp_state_record_bytes() + cfg_.gdp_conv_record_bytes()) +
+           uint64_t(len) * row * cfg_.num_dsa_layers;
+}
+
+Status NemoChonkStatePool::export_slot_prefix(uint32_t slot, std::span<PinnedBuffer> stage, std::span<uint8_t> out,
+                                              uint32_t partial_layer, uint32_t partial_rows) {
+    if (Status st = check_slot(slot, "export_slot_prefix"); !st.ok()) return st;
+    const SlotHost& s   = slots_[slot];
+    const uint32_t  len = s.seq_len;
+    if (len == 0u || !s.state_valid) return bad("export_slot_prefix: empty slot");
+    if (uint64_t(s.pages.size()) * cfg_.page_tokens < len) return bad("export_slot_prefix: seq_len beyond pages");
+    if (stage.size() != cfg_.tp) return bad("export_slot_prefix: one staging buffer per rank");
+    for (const PinnedBuffer& b : stage) {
+        if (!b.valid()) return bad("export_slot_prefix: invalid staging buffer");
+    }
+    if (out.size() != prefix_payload_bytes(len)) return bad("export_slot_prefix: output size mismatch");
+
+    const uint64_t st_b = cfg_.gdp_state_record_bytes(), cv_b = cfg_.gdp_conv_record_bytes();
+    uint8_t*       dst  = out.data();
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        if (Status st = devices_[r]->set_current(); !st.ok()) return st;
+        StagedCopy c(devices_[r]->compute_stream(), stage[r]);
+        if (st_b > 0u) {
+            if (Status st = c.download(ranks_[r].gdp_state.view(s.cur * st_b, st_b), dst, st_b); !st.ok()) return st;
+        }
+        if (cv_b > 0u) {
+            if (Status st = c.download(ranks_[r].gdp_conv.view(s.cur * cv_b, cv_b), dst + st_b, cv_b); !st.ok()) {
+                return st;
+            }
+        }
+        if (Status st = c.finish(); !st.ok()) return st;
+        dst += st_b + cv_b;
+    }
+
+    if (Status st = devices_[0]->set_current(); !st.ok()) return st;
+    StagedCopy     c(devices_[0]->compute_stream(), stage[0]);
+    const uint64_t krow  = uint64_t(cfg_.dsa_kv_heads) * cfg_.dsa_head_dim * cfg_.kv_elem_bytes();
+    const uint64_t ikrow = uint64_t(cfg_.index_head_dim) * cfg_.kv_elem_bytes();
+    for (uint32_t l = 0; l < cfg_.num_dsa_layers; ++l) {
+        const KvKind   kinds[6] = {{k_slab_offset(l), krow},          {v_slab_offset(l), krow},
+                                   {ik_slab_offset(l), ikrow},        {scale_slab_offset(0u, l), 4u},
+                                   {scale_slab_offset(1u, l), 4u},    {scale_slab_offset(2u, l), 4u}};
+        const uint32_t nkind    = cfg_.kv_fp8 ? 6u : 3u;
+        const uint32_t valid    = l == partial_layer ? std::min(partial_rows, len) : len;
+        for (uint32_t k = 0; k < nkind; ++k) {
+            const uint64_t rb = kinds[k].row_bytes;
+            for (uint32_t row = 0; row < len; row += cfg_.page_tokens) {
+                const uint32_t rows = std::min(cfg_.page_tokens, len - row);
+                const uint32_t good = valid > row ? std::min(rows, valid - row) : 0u;
+                const uint64_t page = uint64_t(s.pages[row / cfg_.page_tokens]) * cfg_.page_tokens * rb;
+                if (good > 0u) {
+                    if (Status st = c.download(ranks_[0].kv.view(kinds[k].slab + page, good * rb), dst, good * rb);
+                        !st.ok()) {
+                        return st;
+                    }
+                }
+                if (good < rows) std::memset(dst + good * rb, 0, uint64_t(rows - good) * rb);
+                dst += uint64_t(rows) * rb;
+            }
+        }
+    }
+    return c.finish();
+}
+
+Status NemoChonkStatePool::import_slot_prefix(uint32_t slot, uint32_t len, std::span<PinnedBuffer> stage,
+                                              std::span<const uint8_t> data) {
+    if (Status st = check_slot(slot, "import_slot_prefix"); !st.ok()) return st;
+    if (len == 0u) return bad("import_slot_prefix: len must be > 0");
+    if (stage.size() != cfg_.tp) return bad("import_slot_prefix: one staging buffer per rank");
+    for (const PinnedBuffer& b : stage) {
+        if (!b.valid()) return bad("import_slot_prefix: invalid staging buffer");
+    }
+    if (data.size() != prefix_payload_bytes(len)) return bad("import_slot_prefix: payload size mismatch");
+    if (Status st = ensure_capacity(slot, len); !st.ok()) return st;
+
+    SlotHost& s   = slots_[slot];
+    s.seq_len     = 0;
+    s.state_valid = false;
+
+    const uint64_t st_b = cfg_.gdp_state_record_bytes(), cv_b = cfg_.gdp_conv_record_bytes();
+    const uint64_t krow  = uint64_t(cfg_.dsa_kv_heads) * cfg_.dsa_head_dim * cfg_.kv_elem_bytes();
+    const uint64_t ikrow = uint64_t(cfg_.index_head_dim) * cfg_.kv_elem_bytes();
+    const uint8_t* kv    = data.data() + cfg_.tp * (st_b + cv_b);
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        if (Status st = devices_[r]->set_current(); !st.ok()) return st;
+        StagedCopy     c(devices_[r]->compute_stream(), stage[r]);
+        const uint8_t* src = data.data() + r * (st_b + cv_b);
+        if (st_b > 0u) {
+            if (Status st = c.upload(src, ranks_[r].gdp_state.view(s.cur * st_b, st_b), st_b); !st.ok()) return st;
+        }
+        if (cv_b > 0u) {
+            if (Status st = c.upload(src + st_b, ranks_[r].gdp_conv.view(s.cur * cv_b, cv_b), cv_b); !st.ok()) return st;
+        }
+        src = kv;
+        for (uint32_t l = 0; l < cfg_.num_dsa_layers; ++l) {
+            const KvKind   kinds[6] = {{k_slab_offset(l), krow},       {v_slab_offset(l), krow},
+                                       {ik_slab_offset(l), ikrow},     {scale_slab_offset(0u, l), 4u},
+                                       {scale_slab_offset(1u, l), 4u}, {scale_slab_offset(2u, l), 4u}};
+            const uint32_t nkind    = cfg_.kv_fp8 ? 6u : 3u;
+            for (uint32_t k = 0; k < nkind; ++k) {
+                const uint64_t rb = kinds[k].row_bytes;
+                for (uint32_t row = 0; row < len; row += cfg_.page_tokens) {
+                    const uint64_t bytes = uint64_t(std::min(cfg_.page_tokens, len - row)) * rb;
+                    const uint64_t page  = uint64_t(s.pages[row / cfg_.page_tokens]) * cfg_.page_tokens * rb;
+                    if (Status st = c.upload(src, ranks_[r].kv.view(kinds[k].slab + page, bytes), bytes); !st.ok()) {
+                        return st;
+                    }
+                    src += bytes;
+                }
+            }
+        }
+        if (Status st = c.finish(); !st.ok()) return st;
+    }
+    s.seq_len     = len;
+    s.state_valid = true;
+    return Status::Ok();
 }
 
 // ============================================================================

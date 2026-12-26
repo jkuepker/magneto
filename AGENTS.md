@@ -47,18 +47,18 @@ Authoritative docs: `docs/plans/2026-12-04-architecture.md` (spec), `STATE.md` (
 
 ## 4. `tatooine` & `fleetq` Discipline
 
-`tatooine` has **no host `/opt/rocm`** and runs production `radiance` (`systemd --user`, TP=2, ~31 GB/card, `:8080`). Never disturb it outside a held `fleetq` slot.
+`tatooine` has **no host `/opt/rocm`** and runs production `magneto-pm` (`systemd --user`, NemoChonk-Nano-95B TP=2, ~30 GB/card, `:8080`, fleet role `pm`). Never disturb it outside a held `fleetq` slot.
 
 - **Author on `endor`** (`/opt/code/magneto`); sync to `tatooine:/data/src/magneto`.
-- **Model paths:** `/data/models/magneto/{weights,fitq,fitq_vectors,golden}` (inkling2), `/data/models/intarsia/Inkling-2-Mini` (tokenizer), `/data/models/magneto/qwen4/Qwen4-35B-A3B-FP8` (Qwen4, staged in Phase 2).
+- **Model paths:** `/data/models/magneto/{weights,fitq,fitq_vectors,golden}` (inkling2), `/data/models/intarsia/Inkling-2-Mini` (tokenizer), `/data/models/magneto/qwen4/Qwen4-35B-A3B-FP8` (Qwen4, staged in Phase 2), `/data/models/magneto/nemochonk/NemoChonk-Nano-95B-A7B-Preview` (production PM).
 - **CPU builds/tests (`scripts/tatooine_sync_build.sh`):** `rsync` + CMake/Ninja + `ctest -L cpu` inside `magneto-rocm-dev:rocm10.2.0` **WITHOUT `--device /dev/kfd` or `/dev/dri`**, under `fleetq run --host tatooine-r9700 --load cpu --mem 0`.
 - **GPU runs (`scripts/tatooine_gpu_run.sh`):**
-  1. Hold a `fleetq` GPU slot with `--takes-down radiance --mem 30 --expect <MIN>`:
+  1. Hold a `fleetq` GPU slot with `--takes-down pm --mem 30 --expect <MIN>`:
      - 1x: `--host tatooine-r9700` (`HIP_VISIBLE_DEVICES=0`)
      - 2x: `--host tatooine-r9700,tatooine-r9700-2` (`--dual-gpu`; `HIP_VISIBLE_DEVICES=0,1`, `ROCR_VISIBLE_DEVICES=0,1`)
-  2. Stop `radiance` (`systemctl --user stop radiance`) before the container starts.
+  2. Stop `magneto-pm` (`systemctl --user stop magneto-pm`) before the container starts.
   3. Container flags: `--device /dev/kfd --device /dev/dri --group-add render --group-add video --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1`.
-  4. **ALWAYS** install an `EXIT` trap that runs `systemctl --user start radiance` and polls `http://127.0.0.1:8080/v1/models` until healthy before the slot is released. Never edit the trap out of the scripts.
+  4. **ALWAYS** install an `EXIT` trap that runs `systemctl --user start magneto-pm` and polls `http://127.0.0.1:8080/v1/models` until healthy before the slot is released. Never edit the trap out of the scripts.
 - Never write into `/data/models/*` from a GPU container (mounted `:ro`); staging is a separate, explicit CPU-slot step.
 
 ## 5. Module Layout (`core/` vs `models/<arch>/`)
@@ -103,7 +103,7 @@ A phase is not done until every gate for every touched arch passes on `tatooine`
 - **`localeval`:** official `localeval speed` + `localeval quality --bench gsm8k --limit 25 --pin-gsm8k` logged to `unanimis`; quality target set from the HF/vLLM reference score at Phase 2 exit.
 
 ### 6.3 Both arches
-- `-Wall -Wextra -Werror` clean; 100% kernels `PRIV=0, VSP=0, SSP=0`; `ctest -L cpu` and `ctest -L gpu` all PASS; `radiance` healthy after every GPU slot.
+- `-Wall -Wextra -Werror` clean; 100% kernels `PRIV=0, VSP=0, SSP=0`; `ctest -L cpu` and `ctest -L gpu` all PASS; `magneto-pm` healthy after every GPU slot.
 
 ## 7. Mandatory Live Stats & Quality Scoreboard
 

@@ -8,10 +8,13 @@
 #include "nemochonk/weights_nemochonk.hpp"
 #include "nemochonk_dsa_moe.hpp"
 #include "nemochonk_gdp_wmma.hpp"
+#include "nemochonk_head_screen_4b.hpp"
 #include "nemochonk_linear.hpp"
 #include "nemochonk_mqa_wmma.hpp"
 #include "nemochonk_mtp_ops.hpp"
 #include "nemochonk_p2p.hpp"
+#include "nemochonk_trunk_w6_wmma.hpp"
+#include "nemochonk_trunk_wmma.hpp"
 #include "nemochonk_wide_gdp.hpp"
 
 #include <algorithm>
@@ -171,6 +174,16 @@ inline Status gdp_householder_wmma(HipStream& st, const DeviceView& q, const Dev
                                                d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
 }
 
+// [NC-W5] 2-pass chunk-parallel WY prefill on BF16 WMMA (drop-in for gdp_householder; needs scratch workspace).
+inline Status gdp_householder_wmma_w5(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                                      const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
+                                      const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out,
+                                      const DeviceView& workspace, uint32_t nh, uint32_t hr) {
+    return launch_nc_gdp_prefill_wmma_w5(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
+                                         d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, workspace, d.num_tokens,
+                                         d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+}
+
 inline Status gdp_gated_rmsnorm(HipStream& st, const DeviceView& o, const DeviceView& gate, const DeviceView& w,
                                 const DeviceView& out, uint32_t T, uint32_t nh, uint32_t hd, float eps) {
     return launch_gdp_gated_rmsnorm(st, o, gate, w, out, T, nh, hd, eps);
@@ -191,6 +204,15 @@ inline Status mxfp4_moe_forward(HipStream& st, const DeviceView& z, const Device
                                 uint32_t E, uint32_t k, uint32_t latent, uint32_t inter_local, float clamp) {
     return launch_mxfp4_moe_forward(st, z, b.moe_w1_blocks, b.moe_w1_scales, b.moe_w2_blocks, b.moe_w2_scales, ids, w,
                                     workspace, out, T, E, k, latent, inter_local, clamp);
+}
+
+// [NC-W5] small-M (2 <= T <= 32) expert-deduplicated MXFP4 MoE (0-bit-diff vs mxfp4_moe_forward).
+inline Status mxfp4_moe_small_dedup(HipStream& st, const DeviceView& z, const DeviceView& ids, const DeviceView& w,
+                                    const NcBlockViews& b, const DeviceView& workspace,
+                                    const DeviceView& dedup_scratch, const DeviceView& out, uint32_t T, uint32_t E,
+                                    uint32_t k, uint32_t latent, uint32_t inter_local, float clamp) {
+    return launch_mxfp4_moe_small_dedup(st, z, b.moe_w1_blocks, b.moe_w1_scales, b.moe_w2_blocks, b.moe_w2_scales, ids,
+                                        w, workspace, dedup_scratch, out, T, E, k, latent, inter_local, clamp);
 }
 
 inline Status mxfp4_moe_forward_grouped(HipStream& st, const DeviceView& z, const DeviceView& ids, const DeviceView& w,
@@ -238,10 +260,10 @@ inline Status dsa_indexer_topk(HipStream& st, const DeviceView& qi, const Device
 // `topk_pos` empty => exact dense attention over [0, pos_t] for every row.
 inline Status dsa_sparse_mqa(HipStream& st, const DeviceView& q, const NcDsaCacheView& c, const NcStepDesc& d,
                              const DeviceView& topk_pos, const DeviceView& out, uint32_t nq, uint32_t hd,
-                             uint32_t topk) {
+                             uint32_t topk, const DeviceView& splitk_scratch = {}) {
     const float scale = 1.0f / std::sqrt(float(hd));
     return launch_dsa_sparse_mqa(st, q, c.k, c.v, c.page_table, d.tok_slot, d.tok_pos, topk_pos, out, d.num_tokens,
-                                 c.max_pages_per_slot, c.page_tokens, nq, hd, topk, scale, c.ks, c.vs);
+                                 c.max_pages_per_slot, c.page_tokens, nq, hd, topk, scale, c.ks, c.vs, splitk_scratch);
 }
 
 // [NC-W4] BF16-WMMA prefill MQA: drop-in for dsa_sparse_mqa (same contract, prefill gates).
@@ -930,6 +952,8 @@ uint64_t nc_graph_key(uint32_t T, uint32_t R, bool sparse, uint32_t stride) noex
 constexpr uint32_t kNcGraphMaxRows = kNcMaxBatchSeqs * kNcExactMaxRows;
 // Graph-key tag of MTP steps (trunk keys never set bit 63: stride <= 2^31).
 constexpr uint64_t kNcGraphKeyMtp = uint64_t(1) << 63;
+// [NC-W5] Graph-key tag for trunk steps that use HeadScreen directly (compute `am`, skip full `logits`).
+constexpr uint64_t kNcGraphKeyHs  = uint64_t(1) << 62;
 
 } // namespace
 
@@ -951,8 +975,14 @@ struct NemoChonkGraph::Workspace {
     // h2, the TP = 1 second mtp_linear partial, and the next-depth normed h.
     DeviceView mtp_hn, mtp_hin, mtp_en, mtp_x0, mtp_h1, mtp_h2, mtp_p, mtp_hnext;
     DeviceView am;                                                    // device argmax: I32 ids [rows_capp] | F32 vals
-    // [NC-W4] trunk W8A8 prefill (trunk_fp8_w4): per-row E4M3FN activations U8 [mp, max_k] + F32 scales [mp].
+    // [NC-W4] trunk W8A8 prefill (trunk_fp8_w4 / trunk_fp8_w5): per-row E4M3FN activations U8 [mp, max_k] + F32 scales [mp].
     DeviceView x_fp8, x_scale;
+    // [NC-W5] scratch views (aliased onto moe_ws whenever moe_ws is large enough so mp stays 2048).
+    DeviceView   gdp_wy_ws;
+    DeviceView   mqa_splitk_ws;
+    DeviceView   moe_dedup_ws;
+    DeviceView   hs_scratch;
+    DeviceBuffer hs_table;   // persistent 2-bit FP8 HeadScreen table (~98.5 MiB/rank when enabled)
     // [nc-w4-mtp-chain] device drafts I32 [kNcMtpMaxDepth * max_seqs] (column-major, one D2H per chain).
     DeviceView chain_out;
     PinnedBuffer chain_host;                                          // D2H chain drafts
@@ -1034,6 +1064,19 @@ struct NemoChonkGraph::Impl {
     bool mqa_wmma_w4  = true;   // MAGNETO_NC_MQA_WMMA_W4: DSA MQA prefill on BF16 WMMA
     bool moe_fp8_w4   = true;   // MAGNETO_NC_MOE_FP8_W4: grouped MoE prefill on FP8 WMMA
     bool trunk_fp8_w4 = false;  // MAGNETO_NC_TRUNK_FP8_W4 (opt-in): W8A8 hipBLASLt GEMMs (pruned: ROCm 10.2 gfx1201 non-determinism/hangs + 2048->1984 chunk shrink)
+    // ---- Phase 2 Wave 5 knobs (read ONCE at create(); default on) ----
+    bool gdp_wmma_w5       = true;  // MAGNETO_NC_GDP_WMMA_W5: 2-pass parallel chunked WY GDP BF16-WMMA prefill
+    bool trunk_fp8_w5      = true;  // MAGNETO_NC_TRUNK_FP8_W5: deterministic native FP8xFP8 WMMA trunk prefill
+    bool mqa_splitk_w5     = true;  // MAGNETO_NC_MQA_SPLITK_W5: Split-K DSA decode MQA (T <= 16)
+    bool moe_dedup_w5      = true;  // MAGNETO_NC_MOE_DEDUP_W5: small-M (2 <= T <= 32) expert-dedup MXFP4 decode MoE
+    bool head_screen_w5    = false; // MAGNETO_NC_HEAD_SCREEN_W5 (opt-in): rigorous 2-bit/FP8 lm_head HeadScreen (M <= 4)
+    // ---- Phase 2 Wave 6 knobs (read ONCE at create()) ----
+    bool trunk_fp8_w6      = true;  // MAGNETO_NC_TRUNK_FP8_W6: 24 KiB XOR-swizzled LDS + 4x4 super-tile FP8 WMMA trunk
+    bool head_screen_4b_w6 = false; // MAGNETO_NC_HEAD_SCREEN_4B_W6 (opt-in): rigorous 4-bit (INT4 g128) FP8 HeadScreen (pruned: 16-23% real overflow -> -5.3%/-12.8% decode)
+    bool hs4_stats         = false; // MAGNETO_NC_HEAD_SCREEN_4B_STATS=1: log rank-0 overflow/candidate counts
+    uint64_t hs4_stat_steps = 0, hs4_stat_rows = 0, hs4_stat_ovf = 0, hs4_stat_cands = 0;
+    bool hs_active_step    = false; // current forward() step uses HeadScreen inside run_body (writes am, skips logits)
+    bool hs_used_last      = false; // last forward() deferred full w.logits via HeadScreen (for on-demand logits_row)
     uint32_t fp8_max_k = 0;     // x_fp8 row capacity (max K over FP8 overlays, multiple of 16; 0 = no W8A8 scratch)
     uint64_t trunk_fp8_gemms = 0;
     // Per-rank "x_fp8 / x_scale hold quantize(x[0 .. M), K)" key, only trusted by an mm() call that passes reuse_x
@@ -1096,8 +1139,25 @@ struct NemoChonkGraph::Impl {
                uint64_t(M) * K <= ws[r].x_fp8.size && uint64_t(M) * kF32 <= ws[r].x_scale.size;
     }
 
-    // out[T, N] = x[T, K] @ W^T: GEMV (T <= 16), else hipBLASLt: FP8 overlays as W8A8 (x quantized per row to E4M3FN
-    // into x_fp8 / x_scale, trunk_fp8_w4) or BF16 (FP8 weights dequantized into `wdq` first; also the fallback).
+    // [NC-W5 / NC-W6] Deterministic native FP8xFP8 WMMA eligibility (no M padding needed, K % 32 == 0, N % 16 == 0).
+    bool fp8_wmma_w5_ok(const NcLinW& l, uint32_t r, uint32_t T, uint32_t N, uint32_t K, bool f32) const noexcept {
+        const bool ok_shape =
+            trunk_fp8_w6 ? nc_trunk_fp8_wmma_w6_supported(T, N, K) : nc_trunk_fp8_wmma_supported(T, N, K);
+        return (trunk_fp8_w6 || trunk_fp8_w5) && l.q.valid() && !f32 && !exact && ok_shape && K <= fp8_max_k &&
+               uint64_t(T) * K <= ws[r].x_fp8.size && uint64_t(T) * kF32 <= ws[r].x_scale.size;
+    }
+
+    // [NC-W6 / NC-W5] Rigorous FP8 HeadScreen eligibility for greedy argmax on 1 <= n <= 4 rows.
+    bool head_screen_ok(uint32_t r, uint32_t n) const noexcept {
+        if (!g.views_[r].output_q.valid() || !ws[r].hs_table.valid() || !ws[r].hs_scratch.valid()) return false;
+        if (head_screen_4b_w6) {
+            return n >= 1u && n <= kNcHs4MaxRows && d().dim <= kNcHs4MaxK && (d().dim % kNcHs4Group) == 0u;
+        }
+        return head_screen_w5 && n >= 1u && n <= kNcHsMaxRows && d().dim <= kNcHsMaxK && (d().dim % 16u) == 0u;
+    }
+
+    // out[T, N] = x[T, K] @ W^T: GEMV (T <= 16), else [NC-W5] native deterministic FP8 WMMA, else [NC-W4] hipBLASLt W8A8,
+    // else hipBLASLt BF16 (FP8 weights dequantized into `wdq` first; also the fallback).
     // reuse_x: the caller guarantees the PREVIOUS mm() on this rank read the same x and nothing wrote x since, so a
     // matching (x, M, K) quantization still in x_fp8 is reused. reuse_x = false always clears that key first.
     Status mm(uint32_t r, const DeviceView& x, const NcLinW& l, const DeviceView& out, uint32_t T, uint32_t N,
@@ -1106,6 +1166,29 @@ struct NemoChonkGraph::Impl {
         if (small(T)) {
             const NcGemvSeg s = nc_seg(l, out, N, 0u, f32);
             return gemv(stream(r), x, T, K, &s, 1u);
+        }
+        if (fp8_wmma_w5_ok(l, r, T, N, K, f32)) {
+            Workspace&       w  = ws[r];
+            const DeviceView xq = w.x_fp8.slice(0, uint64_t(T) * K);
+            const DeviceView xs = w.x_scale.slice(0, uint64_t(T) * kF32);
+            const Fp8XKey&   c  = fp8x[r];
+            bool             ok = c.ptr == x.dev_ptr && c.M == T && c.K == K && c.ptr != nullptr;
+            if (!ok) {
+                fp8x[r] = Fp8XKey{};
+                ok      = launch_nc_fp8_quantize_rows(stream(r), x.slice(0, uint64_t(T) * K * kBf16), xq, xs, T, K).ok();
+                if (ok) fp8x[r] = Fp8XKey{x.dev_ptr, T, K};
+            }
+            if (ok) {
+                const Status wst =
+                    trunk_fp8_w6
+                        ? launch_nc_trunk_fp8_wmma_w6(stream(r), xq, xs, l.q.q, l.q.scale, out, T, N, K)
+                        : launch_nc_trunk_fp8_wmma(stream(r), xq, xs, l.q.q, l.q.scale, out, T, N, K);
+                if (wst.ok()) {
+                    if (r == 0u) ++trunk_fp8_gemms;
+                    return Status::Ok();
+                }
+                if (wst.code != ErrorCode::InvalidArgument && wst.code != ErrorCode::Unsupported) return wst;
+            }
         }
         const uint32_t M = gemm_rows(T);
         if (fp8_gemm_ok(l, r, M, K, f32)) {
@@ -1153,6 +1236,27 @@ struct NemoChonkGraph::Impl {
         }
         const uint32_t Mh = n <= 16u ? n : std::min<uint32_t>(rows_capp, (n + 63u) / 64u * 64u);
         return gemm(r, x, rv.output, ws[r].logits, Mh, Vl, dim, true);
+    }
+
+    // [NC-W5] Rigorous FP8 HeadScreen greedy argmax (or full head + launch_nc_argmax_f32 fallback).
+    Status head_and_argmax(uint32_t r, const DeviceView& x, uint32_t n) {
+        Workspace&                w  = ws[r];
+        HipStream&                s  = stream(r);
+        const NemoChonkRankViews& rv = g.views_[r];
+        const uint32_t            Vl = d().vocab_local(tp()), dim = d().dim;
+        const uint64_t            ab = uint64_t(rows_capp) * kI32;
+        if (head_screen_ok(r, n)) {
+            if (head_screen_4b_w6) {
+                return launch_nc_fp8_head_screen_4b_argmax(s, x, n, dim, rv.output_q.q, rv.output_q.scale, Vl,
+                                                           w.hs_table.view(), w.hs_scratch, w.am.slice(0, ab),
+                                                           w.am.slice(ab, ab));
+            }
+            return launch_nc_fp8_head_screen_argmax(s, x, n, dim, rv.output_q.q, rv.output_q.scale, Vl,
+                                                    w.hs_table.view(), w.hs_scratch, w.am.slice(0, ab),
+                                                    w.am.slice(ab, ab));
+        }
+        NC_TRY(head(r, x, n));
+        return launch_nc_argmax_f32(s, w.logits, n, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
     }
 
     // Enqueues one segment per rank (rank 0 first). Each rank's device is made current before its segment, like
@@ -1392,8 +1496,31 @@ Status NemoChonkGraph::Impl::init_workspace() {
             for (const NcQuantView& q : rv.mtp.lin_q) overlay(q);
         }
     }
-    fp8_max_k = trunk_fp8_w4 && max_k > 0u ? uint32_t((max_k + 15u) / 16u * 16u) : 0u;
-    if (fp8_max_k == 0u) trunk_fp8_w4 = false;
+    fp8_max_k = (trunk_fp8_w4 || trunk_fp8_w5 || trunk_fp8_w6) && max_k > 0u ? uint32_t((max_k + 15u) / 16u * 16u) : 0u;
+    if (fp8_max_k == 0u) {
+        trunk_fp8_w4 = false;
+        trunk_fp8_w5 = false;
+        trunk_fp8_w6 = false;
+    }
+
+    const bool has_w5_gdp =
+        has_gdp && gdp_wmma_w5 && nc_gdp_wmma_w5_supported(uint32_t(hr), kNcGdpDk, kNcGdpDv);
+    const bool has_w5_mqa   = (has_dsa || mtp_on) && mqa_splitk_w5;
+    const bool has_w5_dedup = (has_moe || mtp_on) && moe_dedup_w5;
+    const bool has_w6_hs4 =
+        head_screen_4b_w6 && g.views_[0].output_q.valid() && D.dim <= kNcHs4MaxK && (D.dim % kNcHs4Group) == 0u;
+    const bool has_w5_hs =
+        !has_w6_hs4 && head_screen_w5 && g.views_[0].output_q.valid() && D.dim <= kNcHsMaxK && (D.dim % 16u) == 0u;
+    const bool     has_any_hs = has_w6_hs4 || has_w5_hs;
+    const uint64_t mqa_splitk_b =
+        has_w5_mqa ? nc_dsa_mqa_splitk_scratch_bytes(kNcMqaSplitkMaxTokens, uint32_t(D.dsa_heads_local(t)),
+                                                     uint32_t(D.dsa_head_dim))
+                   : 0u;
+    const uint64_t moe_dedup_b =
+        has_w5_dedup ? nc_mxfp4_moe_small_dedup_scratch_bytes(kNcMoeSmallDedupMaxTokens, uint32_t(K)) : 0u;
+    const uint64_t hs_scratch_b = has_w6_hs4 ? nc_fp8_hs4_scratch_bytes(kNcHs4MaxRows, uint32_t(Vl))
+                                : has_w5_hs  ? nc_fp8_hs_scratch_bytes(kNcHsMaxRows, uint32_t(Vl))
+                                             : 0u;
 
     struct Item {
         DeviceView Workspace::*v;
@@ -1457,7 +1584,21 @@ Status NemoChonkGraph::Impl::init_workspace() {
             {&Workspace::mtp_h1, mtp_on ? M * dim * kBf16 : 0u},    {&Workspace::mtp_h2, mtp_on ? M * dim * kBf16 : 0u},
             {&Workspace::mtp_p, mtp_on && t == 1u ? M * dim * kBf16 : 0u},
             {&Workspace::mtp_hnext, mtp_on ? M * dim * kBf16 : 0u},
-            {&Workspace::x_fp8, M * fp8_max_k},            {&Workspace::x_scale, fp8_max_k ? M * kF32 : 0u},
+            // [NC-W5] Scratch views alias onto `moe_ws` (224 MiB) whenever `moe_ws` is large enough, avoiding any
+            // 2048 -> 1984 prefill-chunk shrink; dedicated arena allocation only when `!has_moe` or `moe_ws` is tiny.
+            {&Workspace::x_fp8, (fp8_max_k && !(has_moe && moe_bytes(mr) >= align256(M * fp8_max_k) + align256(M * kF32)))
+                                    ? M * fp8_max_k
+                                    : 0u},
+            {&Workspace::x_scale,
+             (fp8_max_k && !(has_moe && moe_bytes(mr) >= align256(M * fp8_max_k) + align256(M * kF32))) ? M * kF32 : 0u},
+            {&Workspace::gdp_wy_ws,
+             (has_w5_gdp && !(has_moe && moe_bytes(mr) >= nc_gdp_wy_w5_workspace_bytes(uint32_t(M), uint32_t(nh),
+                                                                                       uint32_t(ms))))
+                 ? nc_gdp_wy_w5_workspace_bytes(uint32_t(M), uint32_t(nh), uint32_t(ms))
+                 : 0u},
+            {&Workspace::mqa_splitk_ws, (has_w5_mqa && !(has_moe && moe_bytes(mr) >= mqa_splitk_b)) ? mqa_splitk_b : 0u},
+            {&Workspace::moe_dedup_ws, moe_dedup_b},
+            {&Workspace::hs_scratch, (has_any_hs && !(has_moe && moe_bytes(mr) >= hs_scratch_b)) ? hs_scratch_b : 0u},
             {&Workspace::chain_out, mtp_on ? uint64_t(kNcMtpMaxDepth) * ms * kI32 : 0u},
         };
         uint64_t total = 0;
@@ -1523,6 +1664,37 @@ Status NemoChonkGraph::Impl::init_workspace() {
         }
         // mix_out = the [mp, dim] tail of mixmoe (the latent head [mp, latent] holds moe_y, see moe_y_at).
         w.mix_out = tail(w.mixmoe, uint64_t(mp) * lat * kBf16);
+        // [NC-W5] Bind aliased scratch views onto moe_ws (dead outside moe_routed kernel loop).
+        if (fp8_max_k > 0u && !w.x_fp8.valid()) {
+            const uint64_t xb = uint64_t(mp) * fp8_max_k;
+            const uint64_t sb = uint64_t(mp) * kF32;
+            if (w.moe_ws.size >= align256(xb) + align256(sb)) {
+                w.x_fp8   = w.moe_ws.slice(0u, xb);
+                w.x_scale = w.moe_ws.slice(align256(xb), sb);
+            }
+        }
+        if (has_w5_gdp && !w.gdp_wy_ws.valid()) {
+            const uint64_t gb = nc_gdp_wy_w5_workspace_bytes(mp, uint32_t(nh), max_seqs);
+            if (w.moe_ws.size >= gb) w.gdp_wy_ws = w.moe_ws.slice(0u, gb);
+        }
+        if (has_w5_mqa && !w.mqa_splitk_ws.valid() && w.moe_ws.size >= mqa_splitk_b) {
+            w.mqa_splitk_ws = w.moe_ws.slice(0u, mqa_splitk_b);
+        }
+        if (has_any_hs && !w.hs_scratch.valid() && w.moe_ws.size >= hs_scratch_b) {
+            w.hs_scratch = w.moe_ws.slice(0u, hs_scratch_b);
+        }
+        // Build persistent FP8 HeadScreen table once at create() (W6 4-bit ~205.5 MiB/rank or W5 2-bit ~98.5 MiB/rank).
+        if (has_w6_hs4 && g.views_[r].output_q.valid()) {
+            const uint64_t tb = nc_fp8_hs4_table_bytes(uint32_t(Vl), uint32_t(dim));
+            NC_TRY(dev.alloc_device(tb, &w.hs_table));
+            NC_TRY(launch_nc_fp8_hs4_build(stream(r), g.views_[r].output_q.q, g.views_[r].output_q.scale, uint32_t(Vl),
+                                           uint32_t(dim), w.hs_table.view()));
+        } else if (has_w5_hs && g.views_[r].output_q.valid()) {
+            const uint64_t tb = nc_fp8_hs_table_bytes(uint32_t(Vl), uint32_t(dim));
+            NC_TRY(dev.alloc_device(tb, &w.hs_table));
+            NC_TRY(launch_nc_fp8_hs_build(stream(r), g.views_[r].output_q.q, g.views_[r].output_q.scale, uint32_t(Vl),
+                                          uint32_t(dim), w.hs_table.view()));
+        }
         // Zero everything once so padded GEMM rows never read uninitialised (possibly non-finite) bytes.
         NC_TRY(stream(r).memset_async(w.arena->base_view(), 0u, w.arena->used_bytes()));
         NC_TRY(dev.alloc_pinned(uint64_t(blob_ints_all) * kI32, &w.stage));
@@ -1759,6 +1931,8 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
         const uint32_t hr = D.gdp_householder;
         const bool     gdp_wmma =
             gdp_wmma_w4 && T > kNcGemvMaxRows && gdp_householder_prefill_wmma_supported(hr, kNcGdpDk, kNcGdpDv);
+        const bool     gdp_wmma5 =
+            gdp_wmma_w5 && T > kNcGemvMaxRows && nc_gdp_wmma_w5_supported(hr, kNcGdpDk, kNcGdpDv);
         NC_TRY(each([&](uint32_t r) {
             Workspace&          w  = ws[r];
             const NcBlockViews& v  = V(r);
@@ -1801,10 +1975,17 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             }
             // conv1d + SiLU writes q / k / v straight into the Householder layouts (no split_qkv copy).
             NC_TRY(nck::gdp_conv1d_silu_split(s, w.qkv, v, cs, dsc[r], w.gq, w.gk, w.gv, qd, kd, vd, D.gdp_conv_kernel));
-            // Prefill (never rows-exact): chunked WY recurrence on BF16 WMMA (falls back to the exact step when the
-            // launcher rejects the geometry / alignment before enqueuing anything).
+            // Prefill (never rows-exact): [NC-W5] 2-pass parallel chunked WY on BF16 WMMA, else [NC-W4] 1-pass,
+            // else exact recurrent step (falling back cleanly before enqueuing anything).
             bool wy = false;
-            if (gdp_wmma && !sm && !exact) {
+            if (gdp_wmma5 && !sm && !exact && w.gdp_wy_ws.valid()) {
+                fp8x[r] = Fp8XKey{};   // gdp_wy_ws may alias x_fp8 via moe_ws
+                const Status gst = nck::gdp_householder_wmma_w5(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o,
+                                                                w.gdp_wy_ws, nh, hr);
+                if (!gst.ok() && gst.code != ErrorCode::InvalidArgument && gst.code != ErrorCode::Unsupported) return gst;
+                wy = gst.ok();
+            }
+            if (!wy && gdp_wmma && !sm && !exact) {
                 const Status gst = nck::gdp_householder_wmma(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o, nh, hr);
                 if (!gst.ok() && gst.code != ErrorCode::InvalidArgument && gst.code != ErrorCode::Unsupported) return gst;
                 wy = gst.ok();
@@ -1982,7 +2163,12 @@ Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32
         if (!mst.ok() && mst.code != ErrorCode::InvalidArgument && mst.code != ErrorCode::Unsupported) return mst;
         wm = mst.ok();
     }
-    if (!wm) NC_TRY(nck::dsa_sparse_mqa(s, w.dq, cache, sd, sel, w.attn_o, nq, hd, topk));
+    if (!wm) {
+        const DeviceView sk =
+            (mqa_splitk_w5 && T <= kNcMqaSplitkMaxTokens && sd.idx_stride >= 512u) ? w.mqa_splitk_ws : DeviceView{};
+        if (sk.valid()) fp8x[r] = Fp8XKey{};   // mqa_splitk_ws may alias x_fp8 via moe_ws
+        NC_TRY(nck::dsa_sparse_mqa(s, w.dq, cache, sd, sel, w.attn_o, nq, hd, topk, sk));
+    }
     return mm(r, w.attn_o, NcLinW{v.dsa_wo, v.q[kNcLinDsaWo]}, w.mix_out, T, dim, nq * hd, false);
 }
 
@@ -2008,7 +2194,8 @@ Status NemoChonkGraph::Impl::moe_routed(uint32_t r, const NcBlockViews& v, uint3
     NC_TRY(nck::moe_router_topk(s, w.router_logits, v.moe_router_bias, w.topk_ids, w.topk_w, T, E, kk, D.routed_scale,
                                 D.router_bias_on_logits));
     // Row chunks bound the MoE scratch. Large chunks run the grouped-expert WMMA path (expert weights read once per
-    // 32-pair tile instead of once per pair); small ones and every rows-exact step the SIMT path (T-invariant rows).
+    // 32-pair tile instead of once per pair); small ones (`2 <= n <= 32`) run [NC-W5] 0-bit-diff dedup SIMT, else SIMT.
+    fp8x[r] = Fp8XKey{};   // moe_ws is overwritten below (may alias x_fp8)
     for (uint32_t r0 = 0; r0 < T; r0 += moe_rows) {
         const uint32_t   n   = std::min(moe_rows, T - r0);
         const DeviceView zr  = w.z.slice(uint64_t(r0) * lat * kBf16, uint64_t(n) * lat * kBf16);
@@ -2026,6 +2213,10 @@ Status NemoChonkGraph::Impl::moe_routed(uint32_t r, const NcBlockViews& v, uint3
                                                       D.tanh_clamp));
             }
             if (r == 0u) ++moe_grouped_launches;
+        } else if (moe_dedup_w5 && n >= 8u && n <= kNcMoeSmallDedupMaxTokens &&
+                   w.moe_dedup_ws.valid() && mxfp4_moe_small_dedup_supported(n, E, kk)) {
+            NC_TRY(nck::mxfp4_moe_small_dedup(s, zr, idr, wtr, v, w.moe_ws, w.moe_dedup_ws, yr, n, E, kk, lat, il,
+                                              D.tanh_clamp));
         } else {
             NC_TRY(nck::mxfp4_moe_forward(s, zr, idr, wtr, v, w.moe_ws, yr, n, E, kk, lat, il, D.tanh_clamp));
         }
@@ -2085,7 +2276,7 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
         NC_TRY(run_block(D.blocks[i], dsc, T, i + 1u < nb ? &D.blocks[i + 1u] : nullptr, num_rows > 0u));
     }
 
-    // ---- head: (readout -> final norm already in xr) -> requested rows -> lm_head (F32, vocab shard) ----
+    // ---- head: (readout -> final norm already in xr) -> requested rows -> lm_head (F32, vocab shard) or [NC-W5] HS ----
     if (num_rows == 0u) return Status::Ok();
     bool identity = num_rows <= T;
     for (uint32_t i = 0; i < num_rows && identity; ++i) identity = row_tok[i] == i;
@@ -2093,9 +2284,11 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
         Workspace&                w  = ws[r];
         HipStream&                s  = stream(r);
         const NemoChonkRankViews& rv = g.views_[r];
-        // The GEMV head reads the normed rows in place when they are already rows 0..n-1 (every pure decode step).
-        const bool gemv_head = rv.output_q.valid() || small(num_rows);
-        if (gemv_head && identity) return head(r, w.xr, num_rows);
+        // The GEMV / HeadScreen head reads the normed rows in place when they are already rows 0..n-1 (every pure decode).
+        const bool gemv_head = hs_active_step || rv.output_q.valid() || small(num_rows);
+        if (gemv_head && identity) {
+            return hs_active_step ? head_and_argmax(r, w.xr, num_rows) : head(r, w.xr, num_rows);
+        }
         const uint64_t rb = uint64_t(dim) * kBf16;
         for (uint32_t i = 0; i < num_rows;) {   // contiguous runs of token rows -> one d2d copy each
             uint32_t j = i + 1u;
@@ -2104,7 +2297,7 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
             NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(row_tok[i]) * rb, n), w.lg_in.slice(uint64_t(i) * rb, n), n));
             i = j;
         }
-        return head(r, w.lg_in, num_rows);
+        return hs_active_step ? head_and_argmax(r, w.lg_in, num_rows) : head(r, w.lg_in, num_rows);
     });
 }
 
@@ -2274,7 +2467,6 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     // GEMV -> device argmax). Uniform steps -- every sequence n <= 4 rows, all drafting (every chained draft step and
     // every single-sequence catch-up) -- run as paired HipGraphs keyed (T, n, sparse, stride) + the MTP tag bit; the
     // h-row gathers / blob upload above and the 8 B / row argmax D2H below stay eager.
-    const uint32_t Vl      = D.vocab_local(tp());
     const uint32_t n0      = uint32_t(req.seqs[0].tokens.size());
     bool           uniform = nd == S && n0 <= kNcExactMaxRows && T <= kNcGraphMaxRows;
     for (uint32_t i = 1; i < S && uniform; ++i) uniform = req.seqs[i].tokens.size() == n0;
@@ -2291,15 +2483,13 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
             Workspace& w = ws[r];
             HipStream& s = stream(r);
             if (n0 == 1u && uniform) {
-                NC_TRY(head(r, w.xr, nd));   // one row per sequence: the rows already are 0 .. nd - 1
-            } else {
-                for (uint32_t k = 0; k < nd; ++k) {
-                    NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(drow[k]) * rb, rb), w.lg_in.slice(uint64_t(k) * rb, rb),
-                                            rb));
-                }
-                NC_TRY(head(r, w.lg_in, nd));
+                return head_and_argmax(r, w.xr, nd);   // one row per sequence: the rows already are 0 .. nd - 1
             }
-            return launch_nc_argmax_f32(s, w.logits, nd, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
+            for (uint32_t k = 0; k < nd; ++k) {
+                NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(drow[k]) * rb, rb), w.lg_in.slice(uint64_t(k) * rb, rb),
+                                        rb));
+            }
+            return head_and_argmax(r, w.lg_in, nd);
         });
     };
     NC_TRY(run_graphed(pg, body, "mtp_forward"));
@@ -2460,13 +2650,11 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
             Workspace& w = ws[r];
             HipStream& s = stream(r);
             if (depth > 0u || head_direct) {
-                NC_TRY(head(r, w.xr, S));
-            } else {
-                NC_TRY(launch_nc_mtp_gather_h(s, w.xr, mp, DeviceView{}, 0u, w.blob.slice(uint64_t(off_lcodes) * kI32, sb),
-                                              w.lg_in, S, dim));
-                NC_TRY(head(r, w.lg_in, S));
+                return head_and_argmax(r, w.xr, S);
             }
-            return launch_nc_argmax_f32(s, w.logits, S, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
+            NC_TRY(launch_nc_mtp_gather_h(s, w.xr, mp, DeviceView{}, 0u, w.blob.slice(uint64_t(off_lcodes) * kI32, sb),
+                                          w.lg_in, S, dim));
+            return head_and_argmax(r, w.lg_in, S);
         }));
         if (tp() == 2u) {
             ++ar_calls;
@@ -2631,6 +2819,27 @@ Status NemoChonkGraph::Impl::run_graphed(NcPairedGraph* pg, const std::function<
 // Downloads the device logits rows of the last forward when it only staged the argmax (greedy_only).
 Status NemoChonkGraph::Impl::ensure_host_logits() {
     if (logits_on_host || num_rows == 0u) return Status::Ok();
+    if (hs_used_last) {
+        // HeadScreen skipped full w.logits; recompute full head rows on demand from intact w.xr / w.lg_in.
+        const uint32_t dim = d().dim;
+        const uint64_t rb  = uint64_t(dim) * kBf16;
+        bool identity = num_rows <= last_tokens;
+        for (uint32_t i = 0; i < num_rows && identity; ++i) identity = row_tok[i] == i;
+        NC_TRY(each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            HipStream& s = stream(r);
+            if (identity) return head(r, w.xr, num_rows);
+            for (uint32_t i = 0; i < num_rows;) {
+                uint32_t j = i + 1u;
+                while (j < num_rows && row_tok[j] == row_tok[j - 1u] + 1u) ++j;
+                const uint64_t n = uint64_t(j - i) * rb;
+                NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(row_tok[i]) * rb, n), w.lg_in.slice(uint64_t(i) * rb, n), n));
+                i = j;
+            }
+            return head(r, w.lg_in, num_rows);
+        }));
+        hs_used_last = false;
+    }
     const uint64_t lb = uint64_t(num_rows) * d().vocab_local(tp()) * kF32;
     NC_TRY(each([&](uint32_t r) { return stream(r).download_sync(ws[r].logits.slice(0, lb), ws[r].logits_host.host_ptr(), lb); }));
     logits_on_host = true;
@@ -2739,9 +2948,11 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     const bool     pure_decode = exact && min_seq_tokens == R && num_rows == T && T <= kNcGraphMaxRows;
     const bool     eligible    = graphs_on && pure_decode;
     const bool     greedy_dev  = req.greedy_only && dev_argmax && num_rows > 0u;
+    const bool     use_hs      = greedy_dev && head_screen_ok(0u, num_rows);
+    hs_active_step             = use_hs;
     NcPairedGraph* pg          = nullptr;
     if (eligible) {
-        pg = &graphs[nc_graph_key(T, R, sparse, stride)];
+        pg = &graphs[nc_graph_key(T, R, sparse, stride) | (use_hs ? kNcGraphKeyHs : 0u)];
         if (pg->g[0] && launcher) launcher->prewake();  // overlaps the worker's wake-up with the H2D staging
     }
 
@@ -2811,7 +3022,9 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
             HipStream& s = stream(r);
             if (greedy_dev) {
                 const uint64_t ab = uint64_t(rows_capp) * kI32;
-                NC_TRY(launch_nc_argmax_f32(s, w.logits, num_rows, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab)));
+                if (!use_hs) {
+                    NC_TRY(launch_nc_argmax_f32(s, w.logits, num_rows, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab)));
+                }
                 return s.download_async(w.am.slice(0, 2u * ab), w.am_host.view(0, 2u * ab), 2u * ab);
             }
             const uint64_t lb = uint64_t(num_rows) * Vl * kF32;
@@ -2820,8 +3033,25 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     }
     NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
 #undef NC_TRY_P
+    if (use_hs && head_screen_4b_w6 && hs4_stats && num_rows > 0u) {
+        uint32_t hbuf[8]{};
+        if (tp() > 1u) (void)g.devices_[0]->set_current();
+        if (stream(0).download_sync(ws[0].hs_scratch.slice(0u, sizeof(hbuf)), hbuf, sizeof(hbuf)).ok()) {
+            ++hs4_stat_steps;
+            hs4_stat_rows += num_rows;
+            for (uint32_t m = 0; m < num_rows && m < 4u; ++m) {
+                if (hbuf[m] != 0u) {
+                    ++hs4_stat_ovf;
+                } else {
+                    hs4_stat_cands += hbuf[4u + m];
+                }
+            }
+        }
+    }
     logits_on_host = num_rows > 0u && !greedy_dev;
     am_on_host     = greedy_dev;
+    hs_used_last   = use_hs;
+    hs_active_step = false;
     if (greedy_dev) ++greedy_dev_steps;
 
     for (uint32_t i = 0; i < S; ++i) {
@@ -2841,6 +3071,15 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
 // NemoChonkGraph
 // =====================================================================================================================
 NemoChonkGraph::~NemoChonkGraph() {
+    if (impl_ && impl_->hs4_stats && impl_->hs4_stat_rows > 0u) {
+        const uint64_t ok_rows = impl_->hs4_stat_rows - impl_->hs4_stat_ovf;
+        std::fprintf(stderr,
+                     "[hs4-stats] steps=%llu rows=%llu overflow=%llu (%.1f%%) avg_cands_ok=%.2f\n",
+                     (unsigned long long)impl_->hs4_stat_steps, (unsigned long long)impl_->hs4_stat_rows,
+                     (unsigned long long)impl_->hs4_stat_ovf,
+                     100.0 * double(impl_->hs4_stat_ovf) / double(impl_->hs4_stat_rows),
+                     ok_rows > 0u ? double(impl_->hs4_stat_cands) / double(ok_rows) : 0.0);
+    }
     if (impl_ && !impl_->poisoned) {
         for (uint32_t r = 0; r < uint32_t(devices_.size()); ++r) (void)devices_[r]->compute_stream().synchronize();
     }
@@ -2909,6 +3148,16 @@ Status NemoChonkGraph::init() {
     impl_->mqa_wmma_w4  = env_flag("MAGNETO_NC_MQA_WMMA_W4", true);
     impl_->moe_fp8_w4   = env_flag("MAGNETO_NC_MOE_FP8_W4", true);
     impl_->trunk_fp8_w4 = env_flag("MAGNETO_NC_TRUNK_FP8_W4", false);
+    // Phase 2 Wave 5 fast paths (read ONCE; default on, "0" = Wave 4 path).
+    impl_->gdp_wmma_w5       = nc_gdp_wmma_w5_enabled();
+    impl_->trunk_fp8_w5      = nc_trunk_fp8_w5_enabled();
+    impl_->mqa_splitk_w5     = nc_mqa_splitk_w5_enabled();
+    impl_->moe_dedup_w5      = nc_moe_dedup_w5_enabled();
+    impl_->head_screen_w5    = nc_head_screen_w5_enabled();
+    // Phase 2 Wave 6 fast paths (read ONCE).
+    impl_->trunk_fp8_w6      = nc_trunk_fp8_w6_enabled();
+    impl_->head_screen_4b_w6 = nc_head_screen_4b_w6_enabled();
+    impl_->hs4_stats         = env_flag("MAGNETO_NC_HEAD_SCREEN_4B_STATS", false);
     impl_->gemv_on    = opts_.use_gemv;
     impl_->graphs_on  = opts_.use_hip_graphs;
     impl_->dev_argmax = opts_.device_argmax;

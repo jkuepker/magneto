@@ -72,4 +72,88 @@ Status launch_nc_add_bf16(HipStream& stream, DeviceView a_bf16, DeviceView b_bf1
 Status launch_nc_argmax_f32(HipStream& stream, DeviceView logits_f32, uint32_t rows, uint32_t cols, uint32_t ld,
                             DeviceView out_ids_i32, DeviceView out_vals_f32);
 
+// ---- [W5] Rigorous FP8 HeadScreen (greedy argmax over a per-row FP8 lm_head) -------------------------------------
+// Result contract: out_ids I32 [M] / out_vals F32 [M] are bit-identical to launch_nc_gemv(FP8 lm_head, out_f32) +
+// launch_nc_argmax_f32 over the same V rows. Ids are LOCAL to the rows passed in (under TP = 2 each rank passes its
+// vocab shard, and the outputs plug straight into launch_nc_p2p_argmax_2rank).
+//
+// Table (built once at load): per row v a 2-bit affine code of the FP8 VALUES q = f32(w_q[v, :]),
+//   w_approx[v, k] = scale[v] * (lo[v] + step[v] * code[v, k]),   code in {0, 1, 2, 3},
+// (lo, step) least-squares fitted per row, plus eps_row[v] >= ||scale[v] * q - w_approx[v]||_2 (rounded up) and a
+// screening coefficient bound[v] = eps_row[v] + kappa * (...) that also covers the FP32 rounding of BOTH the exact GEMV
+// chain and the approximate score. Per step: ub[m, v] = s_hat + bound[v] * ||x[m]||; lb[m] = max(best approximate
+// lower bound, EXACT logit of that row); rows with !(ub < lb) are rescored exactly. More than kNcHsCandCap candidates
+// (or a non-finite / tiny / huge ||x[m]||) sets overflow[m] and row m is computed by the full exact scan instead.
+//
+// WHEN IT PRUNES (read before enabling): the bound is Cauchy-Schwarz, and a 2-bit code leaves eps_row around 0.35 ||w||
+// on Gaussian rows. Pruning therefore needs a winner whose cos(x, w_top) stands about 0.4 above the bulk of the rows.
+// Below that every row is a candidate, overflow is set, and the screen is pure overhead on top of the full scan.
+inline constexpr uint32_t kNcHsMaxRows      = 4u;
+inline constexpr uint32_t kNcHsCandCap      = 64u;
+inline constexpr uint32_t kNcHsMaxK         = 4096u;  // x [M, K] is staged in LDS
+inline constexpr uint32_t kNcHsScanBlocks   = 288u;
+inline constexpr uint32_t kNcHsFilterBlocks = 64u;
+
+constexpr uint64_t nc_hs_align256(uint64_t b) noexcept { return (b + 255u) & ~uint64_t(255u); }
+
+// Table byte offsets: codes U32 [V][K / 16] (element j = 4 i + b of a 16-chunk: byte b, bits 2i), meta F32x4 [V]
+// {lo, step, bound, scale}, eps F32 [V] (eps_row, dequantized units; +inf for a row with NaN codes / non-finite scale).
+struct NcFp8HsTableLayout {
+    uint64_t codes = 0, meta = 0, eps = 0, bytes = 0;
+};
+constexpr NcFp8HsTableLayout nc_fp8_hs_table_layout(uint32_t V, uint32_t K) noexcept {
+    NcFp8HsTableLayout l{};
+    l.codes = 0u;
+    l.meta  = l.codes + nc_hs_align256(uint64_t(V) * (K / 4u));
+    l.eps   = l.meta + nc_hs_align256(uint64_t(V) * 16u);
+    l.bytes = l.eps + nc_hs_align256(uint64_t(V) * 4u);
+    return l;
+}
+constexpr uint64_t nc_fp8_hs_table_bytes(uint32_t V, uint32_t K) noexcept { return nc_fp8_hs_table_layout(V, K).bytes; }
+
+// Per-step scratch byte offsets (every region is rewritten by each step). overflow U32 [4] (1 = row used the full scan)
+// and count U32 [4] (candidates that passed the filter; meaningless when x was rejected or the screen is disabled) sit
+// at fixed offsets for stats / tests.
+struct NcFp8HsScratchLayout {
+    uint64_t overflow = 0, count = 0, lb = 0, xinfo = 0, seed = 0, cand = 0, cand_val = 0, bcount = 0, blist = 0,
+             ub = 0, logits = 0, bytes = 0;
+};
+constexpr NcFp8HsScratchLayout nc_fp8_hs_scratch_layout(uint32_t M, uint32_t V) noexcept {
+    NcFp8HsScratchLayout l{};
+    l.overflow = 0u;
+    l.count    = 16u;
+    l.lb       = 32u;
+    l.xinfo    = 64u;
+    l.seed     = 256u;
+    l.cand     = l.seed + nc_hs_align256(uint64_t(kNcHsScanBlocks) * kNcHsMaxRows * 8u);
+    l.cand_val = l.cand + nc_hs_align256(uint64_t(kNcHsMaxRows) * kNcHsCandCap * 4u);
+    l.bcount   = l.cand_val + nc_hs_align256(uint64_t(kNcHsMaxRows) * kNcHsCandCap * 4u);
+    l.blist    = l.bcount + nc_hs_align256(uint64_t(kNcHsFilterBlocks) * kNcHsMaxRows * 4u);
+    l.ub       = l.blist + nc_hs_align256(uint64_t(kNcHsFilterBlocks) * kNcHsMaxRows * kNcHsCandCap * 4u);
+    l.logits   = l.ub + nc_hs_align256(uint64_t(M) * V * 4u);
+    l.bytes    = l.logits + nc_hs_align256(uint64_t(M) * V * 4u);
+    return l;
+}
+constexpr uint64_t nc_fp8_hs_scratch_bytes(uint32_t M_max, uint32_t V) noexcept {
+    return nc_fp8_hs_scratch_layout(M_max, V).bytes;
+}
+
+// Load-time build. w_q U8 [V, K] (16 B aligned), w_scale F32 [V], table >= nc_fp8_hs_table_bytes(V, K) (16 B aligned).
+// K % 16 == 0, K <= kNcHsMaxK.
+Status launch_nc_fp8_hs_build(HipStream& stream, DeviceView w_q, DeviceView w_scale, uint32_t V, uint32_t K,
+                              DeviceView table);
+
+// Per-step screened argmax. x_bf16 [M, K] (16 B aligned), 1 <= M <= kNcHsMaxRows (M == 0: no-op), the same w_q /
+// w_scale the table was built from, scratch >= nc_fp8_hs_scratch_bytes(M, V) (16 B aligned). Capturable: fixed grids
+// from (M, K, V), no host reads of device data, no allocations. With the screen disabled (knob below) every row takes
+// the full exact scan and `table` is not used (may be invalid).
+Status launch_nc_fp8_head_screen_argmax(HipStream& stream, DeviceView x_bf16, uint32_t M, uint32_t K, DeviceView w_q,
+                                        DeviceView w_scale, uint32_t V, DeviceView table, DeviceView scratch,
+                                        DeviceView out_ids_i32, DeviceView out_vals_f32);
+
+// MAGNETO_NC_HEAD_SCREEN_W5 (opt-in default off; "1" = on; pruned in W5 A/B: 2-bit CS bound overflows on real
+// NemoChonk hidden states). Test override: -1 = env / default, 0 = off, 1 = on.
+bool nc_head_screen_w5_enabled() noexcept;
+void nc_set_head_screen_w5_override_for_test(int mode) noexcept;
+
 } // namespace magneto::nemochonk

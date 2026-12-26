@@ -34,13 +34,25 @@
 //     scales of acc[0..7] are two broadcast float4 LDS reads per M-subtile and block.
 //   * K order inside one 8-element WMMA fragment is {0, 2, 4, 6, 1, 3, 5, 7} (v_perm emits even / odd nibbles as two
 //     words); the activation quantizer writes the same order, and a K permutation shared by A and B is exact.
+//
+// [NC-W6] k_nc_moe_fp8_w6<stage> (MAGNETO_NC_MOE_FP8_W6, default on; needs an output width that is a multiple of 256,
+// else W4 runs): the same per-element math and accumulation order as k_nc_moe_fp8 (bit-identical outputs) with
+//   * 16 waves x 16 = 256 output columns per block, so each activation slice is loaded, quantized and staged once per
+//     256 columns instead of once per 128 (8 elements per thread);
+//   * tiles with <= 16 pair rows skip the second M-subtile (its rows are never stored).
+// The FP8 LDS layout is unchanged: stride 144 B = 36 dwords already gives the minimum 4 accesses per bank for the
+// 32 lanes' 16 B fragment reads.
 
 #include "nemochonk_moe_internal.hpp"
+#include "nemochonk_trunk_w6_wmma.hpp"
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace magneto::nemochonk::detail {
 namespace {
@@ -57,6 +69,8 @@ constexpr uint32_t kXS      = kKB + 8u;     // padded BF16 LDS row stride
 constexpr uint32_t kXS8     = kKB + 16u;    // padded FP8 LDS row stride (bytes, 16 B aligned)
 constexpr uint32_t kMxBlk   = kKB / 32u;    // MXFP4 blocks per K slice (4)
 constexpr uint32_t kThreads = 256u;
+constexpr uint32_t kW6Threads = 512u;   // [NC-W6] 16 waves
+constexpr uint32_t kW6BN      = 256u;   // output columns per W6 block (16 waves x 16)
 
 __device__ __forceinline__ void nc_lds_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
@@ -677,6 +691,203 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8(const void* __restrict_
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [NC-W6] Grouped FP8 WMMA stage, 16 waves / 256 output columns per block. Same arguments, LDS layout, per-element math
+// and accumulation order as k_nc_moe_fp8. N % 256 == 0 (checked by the runner). grid (N / 256, max_tiles).
+// ---------------------------------------------------------------------------------------------------------------------
+// Lane l <-> lane l ^ 2 (DPP quad_perm [2, 3, 0, 1]).
+__device__ __forceinline__ uint32_t nc_xor2_u32(uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_update_dpp(static_cast<int>(v), static_cast<int>(v), 0x4E, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+
+// 8 F32 = elements [8 sub, 8 sub + 8) of one row of a 128-K slice. The four lanes of a quad share one 32-element MXFP4
+// block. Returns 8 E4M3FN bytes in the {0, 2, 4, 6, 1, 3, 5, 7} fragment K order and the block scale.
+__device__ __forceinline__ uint2 nc_quant8_fp8(const float (&f)[8], float& scale) {
+    uint32_t mb = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t b = __builtin_bit_cast(uint32_t, f[i]) & 0x7FFFFFFFu;
+        mb               = b > mb ? b : mb;
+    }
+    const uint32_t m1 = nc_xor1_u32(mb);
+    mb                = m1 > mb ? m1 : mb;
+    const uint32_t m2 = nc_xor2_u32(mb);
+    mb                = m2 > mb ? m2 : mb;
+    float inv;
+    nc_fp8_block_scale(mb, scale, inv);
+    uint2 q;
+    q.x = nc_pack_fp8x4(f[0] * inv, f[2] * inv, f[4] * inv, f[6] * inv);
+    q.y = nc_pack_fp8x4(f[1] * inv, f[3] * inv, f[5] * inv, f[7] * inv);
+    return q;
+}
+
+// 8 activations of one staging row (null row = padding pair -> zeros). Stage 1: BF16 x; stage 2: F32 inter.
+template <bool kS1>
+__device__ __forceinline__ void nc_ld_act8(const void* row, uint32_t kb, float (&f)[8]) {
+    if (row == nullptr) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) f[i] = 0.0f;
+        return;
+    }
+    if constexpr (kS1) {
+        const uint4    a    = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(row) + kb * kKB);
+        const uint32_t u[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            f[2u * i]      = nc_bf16_lo(u[i]);
+            f[2u * i + 1u] = nc_bf16_hi(u[i]);
+        }
+    } else {
+        const float4* p = reinterpret_cast<const float4*>(static_cast<const float*>(row) + kb * kKB);
+        const float4  a = p[0], b = p[1];
+        f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w;
+        f[4] = b.x, f[5] = b.y, f[6] = b.z, f[7] = b.w;
+    }
+}
+
+// acc[v] += blk[v] * (sw * act_scale[v]).
+__device__ __forceinline__ void nc_rescale_add(v8f32& acc, const v8f32 blk, float sw, const float4& xa,
+                                               const float4& xb) {
+    acc[0] += blk[0] * (sw * xa.x);
+    acc[1] += blk[1] * (sw * xa.y);
+    acc[2] += blk[2] * (sw * xa.z);
+    acc[3] += blk[3] * (sw * xa.w);
+    acc[4] += blk[4] * (sw * xb.x);
+    acc[5] += blk[5] * (sw * xb.y);
+    acc[6] += blk[6] * (sw * xb.z);
+    acc[7] += blk[7] * (sw * xb.w);
+}
+
+template <bool kS1>
+__global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6(const void* __restrict__ act, const uint8_t* __restrict__ w,
+                                                              const uint8_t* __restrict__ s,
+                                                              const uint32_t* __restrict__ cnt,
+                                                              const uint32_t* __restrict__ offs,
+                                                              const uint32_t* __restrict__ sorted,
+                                                              const uint2* __restrict__ tiles,
+                                                              const uint32_t* __restrict__ scal, float* __restrict__ out,
+                                                              uint32_t topk, uint32_t K, uint32_t N, float clamp_scale) {
+    (void)topk;         // stage 1 only
+    (void)clamp_scale;  // stage 1 only
+    __shared__ __attribute__((aligned(16))) uint8_t s_x[2u][kBM * kXS8];    // E4M3FN activations (9 KiB)
+    __shared__ __attribute__((aligned(16))) float   s_xs[2u][kMxBlk][kBM];  // per (block, row) activation scales
+    __shared__ uint32_t                              s_pair[kBM];
+
+    const uint32_t tile = blockIdx.y;
+    if (tile >= scal[1]) return;  // block-uniform, before any barrier
+    const uint32_t n0 = blockIdx.x * kW6BN;
+    if (n0 >= N) return;
+    const uint2     tl   = tiles[tile];
+    const uint32_t  e    = tl.x;
+    const uint32_t  m0   = tl.y;
+    const uint32_t  rows = min(cnt[e] - m0, kBM);
+    const bool      two  = rows > 16u;  // block-uniform: does the second M-subtile hold any pair?
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t* srt  = sorted + offs[e] + m0;
+    if (tid < kBM) s_pair[tid] = srt[tid < rows ? tid : 0u];
+
+    const uint32_t  wave = tid >> 5;
+    const uint32_t  lane = tid & 31u;
+    const uint32_t  l16  = lane & 15u;
+    const uint32_t  h    = lane >> 4;
+    const uint32_t  nw   = n0 + wave * 16u + l16;  // B column (weight row) of this lane
+    const uint64_t  wrow = uint64_t(e) * N + nw;
+    const uint2*    wp   = reinterpret_cast<const uint2*>(w + wrow * (K / 2u)) + h;  // block b of the row: wp[2 b]
+    const uint32_t* sp   = reinterpret_cast<const uint32_t*>(s + wrow * (K / 32u));  // slice kb: sp[kb] (4 scales)
+
+    // Staging: thread -> row sr (0..31), elements [8 sub, + 8) of the slice = quarter (sub & 3) of block (sub >> 2).
+    const uint32_t sr  = tid >> 4;
+    const uint32_t sub = tid & 15u;
+    const uint32_t sj  = sub >> 2;
+    const uint32_t so  = sr * kXS8 + 8u * sub;
+    const void*    ar  = nullptr;
+    if (sr < rows) {
+        const uint32_t p = srt[sr];
+        if constexpr (kS1) {
+            ar = static_cast<const uint16_t*>(act) + uint64_t(p / topk) * K + 8u * sub;
+        } else {
+            ar = static_cast<const float*>(act) + uint64_t(p) * K + 8u * sub;
+        }
+    }
+    const uint32_t kb_n = K / kKB;
+
+    {
+        float f[8];
+        nc_ld_act8<kS1>(ar, 0u, f);
+        float       sc;
+        const uint2 q = nc_quant8_fp8(f, sc);
+        *reinterpret_cast<uint2*>(&s_x[0][so]) = q;
+        if ((sub & 3u) == 0u) s_xs[0][sj][sr] = sc;
+    }
+    uint2 wc[kMxBlk];
+#pragma unroll
+    for (uint32_t j = 0u; j < kMxBlk; ++j) wc[j] = wp[2u * j];
+    uint32_t scw = sp[0];
+    nc_lds_barrier();  // s_pair + stage 0 visible
+
+    const v8f32 z    = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32       acc0 = z, acc1 = z;
+    for (uint32_t kb = 0u; kb < kb_n; ++kb) {
+        const bool     more = (kb + 1u) < kb_n;  // block-uniform
+        const uint32_t kn   = more ? kb + 1u : kb;
+        float          fn[8];
+        nc_ld_act8<kS1>(ar, kn, fn);
+        uint2 wn[kMxBlk];
+#pragma unroll
+        for (uint32_t j = 0u; j < kMxBlk; ++j) wn[j] = wp[2u * (kMxBlk * kn + j)];
+        const uint32_t scn = sp[kn];
+
+        const uint8_t* sx  = s_x[kb & 1u];
+        const float*   sxs = &s_xs[kb & 1u][0][0];
+#pragma unroll
+        for (uint32_t j = 0u; j < kMxBlk; ++j) {
+            const v2i32    b0 = nc_e2m1x8_e4m3(wc[j].x);  // block j, elements 16 h + [0, 8)
+            const v2i32    b1 = nc_e2m1x8_e4m3(wc[j].y);  // block j, elements 16 h + [8, 16)
+            const uint32_t ko = 32u * j + 16u * h;
+            const float    sw = nc_ue8m0((scw >> (8u * j)) & 0xFFu);  // 0 -> 0.0f, 255 -> +inf (SIMT semantics)
+            const float4*  xs = reinterpret_cast<const float4*>(sxs + j * kBM);
+            const uint4    a0 = *reinterpret_cast<const uint4*>(&sx[l16 * kXS8 + ko]);
+            v8f32          blk0 = wmma_fp8(nc_v2i32(a0.x, a0.y), b0, z);
+            blk0                = wmma_fp8(nc_v2i32(a0.z, a0.w), b1, blk0);
+            nc_rescale_add(acc0, blk0, sw, xs[2u * h], xs[2u * h + 1u]);
+            if (two) {
+                const uint4 a1   = *reinterpret_cast<const uint4*>(&sx[(16u + l16) * kXS8 + ko]);
+                v8f32       blk1 = wmma_fp8(nc_v2i32(a1.x, a1.y), b0, z);
+                blk1             = wmma_fp8(nc_v2i32(a1.z, a1.w), b1, blk1);
+                nc_rescale_add(acc1, blk1, sw, xs[4u + 2u * h], xs[4u + 2u * h + 1u]);
+            }
+        }
+        if (more) {  // block-uniform
+            const uint32_t st = (kb & 1u) ^ 1u;  // last read in step kb - 1, i.e. before the previous barrier
+            float          sc;
+            const uint2    q = nc_quant8_fp8(fn, sc);
+            *reinterpret_cast<uint2*>(&s_x[st][so]) = q;
+            if ((sub & 3u) == 0u) s_xs[st][sj][sr] = sc;
+            nc_lds_barrier();
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kMxBlk; ++j) wc[j] = wn[j];
+        scw = scn;
+    }
+
+    // acc0[v] = D[m = 8 h + v][n = nw], acc1[v] = D[m = 16 + 8 h + v][n = nw].
+#pragma unroll
+    for (uint32_t v = 0u; v < 8u; ++v) {
+        const uint32_t r0 = 8u * h + v, r1 = 16u + 8u * h + v;
+        if (r0 < rows) {
+            out[uint64_t(s_pair[r0]) * N + nw] = kS1 ? nc_clamped_relu2(acc0[v], clamp_scale) : acc0[v];
+        }
+        if (r1 < rows) {
+            out[uint64_t(s_pair[r1]) * N + nw] = kS1 ? nc_clamped_relu2(acc1[v], clamp_scale) : acc1[v];
+        }
+    }
+}
+
 // ---- Bucketing + reduce for the FP8 launcher. Ownership copies of k_nc_moe_bucket / k_nc_moe_reduce
 // (nemochonk_dsa_moe.hip, anonymous namespace there): same algorithm, same outputs. The bucketing is integer-only; the
 // reduce keeps the k-ascending order with an explicit fmaf chain (this TU is fast-math). ----
@@ -804,8 +1015,8 @@ Status nc_hip(hipError_t err, const char* op) {
 
 // gfx1201 2048-wave dispatch stall (ROCm/TheRock#8634): grow grid.y (surplus tiles early-exit on scal[1]) until the
 // total wave count leaves the `2048 k +- 64` window.
-uint32_t nc_avoid_2048_y(uint32_t gx, uint32_t gy) {
-    const uint64_t wpr = uint64_t(gx) * (kThreads / 32u);
+uint32_t nc_avoid_2048_y(uint32_t gx, uint32_t gy, uint32_t threads = kThreads) {
+    const uint64_t wpr = uint64_t(gx) * (threads / 32u);
     for (uint32_t attempt = 0u; attempt < 64u && gy < 65535u; ++attempt) {
         const uint64_t total = wpr * gy;
         if (total < 1984u) return gy;
@@ -827,25 +1038,35 @@ bool nc_holds(const DeviceView& v, uint64_t bytes) { return v.valid() && v.size 
 constexpr uint64_t kMaxGridX = 0x7FFFFFFFull;
 constexpr uint64_t kMaxGridY = 65535u;
 
+std::atomic<int> g_nc_moe_fp8_w6_override{-1};
+
+// One FP8 grouped stage: the W6 kernel when enabled and N is a multiple of its block width, else W4.
+template <bool kS1>
+void nc_launch_moe_fp8_stage(const NcMoeGroupedArgs& a, const void* act, const uint8_t* w, const uint8_t* s, float* out,
+                             uint32_t K, uint32_t N) {
+    const hipStream_t st    = static_cast<hipStream_t>(a.stream);
+    const auto*       tiles = static_cast<const uint2*>(a.tiles);
+    if (nc_moe_fp8_w6_enabled() && N % kW6BN == 0u) {
+        const uint32_t gx = N / kW6BN;
+        const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles, kW6Threads);
+        hipLaunchKernelGGL((k_nc_moe_fp8_w6<kS1>), dim3(gx, gy), dim3(kW6Threads), 0, st, act, w, s, a.cnt, a.offs,
+                           a.sorted, tiles, a.scal, out, a.topk, K, N, a.clamp_scale);
+    } else {
+        const uint32_t gx = N / kBN;
+        const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles);
+        hipLaunchKernelGGL((k_nc_moe_fp8<kS1>), dim3(gx, gy), dim3(kThreads), 0, st, act, w, s, a.cnt, a.offs, a.sorted,
+                           tiles, a.scal, out, a.topk, K, N, a.clamp_scale);
+    }
+}
+
 } // namespace
 
 Status nc_moe_grouped_fp8_wmma_run(const NcMoeGroupedArgs& a) {
-    const hipStream_t st = static_cast<hipStream_t>(a.stream);
     if (a.max_tiles == 0u) return Status::Ok();
-    const auto* tiles = static_cast<const uint2*>(a.tiles);
-    {
-        const uint32_t gx = a.n_inter / kBN;
-        const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles);
-        hipLaunchKernelGGL((k_nc_moe_fp8<true>), dim3(gx, gy), dim3(kThreads), 0, st, static_cast<const void*>(a.x), a.w1,
-                           a.s1, a.cnt, a.offs, a.sorted, tiles, a.scal, a.inter, a.topk, a.k_in, a.n_inter,
-                           a.clamp_scale);
-        const Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8(stage1)");
-        if (!s.ok()) return s;
-    }
-    const uint32_t gx = a.k_in / kBN;
-    const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles);
-    hipLaunchKernelGGL((k_nc_moe_fp8<false>), dim3(gx, gy), dim3(kThreads), 0, st, static_cast<const void*>(a.inter), a.w2,
-                       a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part, a.topk, a.n_inter, a.k_in, a.clamp_scale);
+    nc_launch_moe_fp8_stage<true>(a, static_cast<const void*>(a.x), a.w1, a.s1, a.inter, a.k_in, a.n_inter);
+    const Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8(stage1)");
+    if (!s.ok()) return s;
+    nc_launch_moe_fp8_stage<false>(a, static_cast<const void*>(a.inter), a.w2, a.s2, a.part, a.n_inter, a.k_in);
     return nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8(stage2)");
 }
 
@@ -871,6 +1092,20 @@ Status nc_moe_grouped_wmma_run(const NcMoeGroupedArgs& a) {
 } // namespace magneto::nemochonk::detail
 
 namespace magneto::nemochonk {
+
+bool nc_moe_fp8_w6_enabled() noexcept {
+    const int ov = detail::g_nc_moe_fp8_w6_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NC_MOE_FP8_W6");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return on;
+}
+
+void nc_set_moe_fp8_w6_override_for_test(int mode) noexcept {
+    detail::g_nc_moe_fp8_w6_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 // FP8 grouped prefill MoE: same validation, workspace carve and launch sequence (bucket -> stage 1 -> stage 2 ->
 // k-ascending reduce) as launch_mxfp4_moe_forward_grouped (nemochonk_dsa_moe.hip); only the two GEMM stages differ.

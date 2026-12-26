@@ -671,6 +671,531 @@ __global__ __launch_bounds__(kAmThreads) void k_nc_argmax(const float* __restric
 }
 
 // =====================================================================================================================
+// 4. [W5] Rigorous FP8 HeadScreen (contract + table / scratch layout: nemochonk_linear.hpp).
+//
+//    build : per row, least-squares (lo, step) 2-bit fit of q = f32(w_q), residual measured in FP64, rounded up.
+//    A     : xinfo (||x||, sum x) -> scan (ub [m, v], per-block best lower bound) -> seed (lb[m] = that bound or the
+//            EXACT logit of its row, whichever is larger) -> filter (rows with !(ub < lb), per block) -> compact
+//            (<= 64 candidates, else overflow[m]).
+//    B     : rescore: one wave per candidate, nc_gemv_w4_body + the GEMV epilogue (0-bit-diff by construction).
+//    C     : full exact scan of the rows with overflow[m] (block-uniform early exit otherwise), then one argmax block
+//            per row over either the full logits or the rescored candidates, ordered exactly like k_nc_argmax.
+//    Every scratch region is rewritten by every step (capture / replay safe); no atomics.
+//
+//    ROUNDING: the exact logit is fl(fl_chain(q . x) * s) with a chain of < 200 FP32 operations, so it differs from
+//    s (q . x) by < 2^-16 |s| ||q|| ||x||; s_hat = s (lo sum(x) + step (code . x)) is off by < 2^-16 |s| sqrt(K) ||x||
+//    (|lo| + 3 |step|). kHsKappa = 2^-14 covers both (4x), kHsAbs covers subnormals.
+// =====================================================================================================================
+constexpr uint32_t kHsThreads     = 256u;
+constexpr uint32_t kHsWaves       = kHsThreads / kWave;
+constexpr uint32_t kHsFitIters    = 6u;
+constexpr uint32_t kHsRowsPerWave = 4u;
+constexpr float    kHsKappa       = 1.0f / 16384.0f;
+constexpr float    kHsAbs         = 1.0e-30f;
+constexpr float    kHsNormUp      = 1.0f + 1.0f / 1024.0f;
+
+__device__ __forceinline__ double nc_hs_wave_sum_d(double v) {
+#pragma unroll
+    for (uint32_t m = 16u; m >= 1u; m >>= 1u) {
+        const uint64_t u  = __builtin_bit_cast(uint64_t, v);
+        const uint32_t lo = nc_xor_u(static_cast<uint32_t>(u), m);
+        const uint32_t hi = nc_xor_u(static_cast<uint32_t>(u >> 32), m);
+        v += __builtin_bit_cast(double, (static_cast<uint64_t>(hi) << 32) | lo);
+    }
+    return v;
+}
+
+// F32 upper bound of a non-negative FP64 value (+inf when it does not fit).
+__device__ __forceinline__ float nc_hs_up(double v) { return static_cast<float>(v * (1.0 + 1.0e-6)); }
+
+__device__ __forceinline__ void nc_hs_fp8x16(const uint4& u, float (&f)[16]) {
+    nc_fp8x4(u.x, f[0], f[1], f[2], f[3]);
+    nc_fp8x4(u.y, f[4], f[5], f[6], f[7]);
+    nc_fp8x4(u.z, f[8], f[9], f[10], f[11]);
+    nc_fp8x4(u.w, f[12], f[13], f[14], f[15]);
+}
+
+__device__ __forceinline__ float nc_hs_code(float q, float lo, float inv) {
+    return fminf(fmaxf(rintf((q - lo) * inv), 0.0f), 3.0f);  // NaN -> 0
+}
+
+// One wave per row.
+__global__ __launch_bounds__(kHsThreads) void k_nc_hs_build(const uint8_t* __restrict__ w,
+                                                            const float* __restrict__ scale,
+                                                            uint32_t* __restrict__ codes, float4* __restrict__ meta,
+                                                            float* __restrict__ eps_out, uint32_t V, uint32_t K) {
+    const uint32_t row = blockIdx.x * kHsWaves + (threadIdx.x >> 5);
+    if (row >= V) return;  // wave-uniform; no barrier in this kernel
+    const uint32_t lane = nc_lane();
+    const uint32_t c16  = K / 16u;
+    const uint4*   wr   = reinterpret_cast<const uint4*>(w + uint64_t(row) * K);
+    const float    n    = static_cast<float>(K);
+
+    float sq = 0.0f, sqq = 0.0f;
+    for (uint32_t c = lane; c < c16; c += kWave) {
+        float f[16];
+        nc_hs_fp8x16(wr[c], f);
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            sq += f[j];
+            sqq = fmaf(f[j], f[j], sqq);
+        }
+    }
+    sq  = nc_wave_sum(sq);
+    sqq = nc_wave_sum(sqq);
+    const float mean = sq / n;
+    // start at the MSE-optimal uniform 4-level quantizer of a Gaussian (step ~ 1 sigma), then Lloyd / LS refinement
+    float step = sqrtf(fmaxf(sqq / n - mean * mean, 0.0f)) * 0.995f;
+    float lo   = mean - 1.5f * step;
+    for (uint32_t it = 0u; it < kHsFitIters; ++it) {
+        const float inv = step > 0.0f ? 1.0f / step : 0.0f;
+        float       c1 = 0.0f, c2 = 0.0f, cq = 0.0f;
+        for (uint32_t c = lane; c < c16; c += kWave) {
+            float f[16];
+            nc_hs_fp8x16(wr[c], f);
+#pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const float code = nc_hs_code(f[j], lo, inv);
+                c1 += code;
+                c2 = fmaf(code, code, c2);
+                cq = fmaf(code, f[j], cq);
+            }
+        }
+        c1 = nc_wave_sum(c1);
+        c2 = nc_wave_sum(c2);
+        cq = nc_wave_sum(cq);
+        const float den = n * c2 - c1 * c1;
+        if (den > 0.0f) {
+            step = (n * cq - c1 * sq) / den;
+            lo   = (sq - step * c1) / n;
+        }
+    }
+
+    // Final pass: pack the codes and measure the residual of EXACTLY the stored (lo, step, code) in FP64.
+    const float inv = step > 0.0f ? 1.0f / step : 0.0f;
+    double      sse = 0.0, nq = 0.0;
+    for (uint32_t c = lane; c < c16; c += kWave) {
+        float f[16];
+        nc_hs_fp8x16(wr[c], f);
+        uint32_t word = 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const float    code = nc_hs_code(f[j], lo, inv);
+            const double   qd   = static_cast<double>(f[j]);
+            const double   d    = qd - (static_cast<double>(lo) + static_cast<double>(step) * static_cast<double>(code));
+            sse += d * d;
+            nq += qd * qd;
+            word |= static_cast<uint32_t>(code) << (8u * (j & 3u) + 2u * (j >> 2));
+        }
+        codes[uint64_t(row) * c16 + c] = word;
+    }
+    sse = nc_hs_wave_sum_d(sse);
+    nq  = nc_hs_wave_sum_d(nq);
+    if (lane == 0u) {
+        const float s  = scale[row];
+        const bool  ok = __builtin_isfinite(sse) && __builtin_isfinite(s) && __builtin_isfinite(lo) &&
+                        __builtin_isfinite(step);
+        if (ok) {
+            const double as  = fabs(static_cast<double>(s));
+            const double res = sqrt(sse);
+            const double mag = fabs(static_cast<double>(lo)) + 3.0 * fabs(static_cast<double>(step));
+            const double b   = as * (res + static_cast<double>(kHsKappa) *
+                                               (sqrt(nq) + sqrt(static_cast<double>(K)) * mag));
+            meta[row]    = make_float4(lo, step, nc_hs_up(b), s);
+            eps_out[row] = nc_hs_up(as * res);
+        } else {
+            meta[row]    = make_float4(0.0f, 0.0f, __builtin_inff(), 0.0f);
+            eps_out[row] = __builtin_inff();
+        }
+    }
+}
+
+// ---- Stage A -------------------------------------------------------------------------------------------------------
+// xinfo[m] = {||x[m]|| rounded up, sum x[m], ok, 0}; ok = 0 for NaN / inf / tiny / huge rows (-> full scan).
+__global__ __launch_bounds__(32) void k_nc_hs_xinfo(const uint16_t* __restrict__ x, float4* __restrict__ xinfo,
+                                                    uint32_t K) {
+    const uint32_t  m = blockIdx.x, lane = nc_lane();
+    const uint16_t* xr = x + uint64_t(m) * K;
+    float           s = 0.0f, ss = 0.0f;
+    for (uint32_t k = lane; k < K; k += kWave) {
+        const float v = __builtin_bit_cast(float, static_cast<uint32_t>(xr[k]) << 16);
+        s += v;
+        ss = fmaf(v, v, ss);
+    }
+    s  = nc_wave_sum(s);
+    ss = nc_wave_sum(ss);
+    const bool ok = ss >= 1.0e-24f && ss <= 1.0e30f;
+    if (lane == 0u) {
+        xinfo[m] = make_float4(ok ? sqrtf(ss) * kHsNormUp : 0.0f, ok ? s : 0.0f, ok ? 1.0f : 0.0f, 0.0f);
+    }
+}
+
+__device__ __forceinline__ void nc_am_wave_reduce(float& bv, uint32_t& bi) {
+#pragma unroll
+    for (uint32_t m = 16u; m >= 1u; m >>= 1u) {
+        const float    ov = nc_xor_f(bv, m);
+        const uint32_t oi = nc_xor_u(bi, m);
+        if (nc_am_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+// Contiguous row range per block, 4 rows per wave. seed [gridDim.x][4] = {best approximate lower bound, row id bits}.
+template <uint32_t kM>
+__global__ __launch_bounds__(kHsThreads) void k_nc_hs_scan(const uint16_t* __restrict__ x,
+                                                           const uint32_t* __restrict__ codes,
+                                                           const float4* __restrict__ meta,
+                                                           const float4* __restrict__ xinfo, float* __restrict__ ub,
+                                                           uint2* __restrict__ seed, uint32_t V, uint32_t K,
+                                                           uint32_t M, uint32_t blk) {
+    extern __shared__ uint4 s_hx[];  // x [kM][K / 8]
+    __shared__ float    s_bv[kHsWaves][kM];
+    __shared__ uint32_t s_bi[kHsWaves][kM];
+    const uint32_t      k8 = K / 8u, c16 = K / 16u;
+    for (uint32_t i = threadIdx.x; i < kM * k8; i += kHsThreads) {
+        const uint32_t m = i / k8, c = i - m * k8;
+        uint4          v = make_uint4(0u, 0u, 0u, 0u);
+        if (m < M) v = *reinterpret_cast<const uint4*>(x + uint64_t(m) * K + 8u * c);
+        s_hx[i] = v;
+    }
+    nc_lds_barrier();
+
+    const uint32_t wid = threadIdx.x >> 5, lane = nc_lane();
+    float          xn[kM], sx[kM], bv[kM];
+    uint32_t       bi[kM];
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) {
+        const float4 xf = xinfo[m < M ? m : 0u];
+        xn[m]           = xf.x;
+        sx[m]           = xf.y;
+        bv[m]           = -__builtin_inff();
+        bi[m]           = kNone;
+    }
+
+    const uint32_t start = blockIdx.x * blk < V ? blockIdx.x * blk : V;
+    const uint32_t end   = V - start < blk ? V : start + blk;
+    for (uint32_t row0 = start + wid * kHsRowsPerWave; row0 < end; row0 += kHsWaves * kHsRowsPerWave) {
+        float acc[kHsRowsPerWave][kM];
+#pragma unroll
+        for (uint32_t r = 0u; r < kHsRowsPerWave; ++r) {
+#pragma unroll
+            for (uint32_t m = 0u; m < kM; ++m) acc[r][m] = 0.0f;
+        }
+        for (uint32_t c = lane; c < c16; c += kWave) {
+            uint32_t cw[kHsRowsPerWave];
+#pragma unroll
+            for (uint32_t r = 0u; r < kHsRowsPerWave; ++r) {
+                const uint32_t row = row0 + r < end ? row0 + r : end - 1u;
+                cw[r]              = codes[uint64_t(row) * c16 + c];
+            }
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {  // elements 4 q .. 4 q + 3
+                float cf[kHsRowsPerWave][4];
+#pragma unroll
+                for (uint32_t r = 0u; r < kHsRowsPerWave; ++r) {
+                    const uint32_t u = (cw[r] >> (2u * q)) & 0x03030303u;
+                    cf[r][0]         = static_cast<float>(u & 0xFFu);
+                    cf[r][1]         = static_cast<float>((u >> 8) & 0xFFu);
+                    cf[r][2]         = static_cast<float>((u >> 16) & 0xFFu);
+                    cf[r][3]         = static_cast<float>(u >> 24);
+                }
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    const uint2 xv = reinterpret_cast<const uint2*>(s_hx + m * k8)[4u * c + q];
+                    const float x0 = nc_bf16_lo(xv.x), x1 = nc_bf16_hi(xv.x);
+                    const float x2 = nc_bf16_lo(xv.y), x3 = nc_bf16_hi(xv.y);
+#pragma unroll
+                    for (uint32_t r = 0u; r < kHsRowsPerWave; ++r) {
+                        float s = acc[r][m];
+                        s = fmaf(cf[r][0], x0, s);
+                        s = fmaf(cf[r][1], x1, s);
+                        s = fmaf(cf[r][2], x2, s);
+                        s = fmaf(cf[r][3], x3, s);
+                        acc[r][m] = s;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t r = 0u; r < kHsRowsPerWave; ++r) {
+#pragma unroll
+            for (uint32_t m = 0u; m < kM; ++m) {
+                const float    dot = nc_wave_sum(acc[r][m]);
+                const uint32_t row = row0 + r;
+                if (lane == r * kM + m && row < end && m < M) {
+                    const float4 mt  = meta[row];
+                    float        u   = __builtin_inff();
+                    float        low = -__builtin_inff();
+                    if (mt.z < __builtin_inff()) {
+                        const float sh = mt.w * fmaf(mt.y, dot, mt.x * sx[m]);
+                        const float t  = mt.z * xn[m] + kHsAbs;
+                        u              = sh + t;
+                        low            = sh - t;
+                    }
+                    ub[uint64_t(m) * V + row] = u;
+                    nc_am_take(low, row, bv[m], bi[m]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) {
+        nc_am_wave_reduce(bv[m], bi[m]);
+        if (lane == 0u) {
+            s_bv[wid][m] = bv[m];
+            s_bi[wid][m] = bi[m];
+        }
+    }
+    nc_lds_barrier();
+    if (wid == 0u) {
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            float    v = lane < kHsWaves ? s_bv[lane][m] : -__builtin_inff();
+            uint32_t i = lane < kHsWaves ? s_bi[lane][m] : kNone;
+            nc_am_wave_reduce(v, i);
+            if (lane == 0u) seed[blockIdx.x * kNcHsMaxRows + m] = make_uint2(__builtin_bit_cast(uint32_t, v), i);
+        }
+    }
+}
+
+// EXACT logit of one row for activation row xr: the body of k_nc_gemv_w4 (kM = 1, kRW = 1) and its epilogue
+// (butterfly over the lane group, then * scale). Wave-uniform, no barrier.
+__device__ __forceinline__ float nc_hs_exact_row(const uint8_t* w_row, const uint16_t* xr, float scale, uint32_t K,
+                                                 uint32_t lpr) {
+    NcGemvDevParams prm{};
+    prm.M = 1u;
+    NcGemvDevSeg sg{};
+    sg.w   = w_row;
+    sg.x   = xr;
+    sg.K   = K;
+    sg.n   = 1u;
+    sg.lpr = lpr;
+    sg.fp8 = 1u;
+    float acc[1][1];
+    acc[0][0] = 0.0f;
+    nc_gemv_w4_body<1u, 1u, true, false>(prm, sg, nullptr, 0u, nc_lane() & (lpr - 1u), acc);
+    float v = acc[0][0];
+    for (uint32_t msk = lpr >> 1; msk >= 1u; msk >>= 1u) v += nc_xor_f(v, msk);
+    return v * scale;
+}
+
+// One block per row m: combine the per-block bounds; lb[m] = max(best approximate bound, exact logit of its row).
+__global__ __launch_bounds__(kHsThreads) void k_nc_hs_seed(const uint8_t* __restrict__ w,
+                                                           const float* __restrict__ scale,
+                                                           const uint16_t* __restrict__ x,
+                                                           const uint2* __restrict__ seed, float* __restrict__ lb,
+                                                           uint32_t nscan, uint32_t K, uint32_t lpr) {
+    __shared__ float    s_v[kHsWaves];
+    __shared__ uint32_t s_i[kHsWaves];
+    __shared__ float    s_best_v;
+    __shared__ uint32_t s_best_i;
+    const uint32_t      m = blockIdx.x, wid = threadIdx.x >> 5, lane = nc_lane();
+    float               bv = -__builtin_inff();
+    uint32_t            bi = kNone;
+    for (uint32_t i = threadIdx.x; i < nscan; i += kHsThreads) {
+        const uint2 p = seed[i * kNcHsMaxRows + m];
+        nc_am_take(__builtin_bit_cast(float, p.x), p.y, bv, bi);
+    }
+    nc_am_wave_reduce(bv, bi);
+    if (lane == 0u) {
+        s_v[wid] = bv;
+        s_i[wid] = bi;
+    }
+    nc_lds_barrier();
+    if (wid == 0u) {
+        float    v = lane < kHsWaves ? s_v[lane] : -__builtin_inff();
+        uint32_t i = lane < kHsWaves ? s_i[lane] : kNone;
+        nc_am_wave_reduce(v, i);
+        if (lane == 0u) {
+            s_best_v = v;
+            s_best_i = i;
+        }
+    }
+    nc_lds_barrier();
+    if (wid != 0u) return;
+    const float    approx = s_best_v;
+    const uint32_t id     = s_best_i == kNone ? 0u : s_best_i;
+    const float    y      = nc_hs_exact_row(w + uint64_t(id) * K, x + uint64_t(m) * K, scale[id], K, lpr);
+    if (lane == 0u) lb[m] = y > approx ? y : approx;  // NaN y is ignored
+}
+
+__global__ __launch_bounds__(kHsThreads) void k_nc_hs_filter(const float* __restrict__ ub,
+                                                             const float* __restrict__ lb,
+                                                             uint32_t* __restrict__ bcount,
+                                                             int32_t* __restrict__ blist, uint32_t V, uint32_t M,
+                                                             uint32_t blk) {
+    __shared__ uint32_t s_cnt[kHsWaves];
+    const uint32_t      g = blockIdx.x, wid = threadIdx.x >> 5, lane = nc_lane();
+    const uint32_t      start = g * blk < V ? g * blk : V;
+    const uint32_t      end   = V - start < blk ? V : start + blk;
+    const uint32_t      sub   = (end - start + kHsThreads - 1u) / kHsThreads;
+    const uint32_t      n0    = start + threadIdx.x * sub < end ? start + threadIdx.x * sub : end;
+    const uint32_t      n1    = end - n0 < sub ? end : n0 + sub;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float  l    = lb[m];
+        const float* u    = ub + uint64_t(m) * V;
+        uint32_t     mine = 0u;
+        for (uint32_t v = n0; v < n1; ++v) mine += !(u[v] < l) ? 1u : 0u;  // ties and NaN stay candidates
+        uint32_t pre = 0u, tot = mine;
+#pragma unroll
+        for (uint32_t h = 1u; h < kWave; h <<= 1u) {  // exclusive prefix + wave total
+            const uint32_t o = nc_xor_u(tot, h);
+            if ((lane & h) != 0u) pre += o;
+            tot += o;
+        }
+        if (lane == 0u) s_cnt[wid] = tot;
+        nc_lds_barrier();
+        uint32_t base = 0u, all = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < kHsWaves; ++w) {
+            const uint32_t c = s_cnt[w];
+            if (w < wid) base += c;
+            all += c;
+        }
+        const uint32_t slot = g * kNcHsMaxRows + m;
+        uint32_t       pos  = base + pre;
+        if (mine != 0u && pos < kNcHsCandCap) {
+            for (uint32_t v = n0; v < n1 && pos < kNcHsCandCap; ++v) {
+                if (!(u[v] < l)) blist[uint64_t(slot) * kNcHsCandCap + pos++] = static_cast<int32_t>(v);
+            }
+        }
+        if (threadIdx.x == 0u) bcount[slot] = all;
+        nc_lds_barrier();  // s_cnt is reused by the next m
+    }
+}
+
+// force != 0 (screen disabled): every row goes to the full scan and nothing from Stage A is read.
+__global__ __launch_bounds__(32) void k_nc_hs_compact(const uint32_t* __restrict__ bcount,
+                                                      const int32_t* __restrict__ blist,
+                                                      const float4* __restrict__ xinfo, int32_t* __restrict__ cand,
+                                                      uint32_t* __restrict__ count, uint32_t* __restrict__ overflow,
+                                                      uint32_t force) {
+    if (nc_lane() != 0u) return;
+    const uint32_t m     = blockIdx.x;
+    uint32_t       total = 0u, out = 0u;
+    if (force == 0u) {
+        for (uint32_t g = 0u; g < kNcHsFilterBlocks; ++g) {
+            const uint32_t slot = g * kNcHsMaxRows + m;
+            const uint32_t c    = bcount[slot];
+            const uint32_t take = c < kNcHsCandCap - out ? c : kNcHsCandCap - out;
+            for (uint32_t i = 0u; i < take; ++i) {
+                cand[m * kNcHsCandCap + out++] = blist[uint64_t(slot) * kNcHsCandCap + i];
+            }
+            total += c;
+        }
+    }
+    while (out < kNcHsCandCap) cand[m * kNcHsCandCap + out++] = -1;
+    count[m]    = total;
+    overflow[m] = (force != 0u || xinfo[m].z == 0.0f || total > kNcHsCandCap) ? 1u : 0u;
+}
+
+// ---- Stage B: one wave per (candidate slot, m). -------------------------------------------------------------------
+__global__ __launch_bounds__(32) void k_nc_hs_rescore(const uint8_t* __restrict__ w, const float* __restrict__ scale,
+                                                      const uint16_t* __restrict__ x, const int32_t* __restrict__ cand,
+                                                      const uint32_t* __restrict__ overflow,
+                                                      float* __restrict__ cand_val, uint32_t K, uint32_t lpr) {
+    const uint32_t j = blockIdx.x, m = blockIdx.y;
+    if (overflow[m] != 0u) return;
+    const int32_t id = cand[m * kNcHsCandCap + j];
+    if (id < 0) return;
+    const float y = nc_hs_exact_row(w + uint64_t(static_cast<uint32_t>(id)) * K, x + uint64_t(m) * K, scale[id], K, lpr);
+    if (nc_lane() == 0u) cand_val[m * kNcHsCandCap + j] = y;
+}
+
+// ---- Stage C: k_nc_gemv_w4 (one FP8 segment, F32 out) behind a block-uniform early exit. ----------------------------
+template <uint32_t kM, uint32_t kRW>
+__global__ __launch_bounds__(kGvThreads) void k_nc_hs_full(const uint8_t* __restrict__ w,
+                                                           const float* __restrict__ scale,
+                                                           const uint16_t* __restrict__ x,
+                                                           const uint32_t* __restrict__ overflow,
+                                                           float* __restrict__ logits, uint32_t V, uint32_t K,
+                                                           uint32_t M, uint32_t lpr) {
+    constexpr bool kLds = kM >= 4u;
+    extern __shared__ uint4 s_gv[];
+    uint32_t any = 0u;
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) {
+        if (m < M) any |= overflow[m];
+    }
+    if (any == 0u) return;  // block-uniform (written by an earlier kernel), before any barrier
+
+    NcGemvDevParams prm{};
+    prm.M = M;
+    NcGemvDevSeg sg{};
+    sg.w   = w;
+    sg.x   = x;
+    sg.K   = K;
+    sg.n   = V;
+    sg.lpr = lpr;
+    sg.fp8 = 1u;
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t lane = nc_lane();
+    const uint32_t q    = lane / lpr;
+    const uint32_t g    = lane - q * lpr;
+    const uint32_t rpw  = (kWave / lpr) * kRW;
+    const uint32_t row0 = blockIdx.x * kGvWaves * rpw + wid * rpw + q * kRW;
+
+    float acc[kRW][kM];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) acc[r][m] = 0.0f;
+    }
+    nc_gemv_w4_body<kM, kRW, true, kLds>(prm, sg, s_gv, row0, g, acc);
+
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = row0 + r;
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            float v = acc[r][m];
+            for (uint32_t msk = lpr >> 1; msk >= 1u; msk >>= 1u) v += nc_xor_f(v, msk);
+            if (g == ((r * kM + m) & (lpr - 1u)) && row < V && m < M) logits[uint64_t(m) * V + row] = v * scale[row];
+        }
+    }
+}
+
+// One 512-thread block per row m; candidate order is irrelevant (value desc with NaN -> -inf, then id asc).
+__global__ __launch_bounds__(kAmThreads) void k_nc_hs_argmax(const float* __restrict__ logits,
+                                                             const int32_t* __restrict__ cand,
+                                                             const float* __restrict__ cand_val,
+                                                             const uint32_t* __restrict__ overflow,
+                                                             int32_t* __restrict__ ids, float* __restrict__ vals,
+                                                             uint32_t V) {
+    __shared__ float    s_v[kAmWaves];
+    __shared__ uint32_t s_i[kAmWaves];
+    const uint32_t      m  = blockIdx.x;
+    float               bv = -__builtin_inff();
+    uint32_t            bi = kNone;
+    if (overflow[m] != 0u) {
+        const float* p = logits + uint64_t(m) * V;
+        for (uint32_t i = threadIdx.x; i < V; i += kAmThreads) nc_am_take(p[i], i, bv, bi);
+    } else if (threadIdx.x < kNcHsCandCap) {
+        const int32_t id = cand[m * kNcHsCandCap + threadIdx.x];
+        if (id >= 0) nc_am_take(cand_val[m * kNcHsCandCap + threadIdx.x], static_cast<uint32_t>(id), bv, bi);
+    }
+    nc_am_wave_reduce(bv, bi);
+    const uint32_t wid = threadIdx.x >> 5, lane = nc_lane();
+    if (lane == 0u) {
+        s_v[wid] = bv;
+        s_i[wid] = bi;
+    }
+    nc_lds_barrier();
+    if (wid == 0u) {
+        bv = lane < kAmWaves ? s_v[lane] : -__builtin_inff();
+        bi = lane < kAmWaves ? s_i[lane] : kNone;
+        nc_am_wave_reduce(bv, bi);
+        if (lane == 0u) {
+            ids[m]  = bi == kNone ? 0 : static_cast<int32_t>(bi);
+            vals[m] = bv;
+        }
+    }
+}
+
+// =====================================================================================================================
 // Host helpers
 // =====================================================================================================================
 Status nc_hip(hipError_t err, const char* op) {
@@ -984,6 +1509,174 @@ Status launch_nc_argmax_f32(HipStream& stream, DeviceView logits_f32, uint32_t r
     hipLaunchKernelGGL(k_nc_argmax, dim3(rows), dim3(kAmThreads), 0, nc_stream(stream),
                        static_cast<const float*>(logits_f32.dev_ptr), cols, ld, vec4 ? 1u : 0u,
                        static_cast<int32_t*>(out_ids_i32.dev_ptr), static_cast<float*>(out_vals_f32.dev_ptr));
+    return nc_hip(hipGetLastError(), fn);
+}
+
+// =====================================================================================================================
+// [W5] HeadScreen host side
+// =====================================================================================================================
+namespace {
+
+std::atomic<int> g_nc_hs_w5_override{-1};  // -1 = env / default (off, opt-in "1"), 0 = off, 1 = on
+
+bool nc_hs_w5_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NC_HEAD_SCREEN_W5");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return on;
+}
+
+Status nc_hs_check_shape(const char* fn, uint32_t V, uint32_t K) {
+    if (K == 0u || K % 16u != 0u || K > kNcHsMaxK) return nc_bad(fn, "need 0 < K <= 4096, K % 16 == 0");
+    if (V > 0x7FFFFFFFu) return nc_bad(fn, "V too large");
+    return Status::Ok();
+}
+
+template <uint32_t kM>
+Status nc_hs_launch_full(uint32_t rw, hipStream_t st, uint32_t V, uint32_t K, uint32_t M, const uint8_t* w,
+                         const float* scale, const uint16_t* x, const uint32_t* overflow, float* logits) {
+    const uint32_t lpr    = nc_gemv_lpr(K);
+    const uint32_t rpb    = kGvWaves * (kWave / lpr) * rw;
+    const uint32_t gx     = nc_avoid_2048(static_cast<uint32_t>((uint64_t(V) + rpb - 1u) / rpb), kGvWaves);
+    const size_t   lds    = kM >= 4u ? size_t(kM) * std::min<uint32_t>(K, kGvLdsElems / kM) * 2u : 0u;
+    if constexpr (kM == 1u) {
+        if (rw == 8u) {
+            hipLaunchKernelGGL((k_nc_hs_full<kM, 8u>), dim3(gx), dim3(kGvThreads), lds, st, w, scale, x, overflow,
+                               logits, V, K, M, lpr);
+            return nc_hip(hipGetLastError(), "launch_nc_fp8_head_screen_argmax(full)");
+        }
+    }
+    if (rw >= 4u) {
+        hipLaunchKernelGGL((k_nc_hs_full<kM, 4u>), dim3(gx), dim3(kGvThreads), lds, st, w, scale, x, overflow, logits,
+                           V, K, M, lpr);
+    } else if (rw == 2u) {
+        hipLaunchKernelGGL((k_nc_hs_full<kM, 2u>), dim3(gx), dim3(kGvThreads), lds, st, w, scale, x, overflow, logits,
+                           V, K, M, lpr);
+    } else {
+        hipLaunchKernelGGL((k_nc_hs_full<kM, 1u>), dim3(gx), dim3(kGvThreads), lds, st, w, scale, x, overflow, logits,
+                           V, K, M, lpr);
+    }
+    return nc_hip(hipGetLastError(), "launch_nc_fp8_head_screen_argmax(full)");
+}
+
+template <uint32_t kM>
+Status nc_hs_launch_scan(hipStream_t st, uint32_t gx, const uint16_t* x, const uint32_t* codes, const float4* meta,
+                         const float4* xinfo, float* ub, uint2* seed, uint32_t V, uint32_t K, uint32_t M) {
+    const uint32_t blk = static_cast<uint32_t>((uint64_t(V) + gx - 1u) / gx);
+    hipLaunchKernelGGL(k_nc_hs_scan<kM>, dim3(gx), dim3(kHsThreads), size_t(kM) * K * 2u, st, x, codes, meta, xinfo,
+                       ub, seed, V, K, M, blk);
+    return nc_hip(hipGetLastError(), "launch_nc_fp8_head_screen_argmax(scan)");
+}
+
+} // namespace
+
+bool nc_head_screen_w5_enabled() noexcept {
+    const int ov = g_nc_hs_w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_hs_w5_env();
+}
+
+void nc_set_head_screen_w5_override_for_test(int mode) noexcept {
+    g_nc_hs_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+Status launch_nc_fp8_hs_build(HipStream& stream, DeviceView w_q, DeviceView w_scale, uint32_t V, uint32_t K,
+                              DeviceView table) {
+    constexpr const char* fn = "launch_nc_fp8_hs_build";
+    if (V == 0u) return Status::Ok();
+    if (Status s = nc_hs_check_shape(fn, V, K); !s.ok()) return s;
+    const NcFp8HsTableLayout t = nc_fp8_hs_table_layout(V, K);
+    if (!nc_holds(w_q, uint64_t(V) * K) || !nc_holds(w_scale, uint64_t(V) * 4u) || !nc_holds(table, t.bytes)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(w_q, 16u) || !nc_aligned(w_scale, 4u) || !nc_aligned(table, 16u)) {
+        return nc_bad(fn, "alignment (w_q / table 16 B, scale 4 B) required");
+    }
+    auto*          base = static_cast<uint8_t*>(table.dev_ptr);
+    const uint32_t gx   = nc_avoid_2048(static_cast<uint32_t>((uint64_t(V) + kHsWaves - 1u) / kHsWaves), kHsWaves);
+    hipLaunchKernelGGL(k_nc_hs_build, dim3(gx), dim3(kHsThreads), 0, nc_stream(stream),
+                       static_cast<const uint8_t*>(w_q.dev_ptr), static_cast<const float*>(w_scale.dev_ptr),
+                       reinterpret_cast<uint32_t*>(base + t.codes), reinterpret_cast<float4*>(base + t.meta),
+                       reinterpret_cast<float*>(base + t.eps), V, K);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+Status launch_nc_fp8_head_screen_argmax(HipStream& stream, DeviceView x_bf16, uint32_t M, uint32_t K, DeviceView w_q,
+                                        DeviceView w_scale, uint32_t V, DeviceView table, DeviceView scratch,
+                                        DeviceView out_ids_i32, DeviceView out_vals_f32) {
+    constexpr const char* fn = "launch_nc_fp8_head_screen_argmax";
+    if (M == 0u) return Status::Ok();
+    if (M > kNcHsMaxRows) return nc_bad(fn, "M must be <= 4");
+    if (V == 0u) return nc_bad(fn, "V must be > 0");
+    if (Status s = nc_hs_check_shape(fn, V, K); !s.ok()) return s;
+    const bool                   screen = nc_head_screen_w5_enabled();
+    const NcFp8HsScratchLayout   l      = nc_fp8_hs_scratch_layout(M, V);
+    const NcFp8HsTableLayout     t      = nc_fp8_hs_table_layout(V, K);
+    if (!nc_holds(x_bf16, uint64_t(M) * K * 2u) || !nc_holds(w_q, uint64_t(V) * K) ||
+        !nc_holds(w_scale, uint64_t(V) * 4u) || !nc_holds(scratch, l.bytes) || !nc_holds(out_ids_i32, uint64_t(M) * 4u) ||
+        !nc_holds(out_vals_f32, uint64_t(M) * 4u) || (screen && !nc_holds(table, t.bytes))) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(x_bf16, 16u) || !nc_aligned(w_q, 16u) || !nc_aligned(w_scale, 4u) || !nc_aligned(scratch, 16u) ||
+        !nc_aligned(out_ids_i32, 4u) || !nc_aligned(out_vals_f32, 4u) || (screen && !nc_aligned(table, 16u))) {
+        return nc_bad(fn, "alignment (x / w_q / table / scratch 16 B, scale / outputs 4 B) required");
+    }
+
+    const hipStream_t st    = nc_stream(stream);
+    const auto*       x     = static_cast<const uint16_t*>(x_bf16.dev_ptr);
+    const auto*       w     = static_cast<const uint8_t*>(w_q.dev_ptr);
+    const auto*       scale = static_cast<const float*>(w_scale.dev_ptr);
+    auto*             sb    = static_cast<uint8_t*>(scratch.dev_ptr);
+    auto*             ovf   = reinterpret_cast<uint32_t*>(sb + l.overflow);
+    auto*             count = reinterpret_cast<uint32_t*>(sb + l.count);
+    auto*             lb    = reinterpret_cast<float*>(sb + l.lb);
+    auto*             xinfo = reinterpret_cast<float4*>(sb + l.xinfo);
+    auto*             seed  = reinterpret_cast<uint2*>(sb + l.seed);
+    auto*             cand  = reinterpret_cast<int32_t*>(sb + l.cand);
+    auto*             cval  = reinterpret_cast<float*>(sb + l.cand_val);
+    auto*             bcnt  = reinterpret_cast<uint32_t*>(sb + l.bcount);
+    auto*             blist = reinterpret_cast<int32_t*>(sb + l.blist);
+    auto*             ub    = reinterpret_cast<float*>(sb + l.ub);
+    auto*             lg    = reinterpret_cast<float*>(sb + l.logits);
+    const uint32_t    kM    = M <= 1u ? 1u : M <= 2u ? 2u : 4u;
+    const uint32_t    lpr   = nc_gemv_lpr(K);
+
+    if (screen) {
+        const auto*    tb    = static_cast<const uint8_t*>(table.dev_ptr);
+        const auto*    codes = reinterpret_cast<const uint32_t*>(tb + t.codes);
+        const auto*    meta  = reinterpret_cast<const float4*>(tb + t.meta);
+        const uint32_t gs    = nc_avoid_2048(
+            std::min<uint32_t>(static_cast<uint32_t>((uint64_t(V) + 31u) / 32u), kNcHsScanBlocks), kHsWaves);
+
+        hipLaunchKernelGGL(k_nc_hs_xinfo, dim3(M), dim3(32), 0, st, x, xinfo, K);
+        if (Status s = nc_hip(hipGetLastError(), fn); !s.ok()) return s;
+        Status s = kM == 1u   ? nc_hs_launch_scan<1u>(st, gs, x, codes, meta, xinfo, ub, seed, V, K, M)
+                   : kM == 2u ? nc_hs_launch_scan<2u>(st, gs, x, codes, meta, xinfo, ub, seed, V, K, M)
+                              : nc_hs_launch_scan<4u>(st, gs, x, codes, meta, xinfo, ub, seed, V, K, M);
+        if (!s.ok()) return s;
+        hipLaunchKernelGGL(k_nc_hs_seed, dim3(M), dim3(kHsThreads), 0, st, w, scale, x, seed, lb, gs, K, lpr);
+        if (s = nc_hip(hipGetLastError(), fn); !s.ok()) return s;
+        const uint32_t blk = static_cast<uint32_t>((uint64_t(V) + kNcHsFilterBlocks - 1u) / kNcHsFilterBlocks);
+        hipLaunchKernelGGL(k_nc_hs_filter, dim3(kNcHsFilterBlocks), dim3(kHsThreads), 0, st, ub, lb, bcnt, blist, V, M,
+                           blk);
+        if (s = nc_hip(hipGetLastError(), fn); !s.ok()) return s;
+    }
+    hipLaunchKernelGGL(k_nc_hs_compact, dim3(M), dim3(32), 0, st, bcnt, blist, xinfo, cand, count, ovf,
+                       screen ? 0u : 1u);
+    if (Status s = nc_hip(hipGetLastError(), fn); !s.ok()) return s;
+    if (screen) {
+        hipLaunchKernelGGL(k_nc_hs_rescore, dim3(kNcHsCandCap, M), dim3(32), 0, st, w, scale, x, cand, ovf, cval, K,
+                           lpr);
+        if (Status s = nc_hip(hipGetLastError(), fn); !s.ok()) return s;
+    }
+    const uint32_t rw = nc_gemv_w4_rows_per_lane(M, V, true);
+    Status         s  = kM == 1u   ? nc_hs_launch_full<1u>(rw, st, V, K, M, w, scale, x, ovf, lg)
+                        : kM == 2u ? nc_hs_launch_full<2u>(rw, st, V, K, M, w, scale, x, ovf, lg)
+                                   : nc_hs_launch_full<4u>(rw, st, V, K, M, w, scale, x, ovf, lg);
+    if (!s.ok()) return s;
+    hipLaunchKernelGGL(k_nc_hs_argmax, dim3(M), dim3(kAmThreads), 0, st, lg, cand, cval, ovf,
+                       static_cast<int32_t*>(out_ids_i32.dev_ptr), static_cast<float*>(out_vals_f32.dev_ptr), V);
     return nc_hip(hipGetLastError(), fn);
 }
 

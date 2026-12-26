@@ -26,12 +26,18 @@
 namespace magneto::nemochonk {
 
 // ---- Limits enforced by the launchers ---------------------------------------------------------------------------
-inline constexpr uint32_t kNcRouterMaxExperts   = 512u;  // router: one wave per token, E / 32 keys per lane
-inline constexpr uint32_t kNcRouterMaxTopk      = 32u;   // router: winner k is held by lane k
-inline constexpr uint32_t kNcMoeDecodeMaxTokens = 16u;   // T <= 16: decode tiling; T > 16: prefill tiling
-inline constexpr uint32_t kNcMoeMaxDim          = 4096u; // k_in, n_inter_local (F32 LDS staging of one input row)
-inline constexpr uint32_t kNcIdxMaxHeads        = 8u;    // indexer idx_n_heads
-inline constexpr uint32_t kNcIdxMaxHeadDim      = 256u;  // indexer idx_head_dim (multiple of 8)
+inline constexpr uint32_t kNcRouterMaxExperts        = 512u;  // router: one wave per token, E / 32 keys per lane
+inline constexpr uint32_t kNcRouterMaxTopk           = 32u;   // router: winner k is held by lane k
+inline constexpr uint32_t kNcMoeDecodeMaxTokens      = 16u;   // T <= 16: decode tiling; T > 16: prefill tiling
+inline constexpr uint32_t kNcMoeMaxDim               = 4096u; // k_in, n_inter_local (F32 LDS staging of one input row)
+inline constexpr uint32_t kNcIdxMaxHeads             = 8u;    // indexer idx_n_heads
+inline constexpr uint32_t kNcIdxMaxHeadDim           = 256u;  // indexer idx_head_dim (multiple of 8)
+inline constexpr uint32_t kNcMqaSplitkMaxTokens      = 16u;   // [NC-W5] Split-K DSA decode MQA token cap
+inline constexpr uint32_t kNcMqaSplitkSplits         = 16u;   // [NC-W5] fixed split count across T=1..16 (rows_exact)
+inline constexpr uint32_t kNcMoeSmallDedupMinTokens  = 2u;    // [NC-W5] small-M deduplicated MXFP4 MoE min tokens
+inline constexpr uint32_t kNcMoeSmallDedupMaxTokens  = 32u;   // [NC-W5] small-M deduplicated MXFP4 MoE max tokens
+inline constexpr uint32_t kNcMoeSmallDedupTileM      = 4u;    // [NC-W5] pairs processed per weight-reuse register tile
+inline constexpr uint32_t kNcMoeSmallDedupMaxPairs   = 1024u; // [NC-W5] T * topk cap for 1-block LDS bucketing
 
 // Exact workspace the SIMT MoE needs: the F32 stage-1 intermediate `inter[T * topk, n_inter_local]` followed by the
 // F32 unweighted stage-2 partials `part[T * topk, k_in]` (reduced over k in a fixed order). `k_in` defaults to the
@@ -61,6 +67,40 @@ inline constexpr uint64_t mxfp4_moe_grouped_workspace_bytes(uint32_t num_tokens,
            nc_moe_align256(uint64_t(num_experts) * 4u) + nc_moe_align256((uint64_t(num_experts) + 1u) * 4u) +
            nc_moe_align256(16u) + nc_moe_align256(mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
 }
+
+// [NC-W5] Exact scratch bytes for Split-K DSA decode MQA (`launch_dsa_sparse_mqa_splitk`), every region 256 B aligned:
+//   partial_o F32 [T, Hq, S, hd] | partial_m F32 [T, Hq, S] | partial_l F32 [T, Hq, S]   (S = kNcMqaSplitkSplits = 16)
+// For T=16, Hq=8, S=16, hd=256: 2,097,152 + 8,192 + 8,192 = 2,113,536 B (~2.02 MiB).
+inline constexpr uint64_t nc_dsa_mqa_splitk_scratch_bytes(uint32_t max_tokens, uint32_t hq_local,
+                                                          uint32_t hd) noexcept {
+    const uint64_t slots = uint64_t(max_tokens) * uint64_t(hq_local) * uint64_t(kNcMqaSplitkSplits);
+    return nc_moe_align256(slots * uint64_t(hd) * 4u) + 2u * nc_moe_align256(slots * 4u);
+}
+
+// [NC-W5] True iff small-M (`2 <= T <= 32`) expert-deduplicated MXFP4 MoE supports this routing geometry.
+inline constexpr bool mxfp4_moe_small_dedup_supported(uint32_t num_tokens, uint32_t num_experts,
+                                                      uint32_t topk) noexcept {
+    return num_tokens >= kNcMoeSmallDedupMinTokens && num_tokens <= kNcMoeSmallDedupMaxTokens && num_experts >= 1u &&
+           num_experts <= kNcRouterMaxExperts && topk >= 1u && topk <= kNcRouterMaxTopk &&
+           uint64_t(num_tokens) * uint64_t(topk) <= kNcMoeSmallDedupMaxPairs;
+}
+
+// [NC-W5] Exact metadata scratch bytes for small-M (`2 <= T <= 32`) expert-deduplicated MXFP4 MoE
+// (`launch_mxfp4_moe_small_dedup`), 256 B aligned regions (separate from workspace_f32 which holds inter + part):
+//   unique_eid U32 [P] | bucket_off U32 [P] | bucket_cnt U32 [P] | pair_list U32 [P] | d_u_count U32 [4]
+// For T=32, topk=10 (P=320): 4 * 1,280 + 256 = 5,376 B (5.25 KiB).
+inline constexpr uint64_t nc_mxfp4_moe_small_dedup_scratch_bytes(uint32_t max_tokens, uint32_t topk) noexcept {
+    const uint64_t P = uint64_t(max_tokens) * uint64_t(topk);
+    return 4u * nc_moe_align256(P * 4u) + nc_moe_align256(16u);
+}
+
+// [NC-W5] Env knobs (read once and cached; test override wins: -1 = env/default, 0 = off, other = on):
+//   MAGNETO_NC_MQA_SPLITK_W5 (default 1; "0" falls back to launch_dsa_sparse_mqa)
+//   MAGNETO_NC_MOE_DEDUP_W5  (default 1; "0" falls back to launch_mxfp4_moe_forward)
+bool nc_mqa_splitk_w5_enabled() noexcept;
+void nc_set_mqa_splitk_w5_override_for_test(int mode) noexcept;
+bool nc_moe_dedup_w5_enabled() noexcept;
+void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept;
 
 // out[i] = bf16(pow(max(0.0f, clamp_scale * tanhf(f32(in[i]) / clamp_scale)), 2))   (clamp_scale > 0)
 Status launch_clamped_relu2_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out_bf16, uint64_t num_elems,
@@ -95,6 +135,20 @@ Status launch_mxfp4_moe_forward(HipStream& stream, DeviceView x_bf16, DeviceView
                                 DeviceView topk_weights_f32, DeviceView workspace_f32, DeviceView out_bf16,
                                 uint32_t num_tokens, uint32_t num_experts, uint32_t topk, uint32_t k_in,
                                 uint32_t n_inter_local, float clamp_scale);
+
+// [NC-W5] Small-M (`2 <= T <= 32`) expert-deduplicated MXFP4 decode MoE: 0-bit-diff vs `launch_mxfp4_moe_forward`.
+// A 1-block GPU bucketing kernel groups duplicate expert ids into compact buckets of up to kNcMoeSmallDedupTileM (4)
+// pairs in `dedup_scratch_u8` (sized by `nc_mxfp4_moe_small_dedup_scratch_bytes(T, topk)`, 16 B aligned). Stage 1 and
+// stage 2 launch fixed upper-bound grids with a 1-instruction early exit (`u >= *d_u_count`), read each bucket's MXFP4
+// weights and UE8M0 scales ONCE across up to 4 pairs using the exact `nc_mx_row_dot` K-order, and reduce via the same
+// fixed-order `k_nc_moe_reduce`. HipGraph-capturable (zero host sync). Falls back cleanly to `launch_mxfp4_moe_forward`
+// when `MAGNETO_NC_MOE_DEDUP_W5=0`, `T < 2`, `T > 32`, `E > 512`, `T * topk > 1024`, or `!dedup_scratch_u8.valid()`.
+Status launch_mxfp4_moe_small_dedup(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8,
+                                    DeviceView w1_scale_u8, DeviceView w2_packed_u8, DeviceView w2_scale_u8,
+                                    DeviceView topk_ids_i32, DeviceView topk_weights_f32, DeviceView workspace_f32,
+                                    DeviceView dedup_scratch_u8, DeviceView out_bf16, uint32_t num_tokens,
+                                    uint32_t num_experts, uint32_t topk, uint32_t k_in, uint32_t n_inter_local,
+                                    float clamp_scale);
 
 // Grouped-expert prefill MoE (same contract / inputs / output as launch_mxfp4_moe_forward, different summation order:
 // rows are NOT bit-identical to the SIMT path, |diff| ~ FP32 rounding). Zero host sync: one 512-thread bucketing
@@ -169,11 +223,27 @@ Status launch_dsa_indexer_topk(HipStream& stream, DeviceView q_idx_bf16, DeviceV
 // from topk_pos_i32[t, 0..topk-1]. Scores scaled by attn_scale (0.0625f), exact online softmax in FP32 (split-KV over
 // the waves of one workgroup, merged in fixed wave order), output BF16 [T, num_q_heads_local * kv_head_dim]; rows with no
 // valid position are written as zeros. Requires kv_head_dim in {128, 256}; q / k_slab / v_slab 16 B aligned.
+// If optional `splitk_scratch_f32` is valid, `1 <= T <= kNcMqaSplitkMaxTokens`, and `nc_mqa_splitk_w5_enabled()`,
+// dispatches to `launch_dsa_sparse_mqa_splitk`.
 Status launch_dsa_sparse_mqa(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
                              DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
                              DeviceView topk_pos_i32, DeviceView out_bf16, uint32_t num_tokens,
                              uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t num_q_heads_local,
                              uint32_t kv_head_dim, uint32_t topk, float attn_scale, DeviceView k_scale_f32 = {},
-                             DeviceView v_scale_f32 = {});   // valid => FP8 E4M3FN K / V slabs (dequantized to F32)
+                             DeviceView v_scale_f32 = {}, DeviceView splitk_scratch_f32 = {});
+
+// [NC-W5] Split-K DSA decode MQA for `1 <= T <= 16` (both BF16 and FP8 E4M3FN KV, both dense and sparse).
+// Splits each token's `[0, n_item)` range across a fixed `kNcMqaSplitkSplits = 16` splits (independent of `T` ->
+// 0-bit-diff `rows_exact` across all `T = 1..16`; HipGraph-safe, grid determined purely from host-known `T` and `Hq`).
+// Pass 1 (`k_nc_mqa_splitk`) writes per-split FP32 `(o[hd], m, l)` into `scratch_f32` (sized by
+// `nc_dsa_mqa_splitk_scratch_bytes(T, num_q_heads_local, kv_head_dim)`, 16 B aligned; empty splits write `m=-inf, l=0,
+// o=0`); Pass 2 (`k_nc_mqa_splitk_reduce`) merges splits in fixed ascending `s = 0..15` order in FP32 -> BF16 `out`.
+// Falls back cleanly to `launch_dsa_sparse_mqa` when `MAGNETO_NC_MQA_SPLITK_W5=0`, `T > 16`, or `!scratch_f32.valid()`.
+Status launch_dsa_sparse_mqa_splitk(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
+                                    DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
+                                    DeviceView topk_pos_i32, DeviceView scratch_f32, DeviceView out_bf16,
+                                    uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                                    uint32_t num_q_heads_local, uint32_t kv_head_dim, uint32_t topk, float attn_scale,
+                                    DeviceView k_scale_f32 = {}, DeviceView v_scale_f32 = {});
 
 } // namespace magneto::nemochonk

@@ -20,9 +20,16 @@
 // catch-up (tokens shifted by one, the last one being the first sampled token). `metrics_snapshot().spec_enabled` is
 // true only with `--spec mtp` (the server then emits `vllm:spec_decode_*`).
 //
+// Prefix cache (`NemoChonkPrefixCache`, host RAM + optional SSD): looked up when a request starts prefilling (only the
+// suffix is then prefilled); captured at the prompt boundary (after the first token is delivered) and at the end of a
+// generation (after the terminal event), both only under low load because capture blocks the worker.
+//
 // Pure C++20 host TU (zero HIP headers).
 
 #include "nemochonk_graph.hpp"
+#include "nemochonk_prefix_cache.hpp"
+
+#include "blake3.hpp"
 
 #include "nemochonk/constants.hpp"
 #include "nemochonk/nemochonk_tokenizer.hpp"
@@ -66,6 +73,41 @@ namespace magneto::nemochonk {
 Status create_nemochonk_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out);
 
 namespace {
+
+constexpr uint32_t kMinPrefixCaptureTokens = 256;   // not worth a ~30 MiB checkpoint below this
+
+// Identity of everything that determines cached state: model files (name, size, mtime), geometry and state dtypes.
+Hash256 prefix_build_fp(const std::string& root, const NemoChonkGraph& g, const std::string& weight_tier) {
+    namespace fs = std::filesystem;
+    cache::Blake3Hasher h;
+    auto str = [&h](const std::string& v) {
+        h.update_u32(uint32_t(v.size()));
+        h.update(v.data(), v.size());
+    };
+    str("NCPC_V1");
+    str(root);
+    str(weight_tier);
+    std::vector<std::string> files;
+    std::error_code          ec;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string ext = it->path().extension().string();
+        if (ext != ".safetensors" && ext != ".json") continue;
+        std::error_code fec;
+        const uint64_t  size  = it->file_size(fec);
+        const auto      mtime = it->last_write_time(fec).time_since_epoch().count();
+        files.push_back(it->path().filename().string() + ":" + std::to_string(uint64_t(size)) + ":" +
+                        std::to_string(int64_t(mtime)));
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) str(f);
+    const NemoChonkStateConfig& c = g.state_pool().config();
+    for (uint32_t v : {c.tp, g.vocab_size(), c.num_gdp_layers, c.gdp_heads_local, c.gdp_conv_channels,
+                       c.gdp_conv_kernel, c.num_dsa_layers, c.dsa_kv_heads, c.dsa_head_dim, c.index_head_dim,
+                       uint32_t(c.kv_fp8), uint32_t(g.mtp_enabled())}) {
+        h.update_u32(v);
+    }
+    return h.finalize();
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -194,6 +236,12 @@ struct Seq {
     RequestMetrics    m;
     Clock::time_point t_admit;
     Clock::time_point t_first;
+    // Prefix cache: prompt + every accepted sampled token (the first seq_len of these built the slot state), the
+    // number of leading MTP KV rows safe to export (filled or zeroed on restore), and whether the start-of-request
+    // lookup ran.
+    std::vector<int32_t> hist;
+    uint32_t             mtp_len   = 0;
+    bool                 looked_up = false;
 };
 
 class NemoChonkEngine final : public Engine {
@@ -247,6 +295,7 @@ public:
         server_info_.model_arch         = std::string(model_arch_name(ModelArch::NemoChonk));
         server_info_.model_type         = probe.model_type;
         server_info_.tp_size            = graph_->tp();
+        NCE_TRY(init_prefix_cache());
         publish_slots();
         ready_.store(true, std::memory_order_release);
         return Status::Ok();
@@ -349,7 +398,7 @@ public:
 
     PrometheusSnapshot metrics_snapshot() const override {
         PrometheusSnapshot s;
-        s.requests_running = active_.load(std::memory_order_relaxed);
+        s.requests_running = active_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(mu_);
             s.requests_waiting = queue_.size();
@@ -366,6 +415,11 @@ public:
         const uint64_t freep      = kv_pages_free_.load(std::memory_order_relaxed);
         s.kv_pages_total          = total;
         s.kv_pages_used           = total >= freep ? total - freep : 0u;
+        s.prefix_cache_hits_total  = prefix_hits_.load(std::memory_order_relaxed);
+        s.prefix_cache_queries_tot = prefix_queries_.load(std::memory_order_relaxed);
+        s.ssd_cache_hits_total     = ssd_hits_.load(std::memory_order_relaxed);
+        s.ssd_cache_read_bytes_tot = ssd_read_bytes_.load(std::memory_order_relaxed);
+        s.ssd_cache_read_secs_tot  = double(ssd_read_us_.load(std::memory_order_relaxed)) * 1e-6;
         s.gpu_step_seconds_sum    = double(gpu_step_ns_.load(std::memory_order_relaxed)) * 1e-9;
         s.gpu_step_count          = gpu_steps_.load(std::memory_order_relaxed);
         s.model_arch              = std::string(model_arch_name(ModelArch::NemoChonk));
@@ -392,6 +446,68 @@ public:
 
 private:
     // ------------------------------------------------------------------------------------------------
+    Status init_prefix_cache() {
+        if (!cfg_.enable_prefix_cache || !cfg_.enable_ring_snapshots ||
+            (cfg_.ram_cache_max_bytes == 0u && cfg_.ssd_cache_dir.empty())) {
+            return Status::Ok();
+        }
+        const NemoChonkStateConfig& sc = graph_->state_pool().config();
+        NcPrefixCacheConfig         pc;
+        pc.ram_max_bytes = std::min<uint64_t>(8ULL << 30, cfg_.ram_cache_max_bytes);
+        pc.ssd_dir       = cfg_.ssd_cache_dir;
+        pc.ssd_max_bytes = cfg_.ssd_cache_max_bytes;
+        pc.build_fp      = prefix_build_fp(probe_.root, *graph_, server_info_.weight_tier);
+        pc.tp            = graph_->tp();
+        pc.kv_fp8        = sc.kv_fp8;
+        pc.mtp_layer     = graph_->mtp_enabled() ? sc.num_dsa_layers - 1u : UINT32_MAX;
+        std::vector<HipDevice*> devs;
+        for (uint32_t r = 0; r < graph_->tp(); ++r) devs.push_back(&graph_->device(r));
+        NCE_TRY(NemoChonkPrefixCache::create(pc, devs, &prefix_cache_));
+        server_info_.ssd_cache_on = prefix_cache_->ssd_cache_on();
+        return Status::Ok();
+    }
+
+    void restore_prefix(Seq& s) {
+        s.looked_up = true;
+        if (!prefix_cache_ || s.req.prompt_tokens.size() < 2u) return;
+        prefix_queries_.fetch_add(1u, std::memory_order_relaxed);
+        NcPrefixMatch m;
+        const Status  st = prefix_cache_->lookup_and_restore(s.slot, s.req.prompt_tokens, graph_->state_pool(), &m);
+        if (!st.ok()) {
+            std::fprintf(stderr, "[nemochonk_engine] prefix restore failed: %s\n", st.message.c_str());
+            return;
+        }
+        if (m.matched_tokens == 0u) return;
+        s.prefill_pos     = m.matched_tokens;
+        // Import already zeroed [m.mtp_rows, matched_tokens), so all rows < matched_tokens are safe to export and
+        // note_mtp_rows() keeps advancing on subsequent turns instead of stalling at m.mtp_rows.
+        s.mtp_len         = m.matched_tokens;
+        s.m.cached_tokens = m.matched_tokens;
+        prefix_hits_.fetch_add(1u, std::memory_order_relaxed);
+        if (m.from_ssd) {
+            ssd_hits_.fetch_add(1u, std::memory_order_relaxed);
+            ssd_read_bytes_.fetch_add(m.ssd_bytes, std::memory_order_relaxed);
+            ssd_read_us_.fetch_add(uint64_t(std::max(0.0, m.ssd_secs) * 1e6), std::memory_order_relaxed);
+        }
+    }
+
+    // Checkpoints the slot's current state. Skipped under load: the copy + SSD write block the worker.
+    void capture_prefix(Seq& s) {
+        if (!prefix_cache_ || active_.load(std::memory_order_relaxed) > 2u) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!queue_.empty()) return;
+        }
+        NemoChonkStatePool& pool = graph_->state_pool();
+        const uint32_t      n    = pool.seq_len(s.slot);
+        if (n < kMinPrefixCaptureTokens || n > s.hist.size()) return;
+        const std::span<const int32_t> toks(s.hist.data(), n);
+        if (prefix_cache_->contains(toks, std::min(s.mtp_len, n))) return;
+        if (const Status st = prefix_cache_->capture(s.slot, toks, pool, s.mtp_len); !st.ok()) {
+            std::fprintf(stderr, "[nemochonk_engine] prefix capture failed: %s\n", st.message.c_str());
+        }
+    }
+
     static void fire_terminal(const TokenCallback& cb, FinishReason r, const GenerationRequest& req,
                               const std::string& err) {
         if (!cb) return;
@@ -412,11 +528,20 @@ private:
         else s.m.prompt_ms = ms_since(s.t_admit);
         ev.metrics = s.m;
         TokenCallback cb = std::move(s.cb);
-        graph_->state_pool().free_slot(s.slot);
-        s.active = false;
-        s.req    = GenerationRequest{};
-        active_.fetch_sub(1u, std::memory_order_relaxed);
-        if (cb) cb(ev);
+        const bool    cap = (r == FinishReason::Stop || r == FinishReason::Length) && s.completion >= 16u;
+        nc_finish_seq_with_post_capture(
+            [&] {
+                s.active = false;
+                s.req    = GenerationRequest{};
+                active_.fetch_sub(1u, std::memory_order_release);
+                publish_slots();
+            },
+            [&] {
+                if (cb) cb(ev);
+            },
+            cap,
+            [&] { capture_prefix(s); },
+            [&] { graph_->state_pool().free_slot(s.slot); });
     }
 
     void publish_slots() {
@@ -428,7 +553,7 @@ private:
             v.is_processing  = s.active;
             v.n_ctx          = cfg_.max_model_len;
             v.prompt_tokens  = s.active ? s.m.prompt_tokens : 0u;
-            v.cached_tokens  = 0u;
+            v.cached_tokens  = s.active ? s.m.cached_tokens : 0u;
             v.decoded_tokens = s.active ? s.completion : 0u;
         }
         const NemoChonkStateMetrics sm = graph_->state_pool().metrics();
@@ -496,6 +621,7 @@ private:
             s.slot        = slot;
             s.order       = order_++;
             s.req         = std::move(admitted->back().req);
+            s.hist        = s.req.prompt_tokens;
             s.cb          = std::move(admitted->back().cb);
             s.t_admit     = Clock::now();
             s.m.prompt_tokens = uint32_t(s.req.prompt_tokens.size());
@@ -747,6 +873,7 @@ private:
                         s.m.spec_accepted += a - 1u;
                     }
                     s.ndraft = 0u;
+                    s.hist.insert(s.hist.end(), g.begin(), g.begin() + a);
                     for (uint32_t j = 0; j < a && s.active; ++j) accept_token(s, g[j], base[i] + j + 1u);
                     if (s.active && spec_greedy(s)) {
                         MtpJob job;
@@ -758,6 +885,7 @@ private:
                     }
                 }
                 NCE_TRY(run_mtp(jobs));
+                for (const MtpJob& j : jobs) note_mtp_rows(j);
             }
         }
 
@@ -768,6 +896,7 @@ private:
             if (s.active && s.prefilling && (pf == nullptr || s.order < pf->order)) pf = &s;
         }
         if (pf == nullptr) return Status::Ok();
+        if (!pf->looked_up) restore_prefix(*pf);
         const uint32_t L    = uint32_t(pf->req.prompt_tokens.size());
         const uint32_t pos  = pf->prefill_pos;
         const uint32_t n    = std::min<uint32_t>(L - pos, budget);
@@ -784,6 +913,7 @@ private:
         if (last) {
             pf->prefilling = false;
             if (!pick(*pf, 0u, greedy_only, &first)) return Status::Ok();
+            pf->hist.push_back(first);
             accept_token(*pf, first);
         }
         // MTP catch-up over the chunk: row j pairs the hidden state of position pos + j with token pos + j + 1 (the
@@ -797,8 +927,16 @@ private:
             jobs[0].toks.resize(n);
             for (uint32_t j = 0; j < n; ++j) jobs[0].toks[j] = pos + j + 1u < L ? pf->req.prompt_tokens[pos + j + 1u] : first;
             NCE_TRY(run_mtp(jobs));
+            note_mtp_rows(jobs[0]);
         }
+        // Prompt-boundary checkpoint (the first token is already delivered).
+        if (last && pf->active) capture_prefix(*pf);
         return Status::Ok();
+    }
+
+    // Extends the slot's contiguous filled-MTP-rows count by a job that just ran.
+    static void note_mtp_rows(const MtpJob& j) {
+        if (j.pos0 <= j.s->mtp_len) j.s->mtp_len = std::max(j.s->mtp_len, j.pos0 + uint32_t(j.toks.size()));
     }
 
     Status run_plp(const std::vector<int32_t>& toks, uint32_t top_k, PromptLogprobsResult* out) {
@@ -869,6 +1007,9 @@ private:
     EngineConfig                    cfg_;
     ModelProbe                      probe_;
     std::unique_ptr<NemoChonkGraph> graph_;
+    std::unique_ptr<NemoChonkPrefixCache> prefix_cache_;   // worker / gpu_mu_ only
+    std::atomic<uint64_t>           prefix_queries_{0}, prefix_hits_{0};
+    std::atomic<uint64_t>           ssd_hits_{0}, ssd_read_bytes_{0}, ssd_read_us_{0};
     std::vector<int32_t>            eos_;
     std::vector<Seq>                seqs_;
     std::vector<float>              logits_buf_;

@@ -8,6 +8,7 @@
 #include "nemochonk/constants.hpp"
 #include "nemochonk/nemochonk_tokenizer.hpp"
 #include "nemochonk/weights_nemochonk.hpp"
+#include "../src/nemochonk_prefix_cache.hpp"
 
 #include <unistd.h>
 
@@ -1016,6 +1017,73 @@ void test_load_plan(const fs::path& root) {
     CHECK(nemochonk_slot_name(NemoChonkSlot::ExpertsW2Scale) == "experts_w2_scale");
 }
 
+// Property test: finish-sequence ordering invariant for post-decode prefix capture.
+// Guarantees that across all combinations of (active_before, want_capture, capture_slow):
+//   1. active_ is decremented and slot visibility cleared BEFORE the terminal SSE event is delivered
+//      (so clients polling /metrics or /slots right after [DONE] never see a spurious busy server).
+//   2. The GPU slot stays reserved until AFTER post-decode prefix capture completes.
+void test_finish_seq_capture_ordering_property() {
+    uint64_t s = 0x4E4346494E5348ULL;
+    auto next_u32 = [&] {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return uint32_t(s);
+    };
+    for (int trial = 0; trial < 256; ++trial) {
+        const uint32_t active_before = 1u + (next_u32() % 16u);
+        const bool     want_cap      = (next_u32() & 1u) != 0u;
+        uint32_t       active        = active_before;
+        bool           slot_visible  = true;
+        bool           slot_freed    = false;
+        bool           delivered     = false;
+        bool           captured      = false;
+        std::vector<int> order;
+
+        nc_finish_seq_with_post_capture(
+            [&] {
+                order.push_back(1);
+                slot_visible = false;
+                --active;
+            },
+            [&] {
+                order.push_back(2);
+                // Client sees request finished immediately upon receiving terminal event.
+                CHECK(active == active_before - 1u);
+                CHECK(!slot_visible);
+                CHECK(!captured);
+                CHECK(!slot_freed);
+                delivered = true;
+            },
+            want_cap,
+            [&] {
+                order.push_back(3);
+                // Post-decode capture runs after terminal delivery while slot is still reserved.
+                CHECK(delivered);
+                CHECK(active == active_before - 1u);
+                CHECK(!slot_visible);
+                CHECK(!slot_freed);
+                captured = true;
+            },
+            [&] {
+                order.push_back(4);
+                CHECK(delivered);
+                CHECK(captured == want_cap);
+                slot_freed = true;
+            });
+
+        CHECK(delivered);
+        CHECK(captured == want_cap);
+        CHECK(slot_freed);
+        CHECK(active == active_before - 1u);
+        if (want_cap) {
+            CHECK((order == std::vector<int>{1, 2, 3, 4}));
+        } else {
+            CHECK((order == std::vector<int>{1, 2, 4}));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1027,6 +1095,7 @@ int main() {
     test_tokenizer();
     test_chat();
     test_load_plan(root);
+    test_finish_seq_capture_ordering_property();
 
     std::error_code ec;
     fs::remove_all(root, ec);

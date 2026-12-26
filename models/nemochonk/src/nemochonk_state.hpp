@@ -214,6 +214,22 @@ public:
     bool     has_snapshot(uint32_t slot) const noexcept;
     uint32_t snapshot_len(uint32_t slot) const noexcept;
 
+    // ---------------- prefix export / import (host RAM / SSD prefix cache) ----------------
+    // Canonical payload of a slot at length N (independent of page ids / page_tokens):
+    //   [rank r: gdp_state record | gdp_conv record] for r < tp,
+    //   then per DSA layer: K[N] V[N] IK[N] (+ FP8: ks[N] vs[N] iks[N]) -- ONE copy, read from rank 0 (the DSA KV is
+    //   replicated) and uploaded to every rank on import.
+    uint64_t prefix_payload_bytes(uint32_t len) const noexcept;
+    // `stage[r]` is a caller-owned PinnedBuffer of rank r (any size > 0; larger copies are split). `out.size()` must be
+    // prefix_payload_bytes(seq_len(slot)). Rows >= `partial_rows` of DSA layer `partial_layer` are written as zeros
+    // (the MTP layer may lag behind the trunk; its unfilled rows hold another sequence's data).
+    Status export_slot_prefix(uint32_t slot, std::span<PinnedBuffer> stage, std::span<uint8_t> out,
+                              uint32_t partial_layer = UINT32_MAX, uint32_t partial_rows = 0);
+    // Restores a payload into an active slot: allocates pages, uploads all state and sets seq_len = len. On failure the
+    // slot is left empty (seq_len 0, no recurrent state).
+    Status import_slot_prefix(uint32_t slot, uint32_t len, std::span<PinnedBuffer> stage,
+                              std::span<const uint8_t> data);
+
     // ---------------- kernel views (rank r) ----------------
     NcRecordView   gdp_state(uint32_t rank, uint32_t gdp_ordinal) const noexcept;
     NcRecordView   gdp_conv(uint32_t rank, uint32_t gdp_ordinal) const noexcept;

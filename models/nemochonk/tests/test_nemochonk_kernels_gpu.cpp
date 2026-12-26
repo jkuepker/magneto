@@ -2395,9 +2395,20 @@ void test_mtp(Gpu& g0, Gpu* g1) {
 #include "test_nc_w4_gdp_mqa.inc"     // closes / reopens this anonymous namespace around its own includes
 #include "test_nc_w4_fp8_moe.inc"     // right before the closing `} // namespace`
 
+// ---- Phase 2 Wave 5 suites ----
+#include "test_nc_w5_gdp_wy.inc"      // closes / reopens anonymous namespace around its own includes
+#include "test_nc_w5_moe_dsa.inc"     // inside anonymous namespace
+#include "test_nc_w5_headscreen.inc"  // inside anonymous namespace
+
+// ---- Phase 2 Wave 6 suites (inside anonymous namespace) ----
+#include "test_nc_w6_prefix_cache.inc" // closes / reopens anonymous namespace around its own includes
+
 } // namespace
 
-#include "test_nc_w4_gemv_p2p.inc"    // FILE scope: includes its headers, then reopens the anonymous namespace
+#include "test_nc_w4_gemv_p2p.inc"     // FILE scope: includes its headers, then reopens the anonymous namespace
+#include "test_nc_w5_trunk_fp8.inc"    // FILE scope: includes nemochonk_trunk_wmma.hpp, then reopens anonymous namespace
+#include "test_nc_w6_headscreen_4b.inc" // FILE scope: includes nemochonk_head_screen_4b.hpp, then reopens anonymous namespace
+#include "test_nc_w6_prefill_wmma.inc"  // FILE scope: includes nemochonk_trunk_w6_wmma.hpp, then reopens anonymous namespace
 
 int main() {
     Gpu    g0;
@@ -2438,6 +2449,13 @@ int main() {
         {"w4_gdp_prefill_wmma", [&] { nc_w4::test_gdp_prefill_wmma(g0); }},
         {"w4_mqa_prefill_wmma", [&] { nc_w4::test_mqa_prefill_wmma(g0); }},
         {"nc_w4_gemv_p2p", [&] { test_nc_w4_gemv_p2p(g0, g1p); }},
+        {"w5_gdp_wy", [&] { nc_w5::test_nc_w5_gdp_wy(g0); }},
+        {"nc_w5_moe_dsa", [&] { test_nc_w5_moe_dsa(g0); }},
+        {"nc_w5_headscreen", [&] { test_nc_w5_headscreen(g0); }},
+        {"nc_w5_trunk_fp8", [&] { test_nc_w5_trunk_fp8(g0); }},
+        {"nc_w6_prefix_cache", [&] { test_nc_w6_prefix_cache(g0, g1p); }},
+        {"nc_w6_headscreen_4b", [&] { test_nc_w6_headscreen_4b(g0); }},
+        {"nc_w6_prefill_wmma", [&] { test_nc_w6_prefill_wmma(g0); }},
     };
     for (const Case& c : cases) {
         (void)g0.dev->set_current();

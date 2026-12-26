@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/tatooine_gpu_run.sh — Run a GPU command inside `magneto-rocm-dev:rocm10.2.0` on tatooine under a
-# `fleetq --takes-down radiance` slot with mandatory EXIT-trap restoration of `radiance` (:8080/v1/models).
+# `fleetq --takes-down pm` slot with mandatory EXIT-trap restoration of `magneto-pm` (:8080/v1/models).
 #   Single-GPU (default): HIP_VISIBLE_DEVICES=0,   fleetq --host tatooine-r9700
 #   Dual-GPU (--dual-gpu): HIP_VISIBLE_DEVICES=0,1, ROCR_VISIBLE_DEVICES=0,1,
 #                          fleetq --host tatooine-r9700,tatooine-r9700-2  (EP=2 / DP=2 runs)
@@ -24,6 +24,8 @@ REMOTE_DIR="${MAGNETO_REMOTE_DIR:-/data/src/magneto}"
 MODELS_MAGNETO="${MAGNETO_MODELS_DIR:-/data/models/magneto}"
 MODELS_INTARSIA="${INTARSIA_MODELS_DIR:-/data/models/intarsia}"
 DOCKER_IMAGE="${MAGNETO_DOCKER_IMAGE:-magneto-rocm-dev:rocm10.2.0}"
+PROD_SERVICE="${MAGNETO_PROD_SERVICE:-magneto-pm}"
+PROD_ROLE="${MAGNETO_PROD_ROLE:-pm}"
 
 EXPECT_MIN=15
 LABEL="magneto gpu run"
@@ -81,17 +83,17 @@ fi
 REMOTE_SCRIPT=$(cat <<EOF
 set -euo pipefail
 
-RADIANCE_WAS_ACTIVE=0
-if systemctl --user is-active --quiet radiance; then
-    RADIANCE_WAS_ACTIVE=1
+PROD_WAS_ACTIVE=0
+if systemctl --user is-active --quiet "${PROD_SERVICE}"; then
+    PROD_WAS_ACTIVE=1
 fi
 
-restore_radiance() {
+restore_prod_service() {
     local rc=\$?
-    echo "[magneto-gpu] EXIT trap (rc=\${rc}): ensuring radiance is restored..." >&2
-    systemctl --user start radiance || true
+    echo "[magneto-gpu] EXIT trap (rc=\${rc}): ensuring ${PROD_SERVICE} is restored..." >&2
+    systemctl --user start "${PROD_SERVICE}" || true
     local healthy=0
-    for _ in \$(seq 1 60); do
+    for _ in \$(seq 1 90); do
         if curl -sf http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
             healthy=1
             break
@@ -99,19 +101,19 @@ restore_radiance() {
         sleep 2
     done
     if [[ "\${healthy}" -eq 1 ]]; then
-        echo "[magneto-gpu] radiance is UP and healthy (:8080/v1/models)." >&2
+        echo "[magneto-gpu] ${PROD_SERVICE} is UP and healthy (:8080/v1/models)." >&2
     else
-        echo "[magneto-gpu] ERROR: radiance failed :8080/v1/models health check within 120s!" >&2
+        echo "[magneto-gpu] ERROR: ${PROD_SERVICE} failed :8080/v1/models health check within 180s!" >&2
     fi
     exit "\${rc}"
 }
-trap restore_radiance EXIT
+trap restore_prod_service EXIT
 
-if [[ "\${RADIANCE_WAS_ACTIVE}" -eq 1 ]]; then
-    echo "[magneto-gpu] Stopping radiance for exclusive GPU run..." >&2
-    systemctl --user stop radiance
+if [[ "\${PROD_WAS_ACTIVE}" -eq 1 ]]; then
+    echo "[magneto-gpu] Stopping ${PROD_SERVICE} for exclusive GPU run..." >&2
+    systemctl --user stop "${PROD_SERVICE}"
     for _ in \$(seq 1 30); do
-        if ! systemctl --user is-active --quiet radiance; then
+        if ! systemctl --user is-active --quiet "${PROD_SERVICE}"; then
             break
         fi
         sleep 1
@@ -148,7 +150,7 @@ if [[ "${IN_SLOT}" -eq 1 ]]; then
 else
     fleetq run \
         --host "${FLEETQ_HOST}" \
-        --takes-down radiance \
+        --takes-down "${PROD_ROLE}" \
         --mem 30 \
         --expect "${EXPECT_MIN}" \
         --label "${LABEL}" \

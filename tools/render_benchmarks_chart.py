@@ -57,10 +57,10 @@ KPI_CARDS = [
         "accent": DECODE_C1,
     },
     {
-        "eyebrow": "NEMOCHONK-NANO-95B · 2× TP=2 (W4)",
-        "value": "239.7",
-        "unit": "MTP tok/s",
-        "detail": "c=1 sust (4.56×) · BB 187.5 · PF 5,009 · 0.960 GSM8K",
+        "eyebrow": "NEMOCHONK-NANO-95B · 2× TP=2 (W6)",
+        "value": "7,169",
+        "unit": "PF tok/s",
+        "detail": "247.4 MTP · 6.5–7.2× Prefix Cache · 0.960 GSM8K",
         "accent": PREFILL_4K,
     },
 ]
@@ -76,9 +76,9 @@ PREFILL_GROUPS = [
         ],
     ),
     (
-        "NEMOCHONK-NANO-95B-A7B · 2× TP=2 (PHASE 2 W4 vs PHASE 1)",
+        "NEMOCHONK-NANO-95B-A7B · 2× TP=2 (PHASE 2 W6 vs PHASE 1)",
         [
-            ("2× TP=2 FP8+MXFP4+FP8 KV (W4)", 4989, 4560, "4,989 / 4,560", "1K 5,009 · 5.80× vs P1"),
+            ("2× TP=2 FP8+MXFP4+FP8 KV (W6)", 6827, 6020, "6,827 / 6,020", "1K 7,169 (8.3× P1) · 6.5–7.2× RAM/SSD cache"),
             ("2× TP=2 BF16+MXFP4 Baseline (P1)", 830, 810, "830 / 810", "1K 864 · eager bf16"),
         ],
     ),
@@ -104,10 +104,10 @@ DECODE_GROUPS = [
         ],
     ),
     (
-        "NEMOCHONK-NANO-95B-A7B · 2× TP=2 (PHASE 2 W4)",
+        "NEMOCHONK-NANO-95B-A7B · 2× TP=2 (PHASE 2 W6)",
         [
-            ("2× TP=2 FP8+MTP k=3 (c=16 / c=1)", 505.5, 239.7, "505.5", "239.7 sust (4.56×) · BB 187.5"),
-            ("2× TP=2 FP8+MXFP4 off (c=16 / c=1)", 599.8, 129.2, "599.8", "382.6 c=4 · 129.2 c=1 off"),
+            ("2× TP=2 FP8+MTP k=3 (c=16* / c=1)", 509.6, 247.4, "509.6*", "247.4 c=1 · 446.9 c=4 · 4K 213.4 · 16K 190.7"),
+            ("2× TP=2 FP8+MXFP4 off (c=16 / c=1)", 633.1, 132.2, "633.1", "385.9 c=4 · 132.2 c=1 · 16K 120.2"),
         ],
     ),
     (
@@ -139,9 +139,9 @@ def render_svg() -> str:
         f'  <text x="60" y="40" font-family=\'{MONO}\' font-size="10.5" font-weight="600" letter-spacing="0.05em" fill="{TEXT_SECONDARY}">AMD RADEON AI PRO R9700 · RDNA 4 (GFX1201) · ROCM 10.2</text>',
         f'  <text x="32" y="82" font-family=\'{SANS}\' font-size="30" font-weight="700" letter-spacing="-0.02em" fill="{TEXT_PRIMARY}">magneto</text>',
         f'  <text x="166" y="82" font-family=\'{SANS}\' font-size="15" font-weight="500" fill="{TEXT_SECONDARY}">Dual R9700 · Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B &amp; Inkling-2-Mini</text>',
-        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · Qwen4 BB 401.8 pk (TP=2) / 333.5 (1×) · NemoChonk 95B 239.7 MTP / BB 187.5 / 5.0K PF</text>',
+        f'  <text x="32" y="104" font-family=\'{SANS}\' font-size="12.5" fill="{TEXT_MUTED}">Pure C++20 + ROCm/HIP · Zero Python · Qwen4 BB 401.8 pk (TP=2) / 333.5 (1×) · NemoChonk 95B 247.4 MTP / 7.2K PF</text>',
         f'  <rect x="892" y="32" width="356" height="26" rx="6" fill="{CARD_BG}" stroke="{CARD_BORDER}" stroke-width="1" />',
-        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 4,730 KERNELS 0 SPILLS</text>',
+        f'  <text x="1236" y="49" text-anchor="end" font-family=\'{MONO}\' font-size="11" font-weight="600" fill="{DECODE_C16}">0 WARNINGS · 4,824 KERNELS 0 SPILLS</text>',
         f'  <text x="1248" y="82" text-anchor="end" font-family=\'{MONO}\' font-size="11" fill="{TEXT_SECONDARY}">0.960 GSM8K (ALL TIERS) · 100% T=0 BITWISE PARITY</text>',
         f'  <text x="1248" y="102" text-anchor="end" font-family=\'{MONO}\' font-size="10.5" fill="{TEXT_MUTED}">1× R9700 · 2× TP=2 · 2× EP=2 · 2× DP=2</text>',
     ])

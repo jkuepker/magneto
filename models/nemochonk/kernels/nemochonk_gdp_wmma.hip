@@ -3,6 +3,9 @@
 //
 //   k_nc_gdp_wy_wmma<HR> : grid (nh [+ stall padding], num_seqs), block 128 (4 waves); sweeps the chunks of one
 //                          (sequence, head). Math and layouts: nemochonk_gdp_wmma.hpp.
+//   k_nc_gdp_wy_prep / k_nc_gdp_wy_scan : [NC-W5] 2-pass chunk-parallel variant (H_r = 3), documented at its section below.
+//
+// The rest of this comment describes k_nc_gdp_wy_wmma.
 //
 // Per chunk (n_tok <= 16 tokens, M = 16 HR sub-steps, n_sub = HR n_tok valid sub-steps), barriers B0..B5 (LDS-only):
 //   B0 | stage raw BF16 k [M][128] / q [16][128] -> LDS (padding rows zero), per-row 1/||x|| (wave butterfly), beta, g
@@ -37,8 +40,11 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace magneto::nemochonk {
 namespace {
@@ -495,6 +501,502 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_wmma(
     }
 }
 
+// =====================================================================================================================
+// [NC-W5] 2-pass chunk-parallel WY prefill (H_r = 3; math: nemochonk_gdp_wmma.hpp)
+// =====================================================================================================================
+//   k_nc_gdp_wy_prep : grid (chunk slots [+ stall padding], nh), 128 threads -> one workspace record per (chunk, head)
+//   k_nc_gdp_wy_scan : grid (nh * 4 [+ stall padding], num_seqs), 128 threads; a block owns 16 state rows (v0 .. v0 + 15)
+//                      and wave w holds the S^T tiles k in [32 w, 32 w + 32) in registers across all chunks
+//
+// "Row tile" rt of the stacked matrices: rt = 0..2 = sub-steps 16 rt .. 16 rt + 15, rt = 3 = the 16 output tokens. The
+// tile list u = 0..8 -> (rt, cj) with cj <= min(rt, 2) covers the lower triangle of the 48 x 48 block (u = 0..5) and the
+// full 16 x 48 output row (u = 6..8), so tile u of row rt starts at rt (rt + 1) / 2.
+//
+// Workspace record (F32, kW5RecF32 = 2400): 9 tiles [16 rows][16 cols] of [A B ; P A B] (row-major: 8 contiguous floats
+// are one A-operand fragment), then G [16 tokens], rk [48 sub-steps], rq [16 tokens]. Every element is written by pass 1
+// for every non-empty chunk (padding rows as zeros), so pass 2 never reads uninitialized workspace.
+//
+// Every mask is a SELECT (never a multiply by zero), every exp argument is <= 0, and register arrays are only indexed by
+// fully unrolled constants. Barriers are LDS-only; all branches around WMMA / shuffles / barriers are wave-uniform.
+constexpr uint32_t kW5Hr     = 3u;
+constexpr uint32_t kW5Ct     = kNcGdpW5ChunkTokens;                // 16
+constexpr uint32_t kW5M      = kW5Hr * kW5Ct;                      // 48 sub-steps
+constexpr uint32_t kW5Rows   = kW5M + kW5Ct;                       // 64 stacked rows (K | Q)
+constexpr uint32_t kW5Tiles  = 9u;
+constexpr uint32_t kW5TileF  = 256u;
+constexpr uint32_t kW5LS     = kW5M + 4u;                          // F32 row stride of L | P and A^T (208 B)
+constexpr uint32_t kW5OffG   = kW5Tiles * kW5TileF;                // G [16]
+constexpr uint32_t kW5OffR   = kW5OffG + kW5Ct;                    // rk [48] | rq [16]
+constexpr uint32_t kW5RecF32 = static_cast<uint32_t>(kNcGdpW5RecordBytes / 4u);
+static_assert(kW5OffR + kW5Rows <= kW5RecF32, "workspace record too small");
+static_assert(kNcGdpW5VSplits * 16u == kDv, "one 16-row v tile per scan block");
+
+// Tile index u -> (row tile, column tile); see above.
+__device__ __forceinline__ void w5_tile(uint32_t u, uint32_t& rt, uint32_t& cj) {
+    rt = u >= 6u ? 3u : (u >= 3u ? 2u : (u >= 1u ? 1u : 0u));
+    cj = u - rt * (rt + 1u) / 2u;
+}
+
+__device__ __forceinline__ uint32_t w5_seq_chunks(int32_t t0, int32_t t1) {
+    return t1 > t0 ? (static_cast<uint32_t>(t1 - t0) + kW5Ct - 1u) / kW5Ct : 0u;
+}
+
+// Chunk slot g -> first token and length; false for slots past the last chunk (stall / upper-bound padding).
+__device__ __forceinline__ bool w5_locate_chunk(const int32_t* __restrict__ cu, uint32_t num_seqs, uint32_t g, uint32_t& c0,
+                                                uint32_t& n_tok) {
+    uint32_t base = 0u;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const int32_t  t0 = cu[s];
+        const int32_t  t1 = cu[s + 1u];
+        const uint32_t nc = w5_seq_chunks(t0, t1);
+        if (g < base + nc) {
+            c0                  = static_cast<uint32_t>(t0) + (g - base) * kW5Ct;
+            const uint32_t left = static_cast<uint32_t>(t1) - c0;
+            n_tok               = left < kW5Ct ? left : kW5Ct;
+            return true;
+        }
+        base += nc;
+    }
+    return false;
+}
+
+// Exact 3-way BF16 split x = hi + mi + lo, as packed words (4 lanes of 2 BF16 each). hi = RNE8(x) leaves a remainder of
+// <= 16 significant bits and mi = RNE8(x - hi) one of <= 8, so lo is exact (barring BF16 underflow). The conversions are
+// integer bit math; reassociating (x - hi) - mi is harmless because hi + mi is a multiple of ulp(x) and representable.
+struct U3 {
+    uint4 hi;
+    uint4 mi;
+    uint4 lo;
+};
+
+__device__ __forceinline__ U3 split3(v8f32 x) {
+    uint32_t h[4], m[4], l[4];
+#pragma unroll
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        const float    x0 = x[2u * p], x1 = x[2u * p + 1u];
+        const uint32_t h0 = f2bf_rne(x0), h1 = f2bf_rne(x1);
+        const float    r0 = x0 - __uint_as_float(h0 << 16), r1 = x1 - __uint_as_float(h1 << 16);
+        const uint32_t m0 = f2bf_rne(r0), m1 = f2bf_rne(r1);
+        h[p]              = h0 | (h1 << 16);
+        m[p]              = m0 | (m1 << 16);
+        l[p]              = bf_pack2(r0 - __uint_as_float(m0 << 16), r1 - __uint_as_float(m1 << 16));
+    }
+    U3 r;
+    r.hi = make_uint4(h[0], h[1], h[2], h[3]);
+    r.mi = make_uint4(m[0], m[1], m[2], m[3]);
+    r.lo = make_uint4(l[0], l[1], l[2], l[3]);
+    return r;
+}
+
+// c += a * b, exact BF16 A operand x exact 3-way split B operand (every product exact, FP32 accumulation).
+__device__ __forceinline__ v8f32 wmma3_exact(v8f32 c, v8bf16 a, const U3& b) {
+    c = wmma_bf16(a, u4_bf(b.lo), c);
+    c = wmma_bf16(a, u4_bf(b.mi), c);
+    return wmma_bf16(a, u4_bf(b.hi), c);
+}
+
+// c += a * b with two split F32 operands: the 6 terms down to 2^-16 (mi * lo, lo * mi, lo * lo are <= ~2^-26 relative).
+__device__ __forceinline__ v8f32 wmma6(v8f32 c, const U3& a, const U3& b) {
+    c = wmma_bf16(u4_bf(a.mi), u4_bf(b.mi), c);
+    c = wmma_bf16(u4_bf(a.lo), u4_bf(b.hi), c);
+    c = wmma_bf16(u4_bf(a.hi), u4_bf(b.lo), c);
+    c = wmma_bf16(u4_bf(a.mi), u4_bf(b.hi), c);
+    c = wmma_bf16(u4_bf(a.hi), u4_bf(b.mi), c);
+    return wmma_bf16(u4_bf(a.hi), u4_bf(b.hi), c);
+}
+
+__device__ __forceinline__ void store8(float* p, v8f32 x) {
+    *reinterpret_cast<float4*>(p)     = make_float4(x[0], x[1], x[2], x[3]);
+    *reinterpret_cast<float4*>(p + 4) = make_float4(x[4], x[5], x[6], x[7]);
+}
+
+__device__ __forceinline__ float dot8(v8f32 a, v8f32 b, float acc) {
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) acc = fmaf(a[e], b[e], acc);
+    return acc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pass 1
+// ---------------------------------------------------------------------------------------------------------------------
+struct W5PrepLds {
+    union {
+        __attribute__((aligned(16))) uint16_t raw[kW5Rows * kKS];  // stages 1-2: raw BF16 K [48][128] | Q [16][128]
+        __attribute__((aligned(16))) float    at[kW5M * kW5LS];    // stages 3-4: A^T (row j = column j of A)
+    };
+    __attribute__((aligned(16))) float lp[kW5Rows * kW5LS];        // L [48][48] (strictly lower, rest 0) | P [16][48]
+    float gt[kW5Ct];                                               // G after each token (inclusive prefix sum)
+    float rk[kW5Rows];                                             // 1 / ||k|| [48] | 1 / ||q|| [16], 0 on padding
+    float bt[kW5M];                                                // sigmoid(beta), 0 on padding
+};
+static_assert(sizeof(W5PrepLds) <= 32768u, "pass 1 must stay within half of the 64 KiB LDS");
+
+__global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_prep(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ decay,
+    const uint16_t* __restrict__ beta, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    const int32_t* __restrict__ cu_seqlens, float* __restrict__ ws, uint32_t num_seqs, uint32_t nh, float eps) {
+    __shared__ W5PrepLds sm;
+    const uint32_t       h  = blockIdx.y;
+    uint32_t             c0 = 0u, n_tok = 0u;
+    if (!w5_locate_chunk(cu_seqlens, num_seqs, blockIdx.x, c0, n_tok)) return;  // block-uniform, before any barrier
+    const uint32_t n_sub = n_tok * kW5Hr;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t w     = tid >> 5;
+    const uint32_t r16   = lane & 15u;
+    const uint32_t hh    = lane >> 4;
+
+    // ---- stage 1: raw rows (wave w: rows w, w + 4, ...; all loads issued before the first use), norms, gates ----
+    {
+        uint2 u[kW5Rows / kWaves];
+#pragma unroll
+        for (uint32_t n = 0u; n < kW5Rows / kWaves; ++n) {
+            const uint32_t row = n * kWaves + w;
+            const bool     isk = row < kW5M;
+            const uint32_t tl  = isk ? row / kW5Hr : row - kW5M;
+            u[n]               = make_uint2(0u, 0u);
+            if (tl < n_tok) {
+                const uint64_t  th  = uint64_t(c0 + tl) * nh + h;
+                const uint16_t* src = isk ? k + (th * kW5Hr + (row - tl * kW5Hr)) * kDk : q + th * kDk;
+                u[n]                = *reinterpret_cast<const uint2*>(src + lane * 4u);
+            }
+        }
+#pragma unroll
+        for (uint32_t n = 0u; n < kW5Rows / kWaves; ++n) {
+            const uint32_t row = n * kWaves + w;
+            const uint32_t tl  = row < kW5M ? row / kW5Hr : row - kW5M;
+            const float    x0 = bf_lo(u[n].x), x1 = bf_hi(u[n].x), x2 = bf_lo(u[n].y), x3 = bf_hi(u[n].y);
+            *reinterpret_cast<uint2*>(sm.raw + row * kKS + lane * 4u) = u[n];
+            const float ss = wave32_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+            if (lane == 0u) sm.rk[row] = tl < n_tok ? 1.0f / sqrtf(ss + eps) : 0.0f;
+        }
+    }
+    if (w == 0u) {
+        float g = 0.0f;
+        if (lane < n_tok) {
+            const float ld = -expf(a_log[h]) * softplus_f(bf2f(decay[uint64_t(c0 + lane) * nh + h]) + dt_bias[h]);
+            g              = (ld > kMinLogDecay) ? ld : kMinLogDecay;
+        }
+#pragma unroll
+        for (uint32_t d = 1u; d < kW5Ct; d <<= 1) {  // inclusive scan over the 16 tokens (all 32 lanes shuffle)
+            const float up = __shfl_up(g, d, 32);
+            if (lane >= d) g += up;
+        }
+        if (lane < kW5Ct) sm.gt[lane] = g;
+    }
+    if (tid < kW5M) {
+        const uint32_t tl = tid / kW5Hr;
+        float          b  = 0.0f;
+        if (tl < n_tok) b = sigmoid_f(bf2f(beta[(uint64_t(c0 + tl) * nh + h) * kW5Hr + (tid - tl * kW5Hr)]));
+        sm.bt[tid] = b;
+    }
+    gdp_lds_barrier();
+
+    // ---- stage 2: K K^T -> L, Q K^T -> P (exact BF16 products); padding rows and the upper triangle are stored as 0 ----
+#pragma unroll 1
+    for (uint32_t u = w; u < kW5Tiles; u += kWaves) {  // wave-uniform
+        uint32_t rt, cj;
+        w5_tile(u, rt, cj);
+        const uint16_t* arow = sm.raw + (rt * 16u + r16) * kKS + hh * 8u;
+        const uint16_t* brow = sm.raw + (cj * 16u + r16) * kKS + hh * 8u;
+        v8f32           acc  = zero8();
+#pragma unroll
+        for (uint32_t ks = 0u; ks < kDk / 16u; ++ks) {
+            acc = wmma_bf16(u4_bf(*reinterpret_cast<const uint4*>(arow + ks * 16u)),
+                            u4_bf(*reinterpret_cast<const uint4*>(brow + ks * 16u)), acc);
+        }
+        const uint32_t col = cj * 16u + r16;
+        const float    gj = sm.gt[col / kW5Hr], kj = sm.rk[col];
+        const bool     isk = rt < 3u;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t i  = rt * 16u + hh * 8u + e;
+            const uint32_t tl = isk ? i / kW5Hr : i - kW5M;
+            const bool     on = tl < n_tok && (isk ? col < i : col < (tl + 1u) * kW5Hr);
+            const float    sc = isk ? sm.bt[i] : kInvSqrtDk;
+            const float    x  = sc * sm.rk[i] * kj * expf(fminf(sm.gt[tl] - gj, 0.0f)) * acc[e];
+            sm.lp[i * kW5LS + col] = on ? x : 0.0f;
+        }
+    }
+    gdp_lds_barrier();  // raw is dead from here on: A^T reuses its storage
+
+    // ---- stage 3: A = (I + L)^{-1}, exact FP32 forward substitution, thread j owns column j (row j of A^T) ----
+    //      A[i][j] = -sum_{l = j}^{i - 1} L[i][l] A[l][j]; whole groups of 8 are summed because L[i][l >= i] = 0 and
+    //      A^T[j][l < j] = 0, A^T[j][l >= i] = 0 (initialized below, not written yet).
+    if (tid < kW5M) {
+        const uint32_t j  = tid;
+        float*         aj = sm.at + j * kW5LS;
+#pragma unroll
+        for (uint32_t g = 0u; g < kW5M / 8u; ++g) {
+            v8f32 x;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) x[e] = (g * 8u + e == j) ? 1.0f : 0.0f;
+            store8(aj + g * 8u, x);
+        }
+#pragma unroll 1
+        for (uint32_t i = j + 1u; i < n_sub; ++i) {
+            const float*   li  = sm.lp + i * kW5LS;
+            const uint32_t ge  = (i - 1u) >> 3;
+            float          acc = 0.0f;
+#pragma unroll 1
+            for (uint32_t g = j >> 3; g <= ge; ++g) acc = dot8(load8(li + g * 8u), load8(aj + g * 8u), acc);
+            aj[i] = -acc;
+        }
+    }
+    gdp_lds_barrier();
+
+    // ---- stage 4: [A B ; P A B] tiles + gates -> workspace ----
+    float* rec = ws + (uint64_t(blockIdx.x) * nh + h) * kW5RecF32;
+#pragma unroll 1
+    for (uint32_t u = w; u < kW5Tiles; u += kWaves) {  // wave-uniform
+        uint32_t rt, cj;
+        w5_tile(u, rt, cj);
+        const uint32_t row = rt * 16u + r16;
+        const uint32_t j0  = cj * 16u + hh * 8u;
+        v8f32          x   = zero8();
+        if (rt < 3u) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) x[e] = sm.at[(j0 + e) * kW5LS + row];
+        } else {
+            const float* pr = sm.lp + row * kW5LS;
+#pragma unroll 1
+            for (uint32_t g = 0u; g < kW5M / 8u; ++g) {
+                const v8f32 p = load8(pr + g * 8u);
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) x[e] = dot8(p, load8(sm.at + (j0 + e) * kW5LS + g * 8u), x[e]);
+            }
+        }
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) x[e] *= sm.bt[j0 + e];
+        store8(rec + u * kW5TileF + r16 * 16u + hh * 8u, x);
+    }
+    if (tid < kW5Ct) rec[kW5OffG + tid] = sm.gt[tid];
+    if (tid < kW5Rows) rec[kW5OffR + tid] = sm.rk[tid];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pass 2
+// ---------------------------------------------------------------------------------------------------------------------
+// Fragments exchanged between waves are stored in lane order (same lane of the reader = same tile position).
+struct W5ScanLds {
+    __attribute__((aligned(16))) uint16_t kr[kW5M * kKS];  // raw BF16 K; wave w only touches its columns [32 w, 32 w + 32)
+    union {
+        __attribute__((aligned(16))) float xp[kWaves * 3u * kW5TileF];  // partial [K ; Q] S^T tiles of the OTHER row tiles
+        __attribute__((aligned(16))) float vp[3u * kW5TileF];           // V' (xp is dead once every wave has summed)
+    };
+    __attribute__((aligned(16))) uint32_t rs[3u * 32u * 12u];           // R, already split (hi | mi | lo)
+    float gt[kW5Ct];
+    float rk[kW5Rows];
+};
+static_assert(sizeof(W5ScanLds) <= 32768u, "pass 2 must stay within half of the 64 KiB LDS");
+
+// xp slot of the partial that wave `from` computed for row tile `rt` (rt != from).
+__device__ __forceinline__ uint32_t w5_xp_slot(uint32_t from, uint32_t rt) { return from * 3u + rt - (rt > from ? 1u : 0u); }
+
+// Per chunk (barriers B0..B3):
+//   B0 | load the record gates, tile row w of [A B ; P A B], raw v rows, and [K ; Q] columns [32 w, 32 w + 32);
+//        partial X_w = [K ; Q][:, 32 w ..] S^T for all 4 row tiles; own row tile stays in registers, the others -> xp
+//   B1 | wave w sums row tile w over the waves. w < 3: R = V_raw - e^G rk X -> split -> rs.  w = 3: O = d (Q S^T)
+//   B2 | row tile w of [A B ; P A B] R.  w < 3: V' -> vp.  w = 3: O += ... -> out
+//   B3 | S^T update of the own tiles, once per marked token (record) and once for the chunk end (running state)
+__global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_scan(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const float* __restrict__ ws, float* state, uint64_t rec_f32, const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ seq_in, const int32_t* __restrict__ tok_out, uint16_t* __restrict__ out, uint32_t nh) {
+    __shared__ W5ScanLds sm;
+    if (blockIdx.x >= nh * kNcGdpW5VSplits) return;  // block-uniform stall-avoidance padding, before any barrier
+    const uint32_t h  = blockIdx.x / kNcGdpW5VSplits;
+    const uint32_t v0 = (blockIdx.x - h * kNcGdpW5VSplits) * 16u;
+    const uint32_t sq = blockIdx.y;
+    const int32_t  t0 = cu_seqlens[sq];
+    const int32_t  t1 = cu_seqlens[sq + 1u];
+    if (t0 >= t1) return;  // block-uniform
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t w    = tid >> 5;
+    const uint32_t r16  = lane & 15u;
+    const uint32_t hh   = lane >> 4;
+    const uint32_t vcol = v0 + r16;
+    const uint32_t kc   = w * 32u + hh * 8u;       // first k column of this lane's [K ; Q] fragments (+16 for tile 1)
+    const uint32_t cj_n = w < 3u ? w + 1u : 3u;    // non-zero column tiles of row tile w
+
+    uint32_t slot = 0u;  // chunk slot of the sequence's first chunk (same enumeration as w5_locate_chunk)
+    for (uint32_t s = 0u; s < sq; ++s) slot += w5_seq_chunks(cu_seqlens[s], cu_seqlens[s + 1u]);
+
+    // ---- S^T tiles: lane = state row vcol, elements k = 32 w + 16 kk + 8 hh + e ----
+    const uint64_t soff = (uint64_t(h) * kDv + vcol) * kDk + kc;
+    const int32_t  rin  = seq_in[sq];
+    v8f32          sT[2];
+#pragma unroll
+    for (uint32_t kk = 0u; kk < 2u; ++kk) {
+        sT[kk] = zero8();
+        if (rin >= 0) sT[kk] = load8(state + uint64_t(rin) * rec_f32 + soff + kk * 16u);
+    }
+
+    const uint32_t tend = static_cast<uint32_t>(t1);
+    for (uint32_t c0 = static_cast<uint32_t>(t0); c0 < tend; c0 += kW5Ct, ++slot) {
+        const uint32_t n_tok = tend - c0 < kW5Ct ? tend - c0 : kW5Ct;
+        const uint32_t n_sub = n_tok * kW5Hr;
+        const float*   rec   = ws + (uint64_t(slot) * nh + h) * kW5RecF32;
+
+        gdp_lds_barrier();  // B0: the previous chunk's LDS readers are done
+
+        // ---- global loads of the chunk (all issued before the first use; `tf` loaded after B2 to save 24 VGPRs) ----
+        const bool mark = lane < n_tok ? tok_out[c0 + lane] >= 0 : false;
+        uint4 xf[8];  // [row tile][kk]
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) {
+            const uint32_t i  = rt * 16u + r16;
+            const uint32_t tl = rt < 3u ? i / kW5Hr : r16;
+            xf[2u * rt]       = make_uint4(0u, 0u, 0u, 0u);
+            xf[2u * rt + 1u]  = make_uint4(0u, 0u, 0u, 0u);
+            if (tl < n_tok) {
+                const uint64_t  th  = uint64_t(c0 + tl) * nh + h;
+                const uint16_t* src = (rt < 3u ? k + (th * kW5Hr + (i - tl * kW5Hr)) * kDk : q + th * kDk) + kc;
+                xf[2u * rt]         = *reinterpret_cast<const uint4*>(src);
+                xf[2u * rt + 1u]    = *reinterpret_cast<const uint4*>(src + 16u);
+            }
+        }
+        float vr[8];  // raw v of sub-steps 16 w + 8 hh + e (w < 3)
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t i  = w * 16u + hh * 8u + e;
+            const uint32_t tl = i / kW5Hr;
+            vr[e]             = 0.0f;
+            if (i < n_sub) vr[e] = bf2f(v[((uint64_t(c0 + tl) * nh + h) * kW5Hr + (i - tl * kW5Hr)) * kDv + vcol]);
+        }
+        if (tid < kW5Ct) sm.gt[tid] = rec[kW5OffG + tid];
+        if (tid < kW5Rows) sm.rk[tid] = rec[kW5OffR + tid];
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 3u; ++rt) {
+            uint16_t* dst                       = sm.kr + (rt * 16u + r16) * kKS + kc;
+            *reinterpret_cast<uint4*>(dst)      = xf[2u * rt];
+            *reinterpret_cast<uint4*>(dst + 16) = xf[2u * rt + 1u];
+        }
+
+        // ---- partial [K ; Q] S^T over this wave's 32 k columns ----
+        v8f32 xa[4];
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) xa[rt] = zero8();
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 2u; ++kk) {
+            const U3 s = split3(sT[kk]);
+#pragma unroll
+            for (uint32_t rt = 0u; rt < 4u; ++rt) xa[rt] = wmma3_exact(xa[rt], u4_bf(xf[2u * rt + kk]), s);
+        }
+        v8f32 x = zero8();
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) {
+            if (rt == w) {
+                x = xa[rt];
+            } else {
+                store8(sm.xp + w5_xp_slot(w, rt) * kW5TileF + lane * 8u, xa[rt]);
+            }
+        }
+        gdp_lds_barrier();  // B1
+
+        // ---- row tile w: sum the 4 partials, then R (w < 3) or the scaled Q S^T (w = 3) ----
+#pragma unroll
+        for (uint32_t dw = 1u; dw < kWaves; ++dw) {
+            const v8f32 y = load8(sm.xp + w5_xp_slot((w + dw) & 3u, w) * kW5TileF + lane * 8u);
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) x[e] += y[e];
+        }
+        if (w < 3u) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = w * 16u + hh * 8u + e;
+                const float    r = vr[e] - expf(sm.gt[i / kW5Hr]) * sm.rk[i] * x[e];
+                x[e]             = i < n_sub ? r : 0.0f;
+            }
+            const U3 r3 = split3(x);
+            uint4*   rp = reinterpret_cast<uint4*>(sm.rs + (w * 32u + lane) * 12u);
+            rp[0]       = r3.hi;
+            rp[1]       = r3.mi;
+            rp[2]       = r3.lo;
+            x           = zero8();
+        } else {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t  = hh * 8u + e;
+                const float    sc = sm.rk[kW5M + t] * kInvSqrtDk * expf(sm.gt[t]);
+                x[e]              = t < n_tok ? x[e] * sc : 0.0f;
+            }
+        }
+        gdp_lds_barrier();  // B2
+
+        // ---- x += (row tile w of [A B ; P A B]) R ----
+#pragma unroll
+        for (uint32_t cj = 0u; cj < 3u; ++cj) {
+            if (cj < cj_n) {  // wave-uniform
+                const v8f32  tf_cj = load8(rec + (w * (w + 1u) / 2u + cj) * kW5TileF + r16 * 16u + hh * 8u);
+                const uint4* rp    = reinterpret_cast<const uint4*>(sm.rs + (cj * 32u + lane) * 12u);
+                U3           r3;
+                r3.hi = rp[0];
+                r3.mi = rp[1];
+                r3.lo = rp[2];
+                x     = wmma6(x, split3(tf_cj), r3);
+                reg_fence();
+            }
+        }
+        if (w < 3u) {
+            store8(sm.vp + w * kW5TileF + lane * 8u, x);
+        } else {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t = hh * 8u + e;
+                if (t < n_tok) out[(uint64_t(c0 + t) * nh + h) * kDv + vcol] = f2bf_rne(x[e]);
+            }
+        }
+        gdp_lds_barrier();  // B3
+
+        // ---- state after token t, from the chunk's input state, for every marked token and (last) the chunk end ----
+        v8f32    sn[2] = {sT[0], sT[1]};
+        uint32_t todo  = (static_cast<uint32_t>(__ballot(mark)) & 0xFFFFu) | (1u << (n_tok - 1u));  // wave-uniform, != 0
+        for (; todo != 0u; todo &= todo - 1u) {
+            const uint32_t t    = static_cast<uint32_t>(__builtin_ctz(todo));
+            const float    gref = sm.gt[t];
+            const float    eg   = expf(gref);
+#pragma unroll
+            for (uint32_t kk = 0u; kk < 2u; ++kk) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) sn[kk][e] = sT[kk][e] * eg;
+            }
+#pragma unroll
+            for (uint32_t it = 0u; it < 3u; ++it) {
+                v8f32 b = load8(sm.vp + it * kW5TileF + lane * 8u);
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t i  = it * 16u + hh * 8u + e;
+                    const uint32_t tl = i / kW5Hr;
+                    const float    u  = expf(fminf(gref - sm.gt[tl], 0.0f)) * sm.rk[i];
+                    b[e]              = tl <= t ? b[e] * u : 0.0f;
+                }
+                const U3 b3 = split3(b);
+#pragma unroll
+                for (uint32_t kk = 0u; kk < 2u; ++kk) {
+                    uint32_t ka[8];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        ka[e] = sm.kr[(it * 16u + hh * 8u + e) * kKS + w * 32u + kk * 16u + r16];
+                    }
+                    sn[kk] = wmma3_exact(sn[kk], pack8(ka), b3);
+                }
+                reg_fence();
+            }
+            const int32_t ro = tok_out[c0 + t];
+            if (ro >= 0) {
+                float* dp = state + uint64_t(ro) * rec_f32 + soff;
+                store8(dp, sn[0]);
+                store8(dp + 16, sn[1]);
+            }
+        }
+        sT[0] = sn[0];
+        sT[1] = sn[1];
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------------------------------
@@ -505,13 +1007,58 @@ Status hip_err(hipError_t err, const char* op) {
                        std::string(op) + " failed: " + (name ? name : "unknown"));
 }
 
-Status bad(const char* what) {
-    return Status::Err(ErrorCode::InvalidArgument, std::string("launch_gdp_householder_prefill_wmma: ") + what);
-}
-
 bool fits(const DeviceView& v, uint64_t bytes) { return v.dev_ptr != nullptr && v.size >= bytes; }
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
 bool finite_f32(float x) { return x == x && x - x == 0.0f; }
+
+// Argument checks shared by both prefill launchers (the geometry has already been accepted by the caller).
+Status check_prefill_args(const char* fn, const DeviceView& q, const DeviceView& k, const DeviceView& v,
+                          const DeviceView& decay, const DeviceView& beta, const DeviceView& a_log,
+                          const DeviceView& dt_bias, const SlotStateView& ssm_state, const DeviceView& cu_seqlens,
+                          const DeviceView& seq_state_in, const DeviceView& tok_state_out, const DeviceView& out,
+                          uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads, uint32_t num_householder,
+                          float l2_eps) {
+    auto bad = [fn](const char* what) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(fn) + ": " + what);
+    };
+    if (num_heads == 0u || num_heads > 4096u) return bad("num_heads must be in [1, 4096]");
+    if (!(l2_eps > 0.0f) || !finite_f32(l2_eps)) return bad("l2_eps must be finite and > 0");
+    if (num_seqs == 0u || num_seqs > kMaxGridY) return bad("num_seqs must be in [1, 65535]");
+    if (num_tokens > uint32_t(INT32_MAX)) return bad("num_tokens exceeds INT32_MAX");
+    if (!fits(cu_seqlens, uint64_t(num_seqs + 1u) * 4u)) return bad("cu_seqlens too small");
+    if (!fits(seq_state_in, uint64_t(num_seqs) * 4u)) return bad("seq_state_in too small");
+    if (!fits(tok_state_out, uint64_t(num_tokens) * 4u)) return bad("tok_state_out too small");
+    const uint64_t th  = uint64_t(num_tokens) * num_heads;
+    const uint64_t thr = th * num_householder;
+    if (!fits(q, th * kDk * 2u)) return bad("q too small");
+    if (!fits(k, thr * kDk * 2u)) return bad("k too small");
+    if (!fits(v, thr * kDv * 2u)) return bad("v too small");
+    if (!fits(decay, th * 2u)) return bad("decay too small");
+    if (!fits(beta, thr * 2u)) return bad("beta too small");
+    if (!fits(a_log, uint64_t(num_heads) * 4u) || !fits(dt_bias, uint64_t(num_heads) * 4u)) {
+        return bad("a_log / dt_bias too small");
+    }
+    if (!fits(out, th * kDv * 2u)) return bad("out too small");
+    if (!aligned16(q.dev_ptr) || !aligned16(k.dev_ptr)) return bad("q / k must be 16 B aligned");
+    const uint64_t rec_bytes = uint64_t(num_heads) * kDv * kDk * 4u;
+    if (ssm_state.base.dev_ptr == nullptr || !aligned16(ssm_state.base.dev_ptr)) return bad("state base null / unaligned");
+    if (ssm_state.stride_bytes < rec_bytes || (ssm_state.stride_bytes % 16u) != 0u) {
+        return bad("state stride too small / not a multiple of 16 B");
+    }
+    if (ssm_state.base.size < rec_bytes) return bad("state view too small");
+    return Status::Ok();
+}
+
+// ---- [NC-W5] knob (same pattern as MAGNETO_NC_GEMV_W4) ----
+std::atomic<int> g_nc_gdp_wmma_w5_override{-1};  // -1 = env / default (on), 0 = off, 1 = on
+
+bool nc_gdp_wmma_w5_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NC_GDP_WMMA_W5");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return on;
+}
 
 } // namespace
 
@@ -527,31 +1074,12 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
         return Status::Err(ErrorCode::Unsupported,
                            "launch_gdp_householder_prefill_wmma: requires dk == 128, dv == 64, num_householder in [1, 3]");
     }
-    if (num_heads == 0u || num_heads > 4096u) return bad("num_heads must be in [1, 4096]");
-    if (!(l2_eps > 0.0f) || !finite_f32(l2_eps)) return bad("l2_eps must be finite and > 0");
-    if (num_seqs == 0u || num_seqs > kMaxGridY) return bad("num_seqs must be in [1, 65535]");
-    if (num_tokens > uint32_t(INT32_MAX)) return bad("num_tokens exceeds INT32_MAX");
-    if (!fits(cu_seqlens_i32, uint64_t(num_seqs + 1u) * 4u)) return bad("cu_seqlens too small");
-    if (!fits(seq_state_in_i32, uint64_t(num_seqs) * 4u)) return bad("seq_state_in too small");
-    if (!fits(tok_state_out_i32, uint64_t(num_tokens) * 4u)) return bad("tok_state_out too small");
-    const uint64_t th  = uint64_t(num_tokens) * num_heads;
-    const uint64_t thr = th * num_householder;
-    if (!fits(q_bf16, th * kDk * 2u)) return bad("q too small");
-    if (!fits(k_bf16, thr * kDk * 2u)) return bad("k too small");
-    if (!fits(v_bf16, thr * kDv * 2u)) return bad("v too small");
-    if (!fits(decay_bf16, th * 2u)) return bad("decay too small");
-    if (!fits(beta_bf16, thr * 2u)) return bad("beta too small");
-    if (!fits(a_log_f32, uint64_t(num_heads) * 4u) || !fits(dt_bias_f32, uint64_t(num_heads) * 4u)) {
-        return bad("a_log / dt_bias too small");
+    if (Status s = check_prefill_args("launch_gdp_householder_prefill_wmma", q_bf16, k_bf16, v_bf16, decay_bf16, beta_bf16,
+                                      a_log_f32, dt_bias_f32, ssm_state, cu_seqlens_i32, seq_state_in_i32,
+                                      tok_state_out_i32, out_bf16, num_tokens, num_seqs, num_heads, num_householder, l2_eps);
+        !s.ok()) {
+        return s;
     }
-    if (!fits(out_bf16, th * kDv * 2u)) return bad("out too small");
-    if (!aligned16(q_bf16.dev_ptr) || !aligned16(k_bf16.dev_ptr)) return bad("q / k must be 16 B aligned");
-    const uint64_t rec_bytes = uint64_t(num_heads) * kDv * kDk * 4u;
-    if (ssm_state.base.dev_ptr == nullptr || !aligned16(ssm_state.base.dev_ptr)) return bad("state base null / unaligned");
-    if (ssm_state.stride_bytes < rec_bytes || (ssm_state.stride_bytes % 16u) != 0u) {
-        return bad("state stride too small / not a multiple of 16 B");
-    }
-    if (ssm_state.base.size < rec_bytes) return bad("state view too small");
 
     const uint32_t    gx = kernels::avoid_2048_wave_stall(num_heads, num_seqs, kThreads);
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
@@ -574,6 +1102,67 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
     }
 #undef NC_GDP_WY_LAUNCH
     return hip_err(hipGetLastError(), "launch_gdp_householder_prefill_wmma");
+}
+
+bool nc_gdp_wmma_w5_enabled() noexcept {
+    const int ov = g_nc_gdp_wmma_w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_gdp_wmma_w5_env();
+}
+
+void nc_set_gdp_wmma_w5_override_for_test(int mode) noexcept {
+    g_nc_gdp_wmma_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, DeviceView k_bf16, DeviceView v_bf16,
+                                     DeviceView decay_bf16, DeviceView beta_bf16, DeviceView a_log_f32,
+                                     DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
+                                     DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
+                                     DeviceView workspace, uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
+                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps) {
+    constexpr const char* kFn = "launch_nc_gdp_prefill_wmma_w5";
+    if (num_tokens == 0u) return Status::Ok();
+    if (!nc_gdp_wmma_w5_enabled()) {
+        return Status::Err(ErrorCode::Unsupported, std::string(kFn) + ": disabled (MAGNETO_NC_GDP_WMMA_W5=0)");
+    }
+    if (!nc_gdp_wmma_w5_supported(num_householder, dk, dv)) {
+        return Status::Err(ErrorCode::Unsupported,
+                           std::string(kFn) + ": requires dk == 128, dv == 64, num_householder == 3");
+    }
+    if (Status s = check_prefill_args(kFn, q_bf16, k_bf16, v_bf16, decay_bf16, beta_bf16, a_log_f32, dt_bias_f32, ssm_state,
+                                      cu_seqlens_i32, seq_state_in_i32, tok_state_out_i32, out_bf16, num_tokens, num_seqs,
+                                      num_heads, num_householder, l2_eps);
+        !s.ok()) {
+        return s;
+    }
+    if (!aligned16(workspace.dev_ptr) ||
+        !fits(workspace, nc_gdp_wy_w5_workspace_bytes(num_tokens, num_heads, num_seqs))) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(kFn) + ": workspace too small / unaligned");
+    }
+    const uint32_t slots = static_cast<uint32_t>(nc_gdp_wy_w5_chunk_slots(num_tokens, num_seqs));  // < 2^28
+    const uint32_t gx1   = kernels::avoid_2048_wave_stall(slots, num_heads, kThreads);
+    const uint32_t gx2   = kernels::avoid_2048_wave_stall(num_heads * kNcGdpW5VSplits, num_seqs, kThreads);
+    if (uint64_t(gx1) * kThreads > uint64_t(UINT32_MAX)) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(kFn) + ": num_tokens exceeds the pass-1 grid");
+    }
+
+    const auto*       q   = static_cast<const uint16_t*>(q_bf16.dev_ptr);
+    const auto*       k   = static_cast<const uint16_t*>(k_bf16.dev_ptr);
+    const auto*       cu  = static_cast<const int32_t*>(cu_seqlens_i32.dev_ptr);
+    auto*             ws  = static_cast<float*>(workspace.dev_ptr);
+    const hipStream_t st  = static_cast<hipStream_t>(stream.native_handle());
+    hipLaunchKernelGGL(k_nc_gdp_wy_prep, dim3(gx1, num_heads), dim3(kThreads), 0, st, q, k,
+                       static_cast<const uint16_t*>(decay_bf16.dev_ptr), static_cast<const uint16_t*>(beta_bf16.dev_ptr),
+                       static_cast<const float*>(a_log_f32.dev_ptr), static_cast<const float*>(dt_bias_f32.dev_ptr), cu, ws,
+                       num_seqs, num_heads, l2_eps);
+    if (Status s = hip_err(hipGetLastError(), "launch_nc_gdp_prefill_wmma_w5 (prep)"); !s.ok()) return s;
+    hipLaunchKernelGGL(k_nc_gdp_wy_scan, dim3(gx2, num_seqs), dim3(kThreads), 0, st, q, k,
+                       static_cast<const uint16_t*>(v_bf16.dev_ptr), static_cast<const float*>(ws),
+                       static_cast<float*>(ssm_state.base.dev_ptr), ssm_state.stride_bytes / 4u, cu,
+                       static_cast<const int32_t*>(seq_state_in_i32.dev_ptr),
+                       static_cast<const int32_t*>(tok_state_out_i32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
+                       num_heads);
+    return hip_err(hipGetLastError(), "launch_nc_gdp_prefill_wmma_w5 (scan)");
 }
 
 } // namespace magneto::nemochonk

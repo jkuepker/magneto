@@ -13,7 +13,10 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 
@@ -545,6 +548,289 @@ __global__ __launch_bounds__(kBkThreads) void k_nc_moe_bucket(const int32_t* __r
     }
 }
 
+// =====================================================================================================================
+// 4b. [NC-W5] Small-M (2 <= T <= 32) Expert-Deduplicated MXFP4 Decode MoE (0-bit-diff vs k_nc_moe_s1/s2/reduce).
+//     1-block bucketing kernel compacts active experts into `u = 0..*d_u_count - 1` with contiguous slices of
+//     `pair_list[off .. off + cnt)`. Dedup stage-1 / stage-2 kernels load each unique expert's MXFP4 weight chunk
+//     (uint4 + UE8M0 scale) and unpack E2M1 ONCE per kNcMoeSmallDedupTileM (= 4) pairs in registers; cnt > 4 loops
+//     in sub-passes of up to 4 pairs while the 8.7-13 KiB weight tile stays L1D-resident (32 KiB L1D/CU on gfx1201).
+//     Windowed LDS staging (32 chunks = 1024 F32 x 4 rows = 18 KiB) keeps 3 WGs/CU and visits chunks in the exact
+//     ascending order `c = g, g + kLPR, ...` of nc_mx_row_dot -> 100% 0-bit-diff. Fixed upper-bound grids with a
+//     1-instruction device early exit (`u >= *d_u_count`) -> HipGraph-capturable.
+// =====================================================================================================================
+constexpr uint32_t kDedupWinC  = 32u;                         // multiple of all kLPR in {8, 16, 32}
+constexpr uint32_t kDedupWinF4 = kDedupWinC * kMoeXsChunk;    // 32 * 9 = 288 float4 / row -> 4 rows = 18 KiB LDS
+
+__global__ __launch_bounds__(kBkThreads) void k_nc_moe_small_dedup(const int32_t* __restrict__ ids, uint32_t P,
+                                                                   uint32_t E, uint32_t* __restrict__ unique_eid,
+                                                                   uint32_t* __restrict__ bucket_off,
+                                                                   uint32_t* __restrict__ bucket_cnt,
+                                                                   uint32_t* __restrict__ pair_list,
+                                                                   uint32_t* __restrict__ d_u_count) {
+    __shared__ uint32_t s_cnt[kBkThreads];
+    __shared__ uint32_t s_off[kBkThreads];
+    __shared__ uint32_t s_pos[kNcMoeSmallDedupMaxPairs];
+    __shared__ uint32_t s_wt[2][kBkWaves];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = tid >> 5;
+
+    s_cnt[tid] = 0u;
+    nc_lds_barrier();
+    for (uint32_t p = tid; p < P; p += kBkThreads) {
+        const uint32_t e = static_cast<uint32_t>(ids[p]);  // negative ids wrap to >= E
+        s_pos[p]         = e < E ? atomicAdd(&s_cnt[e], 1u) : kNoIdx;
+    }
+    nc_lds_barrier();
+
+    const uint32_t c      = tid < E ? s_cnt[tid] : 0u;
+    const uint32_t active = c > 0u ? 1u : 0u;
+    const uint32_t ic     = nc_wave_incl_scan(c);
+    const uint32_t iu     = nc_wave_incl_scan(active);
+    if (lane == kWave - 1u) {
+        s_wt[0][wid] = ic;
+        s_wt[1][wid] = iu;
+    }
+    nc_lds_barrier();
+
+    uint32_t bc = 0u, bu = 0u, tot_u = 0u;
+#pragma unroll
+    for (uint32_t w = 0u; w < kBkWaves; ++w) {
+        if (w < wid) {
+            bc += s_wt[0][w];
+            bu += s_wt[1][w];
+        }
+        tot_u += s_wt[1][w];
+    }
+    const uint32_t ex_c = bc + ic - c;
+    const uint32_t ex_u = bu + iu - active;
+    s_off[tid]          = ex_c;
+    if (active != 0u) {
+        unique_eid[ex_u] = tid;
+        bucket_off[ex_u] = ex_c;
+        bucket_cnt[ex_u] = c;
+    }
+    if (tid == 0u) {
+        d_u_count[0] = tot_u;
+        d_u_count[1] = 0u;
+        d_u_count[2] = 0u;
+        d_u_count[3] = 0u;
+    }
+    nc_lds_barrier();
+
+    for (uint32_t p = tid; p < P; p += kBkThreads) {
+        const uint32_t pos = s_pos[p];
+        if (pos != kNoIdx) pair_list[s_off[static_cast<uint32_t>(ids[p])] + pos] = p;
+    }
+}
+
+// Processes `kM` (1..4) pairs of expert `eid` against weight rows `wr / sr` in the exact chunk & FMA order of
+// `nc_mx_row_dot<kLPR>` -> 0-bit-diff vs k_nc_moe_s1 / k_nc_moe_s2. All register-array indices are compile-time
+// constants after full unrolling -> PRIV = 0.
+template <uint32_t kLPR, uint32_t kM, bool kIsStage1>
+__device__ __forceinline__ void nc_dedup_run_tile(const void* __restrict__ act, const uint4* __restrict__ wr,
+                                                  const uint8_t* __restrict__ sr,
+                                                  const uint32_t* __restrict__ pair_list, float* __restrict__ out,
+                                                  float4 (&s_x)[kNcMoeSmallDedupTileM][kDedupWinF4], uint32_t off,
+                                                  uint32_t m0, uint32_t topk, uint32_t cols, uint32_t out_stride,
+                                                  uint32_t row, uint32_t g, bool live, float clamp_scale) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t C   = cols / 32u;
+
+    uint32_t pids[kM];
+    uint32_t tids[kM];
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) {
+        pids[m] = pair_list[off + m0 + m];
+        if constexpr (kIsStage1) {
+            tids[m] = pids[m] / topk;
+        } else {
+            tids[m] = 0u;
+        }
+    }
+    if constexpr (!kIsStage1) {
+        (void)tids;
+        (void)topk;
+        (void)clamp_scale;
+    }
+
+    float acc[kM];
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) acc[m] = 0.0f;
+
+    for (uint32_t c0 = 0u; c0 < C; c0 += kDedupWinC) {
+        const uint32_t win_c  = (C - c0 < kDedupWinC) ? (C - c0) : kDedupWinC;
+        const uint32_t win_f4 = win_c * 8u;  // <= 256 == kMoeThreads
+
+        if constexpr (kIsStage1) {
+            const uint16_t* x = static_cast<const uint16_t*>(act);
+            if (tid < win_f4) {
+                const uint32_t lds_i = nc_xs4(tid);
+                const uint32_t e0    = c0 * 32u + tid * 4u;
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    const uint32_t* xw = reinterpret_cast<const uint32_t*>(x + uint64_t(tids[m]) * cols + e0);
+                    const uint32_t  a  = xw[0];
+                    const uint32_t  b  = xw[1];
+                    s_x[m][lds_i]      = make_float4(nc_bf16_lo(a), nc_bf16_hi(a), nc_bf16_lo(b), nc_bf16_hi(b));
+                }
+            }
+        } else {
+            const float* inter = static_cast<const float*>(act);
+            if (tid < win_f4) {
+                const uint32_t lds_i = nc_xs4(tid);
+                const uint32_t i4    = c0 * 8u + tid;
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    const float4* src = reinterpret_cast<const float4*>(inter + uint64_t(pids[m]) * cols);
+                    s_x[m][lds_i]     = src[i4];
+                }
+            }
+        }
+        nc_lds_barrier();
+
+        if (live) {
+            for (uint32_t cw = g; cw < win_c; cw += kLPR) {
+                const uint32_t c  = c0 + cw;
+                const uint4    u  = wr[c];
+                const float    sc = nc_ue8m0(sr[c]);
+                const uint32_t xo = kMoeXsChunk * cw;
+
+                float d[kM];
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) d[m] = 0.0f;
+
+                float4 wa, wb;
+                nc_unpack8_e2m1(u.x, wa, wb);
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) d[m] = nc_fma8(wa, wb, s_x[m][xo + 0u], s_x[m][xo + 1u], d[m]);
+
+                nc_unpack8_e2m1(u.y, wa, wb);
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) d[m] = nc_fma8(wa, wb, s_x[m][xo + 2u], s_x[m][xo + 3u], d[m]);
+
+                nc_unpack8_e2m1(u.z, wa, wb);
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) d[m] = nc_fma8(wa, wb, s_x[m][xo + 4u], s_x[m][xo + 5u], d[m]);
+
+                nc_unpack8_e2m1(u.w, wa, wb);
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) d[m] = nc_fma8(wa, wb, s_x[m][xo + 6u], s_x[m][xo + 7u], d[m]);
+
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) acc[m] = fmaf(d[m], sc, acc[m]);
+            }
+        }
+        if (c0 + kDedupWinC < C) nc_lds_barrier();
+    }
+
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) {
+#pragma unroll
+        for (uint32_t mask = kLPR >> 1; mask >= 1u; mask >>= 1u) acc[m] += nc_xor_f(acc[m], mask);
+        if (live && g == 0u) {
+            if constexpr (kIsStage1) {
+                out[uint64_t(pids[m]) * out_stride + row] = nc_clamped_relu2(acc[m], clamp_scale);
+            } else {
+                out[uint64_t(pids[m]) * out_stride + row] = acc[m];
+            }
+        }
+    }
+}
+
+template <uint32_t kLPR>
+__global__ __launch_bounds__(kMoeThreads) void k_nc_moe_dedup_s1(
+    const uint16_t* __restrict__ x, const uint4* __restrict__ w1, const uint8_t* __restrict__ s1,
+    const uint32_t* __restrict__ unique_eid, const uint32_t* __restrict__ bucket_off,
+    const uint32_t* __restrict__ bucket_cnt, const uint32_t* __restrict__ pair_list,
+    const uint32_t* __restrict__ d_u_count, float* __restrict__ inter, uint32_t max_u, uint32_t topk, uint32_t k_in,
+    uint32_t n_inter, uint32_t row_tiles, float clamp_scale) {
+    constexpr uint32_t kRP = kWave / kLPR;
+    __shared__ float4  s_x[kNcMoeSmallDedupTileM][kDedupWinF4];
+
+    const uint32_t u = blockIdx.x / row_tiles;
+    if (u >= max_u || u >= d_u_count[0]) return;  // 1-instruction early exit (also catches 2048-stall pad blocks)
+    const uint32_t tile  = blockIdx.x - u * row_tiles;
+    const uint32_t wid   = threadIdx.x >> 5;
+    const uint32_t lane  = nc_lane();
+    const uint32_t q     = lane / kLPR;
+    const uint32_t g     = lane - q * kLPR;
+    const uint32_t row   = tile * (kMoeWaves * kRP) + wid * kRP + q;
+    const uint32_t C     = k_in / 32u;
+    const bool     live  = row < n_inter;
+    const uint32_t eid   = unique_eid[u];
+    const uint32_t off   = bucket_off[u];
+    const uint32_t cnt   = bucket_cnt[u];
+    const uint64_t rbase = uint64_t(eid) * n_inter + (live ? row : 0u);
+    const uint4*   wr    = w1 + rbase * C;
+    const uint8_t* sr    = s1 + rbase * C;
+
+    for (uint32_t m0 = 0u; m0 < cnt; m0 += kNcMoeSmallDedupTileM) {
+        if (m0 > 0u) nc_lds_barrier();
+        const uint32_t rem = cnt - m0;
+        if (rem >= 4u) {
+            nc_dedup_run_tile<kLPR, 4u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
+                                              live, clamp_scale);
+        } else if (rem == 3u) {
+            nc_dedup_run_tile<kLPR, 3u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
+                                              live, clamp_scale);
+        } else if (rem == 2u) {
+            nc_dedup_run_tile<kLPR, 2u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
+                                              live, clamp_scale);
+        } else {
+            nc_dedup_run_tile<kLPR, 1u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
+                                              live, clamp_scale);
+        }
+    }
+}
+
+template <uint32_t kLPR>
+__global__ __launch_bounds__(kMoeThreads) void k_nc_moe_dedup_s2(
+    const float* __restrict__ inter, const uint4* __restrict__ w2, const uint8_t* __restrict__ s2,
+    const uint32_t* __restrict__ unique_eid, const uint32_t* __restrict__ bucket_off,
+    const uint32_t* __restrict__ bucket_cnt, const uint32_t* __restrict__ pair_list,
+    const uint32_t* __restrict__ d_u_count, float* __restrict__ part, uint32_t max_u, uint32_t k_in, uint32_t n_inter,
+    uint32_t row_tiles) {
+    constexpr uint32_t kRP = kWave / kLPR;
+    __shared__ float4  s_x[kNcMoeSmallDedupTileM][kDedupWinF4];
+
+    const uint32_t u = blockIdx.x / row_tiles;
+    if (u >= max_u || u >= d_u_count[0]) return;  // 1-instruction early exit (also catches 2048-stall pad blocks)
+    const uint32_t tile  = blockIdx.x - u * row_tiles;
+    const uint32_t wid   = threadIdx.x >> 5;
+    const uint32_t lane  = nc_lane();
+    const uint32_t q     = lane / kLPR;
+    const uint32_t g     = lane - q * kLPR;
+    const uint32_t row   = tile * (kMoeWaves * kRP) + wid * kRP + q;
+    const uint32_t C     = n_inter / 32u;
+    const bool     live  = row < k_in;
+    const uint32_t eid   = unique_eid[u];
+    const uint32_t off   = bucket_off[u];
+    const uint32_t cnt   = bucket_cnt[u];
+    const uint64_t rbase = uint64_t(eid) * k_in + (live ? row : 0u);
+    const uint4*   wr    = w2 + rbase * C;
+    const uint8_t* sr    = s2 + rbase * C;
+
+    for (uint32_t m0 = 0u; m0 < cnt; m0 += kNcMoeSmallDedupTileM) {
+        if (m0 > 0u) nc_lds_barrier();
+        const uint32_t rem = cnt - m0;
+        if (rem >= 4u) {
+            nc_dedup_run_tile<kLPR, 4u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
+                                               live, 0.0f);
+        } else if (rem == 3u) {
+            nc_dedup_run_tile<kLPR, 3u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
+                                               live, 0.0f);
+        } else if (rem == 2u) {
+            nc_dedup_run_tile<kLPR, 2u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
+                                               live, 0.0f);
+        } else {
+            nc_dedup_run_tile<kLPR, 1u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
+                                               live, 0.0f);
+        }
+    }
+}
+
 // Lanes per MXFP4 row: the largest of {32, 16, 8} dividing the chunk count (else 8: short test rows).
 uint32_t nc_moe_lpr(uint32_t chunks) {
     for (uint32_t l : {32u, 16u, 8u}) {
@@ -989,6 +1275,243 @@ __global__ __launch_bounds__(kMqaThreads) void k_nc_mqa(
 }
 
 // =====================================================================================================================
+// 7b. [NC-W5] Split-K DSA Decode MQA (1 <= T <= 16, BF16 & FP8 KV, dense & sparse, rows_exact across T=1..16).
+//     Pass 1 (k_nc_mqa_splitk): 128 threads (4 waves), block = (token t, head_group hgi, split s). Contiguous slice
+//     of [0, n_item) across fixed kSplits = 16 -> high page locality, >= 64 CTAs even at T=1, 2x-4x KV reuse via kHG.
+//     Empty splits write m = -inf, l = 0, o = 0 cleanly.
+//     Pass 2 (k_nc_mqa_splitk_reduce): kD threads (128 or 256), block = (token t, head h). Deterministic ascending
+//     s = 0..kSplits-1 FP32 online-softmax merge -> BF16 out.
+// =====================================================================================================================
+constexpr uint32_t kSplitkThreads = 128u;
+constexpr uint32_t kSplitkWaves   = kSplitkThreads / kWave;  // 4
+constexpr uint32_t kSplitkSlots   = kSplitkWaves / 2u;       // 2 (<= 8 KiB LDS for kHG=4, kD=256)
+
+template <uint32_t kHG, uint32_t kDPL, bool kFp8, uint32_t kSplits>
+__global__ __launch_bounds__(kSplitkThreads) void k_nc_mqa_splitk(
+    const uint16_t* __restrict__ q, const void* __restrict__ k_slab, const void* __restrict__ v_slab,
+    const float* __restrict__ k_scale, const float* __restrict__ v_scale, const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ tok_pos, const int32_t* __restrict__ topk_pos,
+    float* __restrict__ partial_o, float* __restrict__ partial_m, float* __restrict__ partial_l, uint32_t total_blocks,
+    uint32_t hg_cnt, uint32_t maxp, uint32_t ptok, uint32_t Hq, uint32_t topk, float attn_scale, uint32_t num_pages,
+    uint32_t num_slots) {
+    constexpr uint32_t kD = kDPL * kWave;
+    __shared__ float   s_m[kSplitkWaves][kHG];
+    __shared__ float   s_l[kSplitkWaves][kHG];
+    __shared__ float   s_acc[kSplitkSlots][kHG * kD];  // <= 8 KiB
+
+    const uint32_t blk = blockIdx.x;
+    if (blk >= total_blocks) return;  // padded grid (2048-wave stall avoidance); block-uniform, before any barrier
+    const uint32_t s   = blk % kSplits;
+    const uint32_t th  = blk / kSplits;
+    const uint32_t hgi = th % hg_cnt;
+    const uint32_t t   = th / hg_cnt;
+    const uint32_t h0  = hgi * kHG;
+    const uint32_t tid = threadIdx.x;
+
+    const int32_t  ps     = tok_pos[t];
+    const int32_t  sl     = tok_slot[t];
+    const bool     live   = ps >= 0 && sl >= 0 && static_cast<uint32_t>(sl) < num_slots;
+    const uint32_t L      = live ? static_cast<uint32_t>(ps) + 1u : 0u;
+    const bool     sparse = topk_pos != nullptr && L > topk;
+    const uint32_t n_item = sparse ? topk : L;
+    const uint32_t pmax   = live ? static_cast<uint32_t>(ps) : 0u;
+
+    const uint32_t chunk       = (n_item / kSplits) + ((n_item % kSplits) != 0u ? 1u : 0u);
+    const uint64_t idx_begin64 = uint64_t(s) * chunk;
+
+    // Empty split or inactive/padding token: write m=-inf, l=0, o=0 cleanly (block-uniform, no barriers).
+    if (!live || idx_begin64 >= n_item) {
+        if (tid < kHG) {
+            const uint64_t sh_idx = (uint64_t(t) * Hq + (h0 + tid)) * kSplits + s;
+            partial_m[sh_idx]     = -__builtin_inff();
+            partial_l[sh_idx]     = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            const uint64_t sh_idx = (uint64_t(t) * Hq + (h0 + g)) * kSplits + s;
+            float*         dst    = partial_o + sh_idx * kD;
+            for (uint32_t d = tid; d < kD; d += kSplitkThreads) dst[d] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t idx_begin = static_cast<uint32_t>(idx_begin64);
+    const uint64_t idx_end64 = idx_begin64 + chunk;
+    const uint32_t idx_end   = idx_end64 < n_item ? static_cast<uint32_t>(idx_end64) : n_item;
+
+    const uint32_t lane  = nc_lane();
+    const uint32_t wid   = tid >> 5;
+    const uint64_t q_row = uint64_t(t) * Hq * kD;
+
+    float qf[kHG][kDPL];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) nc_load_bf16<kDPL>(q + q_row + uint64_t(h0 + g) * kD + lane * kDPL, qf[g]);
+
+    float m[kHG], l[kHG], acc[kHG][kDPL];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) {
+        m[g] = -__builtin_inff();
+        l[g] = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < kDPL; ++e) acc[g][e] = 0.0f;
+    }
+
+    const int32_t* tk  = sparse ? topk_pos + uint64_t(t) * topk : nullptr;
+    const int32_t* ptr = page_table + uint64_t(static_cast<uint32_t>(sl)) * maxp;
+
+    for (uint32_t idx = idx_begin + wid; idx < idx_end; idx += kSplitkWaves) {  // wave-uniform control flow
+        uint32_t j = idx;
+        if (sparse) {
+            const int32_t jj = tk[idx];
+            if (jj < 0 || static_cast<uint32_t>(jj) > pmax) continue;
+            j = static_cast<uint32_t>(jj);
+        }
+        const uint32_t lp = j / ptok;
+        if (lp >= maxp) continue;
+        const int32_t pg = ptr[lp];
+        if (pg < 0 || static_cast<uint32_t>(pg) >= num_pages) continue;
+        const uint64_t krow = uint64_t(static_cast<uint32_t>(pg)) * ptok + (j - lp * ptok);
+        float          kf[kDPL], vf[kDPL];
+        nc_load_kv<kDPL, kFp8>(k_slab, k_scale, krow, kD, lane * kDPL, kf);
+        nc_load_kv<kDPL, kFp8>(v_slab, v_scale, krow, kD, lane * kDPL, vf);
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            float part = qf[g][0] * kf[0];
+#pragma unroll
+            for (uint32_t e = 1u; e < kDPL; ++e) part = fmaf(qf[g][e], kf[e], part);
+            const float sc = nc_wave_sum(part) * attn_scale;
+            const float mn = fmaxf(m[g], sc);
+            if (mn != -__builtin_inff()) {
+                const float a = expf(m[g] - mn);  // m = -inf -> 0
+                const float p = expf(sc - mn);
+                l[g]          = fmaf(l[g], a, p);
+#pragma unroll
+                for (uint32_t e = 0u; e < kDPL; ++e) acc[g][e] = fmaf(p, vf[e], acc[g][e] * a);
+                m[g] = mn;
+            }
+        }
+    }
+
+    // ---- Merge the 4 wave partials in fixed ascending wave order ----
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            s_m[wid][g] = m[g];
+            s_l[wid][g] = l[g];
+        }
+    }
+    nc_lds_barrier();
+
+    float mx_g[kHG], f_self[kHG], l_tot[kHG];
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) {
+        float mx = -__builtin_inff();
+#pragma unroll
+        for (uint32_t w = 0u; w < kSplitkWaves; ++w) mx = fmaxf(mx, s_m[w][g]);
+        mx_g[g]   = mx;
+        f_self[g] = 0.0f;
+        l_tot[g]  = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < kSplitkWaves; ++w) {
+            const float mw = s_m[w][g];
+            const float f  = (mw == -__builtin_inff()) ? 0.0f : expf(mw - mx);
+            l_tot[g]       = l_tot[g] + s_l[w][g] * f;
+            if (w == wid) f_self[g] = f;
+        }
+    }
+
+    const uint32_t slot = wid & (kSplitkSlots - 1u);
+    if (wid < kSplitkSlots) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+#pragma unroll
+            for (uint32_t e = 0u; e < kDPL; ++e) s_acc[slot][g * kD + lane * kDPL + e] = acc[g][e] * f_self[g];
+        }
+    }
+    nc_lds_barrier();
+    if (wid >= kSplitkSlots) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+#pragma unroll
+            for (uint32_t e = 0u; e < kDPL; ++e) {
+                const uint32_t o = g * kD + lane * kDPL + e;
+                s_acc[slot][o]   = s_acc[slot][o] + acc[g][e] * f_self[g];
+            }
+        }
+    }
+    nc_lds_barrier();
+
+    if (tid == 0u) {
+#pragma unroll
+        for (uint32_t g = 0u; g < kHG; ++g) {
+            const uint64_t sh_idx = (uint64_t(t) * Hq + (h0 + g)) * kSplits + s;
+            partial_m[sh_idx]     = mx_g[g];
+            partial_l[sh_idx]     = l_tot[g];
+        }
+    }
+#pragma unroll
+    for (uint32_t g = 0u; g < kHG; ++g) {
+        const uint64_t sh_idx = (uint64_t(t) * Hq + (h0 + g)) * kSplits + s;
+        float*         dst    = partial_o + sh_idx * kD;
+        for (uint32_t d = tid; d < kD; d += kSplitkThreads) {
+            const uint32_t o = g * kD + d;
+            dst[d]           = s_acc[0][o] + s_acc[1][o];
+        }
+    }
+}
+
+template <uint32_t kD, uint32_t kSplits>
+__global__ __launch_bounds__(kD) void k_nc_mqa_splitk_reduce(const float* __restrict__ partial_o,
+                                                             const float* __restrict__ partial_m,
+                                                             const float* __restrict__ partial_l,
+                                                             uint16_t* __restrict__ out, uint32_t total_heads) {
+    __shared__ float s_m[kSplits];
+    __shared__ float s_l[kSplits];
+    __shared__ float s_f[kSplits];
+    __shared__ float s_ltot;
+
+    const uint32_t blk = blockIdx.x;
+    if (blk >= total_heads) return;  // padded grid (2048-wave stall avoidance); block-uniform, before any barrier
+    const uint32_t tid = threadIdx.x;
+    const uint64_t sh0 = uint64_t(blk) * kSplits;
+
+    if (tid < kSplits) {
+        s_m[tid] = partial_m[sh0 + tid];
+        s_l[tid] = partial_l[sh0 + tid];
+    }
+    nc_lds_barrier();
+
+    if (tid == 0u) {
+        float mx = -__builtin_inff();
+#pragma unroll
+        for (uint32_t s = 0u; s < kSplits; ++s) mx = fmaxf(mx, s_m[s]);
+        float lt = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0u; s < kSplits; ++s) {
+            const float ms = s_m[s];
+            const float ls = s_l[s];
+            const float fs = (ms == -__builtin_inff() || ls == 0.0f) ? 0.0f : expf(ms - mx);
+            s_f[s]         = fs;
+            lt             = lt + ls * fs;
+        }
+        s_ltot = lt;
+    }
+    nc_lds_barrier();
+
+    const float lt  = s_ltot;
+    float       acc = 0.0f;
+    if (lt > 0.0f) {
+        const float* ob = partial_o + sh0 * kD + tid;
+#pragma unroll
+        for (uint32_t s = 0u; s < kSplits; ++s) {
+            const float fs = s_f[s];
+            if (fs != 0.0f) acc = acc + ob[uint64_t(s) * kD] * fs;
+        }
+    }
+    out[uint64_t(blk) * kD + tid] = nc_f2bf16(lt > 0.0f ? acc / lt : 0.0f);
+}
+
+// =====================================================================================================================
 // Host helpers
 // =====================================================================================================================
 Status nc_hip(hipError_t err, const char* op) {
@@ -1097,7 +1620,161 @@ uint32_t nc_num_pages_fp8(const DeviceView& slab, const DeviceView& scale, uint3
     return n > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
 }
 
+// ---- [NC-W5] env knobs + Split-K MQA launch helpers -----------------------------------------------------------------
+std::atomic<int> g_nc_mqa_splitk_w5_override{-1};
+std::atomic<int> g_nc_moe_dedup_w5_override{-1};
+
+bool nc_env_default_on(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v == nullptr || std::strcmp(v, "0") != 0;
+}
+
+bool nc_mqa_splitk_w5_env() noexcept {
+    static const bool on = nc_env_default_on("MAGNETO_NC_MQA_SPLITK_W5");
+    return on;
+}
+
+bool nc_moe_dedup_w5_env() noexcept {
+    static const bool on = nc_env_default_on("MAGNETO_NC_MOE_DEDUP_W5");
+    return on;
+}
+
+template <uint32_t kHG, uint32_t kDPL, bool kFp8>
+Status nc_launch_mqa_splitk(hipStream_t st, uint32_t T, uint32_t Hq, const DeviceView& q, const NcKvArgs& kv,
+                            const DeviceView& pt, const DeviceView& slot, const DeviceView& pos, const int32_t* tk,
+                            float* partial_o, float* partial_m, float* partial_l, const DeviceView& out, uint32_t maxp,
+                            uint32_t ptok, uint32_t topk, float scale, uint32_t num_pages, uint32_t num_slots) {
+    constexpr uint32_t kSplits      = kNcMqaSplitkSplits;
+    constexpr uint32_t kD           = kDPL * kWave;
+    const uint32_t     hg_cnt       = Hq / kHG;
+    const uint64_t     total_blks64 = uint64_t(T) * hg_cnt * kSplits;
+    const uint64_t     total_hds64  = uint64_t(T) * Hq;
+    if (total_blks64 > kMaxGridX - 4096u || total_hds64 > kMaxGridX - 4096u) {
+        return nc_bad("launch_dsa_sparse_mqa_splitk", "grid too large");
+    }
+    const uint32_t total_blks = static_cast<uint32_t>(total_blks64);
+    const uint32_t total_hds  = static_cast<uint32_t>(total_hds64);
+    const uint32_t gx1        = nc_avoid_2048(total_blks, kSplitkWaves);
+    const uint32_t gx2        = nc_avoid_2048(total_hds, kD / kWave);
+
+    hipLaunchKernelGGL((k_nc_mqa_splitk<kHG, kDPL, kFp8, kSplits>), dim3(gx1), dim3(kSplitkThreads), 0, st,
+                       static_cast<const uint16_t*>(q.dev_ptr), kv.k, kv.v, kv.ks, kv.vs,
+                       static_cast<const int32_t*>(pt.dev_ptr), static_cast<const int32_t*>(slot.dev_ptr),
+                       static_cast<const int32_t*>(pos.dev_ptr), tk, partial_o, partial_m, partial_l, total_blks,
+                       hg_cnt, maxp, ptok, Hq, topk, scale, num_pages, num_slots);
+    const Status s = nc_hip(hipGetLastError(), "launch_dsa_sparse_mqa_splitk(pass1)");
+    if (!s.ok()) return s;
+
+    hipLaunchKernelGGL((k_nc_mqa_splitk_reduce<kD, kSplits>), dim3(gx2), dim3(kD), 0, st, partial_o, partial_m,
+                       partial_l, static_cast<uint16_t*>(out.dev_ptr), total_hds);
+    return nc_hip(hipGetLastError(), "launch_dsa_sparse_mqa_splitk(reduce)");
+}
+
+template <uint32_t kDPL, bool kFp8>
+Status nc_launch_mqa_splitk_hg(uint32_t hg, hipStream_t st, uint32_t T, uint32_t Hq, const DeviceView& q,
+                               const NcKvArgs& kv, const DeviceView& pt, const DeviceView& slot, const DeviceView& pos,
+                               const int32_t* tk, float* partial_o, float* partial_m, float* partial_l,
+                               const DeviceView& out, uint32_t maxp, uint32_t ptok, uint32_t topk, float scale,
+                               uint32_t num_pages, uint32_t num_slots) {
+    if (hg == 4u) {
+        return nc_launch_mqa_splitk<4u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, partial_o, partial_m,
+                                                    partial_l, out, maxp, ptok, topk, scale, num_pages, num_slots);
+    }
+    if (hg == 2u) {
+        return nc_launch_mqa_splitk<2u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, partial_o, partial_m,
+                                                    partial_l, out, maxp, ptok, topk, scale, num_pages, num_slots);
+    }
+    return nc_launch_mqa_splitk<1u, kDPL, kFp8>(st, T, Hq, q, kv, pt, slot, pos, tk, partial_o, partial_m, partial_l,
+                                                out, maxp, ptok, topk, scale, num_pages, num_slots);
+}
+
+Status nc_launch_dsa_mqa_legacy(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
+                                DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
+                                DeviceView topk_pos_i32, DeviceView out_bf16, uint32_t num_tokens,
+                                uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t num_q_heads_local,
+                                uint32_t kv_head_dim, uint32_t topk, float attn_scale, DeviceView k_scale_f32,
+                                DeviceView v_scale_f32, const char* fn) {
+    const bool fp8 = k_scale_f32.valid() || v_scale_f32.valid();
+    if (fp8 && (!k_scale_f32.valid() || !v_scale_f32.valid())) return nc_bad(fn, "FP8 KV needs both K and V scales");
+    if (num_tokens == 0u) return Status::Ok();
+    if (kv_head_dim != 128u && kv_head_dim != 256u) {
+        return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": kv_head_dim must be 128 or 256");
+    }
+    if (num_q_heads_local == 0u || num_q_heads_local > kMaxGridY) return nc_bad(fn, "num_q_heads_local out of range");
+    if (max_pages_per_slot == 0u || page_tokens == 0u) return nc_bad(fn, "max_pages_per_slot, page_tokens must be > 0");
+    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    const uint64_t T      = num_tokens;
+    const uint64_t qbytes = T * num_q_heads_local * kv_head_dim * 2u;
+    if (!nc_holds(q_bf16, qbytes) || !nc_holds(out_bf16, qbytes) || !nc_holds(tok_slot_i32, T * 4u) ||
+        !nc_holds(tok_pos_i32, T * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    const bool sparse = topk_pos_i32.valid();
+    if (sparse) {
+        if (topk == 0u) return nc_bad(fn, "topk must be > 0 when topk_pos_i32 is given");
+        if (topk_pos_i32.size < T * topk * 4u || !nc_aligned(topk_pos_i32, 4u)) return nc_bad(fn, "topk_pos_i32 too small");
+    }
+    const uint32_t num_slots = nc_num_slots(page_table_i32, max_pages_per_slot);
+    const uint32_t num_pages =
+        fp8 ? std::min(nc_num_pages_fp8(k_slab, k_scale_f32, page_tokens, kv_head_dim),
+                       nc_num_pages_fp8(v_slab, v_scale_f32, page_tokens, kv_head_dim))
+            : std::min(nc_num_pages(k_slab, page_tokens, kv_head_dim), nc_num_pages(v_slab, page_tokens, kv_head_dim));
+    if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / slabs smaller than one slot / page");
+    const uintptr_t kv_al = fp8 ? 8u : 16u;
+    if (!nc_aligned(q_bf16, 16u) || !nc_aligned(k_slab, kv_al) || !nc_aligned(v_slab, kv_al) ||
+        !nc_aligned(out_bf16, 2u) || !nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) ||
+        !nc_aligned(tok_pos_i32, 4u) || (fp8 && (!nc_aligned(k_scale_f32, 4u) || !nc_aligned(v_scale_f32, 4u)))) {
+        return nc_bad(fn, "alignment (q 16 B, k/v 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
+    }
+    // Heads per block: amortize K/V reads over up to 4 heads once there are enough blocks to fill the GPU.
+    uint32_t hg = 1u;
+    for (uint32_t cand : {4u, 2u}) {
+        if (num_q_heads_local % cand == 0u && T * (num_q_heads_local / cand) >= 128u) {
+            hg = cand;
+            break;
+        }
+    }
+    const hipStream_t st = nc_stream(stream);
+    const int32_t*    tk = sparse ? static_cast<const int32_t*>(topk_pos_i32.dev_ptr) : nullptr;
+    const NcKvArgs    kv{k_slab.dev_ptr, v_slab.dev_ptr, fp8 ? static_cast<const float*>(k_scale_f32.dev_ptr) : nullptr,
+                      fp8 ? static_cast<const float*>(v_scale_f32.dev_ptr) : nullptr};
+#define NC_MQA(DPL, F8)                                                                                                  \
+    return nc_launch_mqa_hg<DPL, F8>(hg, st, num_tokens, num_q_heads_local, q_bf16, kv, page_table_i32, tok_slot_i32,   \
+                                     tok_pos_i32, tk, out_bf16, max_pages_per_slot, page_tokens, topk, attn_scale,       \
+                                     num_pages, num_slots)
+    if (kv_head_dim == 256u) {
+        if (fp8) NC_MQA(8u, true);
+        NC_MQA(8u, false);
+    }
+    if (fp8) NC_MQA(4u, true);
+    NC_MQA(4u, false);
+#undef NC_MQA
+}
+
 } // namespace
+
+// =====================================================================================================================
+// [NC-W5] Public env knobs
+// =====================================================================================================================
+bool nc_mqa_splitk_w5_enabled() noexcept {
+    const int ov = g_nc_mqa_splitk_w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_mqa_splitk_w5_env();
+}
+
+void nc_set_mqa_splitk_w5_override_for_test(int mode) noexcept {
+    g_nc_mqa_splitk_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool nc_moe_dedup_w5_enabled() noexcept {
+    const int ov = g_nc_moe_dedup_w5_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_moe_dedup_w5_env();
+}
+
+void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept {
+    g_nc_moe_dedup_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 // =====================================================================================================================
 // Public launchers
@@ -1244,6 +1921,116 @@ Status launch_mxfp4_moe_forward(HipStream& stream, DeviceView x_bf16, DeviceView
         const Status s = nc_hip(hipGetLastError(), stage == 1u ? "launch_mxfp4_moe_forward(stage1)"
                                                                : "launch_mxfp4_moe_forward(stage2)");
         if (!s.ok()) return s;
+    }
+    return nc_launch_moe_reduce(st, part, topk_ids_i32, topk_weights_f32, out_bf16, num_tokens, num_experts, topk, k_in,
+                                fn);
+}
+
+Status launch_mxfp4_moe_small_dedup(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8,
+                                    DeviceView w1_scale_u8, DeviceView w2_packed_u8, DeviceView w2_scale_u8,
+                                    DeviceView topk_ids_i32, DeviceView topk_weights_f32, DeviceView workspace_f32,
+                                    DeviceView dedup_scratch_u8, DeviceView out_bf16, uint32_t num_tokens,
+                                    uint32_t num_experts, uint32_t topk, uint32_t k_in, uint32_t n_inter_local,
+                                    float clamp_scale) {
+    constexpr const char* fn = "launch_mxfp4_moe_small_dedup";
+    if (num_tokens == 0u) return Status::Ok();
+    if (!nc_moe_dedup_w5_enabled() || !mxfp4_moe_small_dedup_supported(num_tokens, num_experts, topk) ||
+        !dedup_scratch_u8.valid()) {
+        return launch_mxfp4_moe_forward(stream, x_bf16, w1_packed_u8, w1_scale_u8, w2_packed_u8, w2_scale_u8,
+                                        topk_ids_i32, topk_weights_f32, workspace_f32, out_bf16, num_tokens,
+                                        num_experts, topk, k_in, n_inter_local, clamp_scale);
+    }
+    if (k_in == 0u || k_in % 32u != 0u || k_in > kNcMoeMaxDim) return nc_bad(fn, "k_in must be a multiple of 32 <= 4096");
+    if (n_inter_local == 0u || n_inter_local % 32u != 0u || n_inter_local > kNcMoeMaxDim) {
+        return nc_bad(fn, "n_inter_local must be a multiple of 32 <= 4096");
+    }
+    if (!(clamp_scale > 0.0f) || clamp_scale == __builtin_inff()) return nc_bad(fn, "clamp_scale must be finite > 0");
+    const uint64_t T = num_tokens, P = T * topk, E = num_experts, K = k_in, N = n_inter_local;
+    if (!nc_holds(x_bf16, T * K * 2u) || !nc_holds(w1_packed_u8, E * N * (K / 2u)) ||
+        !nc_holds(w1_scale_u8, E * N * (K / 32u)) || !nc_holds(w2_packed_u8, E * K * (N / 2u)) ||
+        !nc_holds(w2_scale_u8, E * K * (N / 32u)) || !nc_holds(topk_ids_i32, P * 4u) ||
+        !nc_holds(topk_weights_f32, P * 4u) ||
+        !nc_holds(workspace_f32, mxfp4_moe_workspace_bytes(num_tokens, topk, n_inter_local, k_in)) ||
+        !nc_holds(dedup_scratch_u8, nc_mxfp4_moe_small_dedup_scratch_bytes(num_tokens, topk)) ||
+        !nc_holds(out_bf16, T * K * 2u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(x_bf16, 4u) || !nc_aligned(w1_packed_u8, 16u) || !nc_aligned(w2_packed_u8, 16u) ||
+        !nc_aligned(topk_ids_i32, 4u) || !nc_aligned(topk_weights_f32, 4u) || !nc_aligned(workspace_f32, 16u) ||
+        !nc_aligned(dedup_scratch_u8, 16u) || !nc_aligned(out_bf16, 2u)) {
+        return nc_bad(fn, "alignment (x/ids 4 B, packed weights + workspace + dedup_scratch 16 B) required");
+    }
+
+    // Carve dedup metadata scratch: unique_eid | bucket_off | bucket_cnt | pair_list | d_u_count
+    uint8_t* base = static_cast<uint8_t*>(dedup_scratch_u8.dev_ptr);
+    auto     take = [&](uint64_t bytes) {
+        uint8_t* p = base;
+        base += nc_moe_align256(bytes);
+        return p;
+    };
+    uint32_t* unique_eid = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* bucket_off = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* bucket_cnt = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* pair_list  = reinterpret_cast<uint32_t*>(take(P * 4u));
+    uint32_t* d_u_count  = reinterpret_cast<uint32_t*>(take(16u));
+
+    const hipStream_t st    = nc_stream(stream);
+    float*            inter = static_cast<float*>(workspace_f32.dev_ptr);
+    float*            part  = inter + P * N;  // 16 B aligned: P * N * 4 % 16 == 0 (N % 32 == 0)
+    const uint32_t    pp    = static_cast<uint32_t>(P);
+    const uint32_t    max_u = static_cast<uint32_t>(std::min<uint64_t>(P, E));
+
+    hipLaunchKernelGGL(k_nc_moe_small_dedup, dim3(1), dim3(kBkThreads), 0, st,
+                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr), pp, num_experts, unique_eid, bucket_off,
+                       bucket_cnt, pair_list, d_u_count);
+    Status st_err = nc_hip(hipGetLastError(), "launch_mxfp4_moe_small_dedup(bucket)");
+    if (!st_err.ok()) return st_err;
+
+    const auto* w1 = static_cast<const uint4*>(w1_packed_u8.dev_ptr);
+    const auto* w2 = static_cast<const uint4*>(w2_packed_u8.dev_ptr);
+    const auto* s1 = static_cast<const uint8_t*>(w1_scale_u8.dev_ptr);
+    const auto* s2 = static_cast<const uint8_t*>(w2_scale_u8.dev_ptr);
+    const auto* xb = static_cast<const uint16_t*>(x_bf16.dev_ptr);
+
+    for (uint32_t stage = 1u; stage <= 2u; ++stage) {
+        const uint32_t rows  = stage == 1u ? n_inter_local : k_in;
+        const uint32_t lpr   = nc_moe_lpr((stage == 1u ? k_in : n_inter_local) / 32u);
+        const uint32_t tiles = rows / (kMoeWaves * (kWave / lpr));
+        const uint64_t g     = uint64_t(max_u) * tiles;
+        if (g > kMaxGridX - 4096u) return nc_bad(fn, "MoE dedup grid too large");
+        const uint32_t gx = nc_avoid_2048(static_cast<uint32_t>(g), kMoeWaves);
+        if (stage == 1u) {
+            if (lpr == 32u) {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s1<32u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, unique_eid,
+                                   bucket_off, bucket_cnt, pair_list, d_u_count, inter, max_u, topk, k_in,
+                                   n_inter_local, tiles, clamp_scale);
+            } else if (lpr == 16u) {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s1<16u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, unique_eid,
+                                   bucket_off, bucket_cnt, pair_list, d_u_count, inter, max_u, topk, k_in,
+                                   n_inter_local, tiles, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s1<8u>), dim3(gx), dim3(kMoeThreads), 0, st, xb, w1, s1, unique_eid,
+                                   bucket_off, bucket_cnt, pair_list, d_u_count, inter, max_u, topk, k_in,
+                                   n_inter_local, tiles, clamp_scale);
+            }
+        } else {
+            if (lpr == 32u) {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s2<32u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
+                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                   n_inter_local, tiles);
+            } else if (lpr == 16u) {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s2<16u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
+                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                   n_inter_local, tiles);
+            } else {
+                hipLaunchKernelGGL((k_nc_moe_dedup_s2<8u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
+                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                   n_inter_local, tiles);
+            }
+        }
+        st_err = nc_hip(hipGetLastError(), stage == 1u ? "launch_mxfp4_moe_small_dedup(stage1)"
+                                                       : "launch_mxfp4_moe_small_dedup(stage2)");
+        if (!st_err.ok()) return st_err;
     }
     return nc_launch_moe_reduce(st, part, topk_ids_i32, topk_weights_f32, out_bf16, num_tokens, num_experts, topk, k_in,
                                 fn);
@@ -1463,21 +2250,45 @@ Status launch_dsa_sparse_mqa(HipStream& stream, DeviceView q_bf16, DeviceView k_
                              DeviceView topk_pos_i32, DeviceView out_bf16, uint32_t num_tokens,
                              uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t num_q_heads_local,
                              uint32_t kv_head_dim, uint32_t topk, float attn_scale, DeviceView k_scale_f32,
-                             DeviceView v_scale_f32) {
-    constexpr const char* fn = "launch_dsa_sparse_mqa";
-    const bool            fp8 = k_scale_f32.valid() || v_scale_f32.valid();
-    if (fp8 && (!k_scale_f32.valid() || !v_scale_f32.valid())) return nc_bad(fn, "FP8 KV needs both K and V scales");
+                             DeviceView v_scale_f32, DeviceView splitk_scratch_f32) {
+    if (splitk_scratch_f32.valid() && num_tokens > 0u && num_tokens <= kNcMqaSplitkMaxTokens &&
+        nc_mqa_splitk_w5_enabled()) {
+        return launch_dsa_sparse_mqa_splitk(stream, q_bf16, k_slab, v_slab, page_table_i32, tok_slot_i32, tok_pos_i32,
+                                            topk_pos_i32, splitk_scratch_f32, out_bf16, num_tokens, max_pages_per_slot,
+                                            page_tokens, num_q_heads_local, kv_head_dim, topk, attn_scale, k_scale_f32,
+                                            v_scale_f32);
+    }
+    return nc_launch_dsa_mqa_legacy(stream, q_bf16, k_slab, v_slab, page_table_i32, tok_slot_i32, tok_pos_i32,
+                                    topk_pos_i32, out_bf16, num_tokens, max_pages_per_slot, page_tokens,
+                                    num_q_heads_local, kv_head_dim, topk, attn_scale, k_scale_f32, v_scale_f32,
+                                    "launch_dsa_sparse_mqa");
+}
+
+Status launch_dsa_sparse_mqa_splitk(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
+                                    DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
+                                    DeviceView topk_pos_i32, DeviceView scratch_f32, DeviceView out_bf16,
+                                    uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                                    uint32_t num_q_heads_local, uint32_t kv_head_dim, uint32_t topk, float attn_scale,
+                                    DeviceView k_scale_f32, DeviceView v_scale_f32) {
+    constexpr const char* fn = "launch_dsa_sparse_mqa_splitk";
     if (num_tokens == 0u) return Status::Ok();
+    if (!nc_mqa_splitk_w5_enabled() || num_tokens > kNcMqaSplitkMaxTokens || !scratch_f32.valid()) {
+        return nc_launch_dsa_mqa_legacy(stream, q_bf16, k_slab, v_slab, page_table_i32, tok_slot_i32, tok_pos_i32,
+                                        topk_pos_i32, out_bf16, num_tokens, max_pages_per_slot, page_tokens,
+                                        num_q_heads_local, kv_head_dim, topk, attn_scale, k_scale_f32, v_scale_f32, fn);
+    }
+    const bool fp8 = k_scale_f32.valid() || v_scale_f32.valid();
+    if (fp8 && (!k_scale_f32.valid() || !v_scale_f32.valid())) return nc_bad(fn, "FP8 KV needs both K and V scales");
     if (kv_head_dim != 128u && kv_head_dim != 256u) {
         return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": kv_head_dim must be 128 or 256");
     }
     if (num_q_heads_local == 0u || num_q_heads_local > kMaxGridY) return nc_bad(fn, "num_q_heads_local out of range");
     if (max_pages_per_slot == 0u || page_tokens == 0u) return nc_bad(fn, "max_pages_per_slot, page_tokens must be > 0");
-    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
     const uint64_t T      = num_tokens;
     const uint64_t qbytes = T * num_q_heads_local * kv_head_dim * 2u;
+    const uint64_t sbytes = nc_dsa_mqa_splitk_scratch_bytes(num_tokens, num_q_heads_local, kv_head_dim);
     if (!nc_holds(q_bf16, qbytes) || !nc_holds(out_bf16, qbytes) || !nc_holds(tok_slot_i32, T * 4u) ||
-        !nc_holds(tok_pos_i32, T * 4u)) {
+        !nc_holds(tok_pos_i32, T * 4u) || !nc_holds(scratch_f32, sbytes)) {
         return nc_bad(fn, "views too small");
     }
     const bool sparse = topk_pos_i32.valid();
@@ -1493,33 +2304,48 @@ Status launch_dsa_sparse_mqa(HipStream& stream, DeviceView q_bf16, DeviceView k_
     if (num_slots == 0u || num_pages == 0u) return nc_bad(fn, "page table / slabs smaller than one slot / page");
     const uintptr_t kv_al = fp8 ? 8u : 16u;
     if (!nc_aligned(q_bf16, 16u) || !nc_aligned(k_slab, kv_al) || !nc_aligned(v_slab, kv_al) ||
-        !nc_aligned(out_bf16, 2u) || !nc_aligned(page_table_i32, 4u) || !nc_aligned(tok_slot_i32, 4u) ||
-        !nc_aligned(tok_pos_i32, 4u) || (fp8 && (!nc_aligned(k_scale_f32, 4u) || !nc_aligned(v_scale_f32, 4u)))) {
-        return nc_bad(fn, "alignment (q 16 B, k/v 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
+        !nc_aligned(out_bf16, 2u) || !nc_aligned(scratch_f32, 16u) || !nc_aligned(page_table_i32, 4u) ||
+        !nc_aligned(tok_slot_i32, 4u) || !nc_aligned(tok_pos_i32, 4u) ||
+        (fp8 && (!nc_aligned(k_scale_f32, 4u) || !nc_aligned(v_scale_f32, 4u)))) {
+        return nc_bad(fn, "alignment (q/scratch 16 B, k/v 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
     }
-    // Heads per block: amortize K/V reads over up to 4 heads once there are enough blocks to fill the GPU.
+
+    // Heads per block: amortize K/V reads over up to 4 heads while keeping >= 64 CTAs (all 64 gfx1201 CUs active).
+    // kHG never alters the FP32 arithmetic of any head -> rows_exact holds across all T = 1..16.
     uint32_t hg = 1u;
     for (uint32_t cand : {4u, 2u}) {
-        if (num_q_heads_local % cand == 0u && T * (num_q_heads_local / cand) >= 128u) {
+        if (num_q_heads_local % cand == 0u &&
+            T * (num_q_heads_local / cand) * uint64_t(kNcMqaSplitkSplits) >= 64u) {
             hg = cand;
             break;
         }
     }
-    const hipStream_t st = nc_stream(stream);
-    const int32_t*    tk = sparse ? static_cast<const int32_t*>(topk_pos_i32.dev_ptr) : nullptr;
+    const hipStream_t st    = nc_stream(stream);
+    const int32_t*    tk    = sparse ? static_cast<const int32_t*>(topk_pos_i32.dev_ptr) : nullptr;
     const NcKvArgs    kv{k_slab.dev_ptr, v_slab.dev_ptr, fp8 ? static_cast<const float*>(k_scale_f32.dev_ptr) : nullptr,
                       fp8 ? static_cast<const float*>(v_scale_f32.dev_ptr) : nullptr};
-#define NC_MQA(DPL, F8)                                                                                                  \
-    return nc_launch_mqa_hg<DPL, F8>(hg, st, num_tokens, num_q_heads_local, q_bf16, kv, page_table_i32, tok_slot_i32,   \
-                                     tok_pos_i32, tk, out_bf16, max_pages_per_slot, page_tokens, topk, attn_scale,       \
-                                     num_pages, num_slots)
+    const uint64_t    slots = T * num_q_heads_local * kNcMqaSplitkSplits;
+    uint8_t*          sbase = static_cast<uint8_t*>(scratch_f32.dev_ptr);
+    auto              take  = [&](uint64_t bytes) {
+        uint8_t* p = sbase;
+        sbase += nc_moe_align256(bytes);
+        return p;
+    };
+    float* partial_o = reinterpret_cast<float*>(take(slots * kv_head_dim * 4u));
+    float* partial_m = reinterpret_cast<float*>(take(slots * 4u));
+    float* partial_l = reinterpret_cast<float*>(take(slots * 4u));
+
+#define NC_MQA_SPLITK(DPL, F8)                                                                                           \
+    return nc_launch_mqa_splitk_hg<DPL, F8>(hg, st, num_tokens, num_q_heads_local, q_bf16, kv, page_table_i32,           \
+                                            tok_slot_i32, tok_pos_i32, tk, partial_o, partial_m, partial_l, out_bf16,    \
+                                            max_pages_per_slot, page_tokens, topk, attn_scale, num_pages, num_slots)
     if (kv_head_dim == 256u) {
-        if (fp8) NC_MQA(8u, true);
-        NC_MQA(8u, false);
+        if (fp8) NC_MQA_SPLITK(8u, true);
+        NC_MQA_SPLITK(8u, false);
     }
-    if (fp8) NC_MQA(4u, true);
-    NC_MQA(4u, false);
-#undef NC_MQA
+    if (fp8) NC_MQA_SPLITK(4u, true);
+    NC_MQA_SPLITK(4u, false);
+#undef NC_MQA_SPLITK
 }
 
 } // namespace magneto::nemochonk
