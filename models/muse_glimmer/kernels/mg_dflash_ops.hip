@@ -93,7 +93,7 @@ __device__ __forceinline__ void df_block_best256(float* bv, int32_t* bi, float* 
 }
 
 // ============================================================================
-// 1. Tap capture
+// 1. Tap capture & non-contiguous path gather
 // ============================================================================
 __global__ __launch_bounds__(256) void mg_df_capture_tap_kernel(
     const uint16_t* __restrict__ h, uint16_t* __restrict__ taps,
@@ -103,6 +103,19 @@ __global__ __launch_bounds__(256) void mg_df_capture_tap_kernel(
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (c >= hidden) return;
     taps[(static_cast<size_t>(r) * num_taps + tap_idx) * hidden + c] = h[static_cast<size_t>(r) * hidden + c];
+}
+
+__global__ __launch_bounds__(256) void mg_df_gather_taps_kernel(
+    const uint16_t* __restrict__ taps_in, const uint32_t* __restrict__ d_path,
+    uint16_t* __restrict__ taps_out, uint32_t max_rows, uint32_t row_elems) {
+    const uint32_t count = d_path[0];
+    const uint32_t r     = blockIdx.y;
+    if (r >= count || r >= max_rows) return;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= row_elems) return;
+    const uint32_t src_row = d_path[2u + r];
+    taps_out[static_cast<size_t>(r) * row_elems + c] =
+        taps_in[static_cast<size_t>(src_row) * row_elems + c];
 }
 
 // ============================================================================
@@ -779,6 +792,65 @@ __global__ __launch_bounds__(256) void mg_df_selector_kernel(
     if (tid == 0u) out[0] = nk_s;
 }
 
+// ============================================================================
+// 8. Full DFlash-2 candidate transition lattice (for 16-node draft tree)
+// ============================================================================
+// Grid: (draft_k, 16), Block: 256 threads (8 waves).
+// Computes scores[s, pred_col, j] for s in [0..draft_k-1], pred_col in [0..15], j in [0..15].
+// For s == 0, pred_col == 0 uses anchor_token (pred_col > 0 fills -inf).
+// For s >= 1, pred_col uses cid[(s - 1) * 16 + pred_col].
+__global__ __launch_bounds__(256) void mg_df_lattice_kernel(
+    const float* __restrict__ hp, const uint16_t* __restrict__ pcb,
+    const uint16_t* __restrict__ scb, const int32_t* __restrict__ cid,
+    const float* __restrict__ cval, int32_t anchor_val, const int32_t* __restrict__ d_anchor,
+    uint32_t draft_k, uint32_t vocab_size, uint32_t rank,
+    float mult, float cap, float* __restrict__ out_scores) {
+    const uint32_t s        = blockIdx.x;
+    const uint32_t pred_col = blockIdx.y;
+    if (s >= draft_k || pred_col >= kMgDfTopK) return;
+
+    const uint32_t tid      = threadIdx.x;
+    const size_t   out_base = (static_cast<size_t>(s) * kMgDfTopK + pred_col) * kMgDfTopK;
+    if (s == 0u && pred_col > 0u) {
+        if (tid < kMgDfTopK) out_scores[out_base + tid] = df_neg_inf();
+        return;
+    }
+
+    __shared__ float ph[kMgDfMaxRank];
+    const int32_t prev = (s == 0u)
+                             ? (d_anchor ? d_anchor[0] : anchor_val)
+                             : cid[static_cast<size_t>(s - 1u) * kMgDfTopK + pred_col];
+    const bool prev_ok = prev >= 0 && static_cast<uint32_t>(prev) < vocab_size;
+    for (uint32_t i = tid; i < rank; i += 256u) {
+        ph[i] = prev_ok
+                    ? (bf2f(pcb[static_cast<size_t>(prev) * rank + i]) * hp[static_cast<size_t>(s) * rank + i])
+                    : 0.0f;
+    }
+    df_lds_barrier();
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    for (uint32_t q = 0u; q < 2u; ++q) {
+        const uint32_t j  = warp + 8u * q;
+        const int32_t  id = cid[static_cast<size_t>(s) * kMgDfTopK + j];
+        const bool     ok = id >= 0 && static_cast<uint32_t>(id) < vocab_size;
+        float          l  = df_neg_inf();
+        if (ok) {
+            float d = 0.0f;
+            for (uint32_t i = lane; i < rank; i += 32u) {
+                d = fmaf(bf2f(scb[static_cast<size_t>(id) * rank + i]), ph[i], d);
+            }
+            d = wave32_sum(d);
+            const float scaled = df_sanitize(cval[static_cast<size_t>(s) * kMgDfTopK + j]) * mult;
+            const float capped = (cap > 0.0f) ? (cap * tanhf(scaled / cap)) : scaled;
+            l = df_sanitize(capped + d);
+        }
+        if (lane == 0u) {
+            out_scores[out_base + j] = l;
+        }
+    }
+}
+
 Status hip_check(const char* name) {
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -811,6 +883,26 @@ Status launch_mg_df_capture_tap(HipStream& stream, DeviceView h_bf16, DeviceView
                        static_cast<const uint16_t*>(h_bf16.dev_ptr),
                        static_cast<uint16_t*>(taps_bf16.dev_ptr), rows, hidden, tap_idx, num_taps);
     return hip_check("mg_df_capture_tap_kernel");
+}
+
+Status launch_mg_df_gather_taps(HipStream& stream, DeviceView taps_in_bf16, DeviceView d_path_u32,
+                                DeviceView taps_out_bf16, uint32_t max_rows, uint32_t row_elems) {
+    if (max_rows == 0u || row_elems == 0u) return Status::Ok();
+    const uint64_t row_bytes  = static_cast<uint64_t>(row_elems) * sizeof(uint16_t);
+    const uint64_t out_bytes  = static_cast<uint64_t>(max_rows) * row_bytes;
+    const uint64_t path_bytes = (2ULL + max_rows) * sizeof(uint32_t);
+    if (!taps_in_bf16.dev_ptr || !d_path_u32.dev_ptr || !taps_out_bf16.dev_ptr ||
+        taps_in_bf16.size < row_bytes || taps_out_bf16.size < out_bytes ||
+        d_path_u32.size < path_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_gather_taps: buffer too small");
+    }
+    const uint32_t gx = kernels::avoid_2048_wave_stall((row_elems + 255u) / 256u, max_rows, 256u);
+    hipLaunchKernelGGL(mg_df_gather_taps_kernel, dim3(gx, max_rows), dim3(256u), 0, raw_stream(stream),
+                       static_cast<const uint16_t*>(taps_in_bf16.dev_ptr),
+                       static_cast<const uint32_t*>(d_path_u32.dev_ptr),
+                       static_cast<uint16_t*>(taps_out_bf16.dev_ptr),
+                       max_rows, row_elems);
+    return hip_check("mg_df_gather_taps_kernel");
 }
 
 Status launch_mg_df_dyn_conv(HipStream& stream, DeviceView x_bf16, DeviceView kp_bf16,
@@ -1107,6 +1199,42 @@ Status launch_mg_df_selector(HipStream& stream, DeviceView hp_f32, DeviceView pc
                        draft_k, vocab_size, rank, output_multiplier, softcap,
                        static_cast<int32_t*>(out_pack_i32.dev_ptr));
     return hip_check("mg_df_selector_kernel");
+}
+
+Status launch_mg_df_lattice(HipStream& stream, DeviceView hp_f32, DeviceView pcb_bf16,
+                            DeviceView scb_bf16, DeviceView cand_ids_i32, DeviceView cand_vals_f32,
+                            int32_t anchor_token, uint32_t draft_k, uint32_t vocab_size,
+                            uint32_t rank, float output_multiplier, float softcap,
+                            DeviceView out_scores_f32, DeviceView d_anchor_token) {
+    if (draft_k == 0u || draft_k > 15u || rank == 0u || rank > kMgDfMaxRank || vocab_size == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_lattice: invalid geometry");
+    }
+    if (d_anchor_token.dev_ptr && d_anchor_token.size < sizeof(int32_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_lattice: d_anchor_token too small");
+    }
+    const uint64_t hp_bytes = static_cast<uint64_t>(draft_k) * rank * sizeof(float);
+    const uint64_t cb_bytes = static_cast<uint64_t>(vocab_size) * rank * sizeof(uint16_t);
+    const uint64_t ci_bytes = static_cast<uint64_t>(draft_k) * kMgDfTopK * sizeof(int32_t);
+    const uint64_t cv_bytes = static_cast<uint64_t>(draft_k) * kMgDfTopK * sizeof(float);
+    const uint64_t os_bytes = static_cast<uint64_t>(draft_k) * kMgDfTopK * kMgDfTopK * sizeof(float);
+    if (!hp_f32.dev_ptr || !pcb_bf16.dev_ptr || !scb_bf16.dev_ptr || !cand_ids_i32.dev_ptr ||
+        !cand_vals_f32.dev_ptr || !out_scores_f32.dev_ptr ||
+        hp_f32.size < hp_bytes || pcb_bf16.size < cb_bytes || scb_bf16.size < cb_bytes ||
+        cand_ids_i32.size < ci_bytes || cand_vals_f32.size < cv_bytes ||
+        out_scores_f32.size < os_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_df_lattice: buffer too small");
+    }
+    const uint32_t gx = kernels::avoid_2048_wave_stall(draft_k, kMgDfTopK, 256u);
+    hipLaunchKernelGGL(mg_df_lattice_kernel, dim3(gx, kMgDfTopK), dim3(256u), 0, raw_stream(stream),
+                       static_cast<const float*>(hp_f32.dev_ptr),
+                       static_cast<const uint16_t*>(pcb_bf16.dev_ptr),
+                       static_cast<const uint16_t*>(scb_bf16.dev_ptr),
+                       static_cast<const int32_t*>(cand_ids_i32.dev_ptr),
+                       static_cast<const float*>(cand_vals_f32.dev_ptr),
+                       anchor_token, static_cast<const int32_t*>(d_anchor_token.dev_ptr),
+                       draft_k, vocab_size, rank, output_multiplier, softcap,
+                       static_cast<float*>(out_scores_f32.dev_ptr));
+    return hip_check("mg_df_lattice_kernel");
 }
 
 } // namespace magneto::muse_glimmer

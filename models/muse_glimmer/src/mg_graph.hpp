@@ -6,6 +6,7 @@
 // Pure C++20 header (zero HIP runtime headers).
 
 #include "mg_device_weights.hpp"
+#include "mg_draft_tree.hpp"
 
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
@@ -63,22 +64,43 @@ public:
     void reset_slot(uint32_t slot_id) noexcept;
 
     // Runs `tokens` (`1..prefill_chunk` rows) starting at `pos0` on `slot_id`.
+    // When `tree_depths` and `tree_ancestors` are non-empty (same size as `tokens`, `commit_kv == false`),
+    // executes tree-masked verification where row `r` uses RoPE position `tree_depths[r]` and attends only
+    // to historical positions `< pos0` (subject to SWA) plus step rows in `tree_ancestors[r]`.
     Status forward_rows(uint32_t slot_id, std::span<const int32_t> tokens, uint32_t pos0,
                         bool commit_kv, bool want_logits_all, bool want_logits_last,
-                        bool want_argmax_all, bool want_taps, MgStepOutput* out);
+                        bool want_argmax_all, bool want_taps, MgStepOutput* out,
+                        std::span<const uint32_t> tree_depths = {},
+                        std::span<const uint32_t> tree_ancestors = {});
 
     // Commits the first `n_commit` rows (`1..last_verify_rows_`) of the staged verify K/V buffers into
     // `slot_id`'s SWA rings and Full caches starting at `pos0`.
     Status commit_verify_kv(uint32_t slot_id, uint32_t pos0, uint32_t n_commit);
 
+    // Commits an accepted (potentially non-contiguous) verify tree path `path` (`1..last_verify_rows_` entries)
+    // from the staged verify K/V buffers into `slot_id`'s SWA rings and Full caches starting at `pos0`.
+    Status commit_verify_path_kv(uint32_t slot_id, uint32_t pos0, std::span<const uint32_t> path);
+
     // DFlash-2 drafter: ingests the first `n_rows` rows from the last target pass's captured `d_taps_`
     // into `slot_id`'s drafter KV rings starting at `pos0`.
     Status dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t n_rows);
 
-    // DFlash-2 drafter: proposes up to `draft_k` (`1..15`) speculative tokens given `anchor_token`
-    // at `anchor_pos` on `slot_id`.
+    // DFlash-2 drafter: ingests accepted (potentially non-contiguous) verify rows `path` from `d_taps_`
+    // into `slot_id`'s drafter KV rings starting at `pos0`.
+    Status dflash_ingest_path(uint32_t slot_id, uint32_t pos0, std::span<const uint32_t> path);
+
+    // DFlash-2 drafter: proposes up to `draft_k` (`1..15`) speculative linear tokens given `anchor_token`
+    // at `anchor_pos` on `slot_id`. When `use_full_vocab == false`, scores only `COMMON_IDS = 98304` rows.
     Status dflash_propose(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
-                          uint32_t draft_k, MgDFlashDraft* out);
+                          uint32_t draft_k, MgDFlashDraft* out,
+                          bool use_full_vocab = true, uint32_t vocab_limit_override = 0u);
+
+    // DFlash-2 drafter: computes the full `[draft_k, 16]` candidate IDs and `[draft_k, 16, 16]` transition
+    // score lattice for 16-node draft tree construction. When `use_full_vocab == false`, scores only
+    // `COMMON_IDS = 98304` rows (on TP=2 30B, rank 0 alone — skipping rank 1 head & P2P top-16 merge!).
+    Status dflash_propose_lattice(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
+                                  uint32_t draft_k, bool use_full_vocab, MgDFlashLattice* out,
+                                  uint32_t vocab_limit_override = 0u);
 
     const MuseGlimmerConfig& config() const noexcept { return ranks_[0].w.cfg; }
     uint32_t                 tp_size() const noexcept { return tp_; }
@@ -104,12 +126,20 @@ private:
 
     Status init_buffers();
     Status nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin, DeviceView x_bf16, DeviceView out_buf,
-                        uint32_t rows, bool out_is_f32, bool force_exact = false);
+                        uint32_t rows, bool out_is_f32, bool force_exact = false,
+                        uint32_t out_n_override = 0u);
     Status p2p_allreduce_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
     Status p2p_allreduce_f32(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
     Status p2p_allreduce_f32_to_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1,
                                      uint64_t num_elems);
-    Status upload_step_pos_and_tokens(uint32_t n_ranks, uint32_t pos0, std::span<const int32_t> tokens);
+    Status upload_step_inputs(uint32_t n_ranks, uint32_t pos0, std::span<const int32_t> tokens,
+                              std::span<const uint32_t> tree_depths = {},
+                              std::span<const uint32_t> tree_ancestors = {},
+                              std::span<const uint32_t> commit_path = {});
+    Status dflash_propose_impl(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
+                               uint32_t draft_k, bool use_full_vocab, uint32_t vocab_limit_override,
+                               bool return_lattice, MgDFlashDraft* out_draft,
+                               MgDFlashLattice* out_lattice);
     Status run_paired_graphed(const HipGraphKey& key, bool single_rank0,
                               const std::function<Status()>& body, const char* what);
     Status sync_all_ranks();
@@ -135,6 +165,9 @@ private:
 
         DeviceBuffer              d_pos0;          // [1] u32 (fixed-address HipGraph step pos0)
         DeviceBuffer              d_tokens;        // [prefill_chunk] i32
+        DeviceBuffer              d_tree_depth;    // [max_verify_rows] u32 (fixed-address tree RoPE depths)
+        DeviceBuffer              d_tree_ancestors;// [max_verify_rows] u32 (fixed-address tree ancestor bitmasks)
+        DeviceBuffer              d_commit_path;   // [2 + max_verify_rows] u32 ([count, base_pos, path[0..15]])
         DeviceBuffer              d_h;             // [prefill_chunk, H] bf16
         DeviceBuffer              d_x;             // [prefill_chunk, H] bf16
         DeviceBuffer              d_q;             // [prefill_chunk, q_local] bf16
@@ -159,6 +192,7 @@ private:
 
         // DFlash-2 buffers (full set on rank 0; subset on rank 1 for TP=2 embed + lm_head + top-16 P2P).
         DeviceBuffer              d_taps;          // [prefill_chunk, num_taps * H] bf16 (rank 0)
+        DeviceBuffer              d_taps_gather;   // [max_verify_rows, num_taps * H] bf16 (rank 0, non-contiguous ingest)
         DeviceBuffer              d_df_h;          // [prefill_chunk, H] bf16 (both ranks for TP=2 embed)
         DeviceBuffer              d_df_nin;        // [prefill_chunk, H] bf16 (both ranks for TP=2 lm_head)
         DeviceBuffer              d_df_conv_in;    // [prefill_chunk, H] bf16 (rank 0)
@@ -177,6 +211,7 @@ private:
         DeviceBuffer              d_df_top_vals;   // [15 * 16] f32 (both ranks)
         DeviceBuffer              d_df_top_p2p;    // [4 * 15 * 16] f32 (both ranks, TP=2 P2P merge)
         DeviceBuffer              d_df_pack_out;   // [33] i32 (rank 0)
+        DeviceBuffer              d_df_lattice;    // [15 * 16 * 16] f32 (rank 0, draft tree scores)
     };
 
     uint32_t                               tp_ = 1;

@@ -624,6 +624,122 @@ void test_phase3_kernels(HipDevice& dev) {
         CHECK(mid[16] == 200001);
         std::printf("[mg_gpu] Phase 3 TP=2 P2P Top-16 Pack & Merge PASS\n");
     }
+
+    // F. Enigma-labz Draft-Tree GPU Kernels: Tree-aware Split-KV GQA + RoPE (0-bit R=1==Tree),
+    //    non-contiguous mg_kv_commit_path (SWA ring + Full cache), mg_df_gather_taps, and mg_df_lattice.
+    {
+        const uint32_t R = 16, Hq = 16, Hkv = 1, Dh = 128, window = 64, full_cap = 256;
+        const uint32_t pos0 = 40;
+        // Build a branching 16-node tree:
+        //   0 (pos 40) -> 1 (41) -> 2 (42) -> 3 (43)
+        //              -> 4 (41) -> 5 (42) -> 6 (43) -> 7 (44)
+        //              -> 8 (41) -> 9 (42), plus deeper branches on 2/5/9.
+        const std::array<int32_t, 16>  parents = {-1, 0, 1, 2, 0, 4, 5, 6, 0, 8, 2, 5, 9, 10, 11, 12};
+        std::array<uint32_t, 16> depths{}, ancs{};
+        for (uint32_t i = 0; i < R; ++i) {
+            if (i == 0u) {
+                depths[i] = pos0;
+                ancs[i]   = 1u;
+            } else {
+                const uint32_t p = static_cast<uint32_t>(parents[i]);
+                depths[i] = depths[p] + 1u;
+                ancs[i]   = ancs[p] | (1u << i);
+            }
+        }
+        std::vector<uint16_t> bq(R * Hq * Dh), bg(R * Hq * Dh), bks(R * Hkv * Dh), bvs(R * Hkv * Dh);
+        std::vector<uint16_t> bkc(full_cap * Hkv * Dh), bvc(full_cap * Hkv * Dh);
+        for (auto& v : bq) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bg) v = f32_to_bf16(dist(rng));
+        for (auto& v : bks) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bvs) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bkc) v = f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : bvc) v = f32_to_bf16(dist(rng) * 0.5f);
+
+        DeviceBuffer dq, dg, dks, dvs, dkc, dvc, dsplit, dout_tree, dpos0, ddepth, danc;
+        upload_vec(dev, bq.data(), bq.size() * 2, &dq);
+        upload_vec(dev, bg.data(), bg.size() * 2, &dg);
+        upload_vec(dev, bks.data(), bks.size() * 2, &dks);
+        upload_vec(dev, bvs.data(), bvs.size() * 2, &dvs);
+        upload_vec(dev, bkc.data(), bkc.size() * 2, &dkc);
+        upload_vec(dev, bvc.data(), bvc.size() * 2, &dvc);
+        upload_vec(dev, &pos0, sizeof(pos0), &dpos0);
+        upload_vec(dev, depths.data(), depths.size() * 4, &ddepth);
+        upload_vec(dev, ancs.data(), ancs.size() * 4, &danc);
+        CHECK_OK(dev.alloc_device(R * Hq * kMgAttnMaxSplits * kMgSplitStrideF * sizeof(float), &dsplit));
+        CHECK_OK(dev.alloc_device(R * Hq * Dh * 2, &dout_tree));
+
+        for (bool is_full : {false, true}) {
+            const uint32_t cap = is_full ? full_cap : window;
+            CHECK_OK(launch_mg_gqa_attn_splitk(s, dq.view(), dg.view(), dks.view(), dvs.view(),
+                                               dkc.view(), dvc.view(), dsplit.view(), dout_tree.view(),
+                                               R, Hq, Hkv, Dh, 0u, cap, window, is_full,
+                                               dpos0.view(), ddepth.view(), danc.view()));
+            auto got_tree = download_vec<uint16_t>(dev, dout_tree, R * Hq * Dh);
+
+            // Compare a non-contiguous branch path [0, 4, 5, 11, 14] against sequential R=1 runs!
+            const std::array<uint32_t, 5> branch = {0u, 4u, 5u, 11u, 14u};
+            std::vector<uint16_t> seq_kc = bkc, seq_vc = bvc;
+            for (size_t step = 0; step < branch.size(); ++step) {
+                const uint32_t node = branch[step];
+                const uint32_t cur_pos = pos0 + static_cast<uint32_t>(step);
+                CHECK(depths[node] == cur_pos);
+                DeviceBuffer d1q, d1g, d1ks, d1vs, d1kc, d1vc, d1out, d1pos;
+                upload_vec(dev, bq.data() + node * Hq * Dh, Hq * Dh * 2, &d1q);
+                upload_vec(dev, bg.data() + node * Hq * Dh, Hq * Dh * 2, &d1g);
+                upload_vec(dev, bks.data() + node * Hkv * Dh, Hkv * Dh * 2, &d1ks);
+                upload_vec(dev, bvs.data() + node * Hkv * Dh, Hkv * Dh * 2, &d1vs);
+                upload_vec(dev, seq_kc.data(), cap * Hkv * Dh * 2, &d1kc);
+                upload_vec(dev, seq_vc.data(), cap * Hkv * Dh * 2, &d1vc);
+                upload_vec(dev, &cur_pos, sizeof(cur_pos), &d1pos);
+                CHECK_OK(dev.alloc_device(Hq * Dh * 2, &d1out));
+                CHECK_OK(launch_mg_gqa_attn_splitk(s, d1q.view(), d1g.view(), d1ks.view(), d1vs.view(),
+                                                   d1kc.view(), d1vc.view(), dsplit.view(), d1out.view(),
+                                                   1u, Hq, Hkv, Dh, 0u, cap, window, is_full, d1pos.view()));
+                auto got_r1 = download_vec<uint16_t>(dev, d1out, Hq * Dh);
+                for (uint32_t i = 0; i < Hq * Dh; ++i) {
+                    CHECK(got_tree[node * Hq * Dh + i] == got_r1[i]);
+                }
+                // Commit node's K/V into sequential cache at cur_pos % cap.
+                const uint32_t dst_slot = cur_pos % cap;
+                std::memcpy(seq_kc.data() + dst_slot * Hkv * Dh, bks.data() + node * Hkv * Dh, Hkv * Dh * 2);
+                std::memcpy(seq_vc.data() + dst_slot * Hkv * Dh, bvs.data() + node * Hkv * Dh, Hkv * Dh * 2);
+            }
+
+            // Test mg_kv_commit_path on the exact same non-contiguous branch [0, 4, 5, 11, 14].
+            std::vector<uint32_t> path_words = {5u, pos0, 0u, 4u, 5u, 11u, 14u};
+            DeviceBuffer dpath, dkc2, dvc2;
+            upload_vec(dev, path_words.data(), path_words.size() * 4, &dpath);
+            upload_vec(dev, bkc.data(), cap * Hkv * Dh * 2, &dkc2);
+            upload_vec(dev, bvc.data(), cap * Hkv * Dh * 2, &dvc2);
+            CHECK_OK(launch_mg_kv_commit_path(s, dks.view(), dvs.view(), dkc2.view(), dvc2.view(),
+                                              dpath.view(), R, Hkv * Dh, cap));
+            auto got_kc = download_vec<uint16_t>(dev, dkc2, cap * Hkv * Dh);
+            auto got_vc = download_vec<uint16_t>(dev, dvc2, cap * Hkv * Dh);
+            CHECK(got_kc == seq_kc);
+            CHECK(got_vc == seq_vc);
+        }
+
+        // Test launch_mg_df_gather_taps on non-contiguous branch [0, 4, 5, 11, 14].
+        {
+            const uint32_t tap_dim = 256;
+            std::vector<uint16_t> taps(R * tap_dim);
+            for (size_t i = 0; i < taps.size(); ++i) taps[i] = static_cast<uint16_t>(i & 0xFFFFu);
+            const std::vector<uint32_t> path_words = {5u, pos0, 0u, 4u, 5u, 11u, 14u};
+            DeviceBuffer dtaps, dpath, dout;
+            upload_vec(dev, taps.data(), taps.size() * 2, &dtaps);
+            upload_vec(dev, path_words.data(), path_words.size() * 4, &dpath);
+            CHECK_OK(dev.alloc_device(5u * tap_dim * 2, &dout));
+            CHECK_OK(launch_mg_df_gather_taps(s, dtaps.view(), dpath.view(), dout.view(), R, tap_dim));
+            auto got = download_vec<uint16_t>(dev, dout, 5u * tap_dim);
+            const std::array<uint32_t, 5> branch = {0u, 4u, 5u, 11u, 14u};
+            for (uint32_t r = 0; r < 5u; ++r) {
+                for (uint32_t c = 0; c < tap_dim; ++c) {
+                    CHECK(got[r * tap_dim + c] == taps[branch[r] * tap_dim + c]);
+                }
+            }
+        }
+        std::printf("[mg_gpu] Enigma Draft-Tree Split-KV (0-bit R=1==Tree), CommitPath & GatherTaps PASS\n");
+    }
 }
 
 // ============================================================================

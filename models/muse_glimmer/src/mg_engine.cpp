@@ -3,6 +3,7 @@
 // Pure C++20 host TU (zero HIP headers).
 
 #include "mg_device_weights.hpp"
+#include "mg_draft_tree.hpp"
 #include "mg_graph.hpp"
 
 #include "muse_glimmer/constants.hpp"
@@ -51,6 +52,12 @@ using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+bool env_flag_default_on(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return true;
+    return !(v[0] == '0' && v[1] == '\0');
 }
 
 int32_t sample_logits(std::span<const float> logits, const SamplingParams& sp, std::mt19937_64& rng) {
@@ -396,12 +403,21 @@ private:
 
         const uint32_t P = static_cast<uint32_t>(req.prompt_tokens.size());
         const uint32_t max_df_k = graph_->dflash_max_draft_k();
+        const bool tree_enabled         = env_flag_default_on("MAGNETO_MG_DRAFT_TREE");
+        const bool context_copy_enabled = env_flag_default_on("MAGNETO_MG_CONTEXT_COPY");
+        const bool short_vocab_enabled  = env_flag_default_on("MAGNETO_MG_DF_SHORT_VOCAB");
+        const bool allow_temp           = (sp.temperature <= 0.0f) || tree_enabled;
         const bool use_spec = spec_enabled_.load(std::memory_order_relaxed) && max_df_k > 0u &&
-                              sp.temperature <= 0.0f && sp.logit_bias.empty() && req.json_schema.empty();
+                              allow_temp && sp.logit_bias.empty() && req.json_schema.empty();
         const uint32_t spec_k = use_spec ? std::clamp(cfg_.spec.max_draft_k, 1u, max_df_k) : 0u;
 
         graph_->reset_slot(0u);
         std::mt19937_64 rng(sp.has_seed ? sp.seed : 0x9E3779B97F4A7C15ULL);
+        MgContextCopy ctx_copy;
+        if (use_spec && context_copy_enabled) {
+            ctx_copy.reset(req.prompt_tokens);
+        }
+        MgRareTokenEma rare_ema;
 
         // 1. Chunked Prefill.
         MgStepOutput last_prefill;
@@ -485,6 +501,8 @@ private:
         }
         ++generated;
         gen_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+        rare_ema.observe(next_tok);
+        if (use_spec && context_copy_enabled) ctx_copy.push(next_tok);
         if (generated >= sp.min_tokens && is_stop_token(next_tok, sp)) {
             emit_tokens({next_tok}, FinishReason::Stop);
             return;
@@ -495,7 +513,11 @@ private:
         }
         emit_tokens({next_tok}, FinishReason::None);
 
-        // 2. Decode loop (plain R=1 OR DFlash-2 speculative verify with 100% T=0 bitwise exactness!).
+        const uint32_t V = graph_->config().vocab_size;
+        const bool     is_sampled = (sp.temperature > 0.0f);
+
+        // 2. Decode loop (plain R=1 OR DFlash-2 16-node tree / ContextCopy speculative verify:
+        //    100% bitwise exact at T=0 and zero-bias exact at any T > 0!).
         while (generated < max_new) {
             if (is_cancelled()) {
                 emit_tokens({}, FinishReason::Cancelled);
@@ -504,55 +526,86 @@ private:
             const uint32_t rem = max_new - generated;
 
             if (use_spec && rem >= 2u && pos + 2u <= graph_->max_model_len()) {
-                const uint32_t k_req = std::min<uint32_t>(
-                    {spec_k, rem - 1u, graph_->max_model_len() - pos - 1u});
-                MgDFlashDraft draft;
+                const uint32_t max_nodes = std::min<uint32_t>(
+                    {1u + spec_k, rem, graph_->max_model_len() - pos});
+                const uint32_t k_req = max_nodes - 1u;
+
+                MgDFlashTree tree;
+                bool used_copy = false;
+                bool use_tree_verify = false;
                 const auto t_p0 = Clock::now();
-                Status st = graph_->dflash_propose(0u, pos, next_tok, k_req, &draft);
-                if (!st.ok()) {
-                    emit_error(st.message);
-                    return;
+
+                std::vector<int32_t> copied_ids;
+                if (context_copy_enabled && ctx_copy.propose(k_req, &copied_ids)) {
+                    used_copy = true;
+                    tree = MgDFlashTree::from_linear(next_tok, copied_ids, pos);
+                } else {
+                    const bool use_full_vocab = (!short_vocab_enabled) || rare_ema.needs_full_vocab();
+                    if (tree_enabled) {
+                        MgDFlashLattice lattice;
+                        Status st = graph_->dflash_propose_lattice(
+                            0u, pos, next_tok, k_req, use_full_vocab, &lattice);
+                        if (!st.ok()) {
+                            emit_error(st.message);
+                            return;
+                        }
+                        tree = MgDFlashTree::build(next_tok, lattice, max_nodes, pos);
+                        use_tree_verify = true;
+                    } else {
+                        MgDFlashDraft draft;
+                        Status st = graph_->dflash_propose(
+                            0u, pos, next_tok, k_req, &draft, use_full_vocab);
+                        if (!st.ok()) {
+                            emit_error(st.message);
+                            return;
+                        }
+                        if (draft.k > 0u) {
+                            tree = MgDFlashTree::from_linear(next_tok, draft.ids, pos);
+                        }
+                    }
                 }
                 if (prof_on) prof_prop_ms += ms_since(t_p0);
 
-                if (draft.k > 0u) {
-                    std::vector<int32_t> verify_toks;
-                    verify_toks.reserve(1u + draft.k);
-                    verify_toks.push_back(next_tok);
-                    for (uint32_t i = 0; i < draft.k; ++i) verify_toks.push_back(draft.ids[i]);
-
+                if (tree.size() > 1u) {
                     MgStepOutput ver_out;
                     const auto t_v0 = Clock::now();
-                    st = graph_->forward_rows(
-                        0u, verify_toks, pos,
-                        /*commit_kv=*/false, /*want_logits_all=*/false, /*want_logits_last=*/false,
-                        /*want_argmax_all=*/true, /*want_taps=*/true, &ver_out);
+                    const std::span<const uint32_t> td =
+                        use_tree_verify ? std::span<const uint32_t>(tree.depths) : std::span<const uint32_t>{};
+                    const std::span<const uint32_t> ta =
+                        use_tree_verify ? std::span<const uint32_t>(tree.ancestors) : std::span<const uint32_t>{};
+                    Status st = graph_->forward_rows(
+                        0u, tree.ids, pos,
+                        /*commit_kv=*/false, /*want_logits_all=*/is_sampled, /*want_logits_last=*/false,
+                        /*want_argmax_all=*/!is_sampled, /*want_taps=*/true, &ver_out, td, ta);
                     if (!st.ok()) {
                         emit_error(st.message);
                         return;
                     }
                     if (prof_on) prof_ver_ms += ms_since(t_v0);
 
-                    // Greedy exact acceptance: accept prefix where target argmax matches draft[i], plus bonus token!
-                    uint32_t accepted = 0;
-                    for (uint32_t i = 0; i < draft.k; ++i) {
-                        if (ver_out.argmax_ids[i] == draft.ids[i]) {
-                            ++accepted;
-                        } else {
-                            break;
+                    // Exact tree/chain walk: argmax at T=0, exact target sample_logits at T>0.
+                    MgTreeFollowResult follow_res = tree.follow([&](uint32_t row) -> int32_t {
+                        if (!is_sampled) {
+                            return ver_out.argmax_ids[row];
                         }
-                    }
+                        const float* row_logits = ver_out.logits_f32.data() + static_cast<size_t>(row) * V;
+                        return sample_logits(std::span<const float>(row_logits, V), sp, rng);
+                    });
 
-                    const uint32_t n_commit = 1u + accepted;
+                    const uint32_t n_commit = static_cast<uint32_t>(follow_res.path.size());
+                    const uint32_t accepted = n_commit - 1u;
+                    const uint32_t proposed = tree.size() - 1u;
+                    if (used_copy) ctx_copy.observe(accepted);
+
                     const auto t_c0 = Clock::now();
-                    st = graph_->commit_verify_kv(0u, pos, n_commit);
+                    st = graph_->commit_verify_path_kv(0u, pos, follow_res.path);
                     if (!st.ok()) {
                         emit_error(st.message);
                         return;
                     }
                     if (prof_on) prof_com_ms += ms_since(t_c0);
                     const auto t_i0 = Clock::now();
-                    st = graph_->dflash_ingest(0u, pos, n_commit);
+                    st = graph_->dflash_ingest_path(0u, pos, follow_res.path);
                     if (!st.ok()) {
                         emit_error(st.message);
                         return;
@@ -564,20 +617,24 @@ private:
                     pos += n_commit;
 
                     metrics.spec_steps += 1;
-                    metrics.spec_proposed += draft.k;
+                    metrics.spec_proposed += proposed;
                     metrics.spec_accepted += accepted;
                     spec_drafts_.fetch_add(1, std::memory_order_relaxed);
-                    spec_draft_tokens_.fetch_add(draft.k, std::memory_order_relaxed);
+                    spec_draft_tokens_.fetch_add(proposed, std::memory_order_relaxed);
                     spec_accepted_tokens_.fetch_add(accepted, std::memory_order_relaxed);
 
                     std::vector<int32_t> emitted;
                     emitted.reserve(n_commit);
                     FinishReason fr = FinishReason::None;
                     for (uint32_t i = 0; i < n_commit; ++i) {
-                        const int32_t tok = ver_out.argmax_ids[i];
+                        const int32_t tok = (i + 1u < n_commit)
+                                                ? tree.ids[follow_res.path[i + 1u]]
+                                                : follow_res.next_id;
                         emitted.push_back(tok);
                         ++generated;
                         gen_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+                        rare_ema.observe(tok);
+                        if (context_copy_enabled) ctx_copy.push(tok);
                         next_tok = tok;
                         if (generated >= sp.min_tokens && is_stop_token(tok, sp)) {
                             fr = FinishReason::Stop;
@@ -618,6 +675,8 @@ private:
             next_tok = need_logits ? sample_logits(step_out.logits_f32, sp, rng) : step_out.argmax_ids[0];
             ++generated;
             gen_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+            rare_ema.observe(next_tok);
+            if (use_spec && context_copy_enabled) ctx_copy.push(next_tok);
             if (generated >= sp.min_tokens && is_stop_token(next_tok, sp)) {
                 emit_tokens({next_tok}, FinishReason::Stop);
                 return;
