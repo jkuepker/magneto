@@ -2235,6 +2235,19 @@ public:
     void     set_tree_table_p25(bool on) noexcept { tree_tab_ = on; }
     bool     tree_table_p25() const noexcept { return tree_tab_; }
 
+    // Short-vocab drafter head (`COMMON_IDS = 98304` + rare-token EMA fallback from `cheaper-rounds.patch`).
+    // Knob: `MAGNETO_Q4_DF_SHORT_VOCAB` (default 1, "0" disables). Caller toggles per-request based on `Qwen4RareTokenEma`.
+    static constexpr uint32_t kCommonVocabIds = 98304u;
+    void     set_short_vocab(bool on) noexcept { short_vocab_req_ = on; }
+    bool     short_vocab_requested() const noexcept { return short_vocab_req_; }
+    bool     last_short_vocab() const noexcept { return short_vocab_run_; }
+
+    // SampledWindow (T > 0) candidate fetch: runs the drafter block + lm_head top-16 (honouring short-vocab when active)
+    // and downloads the raw `[k, 16]` candidate IDs & pre-softcap logits into `out->cand_ids` / `out->cand_logits` (`out->cand_rows = k`).
+    // Does not touch the T == 0 greedy selector / P2P / tree paths.
+    Status   propose_sampled_cands(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k,
+                                   Qwen4DFlashDraft* out);
+
     // Clamps kv_len to `committed_len` (ring entries >= it are simply rewritten by the next ingest).
     void     rollback_slot(uint32_t slot, uint32_t committed_len) noexcept;
     void     reset_slot_index(uint32_t slot) noexcept { rollback_slot(slot, 0u); }
@@ -2392,7 +2405,7 @@ private:
     // [P29W5] `tp2` = 1: the paired graphs run the sharded TP == 2 body (`splits` then counts the per-rank heads).
     struct BlockGraphKey {
         uint32_t slot = 0, splits = 0, pack_k = 0, ignore_eos = 0, cut_q = 0, full = 0, chain = 0, splits2 = 0, probe = 0, head = 0;
-        uint32_t tp2 = 0;
+        uint32_t tp2 = 0, short_vocab = 0;
         bool operator==(const BlockGraphKey&) const noexcept = default;
     };
     // `full` == 2 ([P14-W3], TP == 2 + P2P head): a PAIR of single-device graphs, `exec` on rank 0 and `exec1` on rank 1,
@@ -2674,9 +2687,34 @@ private:
     // [P32] MAGNETO_Q4_DF_TP2_F32_AR_P32 latched at create (the AllReduce payload / F32 partial buffers are sized by it).
     bool tp2_f32ar_ = false;
 
+    // Short-vocab head (`COMMON_IDS = 98304`) & host-RAM `embed_tokens` HipGraph staging.
+    bool         short_vocab_req_ = true;
+    bool         short_vocab_run_ = false;
+    DeviceBuffer d_embed_in_;    // [B, H] BF16 fixed-address input when g_.embed_host_enabled()
+    PinnedBuffer pin_embed_;     // [kPinStepSlots, B, H] BF16 H2D staging ring when g_.embed_host_enabled()
+
     // Declared last: graph execs are destroyed before any buffer they reference.
     std::vector<BlockGraphEntry>  block_graphs_;
     std::vector<IngestGraphEntry> ingest_graphs_;
 };
+
+// Rare-token EMA tracker (`cheaper-rounds.patch`): switches DFlash-2 head from COMMON_IDS (98304) to full vocab when rare > 0.03.
+struct Qwen4RareTokenEma {
+    static constexpr uint32_t kCommonIds = Qwen4DFlashDrafter::kCommonVocabIds;
+    static constexpr float    kAlpha     = 0.03f;
+    static constexpr float    kThreshold = 0.03f;
+
+    float ema = 0.0f;
+
+    void reset() noexcept { ema = 0.0f; }
+    void observe(int32_t token_id) noexcept {
+        const float is_rare = (token_id < 0 || static_cast<uint32_t>(token_id) >= kCommonIds) ? 1.0f : 0.0f;
+        ema += kAlpha * (is_rare - ema);
+    }
+    bool needs_full_vocab() const noexcept { return ema > kThreshold; }
+};
+
+bool qwen4_df_short_vocab_enabled() noexcept;
+void qwen4_set_df_short_vocab_override_for_test(int mode) noexcept;
 
 } // namespace magneto::qwen4

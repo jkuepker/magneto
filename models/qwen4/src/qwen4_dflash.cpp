@@ -308,6 +308,24 @@ bool fitq_p2p_p17_enabled() noexcept {
 }
 
 // Head-path env switches (read once per process).
+std::atomic<int> g_q4_df_short_vocab_override{-1};
+} // namespace
+
+bool qwen4_df_short_vocab_enabled() noexcept {
+    const int ov = g_q4_df_short_vocab_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_DF_SHORT_VOCAB");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+void qwen4_set_df_short_vocab_override_for_test(int mode) noexcept {
+    g_q4_df_short_vocab_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+namespace {
 // [P17-W3] default ON for 1x FITQ targets (MAGNETO_Q4_DFLASH_HS_1X_P17=0 disables); a non-empty MAGNETO_Q4_DFLASH_HS
 // still wins. Consumers (`head_and_top16`) additionally require the target's HeadScreen tables + shape support.
 bool fitq_dflash_hs_enabled() noexcept {
@@ -1819,6 +1837,14 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
     for (const Item& it : items) {
         if (!(st = A(d0, it.bytes, it.b)).ok()) return st;
     }
+    if (g_.embed_host_enabled()) {
+        const uint64_t eb = uint64_t(B) * H * 2u;
+        if (!(st = A(d0, eb, &d_embed_in_)).ok()) return st;
+        if (!(st = d0.alloc_pinned(uint64_t(kPinStepSlots) * eb, &pin_embed_)).ok()) return st;
+        // Chained Round 2 decides its anchor on device; keep single-round HipGraph-invariant path when embed_host_ is active.
+        chain2_     = false;
+        chain2_p23_ = false;
+    }
     attn_cnt_cap_p29w4_ = k_dflash_p29w4::p29w4_attn_counters_needed(cfg_.num_q_heads);
 
     // [P17-W3] zero `splitk_` once: its counter tail (kFitqSplitkCounterOffset..) must start at 0 (dp.splitk_has_counters).
@@ -2343,18 +2369,20 @@ uint32_t Qwen4DFlashDrafter::tp2_block_splits(uint32_t anchor_pos) const noexcep
 Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anchor_pos, bool full, bool ignore_eos,
                                      uint32_t cut_q, uint32_t chain, uint32_t probe_q, bool greedy_ok) {
     HipStream& s0 = g_.stream(0);
+    const uint32_t v_short = std::min<uint32_t>(kCommonVocabIds, cfg_.vocab_size);
+    short_vocab_run_ = short_vocab_req_ && qwen4_df_short_vocab_enabled() &&
+                       v_short < cfg_.vocab_size && g_.short_vocab_head_supported(v_short);
     // [P29W5] ONE sharded-body decision per proposal (body, splits, graph key and head all read tp2_run_): paired full proposals
     // (TP == 2 + P2P head; never the TP == 1-only P19 chain) while the resources are up and the knob (or its override) is on.
-    // [P30W2] a body built for a FITQ -> Q4_0 drafter (MAGNETO_Q4_DF_TP2_BODY_FITQ_P30W2 opt-in at create) also honours that knob.
-    // [P31W1] ... or MAGNETO_Q4_DF_TP2_BODY_FITQ_P31 (either opt-in keeps it running; both off => rank-0 body from this proposal on).
-    tp2_run_ = full && tp_ == 2u && chain != 1u && tp2_ready_ && tp2_ != nullptr && p2p_ &&
+    // Short-vocab head runs rank-0-only (skipping rank 1 & P2P head exchange), so disable tp2_run_ when short_vocab_run_ is active.
+    tp2_run_ = !short_vocab_run_ && full && tp_ == 2u && chain != 1u && tp2_ready_ && tp2_ != nullptr && p2p_ &&
                qwen4_df_tp2_body_allowed_p32(qwen4_df_tp2_body_p29w5_enabled(), tp2_fitq_q4_, tp2_fitq_q4_ ? 4u : 8u,
                                              /*target_exl3=*/false, qwen4_df_tp2_body_fitq_p30w2_enabled(),
                                              qwen4_df_tp2_body_fitq_p31_enabled(),
                                              /*p32_f32_ar=*/qwen4_df_tp2_f32_ar_p32_enabled(), /*f32_ar_usable=*/tp2_f32ar_);  // [P32]
-    // [P29W2] ONE head-variant decision per proposal: the body below and the graph key both read head_p29w2_. The greedy argmax
-    // head only replaces the single-round `proposal_body` head (no chain, no gated Round 1 / Round 2, no probe).
-    head_p29w2_ = full ? pick_head_p29w2(pack_k_, cut_q, chain == 0u && probe_q == 0u && greedy_ok) : kQ4DfHeadLegacyP29W2;
+    // [P29W2] ONE head-variant decision per proposal: the body below and the graph key both read head_p29w2_.
+    head_p29w2_ = (full && !short_vocab_run_) ? pick_head_p29w2(pack_k_, cut_q, chain == 0u && probe_q == 0u && greedy_ok)
+                                              : kQ4DfHeadLegacyP29W2;
     // [P19-W3] chained proposals exist only on the TP == 1 full path (callers guarantee it; never paired).
     if (chain == 1u && !(full && chain2_ && tp_ == 1u && pack_k_ > single_round_k())) {
         return bad("run_block: chained proposal outside the TP == 1 greedy full path");
@@ -2379,15 +2407,28 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
     Status     st        = Status::Ok();
     const bool capturing = s0.is_capturing();
     const bool upload = chain != 2u;
-    if (upload && !capturing && staged_step_.valid && staged_step_.anchor == anchor && staged_step_.anchor_pos == anchor_pos) {
+    if (upload && !capturing && !g_.embed_host_enabled() && staged_step_.valid && staged_step_.anchor == anchor && staged_step_.anchor_pos == anchor_pos) {
         ++stats_.step_uploads_folded;
     } else if (upload) {
-        const uint64_t pin_off = kPinStep + uint64_t(step_ring_++ % kPinStepSlots) * kStepBytes;
-        uint8_t* const pin_blk = static_cast<uint8_t*>(pin_.host_ptr()) + pin_off;
+        const uint32_t slot_idx = step_ring_++ % kPinStepSlots;
+        const uint64_t pin_off  = kPinStep + uint64_t(slot_idx) * kStepBytes;
+        uint8_t* const pin_blk  = static_cast<uint8_t*>(pin_.host_ptr()) + pin_off;
         fill_step_block(pin_blk, anchor, anchor_pos);
         staged_step_.valid = false;
         st = s0.upload_async(pin_.view(pin_off, kStepBytes), d_step_.view(0, kStepBytes), kStepBytes);
         if (!st.ok()) return st;
+        if (g_.embed_host_enabled()) {
+            const uint32_t B = cfg_.block_size, H = cfg_.hidden_size;
+            const uint64_t eb = uint64_t(B) * H * 2u;
+            std::array<int32_t, kMaxBlock> blk_ids{};
+            blk_ids[0] = anchor;
+            for (uint32_t i = 1u; i < B; ++i) blk_ids[i] = static_cast<int32_t>(cfg_.mask_token_id);
+            const uint64_t eoff = uint64_t(slot_idx) * eb;
+            g_.gather_embed_host_rows(std::span<const int32_t>(blk_ids.data(), B),
+                                      reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(pin_embed_.host_ptr()) + eoff));
+            st = s0.upload_async(pin_embed_.view(eoff, eb), d_embed_in_.view(0, eb), eb);
+            if (!st.ok()) return st;
+        }
         if (!capturing) staged_step_ = StagedStep{true, anchor, anchor_pos};
     }
     // [P29W5] rank 1's own step params (it never embeds: only anchor_pos / valid_pos_lo are read), host-known for both the plain
@@ -2406,9 +2447,8 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
     // splits are host-known too and join the key.
     const uint32_t splits2 = chain == 1u ? block_splits(anchor_pos + single_round_k()) : 0u;
 
-    // `full`: the whole greedy proposal (TP == 1, or [P14-W3] TP == 2 with the P2P head = `paired`); otherwise only the
-    // 5 drafter layers.
-    const bool paired = full && tp_ == 2u;
+    // `full`: the whole greedy proposal (TP == 1, short-vocab rank-0, or [P14-W3] TP == 2 with the P2P head = `paired`).
+    const bool paired = full && tp_ == 2u && !short_vocab_run_;
     auto body = [&]() -> Status {
         if (chain == 1u) return chain2_body(slot, anchor_pos, splits, splits2, ignore_eos, cut_q);
         if (chain == 2u) return r2_body(slot, anchor_pos, splits, ignore_eos, cut_q);
@@ -2486,7 +2526,8 @@ Status Qwen4DFlashDrafter::run_block(uint32_t slot, int32_t anchor, uint32_t anc
                             splits2,
                             probe_q,
                             head_p29w2_,
-                            tp2_run_ ? 1u : 0u};
+                            tp2_run_ ? 1u : 0u,
+                            short_vocab_run_ ? 1u : 0u};
     BlockGraphEntry* ent = nullptr;
     for (BlockGraphEntry& e : block_graphs_) {
         if (e.key == key) { ent = &e; break; }
@@ -2578,7 +2619,10 @@ Status Qwen4DFlashDrafter::block_body(uint32_t slot, uint32_t anchor_pos, uint32
     const uint32_t valid_pos_lo = 0u;
     const DeviceView ids_view{const_cast<uint8_t*>(static_cast<const uint8_t*>(step_dev)) + kStepIdsOff, uint64_t(B) * 4u};
 
-    Status st = g_.embed_tokens_rank0(ids_view, x_[0].view(0, uint64_t(B) * H * 2u), B);
+    Status st = (g_.embed_host_enabled() && step_dev == d_step_.dev_ptr())
+                    ? g_.stream(0).copy_d2d_async(d_embed_in_.view(0, uint64_t(B) * H * 2u),
+                                                  x_[0].view(0, uint64_t(B) * H * 2u), uint64_t(B) * H * 2u)
+                    : g_.embed_tokens_rank0(ids_view, x_[0].view(0, uint64_t(B) * H * 2u), B);
     if (!st.ok()) return st;
     // [P16-W15] MAGNETO_Q4_DFLASH_FUSE_ACTQ8_W15: the rmsnorm / dyn_conv / dyn_conv_res_norm producers of the Q8_0 path also
     // write the a8_ / a8s_ activation their consumer linear reads (Qwen4-local k_dflash_q8::launch_dflash_*_q8, BF16 outputs
@@ -3132,6 +3176,51 @@ Status Qwen4DFlashDrafter::sel_top16_select(uint32_t k, uint32_t anchor_pos, flo
 Status Qwen4DFlashDrafter::head_and_top16(uint32_t k) {
     const uint32_t H = cfg_.hidden_size;
     if (k > g_.logits_rows_capacity()) return bad("k exceeds the graph logits rows");
+    // Short-vocab head (`COMMON_IDS = 98304`, rank-0-only even under TP == 2: skips rank 1 & P2P head exchange).
+    if (short_vocab_run_) {
+        const uint32_t v_short = std::min<uint32_t>(kCommonVocabIds, cfg_.vocab_size);
+        const bool     direct  = (cfg_.output_multiplier == 1.0f);
+        DeviceView     out_i   = direct ? cand_ids_dev_.view(0, uint64_t(k) * kTopK * 4u)
+                                        : rs_[0].cand_ids.view(0, uint64_t(k) * kTopK * 4u);
+        DeviceView     out_v   = direct ? cand_base_dev_.view(0, uint64_t(k) * kTopK * 4u)
+                                        : rs_[0].cand_vals.view(0, uint64_t(k) * kTopK * 4u);
+        if (fitq_dflash_hs_enabled() && g_.fitq_head_screen_top16_ready() &&
+            kernels::fitq_plain8_hs_top16_supported(k, v_short, H)) {
+            Status st = g_.project_lm_head_top16_fitq_rank0_short(h_final_.view(0, uint64_t(k) * H * 2u), k, v_short,
+                                                                  out_i, out_v);
+            if (!st.ok()) return st;
+        } else {
+            DeviceView shard0{};
+            Status     st = g_.project_lm_head_f32_rank0_short(h_final_.view(0, uint64_t(k) * H * 2u), k, v_short,
+                                                               &shard0, /*exact=*/false);
+            if (!st.ok()) return st;
+            if (!(st = g_.device(0).set_current()).ok()) return st;
+            RankScratch& s = rs_[0];
+            k_dflash::hip_launch_dflash_top16(g_.stream(0).native_handle(), shard0.dev_ptr, nullptr,
+                                              s.s1_ids.dev_ptr(), s.s1_vals.dev_ptr(), out_i.dev_ptr, out_v.dev_ptr,
+                                              k, v_short, kTop16Chunks, 0u);
+        }
+        if (direct) return g_.device(0).set_current();
+        // Rare case: output_multiplier != 1.0f -> scale rank-0 top-16 on host and upload to cand_ids_dev_/cand_base_dev_.
+        const uint64_t nb = uint64_t(k) * kTopK * 4u;
+        const uint64_t vo = uint64_t(cfg_.block_size) * kTopK * 4u;
+        Status         st = g_.device(0).set_current();
+        if (st.ok()) st = g_.stream(0).download_async(rs_[0].cand_ids.view(0, nb), pin_dl_[0].view(0, nb), nb);
+        if (st.ok()) st = g_.stream(0).download_async(rs_[0].cand_vals.view(0, nb), pin_dl_[0].view(vo, nb), nb);
+        if (st.ok()) st = g_.stream(0).synchronize();
+        if (!st.ok()) return st;
+        const auto* ip = reinterpret_cast<const int32_t*>(pin_dl_[0].host_ptr());
+        const auto* vp = reinterpret_cast<const float*>(static_cast<const uint8_t*>(pin_dl_[0].host_ptr()) + vo);
+        auto*       oi = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(pin_.host_ptr()) + kPinCandI);
+        auto*       ov = reinterpret_cast<float*>(static_cast<uint8_t*>(pin_.host_ptr()) + kPinCandV);
+        for (uint32_t idx = 0; idx < k * kTopK; ++idx) {
+            oi[idx] = ip[idx];
+            float v = vp[idx] * cfg_.output_multiplier;
+            ov[idx] = std::isfinite(v) ? v : -3.0e38f;
+        }
+        if (!(st = g_.stream(0).upload_async(pin_.view(kPinCandI, nb), cand_ids_dev_.view(0, nb), nb)).ok()) return st;
+        return g_.stream(0).upload_async(pin_.view(kPinCandV, nb), cand_base_dev_.view(0, nb), nb);
+    }
     // [P14-W3] TP == 2: on-device P2P exchange + merge (no host sync) whenever the per-rank EXL3 head can serve k rows.
     if (p2p_head_ok(k)) return head_and_top16_p2p(k);
     const bool direct = (tp_ == 1u && cfg_.output_multiplier == 1.0f);
@@ -4234,7 +4323,10 @@ Status Qwen4DFlashDrafter::tp2_body_p29w5(uint32_t r, uint32_t slot, uint32_t an
     // ---- block input: rank 0 embeds [anchor, mask x (B - 1)]; ONE AllReduce (rank 1 contributes zeros) => identical x ----
     if (r == 0u) {
         const DeviceView ids{const_cast<uint8_t*>(static_cast<const uint8_t*>(step_dev)) + kStepIdsOff, uint64_t(B) * 4u};
-        if (!(st = g_.embed_tokens_rank0(ids, DeviceView{R.x0, xb}, B)).ok()) return st;
+        st = (g_.embed_host_enabled() && step_dev == d_step_.dev_ptr())
+                 ? g_.stream(0).copy_d2d_async(d_embed_in_.view(0, xb), DeviceView{R.x0, xb}, xb)
+                 : g_.embed_tokens_rank0(ids, DeviceView{R.x0, xb}, B);
+        if (!st.ok()) return st;
         if (!(st = g_.device(0).set_current()).ok()) return st;
     }
     if (!(st = tp2_ar_p29w5(r, R.ar_in0, R.x0)).ok()) return st;
@@ -4425,10 +4517,14 @@ Status Qwen4DFlashDrafter::propose_tokens(uint32_t slot, int32_t anchor, uint32_
     pack_k_ = k;
 
     const float    cut_pos = confidence_cut > 0.0f ? confidence_cut : 0.0f;
-    // TP == 1, no output multiplier, greedy: the whole proposal (block .. selector) is ONE rank-0 launch chain / graph.
+    // Short-vocab head runs rank-0-only even under TP == 2 (no P2P head exchange needed).
+    const uint32_t v_short_chk = std::min<uint32_t>(kCommonVocabIds, cfg_.vocab_size);
+    const bool     want_short  = short_vocab_req_ && qwen4_df_short_vocab_enabled() &&
+                                 v_short_chk < cfg_.vocab_size && g_.short_vocab_head_supported(v_short_chk);
+    // TP == 1 (or short-vocab rank-0), no output multiplier, greedy: ONE rank-0 launch chain / graph.
     // [P14-W3] TP == 2 with the P2P head, greedy: ONE paired graph (the on-device merge applies output_multiplier).
-    const bool     p2p_head = !chain && p2p_head_ok(k);
-    const bool     full     = chain || (!sampled && ((tp_ == 1u && cfg_.output_multiplier == 1.0f) || p2p_head));
+    const bool     p2p_head = !chain && !want_short && p2p_head_ok(k);
+    const bool     full     = chain || (!sampled && (((tp_ == 1u || want_short) && cfg_.output_multiplier == 1.0f) || p2p_head));
     // Quantized cut (0.05 steps) keeps the graph keys bounded and makes eager == graph bit for bit on this path.
     const uint32_t cut_q   = full ? static_cast<uint32_t>(std::lround(std::clamp(cut_pos, 0.0f, 1.0f) * kCutQuantsPerUnit)) : 0u;
     // [P14-W3b] Error path of a P2P proposal: read the ctrl error words (diagnostics; turns P2P off when a wait timed out).
@@ -4729,6 +4825,47 @@ Status Qwen4DFlashDrafter::propose_collect(std::span<const ProposeTicket> ticket
         stats_.drafted_tokens += nk;
     }
     if (tp_ == 2u && p2p_) stats_.p2p_head_runs += tickets.size();
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::propose_sampled_cands(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k,
+                                                 Qwen4DFlashDraft* out) {
+    if (out == nullptr) return bad("propose_sampled_cands: null out");
+    *out = Qwen4DFlashDraft{};
+    if (slot >= num_slots_) return bad("propose_sampled_cands: slot out of range");
+    const uint32_t k1 = single_round_k();
+    k                 = std::min<uint32_t>(k, std::min<uint32_t>(max_k_, k1));
+    if (k == 0u) return Status::Ok();
+    if (anchor < 0 || static_cast<uint32_t>(anchor) >= cfg_.vocab_size) return bad("propose_sampled_cands: anchor out of vocab");
+    if (slots_[slot].kv_len < anchor_pos) return bad("propose_sampled_cands: draft KV does not cover [0, anchor_pos)");
+    if (k > g_.logits_rows_capacity()) return bad("propose_sampled_cands: k exceeds graph logits rows");
+
+    Status st = g_.device(0).set_current();
+    if (!st.ok()) return st;
+    pack_k_ = k;
+    if (!(st = run_block(slot, anchor, anchor_pos, /*full=*/false, /*ignore_eos=*/true, /*cut_q=*/0u, /*chain=*/0u,
+                         /*probe_q=*/0u, /*greedy_ok=*/false))
+             .ok()) {
+        return st;
+    }
+    if (!(st = head_and_top16(k)).ok()) return st;
+    if (!(st = g_.device(0).set_current()).ok()) return st;
+    const uint64_t tab_bytes = uint64_t(k) * kTopK * 4u;
+    HipStream&     s0        = g_.stream(0);
+    if (dflash_async_pin_enabled() && pin_.valid()) {
+        if (!(st = s0.download_async(cand_ids_dev_.view(0, tab_bytes), pin_.view(kPinTreeIdsP25, tab_bytes), tab_bytes)).ok()) return st;
+        if (!(st = s0.download_async(cand_base_dev_.view(0, tab_bytes), pin_.view(kPinTreeValsP25, tab_bytes), tab_bytes)).ok()) return st;
+        if (!(st = df_sync_small_d2h(s0)).ok()) return st;
+        const auto* pb = static_cast<const uint8_t*>(pin_.host_ptr());
+        std::memcpy(out->cand_ids.data(), pb + kPinTreeIdsP25, tab_bytes);
+        std::memcpy(out->cand_logits.data(), pb + kPinTreeValsP25, tab_bytes);
+    } else {
+        if (!(st = s0.download_sync(cand_ids_dev_.view(0, tab_bytes), out->cand_ids.data(), tab_bytes)).ok()) return st;
+        if (!(st = s0.download_sync(cand_base_dev_.view(0, tab_bytes), out->cand_logits.data(), tab_bytes)).ok()) return st;
+    }
+    out->cand_rows        = k;
+    slots_[slot].kv_len   = std::min<uint32_t>(slots_[slot].kv_len, anchor_pos);
+    ++stats_.proposals;
     return Status::Ok();
 }
 

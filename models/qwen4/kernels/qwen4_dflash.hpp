@@ -326,4 +326,13 @@ int32_t launch_dflash_block_attn_q8_p29w4(void* hip_stream, const void* q_rot_bf
                                           const void* d_step_params, bool is_causal, void* counters_u32,
                                           uint32_t counters_cap);
 } // namespace k_dflash_q8
+
+namespace k_dflash_short {
+// Short-vocab EXL3 HeadScreen 4-bit row-major logits projection over `[0, V_short)` on rank 0 (`K % 256 == 0`, `1 <= M <= 16`).
+// Reads `x_rot_f16` [M, K] (from `launch_exl3_had128_bf16_to_f16`) and the row-major prefix `[0, V_short)` of
+// `ehs_q4` / `ehs_gscale` / `ehs_srow`, writing F32 logits [M, V_short] into `out_logits_f32`.
+int32_t launch_exl3_q4_short_logits_f32(void* hip_stream, const void* x_rot_f16, const void* q4_data,
+                                        const void* gscale_u16, const void* srow_f32, void* out_logits_f32,
+                                        uint32_t M, uint32_t V_short, uint32_t K);
+} // namespace k_dflash_short
 } // namespace magneto::qwen4

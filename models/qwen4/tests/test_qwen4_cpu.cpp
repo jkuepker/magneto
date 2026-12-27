@@ -16,6 +16,9 @@
 #include "../src/qwen4_mtp.hpp"
 #include "../src/qwen4_prefix_cache.hpp"
 #include "../src/qwen4_state.hpp"
+#include "../src/qwen4_embed_host.hpp"
+#include "../src/qwen4_sampled_window.hpp"
+#include "../src/qwen4_dflash.hpp"
 #include "../src/qwen4_verify_util.hpp"
 
 #include <unistd.h>
@@ -5128,7 +5131,115 @@ static void test_p17w3_fitq_concat_eligibility() {
     CHECK(qwen4_fitq_can_concat_lin(a, b));
 }
 
+static void test_enigma_q4_cpu_property() {
+    // 1. Qwen4SampledWindow + exact rejection sampling zero-bias statistical property test (N = 25,000).
+    {
+        const std::array<float, 6> target_logits = {2.1f, 1.5f, 0.9f, 0.2f, -0.3f, -1.0f};
+        SamplingParams sp{};
+        sp.temperature = 0.8f;
+        sp.top_p       = 0.95f;
+        sp.top_k       = 0;
+        sp.min_p       = 0.0f;
+
+        std::vector<float>   work;
+        std::vector<int32_t> tids;
+        std::vector<double>  tprobs;
+        qwen4_target_dist_from_logits(target_logits, sp, work, tids, tprobs);
+        double psum = 0.0;
+        for (double p : tprobs) psum += p;
+        CHECK(std::fabs(psum - 1.0) < 1e-9);
+
+        // Build a skewed & sharpened draft distribution q over top-4 candidates (different from p!).
+        const std::array<int32_t, 4> cids = {0, 1, 2, 3};
+        const std::array<float, 4>   clgs = {2.4f, 1.1f, 0.4f, -0.5f};
+        const Qwen4SparseDist16 q = qwen4_build_sharpened_nucleus(cids.data(), clgs.data(), 4u,
+                                                                  sp.temperature, sp.top_p, sp.top_k, sp.min_p, 0.0f, 6u);
+        CHECK(q.count >= 1u && q.count <= 4u);
+
+        std::array<uint64_t, 6> counts{};
+        uint64_t                rng = 0x20261226A5A5ULL;
+        uint64_t                drg = 0x5A5A20261226ULL;
+        constexpr uint64_t      kN  = 25000u;
+        uint64_t                acc_cnt = 0u;
+        for (uint64_t i = 0; i < kN; ++i) {
+            const int32_t d = q.sample(&drg);
+            bool          acc = false;
+            int32_t       out = -1;
+            qwen4_rejection_verify_step(d, q, tids, tprobs, &rng, &acc, &out);
+            CHECK(out >= 0 && out < 6);
+            counts[static_cast<size_t>(out)]++;
+            if (acc) ++acc_cnt;
+        }
+        CHECK(acc_cnt > kN / 2u);
+        double chi2 = 0.0;
+        for (size_t i = 0; i < tids.size(); ++i) {
+            const double exp_c = tprobs[i] * double(kN);
+            if (exp_c < 5.0) continue;
+            const double diff = double(counts[static_cast<size_t>(tids[i])]) - exp_c;
+            chi2 += (diff * diff) / exp_c;
+        }
+        CHECK(chi2 < 22.0); // df <= 5, p = 0.0005 critical value
+
+        // Causal SampledWindow stopping & calibration check.
+        Qwen4SampledWindow win;
+        win.reset();
+        win.start(7u);
+        CHECK(win.draw(0.95f));
+        CHECK(win.draw(0.92f));
+        CHECK(!win.draw(0.01f)); // low confidence stops early
+        win.record_outcome(2u, 12.5);
+        CHECK(win.bin_seen(9u) >= 2.0f && win.bin_hits(9u) >= 2.0f);
+    }
+
+    // 2. Qwen4RareTokenEma state machine (COMMON_IDS = 98304, alpha = 0.03, threshold = 0.03).
+    {
+        Qwen4RareTokenEma ema;
+        CHECK(!ema.needs_full_vocab());
+        for (int i = 0; i < 40; ++i) ema.observe(1000 + i);
+        CHECK(!ema.needs_full_vocab());
+        ema.observe(120000);
+        ema.observe(120001);
+        CHECK(ema.needs_full_vocab());
+        for (int i = 0; i < 60; ++i) ema.observe(500);
+        CHECK(!ema.needs_full_vocab());
+    }
+
+    // 3. Qwen4HostEmbedTable BF16 & FITQ int8row exact gather parity.
+    {
+        Qwen4HostEmbedTable bf;
+        bf.kind        = Qwen4HostEmbedTable::Kind::Bf16;
+        bf.vocab_size  = 16u;
+        bf.hidden_size = 8u;
+        bf.bf16.resize(16u * 8u);
+        for (uint32_t i = 0; i < 16u * 8u; ++i) bf.bf16[i] = static_cast<uint16_t>(0x3F80u + i);
+        CHECK(bf.valid());
+        std::array<int32_t, 3>  ids = {3, 15, -1}; // OOB clamps to 0
+        std::array<uint16_t, 24> dst{};
+        bf.gather_rows(ids, dst.data());
+        for (uint32_t j = 0; j < 8u; ++j) {
+            CHECK(dst[j] == bf.bf16[3u * 8u + j]);
+            CHECK(dst[8u + j] == bf.bf16[15u * 8u + j]);
+            CHECK(dst[16u + j] == bf.bf16[0u * 8u + j]);
+        }
+
+        Qwen4HostEmbedTable iq;
+        iq.kind        = Qwen4HostEmbedTable::Kind::FitqInt8Row;
+        iq.vocab_size  = 4u;
+        iq.hidden_size = 4u;
+        iq.u8          = {128, 129, 127, 255,  128, 130, 126, 0,  128, 128, 128, 128,  138, 118, 128, 148};
+        iq.scale_f16   = {0x3C00u, 0x3800u, 0x3C00u, 0x4000u}; // 1.0, 0.5, 1.0, 2.0 in FP16
+        CHECK(iq.valid());
+        std::array<uint16_t, 4> row{};
+        iq.gather_row(1, row.data()); // scale=0.5 * {0, +2, -2, -128} = {0.0, 1.0, -1.0, -64.0}
+        CHECK(row[0] == 0x0000u);
+        CHECK(row[1] == 0x3F80u);
+        CHECK(row[2] == 0xBF80u);
+        CHECK(row[3] == 0xC280u);
+    }
+}
+
 int main() {
+    test_enigma_q4_cpu_property();
     test_p17w3_dflash_fitq_hs_precedence();
     test_p17w3_fitq_concat_eligibility();
     test_p17w2_dflash_fitq_t6_loader();     // [p17w2-df-fitq]

@@ -43,6 +43,7 @@
 #include "fitq_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
 #include "p2p_allreduce.hpp"
+#include "qwen4_embed_host.hpp"
 #include "qwen4_gdn.hpp"      // [P25] tree descriptor + tree-mode launchers (pure C++)
 #include "qwen4_kernels.hpp"
 #include "qwen4_state.hpp"
@@ -391,6 +392,7 @@ struct Qwen4GraphOptions {
     bool        use_hip_graphs        = true;
     bool        kv_fp8                = false;   // opt-in via MAGNETO_Q4_KV_FP8=1 (E4M3 paged KV + F32 scales)
     bool        kv_q8                 = false;   // opt-in via MAGNETO_Q4_KV_Q8=1 (int8 paged KV; wins over kv_fp8)
+    bool        embed_host            = false;   // opt-in via MAGNETO_Q4_EMBED_HOST=1 (keep embed_tokens in host RAM)
     bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
     bool        no_fitq_head_screen   = false;   // false (default): build the exact FITQ Plain8 lm_head HeadScreen
     uint32_t    graph_warmup_steps    = 1;       // eager executions of a graph shape before it is captured
@@ -703,6 +705,12 @@ public:
     // out_bf16[0:n] = embed_tokens[token_ids[0:n]] on rank 0 (FITQ `int8row` lookup / BF16 gather). token_ids I32 [n]
     // device view (ids must be < vocab), out BF16 [n, H].
     Status embed_tokens_rank0(const DeviceView& token_ids_i32, const DeviceView& out_bf16, uint32_t n);
+    // Opt-in host-RAM `embed_tokens` (`MAGNETO_Q4_EMBED_HOST=1`): when true, `embed_tokens` lives in host RAM (0 VRAM)
+    // and `gather_embed_host_rows` fills `dst_bf16[0..token_ids.size() * H)` on the host for async H2D before graph replay.
+    bool   embed_host_enabled() const noexcept { return embed_host_; }
+    void   gather_embed_host_rows(std::span<const int32_t> token_ids, uint16_t* dst_bf16) const noexcept {
+        host_embed_.gather_rows(token_ids, dst_bf16);
+    }
     // logits_shard(r)[0:n] = hidden @ lm_head_r^T (F32, vocab-parallel) for every rank. `hidden_bf16_rank0` is BF16 [n, H]
     // on rank 0 (already final-normed by the caller); with tp == 2 it is copied to rank 1 (P2P) first. n <= logits_rows.
     // Overwrites the target logits shards: do not interleave with forward_tokens() / greedy(). `out_logits_shards`
@@ -739,6 +747,16 @@ public:
     // [P30] Rank-local exact FITQ Plain8 argmax (`1 <= k <= 16`): writes `[k]` local I32 ids and `[k]` raw F32 logits.
     Status project_lm_head_argmax_fitq_rank(uint32_t r, const DeviceView& hidden_bf16_r, uint32_t k,
                                             const DeviceView& out_ids, const DeviceView& out_vals);
+
+    // Short-vocab (`[0, v_limit)`, e.g. `v_limit = 98304 <= vocab_local_`) rank-0-only DFlash2 head projections.
+    // On TP=2, rank 0 owns `[0, V/2)` (`124160 >= 98304`), so rank 1 does zero lm_head work and zero P2P exchange.
+    bool   short_vocab_head_supported(uint32_t v_limit) const noexcept;
+    Status project_lm_head_f32_rank0_short(const DeviceView& hidden_bf16_rank0, uint32_t n, uint32_t v_limit,
+                                           DeviceView* out_logits_r0, bool exact = false);
+    Status project_lm_head_top16_fitq_rank0_short(const DeviceView& hidden_bf16_rank0, uint32_t k, uint32_t v_limit,
+                                                  const DeviceView& out_ids, const DeviceView& out_vals);
+    Status project_lm_head_argmax_fitq_rank0_short(const DeviceView& hidden_bf16_rank0, uint32_t k, uint32_t v_limit,
+                                                   const DeviceView& out_ids, const DeviceView& out_vals);
 
     // ---------------- building blocks (qwen4_mtp, Slice D2b) ----------------
     // All run on EVERY rank, interleaved, async on the rank compute streams; call sync_all() to wait.
@@ -899,6 +917,7 @@ private:
         DeviceView m_logits, m_ids, m_w, m_routed, m_routed_ws, m_shared_ws;
         // pinned staging
         PinnedBuffer                pin_blob;
+        PinnedBuffer                pin_embed;  // [max_tokens, H] BF16 H2D staging (allocated only when embed_host_)
         std::array<PinnedBuffer, 2> pin_ple_all;
         PinnedBuffer                pin_am;  // [ids | vals] D2H staging of the greedy argmax rows (2 * align256(logits_rows * 4) B)
     };
@@ -1075,6 +1094,8 @@ private:
     bool     last_hs_      = false;  // the last forward wrote am_ids/am_vals (HeadScreen) instead of logits
     bool     am_staged_    = false;  // the last forward already D2H'd am_ids/am_vals into every rank's pin_am (pre-sync_all)
     bool     embed_fused_  = false;  // last stage_batch shipped ids only: enter_residual gathers + enters
+    bool     embed_host_   = false;  // MAGNETO_Q4_EMBED_HOST=1: embed_tokens lives in host_embed_ (0 VRAM)
+    Qwen4HostEmbedTable host_embed_;
     uint64_t workspace_bytes_ = 0;
     std::array<uint64_t, kQ4MaxTpRanks> weight_bytes_{};
     bool     poisoned_ = false;
