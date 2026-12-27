@@ -32,10 +32,12 @@ Status launch_mg_standard_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceVi
                                   DeviceView out_bf16, uint32_t rows, uint32_t cols, float eps);
 
 // Fused weightless QK RMSNorm (with optional qk_scale_factor on Q) + conditional NeoX RoPE (SWA layers only).
-// When `d_pos0` is valid, reads `*d_pos0` on the device (HipGraph-invariant); otherwise uses host `pos0`.
+// When `d_tree_depth` is valid, row `r` uses `d_tree_depth[r]` as its RoPE position (tree verify).
+// Otherwise when `d_pos0` is valid, reads `*d_pos0` on the device (HipGraph-invariant); else uses host `pos0`.
 Status launch_mg_qk_norm_rope(HipStream& stream, DeviceView x_bf16, uint32_t rows, uint32_t num_heads,
                               uint32_t head_dim, uint32_t pos0, float eps, float qk_scale,
-                              float rope_theta, bool apply_rope, DeviceView d_pos0 = {});
+                              float rope_theta, bool apply_rope, DeviceView d_pos0 = {},
+                              DeviceView d_tree_depth = {});
 
 // Gated attention output: out[i] = bf16(f32(attn[i]) * sigmoid(f32(gate[i]))).
 Status launch_mg_gated_sigmoid_mul(HipStream& stream, DeviceView attn_bf16, DeviceView gate_bf16,
@@ -80,23 +82,33 @@ Status launch_mg_kv_write(HipStream& stream, DeviceView k_step_bf16, DeviceView 
                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
                           uint32_t cache_cap, bool is_ring, DeviceView d_pos0 = {});
 
-// Causal GQA attention + fused `sigmoid(gate)` output over historical KV cache + current step KV.
-// For row `r` (logical position `pos = pos0 + r`):
+// Commits accepted (potentially non-contiguous) verify K/V rows indexed by device `d_path`
+// (`[count, base_pos, path[0..count-1]]`) into `k_cache/v_cache` starting at `base_pos`.
+// Launches fixed upper-bound `max_rows` grid with 1-instruction early exit (`r >= count`) for HipGraph invariance.
+Status launch_mg_kv_commit_path(HipStream& stream, DeviceView k_step_bf16, DeviceView v_step_bf16,
+                                DeviceView k_cache_bf16, DeviceView v_cache_bf16,
+                                DeviceView d_path_u32, uint32_t max_rows, uint32_t num_kv_heads,
+                                uint32_t head_dim, uint32_t cache_cap, bool is_ring);
+
+// Causal (or tree-masked) GQA attention + fused `sigmoid(gate)` output over historical KV cache + current step KV.
+// For row `r` (logical position `pos = d_tree_depth ? d_tree_depth[r] : pos0 + r`):
 //   - Historical keys `kp < pos0` are read from `k_cache/v_cache` (indexed `kp % cache_cap` if `!is_full`, else `kp`).
-//   - Current-step keys `pos0 <= kp <= pos` are read from `k_step/v_step[kp - pos0]` (so speculative verify never
-//     mutates the SWA ring before commit!).
+//   - Current-step keys `pos0 <= kp <= pos` are read from `k_step/v_step[step_row]` where `step_row = kp - pos0`
+//     for linear chains or the `(kp - pos0)`-th set bit of `d_tree_ancestors[r]` for draft trees.
 //   - Window: `[0, pos]` when `is_full`; `[max(0, pos + 1 - sliding_window), pos]` when `!is_full`.
 Status launch_mg_gqa_attn(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
                           DeviceView k_step_bf16, DeviceView v_step_bf16,
                           DeviceView k_cache_bf16, DeviceView v_cache_bf16,
                           DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
-                          uint32_t cache_cap, uint32_t sliding_window, bool is_full);
+                          uint32_t cache_cap, uint32_t sliding_window, bool is_full,
+                          DeviceView d_tree_depth = {}, DeviceView d_tree_ancestors = {});
 
 // IEEE-strict Split-KV Wave32 GQA decode/verify attention + fused `sigmoid(gate)` (`head_dim == 128`).
 // Zero LDS barriers in KV loop, 4 Q-heads per block sharing L0 KV loads, fixed upper-bound `kMgAttnMaxSplits`
-// grid with 1-instruction early exit (HipGraph-invariant via `d_pos0`). Split boundaries depend ONLY on
-// `(start_kp, pos)` -> 100% 0-bit-diff rows-exact between `R=1` decode and `R=2..16` speculative verify!
+// grid with 1-instruction early exit (HipGraph-invariant via `d_pos0` / `d_tree_depth` / `d_tree_ancestors`).
+// Split boundaries depend ONLY on `(start_kp, q_pos)` -> 100% 0-bit-diff rows-exact between `R=1` decode and
+// `R=2..16` linear OR branching-tree speculative verify!
 // `split_partial_f32` must hold `rows * num_heads * kMgAttnMaxSplits * kMgAttnSplitStrideF` floats.
 Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
                                  DeviceView k_step_bf16, DeviceView v_step_bf16,
@@ -104,7 +116,8 @@ Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceVie
                                  DeviceView split_partial_f32, DeviceView out_bf16,
                                  uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads,
                                  uint32_t head_dim, uint32_t pos0, uint32_t cache_cap,
-                                 uint32_t sliding_window, bool is_full, DeviceView d_pos0 = {});
+                                 uint32_t sliding_window, bool is_full, DeviceView d_pos0 = {},
+                                 DeviceView d_tree_depth = {}, DeviceView d_tree_ancestors = {});
 
 // Deterministic greedy argmax per row over F32 logits `[rows, vocab_local]` (NaN -> -inf, ties prefer lowest ID).
 // Writes global token ID `vocab_offset + best_col` into `out_ids_i32[rows]` and value into `out_vals_f32[rows]`.

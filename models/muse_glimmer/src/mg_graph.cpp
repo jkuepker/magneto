@@ -29,14 +29,19 @@ namespace magneto::muse_glimmer {
 
 namespace {
 
-constexpr uint32_t kGemmRowThreshold  = 16u;  // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> WMMA prefill
-constexpr uint32_t kMgP2pBlocks       = 8u;   // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
-constexpr uint32_t kUploadRingDepth   = 16u;  // 16 x 256 B pinned slots -> race-free back-to-back async H2D
-constexpr uint64_t kUploadSlotBytes   = 256u; // [0..3]=pos0, [16..79]=tokens[16]
+constexpr uint32_t kGemmRowThreshold  = 16u;    // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> WMMA prefill
+constexpr uint32_t kMgP2pBlocks       = 8u;     // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
+constexpr uint32_t kUploadRingDepth   = 16u;    // 16 x 512 B pinned slots -> race-free back-to-back async H2D
+constexpr uint64_t kUploadSlotBytes   = 512u;   // [0..3]=pos0, [16..79]=tokens, [80..143]=depth, [144..207]=anc, [208..279]=path
 constexpr uint64_t kUploadTokensOff   = 16u;
-constexpr uint64_t kDownloadBufBytes  = 512u; // [0..63]=argmax_ids, [64..127]=argmax_vals, [128..259]=df_pack[33]
+constexpr uint64_t kUploadDepthOff    = 80u;
+constexpr uint64_t kUploadAncOff      = 144u;
+constexpr uint64_t kUploadPathOff     = 208u;
+constexpr uint64_t kDownloadBufBytes  = 20480u; // argmax + df_pack + df_lattice ids/scores
 constexpr uint64_t kDownloadValsOff   = 64u;
 constexpr uint64_t kDownloadPackOff   = 128u;
+constexpr uint64_t kDownloadLatIdsOff = 512u;
+constexpr uint64_t kDownloadLatScOff  = 1536u;
 constexpr uint32_t kGraphWarmupSteps  = 1u;
 
 inline bool host_arg_better(float va, int32_t ia, float vb, int32_t ib) noexcept {
@@ -163,6 +168,9 @@ Status MuseGlimmerGraph::init_buffers() {
 
         MGG_TRY(alloc_on(r, sizeof(uint32_t), &rs.d_pos0));
         MGG_TRY(alloc_on(r, P * sizeof(int32_t), &rs.d_tokens));
+        MGG_TRY(alloc_on(r, MVR * sizeof(uint32_t), &rs.d_tree_depth));
+        MGG_TRY(alloc_on(r, MVR * sizeof(uint32_t), &rs.d_tree_ancestors));
+        MGG_TRY(alloc_on(r, (2u + MVR) * sizeof(uint32_t), &rs.d_commit_path));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_h));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_x));
         MGG_TRY(alloc_on(r, P * Q_local * sizeof(uint16_t), &rs.d_q));
@@ -222,6 +230,7 @@ Status MuseGlimmerGraph::init_buffers() {
             MGG_TRY(alloc_on(r, 4u * 15u * kMgDfTopK * sizeof(float), &rs.d_df_top_p2p));
             if (r == 0u) {
                 MGG_TRY(alloc_on(r, P * n_taps * H * sizeof(uint16_t), &rs.d_taps));
+                MGG_TRY(alloc_on(r, MVR * n_taps * H * sizeof(uint16_t), &rs.d_taps_gather));
                 MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_df_conv_in));
                 MGG_TRY(alloc_on(r, 16u * kpn * sizeof(uint16_t), &rs.d_df_kp));
                 MGG_TRY(alloc_on(r, 16u * df_q * sizeof(uint16_t), &rs.d_df_q));
@@ -234,6 +243,7 @@ Status MuseGlimmerGraph::init_buffers() {
                 MGG_TRY(alloc_on(r, 16u * H * sizeof(uint16_t), &rs.d_df_o));
                 MGG_TRY(alloc_on(r, 15u * dc.selector_rank * sizeof(float), &rs.d_df_hp));
                 MGG_TRY(alloc_on(r, 33u * sizeof(int32_t), &rs.d_df_pack_out));
+                MGG_TRY(alloc_on(r, 15u * kMgDfTopK * kMgDfTopK * sizeof(float), &rs.d_df_lattice));
             }
         }
     }
@@ -329,11 +339,17 @@ Status MuseGlimmerGraph::sync_all_ranks() {
     return Status::Ok();
 }
 
-Status MuseGlimmerGraph::upload_step_pos_and_tokens(uint32_t n_ranks, uint32_t pos0,
-                                                    std::span<const int32_t> tokens) {
-    const uint32_t slot = (upload_ring_seq_++) & (kUploadRingDepth - 1u);
-    const uint64_t off  = static_cast<uint64_t>(slot) * kUploadSlotBytes;
-    const uint64_t tok_bytes = static_cast<uint64_t>(tokens.size()) * sizeof(int32_t);
+Status MuseGlimmerGraph::upload_step_inputs(uint32_t n_ranks, uint32_t pos0,
+                                            std::span<const int32_t> tokens,
+                                            std::span<const uint32_t> tree_depths,
+                                            std::span<const uint32_t> tree_ancestors,
+                                            std::span<const uint32_t> commit_path) {
+    const uint32_t slot       = (upload_ring_seq_++) & (kUploadRingDepth - 1u);
+    const uint64_t off        = static_cast<uint64_t>(slot) * kUploadSlotBytes;
+    const uint64_t tok_bytes  = static_cast<uint64_t>(tokens.size()) * sizeof(int32_t);
+    const uint64_t dep_bytes  = static_cast<uint64_t>(tree_depths.size()) * sizeof(uint32_t);
+    const uint64_t anc_bytes  = static_cast<uint64_t>(tree_ancestors.size()) * sizeof(uint32_t);
+    const uint64_t path_bytes = static_cast<uint64_t>(commit_path.size()) * sizeof(uint32_t);
     for (uint32_t r = 0; r < n_ranks; ++r) {
         MGG_TRY(devs_[r]->set_current());
         RankState& rs = ranks_[r];
@@ -345,6 +361,21 @@ Status MuseGlimmerGraph::upload_step_pos_and_tokens(uint32_t n_ranks, uint32_t p
             std::memcpy(base + kUploadTokensOff, tokens.data(), static_cast<size_t>(tok_bytes));
             MGG_TRY(devs_[r]->compute_stream().upload_async(
                 rs.h_upload_ring.view(off + kUploadTokensOff, tok_bytes), rs.d_tokens.view(), tok_bytes));
+        }
+        if (dep_bytes > 0u) {
+            std::memcpy(base + kUploadDepthOff, tree_depths.data(), static_cast<size_t>(dep_bytes));
+            MGG_TRY(devs_[r]->compute_stream().upload_async(
+                rs.h_upload_ring.view(off + kUploadDepthOff, dep_bytes), rs.d_tree_depth.view(), dep_bytes));
+        }
+        if (anc_bytes > 0u) {
+            std::memcpy(base + kUploadAncOff, tree_ancestors.data(), static_cast<size_t>(anc_bytes));
+            MGG_TRY(devs_[r]->compute_stream().upload_async(
+                rs.h_upload_ring.view(off + kUploadAncOff, anc_bytes), rs.d_tree_ancestors.view(), anc_bytes));
+        }
+        if (path_bytes > 0u) {
+            std::memcpy(base + kUploadPathOff, commit_path.data(), static_cast<size_t>(path_bytes));
+            MGG_TRY(devs_[r]->compute_stream().upload_async(
+                rs.h_upload_ring.view(off + kUploadPathOff, path_bytes), rs.d_commit_path.view(), path_bytes));
         }
     }
     return Status::Ok();
@@ -538,20 +569,24 @@ Status MuseGlimmerGraph::p2p_allreduce_f32_to_bf16(DeviceView in0, DeviceView ou
 }
 
 Status MuseGlimmerGraph::nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin, DeviceView x_bf16,
-                                      DeviceView out_buf, uint32_t rows, bool out_is_f32, bool force_exact) {
+                                      DeviceView out_buf, uint32_t rows, bool out_is_f32, bool force_exact,
+                                      uint32_t out_n_override) {
     HipStream& s = devs_[r]->compute_stream();
+    const uint32_t eff_n = (out_n_override > 0u && out_n_override <= lin.rows) ? out_n_override : lin.rows;
     if (force_exact || rows <= kGemmRowThreshold) {
         return launch_mg_nvfp4_gemv(s, x_bf16, lin.weight.view(), lin.block_scale.view(), lin.scale_2,
-                                    out_buf, rows, lin.rows, lin.cols, out_is_f32);
+                                    out_buf, rows, eff_n, lin.cols, out_is_f32);
     }
     // Fused NVFP4 -> BF16 WMMA prefill GEMM (BM=64, BN=64, BK=64, zero VRAM dequantization round-trip).
     return launch_mg_nvfp4_prefill_wmma(s, x_bf16, lin.weight.view(), lin.block_scale.view(), lin.scale_2,
-                                        out_buf, rows, lin.rows, lin.cols, out_is_f32);
+                                        out_buf, rows, eff_n, lin.cols, out_is_f32);
 }
 
 Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t> tokens, uint32_t pos0,
                                       bool commit_kv, bool want_logits_all, bool want_logits_last,
-                                      bool want_argmax_all, bool want_taps, MgStepOutput* out) {
+                                      bool want_argmax_all, bool want_taps, MgStepOutput* out,
+                                      std::span<const uint32_t> tree_depths,
+                                      std::span<const uint32_t> tree_ancestors) {
     if (slot_id >= opts_.max_slots) {
         return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: slot_id out of range");
     }
@@ -562,7 +597,18 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     if (!commit_kv && rows > opts_.max_verify_rows) {
         return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: verify rows exceed cap");
     }
-    if (static_cast<uint64_t>(pos0) + rows > opts_.max_model_len) {
+    const bool is_tree = !tree_depths.empty() || !tree_ancestors.empty();
+    if (is_tree) {
+        if (commit_kv || rows > opts_.max_verify_rows ||
+            tree_depths.size() != rows || tree_ancestors.size() != rows) {
+            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: invalid tree metadata");
+        }
+        for (uint32_t d : tree_depths) {
+            if (d < pos0 || d >= opts_.max_model_len) {
+                return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: tree depth out of range");
+            }
+        }
+    } else if (static_cast<uint64_t>(pos0) + rows > opts_.max_model_len) {
         return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: exceeds max_model_len");
     }
     if ((want_logits_all || want_argmax_all) && rows > opts_.max_verify_rows) {
@@ -578,20 +624,28 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
 
     const bool use_dh128_fast = (cfg.head_dim == 128u);
     const bool is_prefill_wmma = commit_kv && (rows > kGemmRowThreshold) && use_dh128_fast;
-    const bool can_graph = graphs_enabled_ && use_dh128_fast && (rows <= opts_.max_verify_rows) && !want_logits_all;
+    const bool can_graph = graphs_enabled_ && use_dh128_fast && (rows <= opts_.max_verify_rows);
     const bool need_head = (out != nullptr);
     const bool all_rows  = want_logits_all || want_argmax_all;
     const uint32_t head_rows   = all_rows ? rows : 1u;
     const uint64_t h_off_bytes = all_rows ? 0ULL : static_cast<uint64_t>(rows - 1u) * H * sizeof(uint16_t);
 
-    // 1. Upload pos0 + token IDs BEFORE graph launch / P2P kernels.
+    // 1. Upload pos0 + token IDs (+ optional tree depths/ancestors) BEFORE graph launch / P2P kernels.
     if (can_graph) {
-        MGG_TRY(upload_step_pos_and_tokens(tp_, pos0, tokens));
+        MGG_TRY(upload_step_inputs(tp_, pos0, tokens, tree_depths, tree_ancestors));
     } else {
         for (uint32_t r = 0; r < tp_; ++r) {
             MGG_TRY(devs_[r]->set_current());
             MGG_TRY(devs_[r]->compute_stream().upload_sync(
                 tokens.data(), ranks_[r].d_tokens.view(), static_cast<uint64_t>(rows) * sizeof(int32_t)));
+            if (is_tree) {
+                MGG_TRY(devs_[r]->compute_stream().upload_sync(
+                    tree_depths.data(), ranks_[r].d_tree_depth.view(),
+                    static_cast<uint64_t>(rows) * sizeof(uint32_t)));
+                MGG_TRY(devs_[r]->compute_stream().upload_sync(
+                    tree_ancestors.data(), ranks_[r].d_tree_ancestors.view(),
+                    static_cast<uint64_t>(rows) * sizeof(uint32_t)));
+            }
         }
     }
 
@@ -637,6 +691,8 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                 const auto& lw      = rs.w.layers[l];
                 const auto& kv_slot = rs.slots[slot_id].layers[l];
                 const DeviceView d_pos_v = can_graph ? rs.d_pos0.view() : DeviceView{};
+                const DeviceView d_td_v  = is_tree ? rs.d_tree_depth.view() : DeviceView{};
+                const DeviceView d_ta_v  = is_tree ? rs.d_tree_ancestors.view() : DeviceView{};
 
                 MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.input_ln.view(), rs.d_x.view(),
                                                    rows, H, cfg.rms_norm_eps));
@@ -649,9 +705,11 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                 MGG_TRY(nvfp4_linear(r, lw.v_proj, rs.d_x.view(), v_step, rows, false, force_exact));
 
                 MGG_TRY(launch_mg_qk_norm_rope(s, rs.d_q.view(), rows, Hq_loc, cfg.head_dim, pos0,
-                                               cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.rope_theta, !is_full, d_pos_v));
+                                               cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.rope_theta, !is_full,
+                                               d_pos_v, d_td_v));
                 MGG_TRY(launch_mg_qk_norm_rope(s, k_step, rows, Hkv_loc, cfg.head_dim, pos0,
-                                               cfg.rms_norm_eps, 1.0f, cfg.rope_theta, !is_full, d_pos_v));
+                                               cfg.rms_norm_eps, 1.0f, cfg.rope_theta, !is_full,
+                                               d_pos_v, d_td_v));
 
                 if (is_prefill_wmma) {
                     MGG_TRY(launch_mg_gqa_prefill_wmma(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
@@ -662,12 +720,13 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                     MGG_TRY(launch_mg_gqa_attn_splitk(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
                                                       kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_split.view(),
                                                       rs.d_attn_out.view(), rows, Hq_loc, Hkv_loc, cfg.head_dim,
-                                                      pos0, kv_slot.cap, cfg.sliding_window, is_full, d_pos_v));
+                                                      pos0, kv_slot.cap, cfg.sliding_window, is_full,
+                                                      d_pos_v, d_td_v, d_ta_v));
                 } else {
                     MGG_TRY(launch_mg_gqa_attn(s, rs.d_q.view(), rs.d_gate_attn.view(), k_step, v_step,
                                                kv_slot.k.view(), kv_slot.v.view(), rs.d_attn_out.view(),
                                                rows, Hq_loc, Hkv_loc, cfg.head_dim, pos0,
-                                               kv_slot.cap, cfg.sliding_window, is_full));
+                                               kv_slot.cap, cfg.sliding_window, is_full, d_td_v, d_ta_v));
                 }
 
                 if (commit_kv) {
@@ -754,16 +813,18 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
 
     if (can_graph) {
         HipGraphKey key{};
-        key.mode     = commit_kv ? GraphMode::Decode : GraphMode::VerifyChain;
+        key.mode     = commit_kv ? GraphMode::Decode : (is_tree ? GraphMode::VerifyTree : GraphMode::VerifyChain);
         key.num_rows = static_cast<uint16_t>(rows);
         key.flags    = static_cast<uint8_t>((commit_kv ? 1u : 0u) |
                                             (want_taps ? 2u : 0u) |
                                             (want_logits_last ? 4u : 0u) |
                                             (want_argmax_all ? 8u : 0u) |
-                                            (need_head ? 16u : 0u));
+                                            (need_head ? 16u : 0u) |
+                                            (want_logits_all ? 32u : 0u));
         key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
                                             static_cast<uint16_t>(slot_id));
-        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body, commit_kv ? "decode" : "verify"));
+        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body,
+                                   commit_kv ? "decode" : (is_tree ? "verify_tree" : "verify")));
     } else {
         MGG_TRY(body());
     }
@@ -849,7 +910,7 @@ Status MuseGlimmerGraph::commit_verify_kv(uint32_t slot_id, uint32_t pos0, uint3
     const bool can_graph   = graphs_enabled_ && (n_commit <= opts_.max_verify_rows);
 
     if (can_graph) {
-        MGG_TRY(upload_step_pos_and_tokens(tp_, pos0, {}));
+        MGG_TRY(upload_step_inputs(tp_, pos0, {}));
     }
 
     auto body = [&]() -> Status {
@@ -882,6 +943,75 @@ Status MuseGlimmerGraph::commit_verify_kv(uint32_t slot_id, uint32_t pos0, uint3
     return body();
 }
 
+Status MuseGlimmerGraph::commit_verify_path_kv(uint32_t slot_id, uint32_t pos0,
+                                               std::span<const uint32_t> path) {
+    if (slot_id >= opts_.max_slots) {
+        return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::commit_verify_path_kv: slot_id out of range");
+    }
+    if (path.empty()) return Status::Ok();
+    const uint32_t count = static_cast<uint32_t>(path.size());
+    if (count > opts_.max_verify_rows || count > last_verify_rows_) {
+        return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::commit_verify_path_kv: path too long");
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (path[i] >= last_verify_rows_ || (i > 0u && path[i] <= path[i - 1u])) {
+            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::commit_verify_path_kv: invalid path");
+        }
+    }
+    if (MgDFlashTree::is_contiguous_prefix(path)) {
+        return commit_verify_kv(slot_id, pos0, count);
+    }
+
+    const auto& cfg        = ranks_[0].w.cfg;
+    const uint32_t Hkv_loc = cfg.num_kv_heads / tp_;
+    const bool can_graph   = graphs_enabled_;
+    const uint32_t max_r   = can_graph ? opts_.max_verify_rows : count;
+
+    std::array<uint32_t, 2u + MgDFlashTree::kMaxNodes> h_path{};
+    h_path[0] = count;
+    h_path[1] = pos0;
+    for (uint32_t i = 0; i < count; ++i) h_path[2u + i] = path[i];
+    const std::span<const uint32_t> path_span(h_path.data(), 2u + count);
+
+    if (can_graph) {
+        MGG_TRY(upload_step_inputs(tp_, pos0, {}, {}, {}, path_span));
+    } else {
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            MGG_TRY(devs_[r]->compute_stream().upload_sync(
+                path_span.data(), ranks_[r].d_commit_path.view(), path_span.size() * sizeof(uint32_t)));
+        }
+    }
+
+    auto body = [&]() -> Status {
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            HipStream& s    = devs_[r]->compute_stream();
+            RankState& rs   = ranks_[r];
+            SlotState& slot = rs.slots[slot_id];
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const auto& kv_slot = slot.layers[l];
+                MGG_TRY(launch_mg_kv_commit_path(s, rs.d_verify_k[l].view(), rs.d_verify_v[l].view(),
+                                                 kv_slot.k.view(), kv_slot.v.view(),
+                                                 rs.d_commit_path.view(), max_r, Hkv_loc, cfg.head_dim,
+                                                 kv_slot.cap, kv_slot.is_ring));
+            }
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = GraphMode::Custom;
+        key.num_rows = static_cast<uint16_t>(max_r);
+        key.flags    = 4u;
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        return run_paired_graphed(key, /*single_rank0=*/false, body, "commit_verify_path_kv");
+    }
+    return body();
+}
+
 Status MuseGlimmerGraph::dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t n_rows) {
     if (!df_w_) return Status::Err(ErrorCode::Unsupported, "dflash_ingest: DFlash-2 not loaded");
     if (slot_id >= opts_.max_slots) return Status::Err(ErrorCode::InvalidArgument, "dflash_ingest: bad slot_id");
@@ -893,7 +1023,7 @@ Status MuseGlimmerGraph::dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t
     const bool can_graph = graphs_enabled_ && (n_rows <= opts_.max_verify_rows);
 
     if (can_graph) {
-        MGG_TRY(upload_step_pos_and_tokens(1u, pos0, {}));
+        MGG_TRY(upload_step_inputs(1u, pos0, {}));
     }
 
     auto body = [&]() -> Status {
@@ -933,11 +1063,105 @@ Status MuseGlimmerGraph::dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t
     return body();
 }
 
+Status MuseGlimmerGraph::dflash_ingest_path(uint32_t slot_id, uint32_t pos0,
+                                            std::span<const uint32_t> path) {
+    if (!df_w_) return Status::Err(ErrorCode::Unsupported, "dflash_ingest_path: DFlash-2 not loaded");
+    if (slot_id >= opts_.max_slots) return Status::Err(ErrorCode::InvalidArgument, "dflash_ingest_path: bad slot_id");
+    if (path.empty()) return Status::Ok();
+    const uint32_t n_rows = static_cast<uint32_t>(path.size());
+    if (n_rows > opts_.max_verify_rows) {
+        return Status::Err(ErrorCode::InvalidArgument, "dflash_ingest_path: path too long");
+    }
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        if (path[i] >= opts_.max_verify_rows || (i > 0u && path[i] <= path[i - 1u])) {
+            return Status::Err(ErrorCode::InvalidArgument, "dflash_ingest_path: invalid path");
+        }
+    }
+    if (MgDFlashTree::is_contiguous_prefix(path)) {
+        return dflash_ingest(slot_id, pos0, n_rows);
+    }
+
+    const auto& dc        = df_w_->cfg;
+    const uint32_t H      = dc.hidden_size;
+    const uint32_t n_taps = static_cast<uint32_t>(dc.target_layer_ids.size());
+    const bool can_graph  = graphs_enabled_;
+
+    std::array<uint32_t, 2u + MgDFlashTree::kMaxNodes> h_path{};
+    h_path[0] = n_rows;
+    h_path[1] = pos0;
+    for (uint32_t i = 0; i < n_rows; ++i) h_path[2u + i] = path[i];
+    const std::span<const uint32_t> path_span(h_path.data(), 2u + n_rows);
+
+    if (can_graph) {
+        MGG_TRY(upload_step_inputs(1u, pos0, {}, {}, {}, path_span));
+    } else {
+        MGG_TRY(devs_[0]->set_current());
+        MGG_TRY(devs_[0]->compute_stream().upload_sync(
+            path_span.data(), ranks_[0].d_commit_path.view(), path_span.size() * sizeof(uint32_t)));
+    }
+
+    auto body = [&]() -> Status {
+        MGG_TRY(devs_[0]->set_current());
+        HipStream& s  = devs_[0]->compute_stream();
+        RankState& rs = ranks_[0];
+        const DeviceView d_pos_v = can_graph ? rs.d_pos0.view() : DeviceView{};
+
+        MGG_TRY(launch_mg_df_gather_taps(s, rs.d_taps.view(), rs.d_commit_path.view(),
+                                         rs.d_taps_gather.view(), n_rows, n_taps * H));
+        MGG_TRY(nvfp4_linear(0u, df_w_->fc, rs.d_taps_gather.view(), rs.d_df_h.view(), n_rows, false));
+        MGG_TRY(launch_mg_standard_rmsnorm(s, rs.d_df_h.view(), df_w_->hidden_norm.view(), rs.d_df_nin.view(),
+                                           n_rows, H, dc.rms_norm_eps));
+
+        SlotState& slot = rs.slots[slot_id];
+        for (uint32_t l = 0; l < dc.num_layers; ++l) {
+            const auto& L    = df_w_->layers[l];
+            const auto& ring = slot.df_rings[l];
+            MGG_TRY(nvfp4_linear(0u, L.k_proj, rs.d_df_nin.view(), rs.d_df_k.view(), n_rows, false));
+            MGG_TRY(nvfp4_linear(0u, L.v_proj, rs.d_df_nin.view(), rs.d_df_v.view(), n_rows, false));
+            MGG_TRY(launch_mg_df_qk_norm_rope_ring(s, DeviceView{}, rs.d_df_k.view(), rs.d_df_v.view(),
+                                                   DeviceView{}, L.k_norm.view(), DeviceView{},
+                                                   ring.k.view(), ring.v.view(),
+                                                   n_rows, /*q_heads=*/0u, dc.num_kv_heads, dc.head_dim,
+                                                   pos0, ring.cap, dc.rms_norm_eps, dc.rope_theta, d_pos_v));
+        }
+        return Status::Ok();
+    };
+
+    if (can_graph) {
+        HipGraphKey key{};
+        key.mode     = GraphMode::Custom;
+        key.num_rows = static_cast<uint16_t>(n_rows);
+        key.flags    = 5u;
+        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                            static_cast<uint16_t>(slot_id));
+        return run_paired_graphed(key, /*single_rank0=*/true, body, "dflash_ingest_path");
+    }
+    return body();
+}
+
 Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
-                                        uint32_t draft_k, MgDFlashDraft* out) {
+                                        uint32_t draft_k, MgDFlashDraft* out,
+                                        bool use_full_vocab, uint32_t vocab_limit_override) {
+    if (!out) return Status::Err(ErrorCode::InvalidArgument, "dflash_propose: null out");
+    return dflash_propose_impl(slot_id, anchor_pos, anchor_token, draft_k, use_full_vocab,
+                               vocab_limit_override, /*return_lattice=*/false, out, nullptr);
+}
+
+Status MuseGlimmerGraph::dflash_propose_lattice(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
+                                                uint32_t draft_k, bool use_full_vocab, MgDFlashLattice* out,
+                                                uint32_t vocab_limit_override) {
+    if (!out) return Status::Err(ErrorCode::InvalidArgument, "dflash_propose_lattice: null out");
+    return dflash_propose_impl(slot_id, anchor_pos, anchor_token, draft_k, use_full_vocab,
+                               vocab_limit_override, /*return_lattice=*/true, nullptr, out);
+}
+
+Status MuseGlimmerGraph::dflash_propose_impl(uint32_t slot_id, uint32_t anchor_pos, int32_t anchor_token,
+                                             uint32_t draft_k, bool use_full_vocab,
+                                             uint32_t vocab_limit_override, bool return_lattice,
+                                             MgDFlashDraft* out_draft, MgDFlashLattice* out_lattice) {
     if (!df_w_) return Status::Err(ErrorCode::Unsupported, "dflash_propose: DFlash-2 not loaded");
-    if (!out || slot_id >= opts_.max_slots) {
-        return Status::Err(ErrorCode::InvalidArgument, "dflash_propose: invalid args");
+    if (slot_id >= opts_.max_slots) {
+        return Status::Err(ErrorCode::InvalidArgument, "dflash_propose: invalid slot_id");
     }
     const uint32_t max_k = dflash_max_draft_k();
     if (draft_k == 0u || draft_k > max_k) {
@@ -954,13 +1178,29 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
     block_tokens[0] = anchor_token;
     MGG_TRY(validate_dflash_draft_block(draft_k, block_tokens, /*target=*/true, /*drafter=*/false));
 
-    const bool use_splitk_df = (dc.head_dim == 128u);
-    const bool use_p2p_merge = (tp_ == 2u) && (ranks_[0].w.cfg.vocab_size <= (1u << 24));
-    const bool can_graph     = graphs_enabled_ && use_splitk_df && (tp_ == 1u || use_p2p_merge);
+    // Short-vocab scoring: limit DFlash lm_head to COMMON_IDS (98,304) unless rare-token EMA fell back
+    // to full vocab. On TP=2 30B (V=202,048 -> rank 0 owns [0, 101,024)), ALL 98,304 rows live on rank 0
+    // alone, eliminating rank 1's lm_head + top-16 AND BOTH TP=2 P2P AllReduces for the drafter head!
+    const uint32_t full_vocab = ranks_[0].w.cfg.vocab_size;
+    const uint32_t eff_vocab  = (vocab_limit_override > 0u)
+                                    ? std::min<uint32_t>(vocab_limit_override, full_vocab)
+                                    : (use_full_vocab ? full_vocab
+                                                      : std::min<uint32_t>(MgRareTokenEma::kCommonIds, full_vocab));
+    std::array<uint32_t, 2> lm_local_n{0u, 0u};
+    for (uint32_t r = 0; r < tp_; ++r) {
+        const uint32_t vb = ranks_[r].w.vocab_begin;
+        const uint32_t vl = ranks_[r].w.vocab_local;
+        lm_local_n[r] = (eff_vocab > vb) ? std::min<uint32_t>(vl, eff_vocab - vb) : 0u;
+    }
+    const bool rank1_active_head = (tp_ == 2u) && (lm_local_n[1] > 0u);
+    const bool use_splitk_df     = (dc.head_dim == 128u);
+    const bool use_p2p_merge     = rank1_active_head && (full_vocab <= (1u << 24));
+    const bool can_graph         = graphs_enabled_ && use_splitk_df && (vocab_limit_override == 0u) &&
+                                   (!rank1_active_head || use_p2p_merge);
 
     // 1. Upload anchor_pos + block tokens BEFORE graph launch.
     if (can_graph) {
-        MGG_TRY(upload_step_pos_and_tokens(tp_, anchor_pos, block_tokens));
+        MGG_TRY(upload_step_inputs(tp_, anchor_pos, block_tokens));
     } else {
         for (uint32_t r = 0; r < tp_; ++r) {
             MGG_TRY(devs_[r]->set_current());
@@ -1047,7 +1287,7 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
                                           /*side=*/1u, /*add_to_res=*/true));
         }
 
-        // Final drafter StandardRMSNorm on draft rows [1..B-1], target lm_head -> top-16 -> P2P merge -> selector.
+        // Final drafter StandardRMSNorm on draft rows [1..B-1], target lm_head -> top-16 -> lattice/selector.
         DeviceView h_draft = rs0.d_df_h.view(static_cast<uint64_t>(H) * sizeof(uint16_t),
                                              static_cast<uint64_t>(draft_k) * H * sizeof(uint16_t));
         MGG_TRY(launch_mg_standard_rmsnorm(s0, h_draft, df_w_->final_norm.view(), rs0.d_df_nin.view(),
@@ -1055,7 +1295,7 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
         MGG_TRY(launch_mg_df_bf16_linear(s0, rs0.d_df_nin.view(), df_w_->sel_hidden_proj.view(), rs0.d_df_hp.view(),
                                          draft_k, dc.selector_rank, H, /*out_is_f32=*/true));
 
-        if (tp_ == 2u) {
+        if (rank1_active_head) {
             const uint64_t nin_elems = static_cast<uint64_t>(draft_k) * H;
             MGG_TRY(devs_[1]->set_current());
             MGG_TRY(devs_[1]->compute_stream().memset_async(ranks_[1].d_df_nin.view(), 0u,
@@ -1064,19 +1304,20 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
                                        ranks_[1].d_df_nin.view(), ranks_[1].d_df_nin.view(), nin_elems));
         }
 
-        for (uint32_t r = 0; r < tp_; ++r) {
+        const uint32_t active_head_ranks = rank1_active_head ? 2u : 1u;
+        for (uint32_t r = 0; r < active_head_ranks; ++r) {
             MGG_TRY(devs_[r]->set_current());
             HipStream& s  = devs_[r]->compute_stream();
             RankState& rs = ranks_[r];
             MGG_TRY(nvfp4_linear(r, rs.w.lm_head, rs.d_df_nin.view(), rs.d_logits_f32.view(),
-                                 draft_k, /*out_is_f32=*/true));
+                                 draft_k, /*out_is_f32=*/true, /*force_exact=*/false, lm_local_n[r]));
             MGG_TRY(launch_mg_df_top16(s, rs.d_logits_f32.view(), rs.d_df_top_sids.view(),
                                        rs.d_df_top_svals.view(), rs.d_df_top_ids.view(),
                                        rs.d_df_top_vals.view(), draft_k,
-                                       rs.w.vocab_local, rs.w.vocab_begin));
+                                       lm_local_n[r], rs.w.vocab_begin));
         }
 
-        if (tp_ == 2u && use_p2p_merge) {
+        if (rank1_active_head && use_p2p_merge) {
             for (uint32_t r = 0; r < 2u; ++r) {
                 MGG_TRY(devs_[r]->set_current());
                 RankState& rs = ranks_[r];
@@ -1091,28 +1332,39 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
                                                  rs0.d_df_top_vals.view(), draft_k));
         }
 
-        if (tp_ == 1u || use_p2p_merge) {
+        if (!rank1_active_head || use_p2p_merge) {
             MGG_TRY(devs_[0]->set_current());
-            MGG_TRY(launch_mg_df_selector(s0, rs0.d_df_hp.view(), df_w_->sel_pred_codebook.view(),
-                                          df_w_->sel_succ_codebook.view(), rs0.d_df_top_ids.view(),
-                                          rs0.d_df_top_vals.view(), anchor_token, draft_k, rs0.w.cfg.vocab_size,
-                                          dc.selector_rank, rs0.w.cfg.output_multiplier, rs0.w.cfg.final_softcap,
-                                          rs0.d_df_pack_out.view(),
-                                          can_graph ? rs0.d_tokens.view() : DeviceView{}));
+            const DeviceView d_anc = can_graph ? rs0.d_tokens.view() : DeviceView{};
+            if (return_lattice) {
+                MGG_TRY(launch_mg_df_lattice(s0, rs0.d_df_hp.view(), df_w_->sel_pred_codebook.view(),
+                                             df_w_->sel_succ_codebook.view(), rs0.d_df_top_ids.view(),
+                                             rs0.d_df_top_vals.view(), anchor_token, draft_k, full_vocab,
+                                             dc.selector_rank, rs0.w.cfg.output_multiplier, rs0.w.cfg.final_softcap,
+                                             rs0.d_df_lattice.view(), d_anc));
+            } else {
+                MGG_TRY(launch_mg_df_selector(s0, rs0.d_df_hp.view(), df_w_->sel_pred_codebook.view(),
+                                              df_w_->sel_succ_codebook.view(), rs0.d_df_top_ids.view(),
+                                              rs0.d_df_top_vals.view(), anchor_token, draft_k, full_vocab,
+                                              dc.selector_rank, rs0.w.cfg.output_multiplier, rs0.w.cfg.final_softcap,
+                                              rs0.d_df_pack_out.view(), d_anc));
+            }
         }
         return Status::Ok();
     };
 
     if (can_graph) {
         HipGraphKey key{};
-        key.mode     = GraphMode::DFlashDraft;
-        key.num_rows = static_cast<uint16_t>(draft_k);
-        key.extra    = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
-                                            static_cast<uint16_t>(slot_id));
-        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body, "dflash_propose"));
+        key.mode      = GraphMode::DFlashDraft;
+        key.num_rows  = static_cast<uint16_t>(draft_k);
+        key.head_mode = use_full_vocab ? 0u : 1u;
+        key.flags     = return_lattice ? 1u : 0u;
+        key.extra     = make_graph_key_extra(static_cast<uint8_t>(ModelArch::MuseGlimmer), 0u,
+                                             static_cast<uint16_t>(slot_id));
+        MGG_TRY(run_paired_graphed(key, /*single_rank0=*/false, body,
+                                   return_lattice ? "dflash_propose_lattice" : "dflash_propose"));
     } else {
         MGG_TRY(body());
-        if (tp_ == 2u && !use_p2p_merge) {
+        if (rank1_active_head && !use_p2p_merge) {
             // Host fallback only if vocab > 2^24.
             const size_t cnt = static_cast<size_t>(draft_k) * kMgDfTopK;
             std::vector<int32_t> id0(cnt), id1(cnt), merged_id(cnt);
@@ -1144,18 +1396,48 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
             MGG_TRY(devs_[0]->set_current());
             MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_id.data(), ranks_[0].d_df_top_ids.view(), cnt * sizeof(int32_t)));
             MGG_TRY(devs_[0]->compute_stream().upload_sync(merged_val.data(), ranks_[0].d_df_top_vals.view(), cnt * sizeof(float)));
-            MGG_TRY(launch_mg_df_selector(devs_[0]->compute_stream(), ranks_[0].d_df_hp.view(),
-                                          df_w_->sel_pred_codebook.view(), df_w_->sel_succ_codebook.view(),
-                                          ranks_[0].d_df_top_ids.view(), ranks_[0].d_df_top_vals.view(),
-                                          anchor_token, draft_k, ranks_[0].w.cfg.vocab_size,
-                                          dc.selector_rank, ranks_[0].w.cfg.output_multiplier,
-                                          ranks_[0].w.cfg.final_softcap, ranks_[0].d_df_pack_out.view()));
+            if (return_lattice) {
+                MGG_TRY(launch_mg_df_lattice(devs_[0]->compute_stream(), ranks_[0].d_df_hp.view(),
+                                             df_w_->sel_pred_codebook.view(), df_w_->sel_succ_codebook.view(),
+                                             ranks_[0].d_df_top_ids.view(), ranks_[0].d_df_top_vals.view(),
+                                             anchor_token, draft_k, full_vocab,
+                                             dc.selector_rank, ranks_[0].w.cfg.output_multiplier,
+                                             ranks_[0].w.cfg.final_softcap, ranks_[0].d_df_lattice.view()));
+            } else {
+                MGG_TRY(launch_mg_df_selector(devs_[0]->compute_stream(), ranks_[0].d_df_hp.view(),
+                                              df_w_->sel_pred_codebook.view(), df_w_->sel_succ_codebook.view(),
+                                              ranks_[0].d_df_top_ids.view(), ranks_[0].d_df_top_vals.view(),
+                                              anchor_token, draft_k, full_vocab,
+                                              dc.selector_rank, ranks_[0].w.cfg.output_multiplier,
+                                              ranks_[0].w.cfg.final_softcap, ranks_[0].d_df_pack_out.view()));
+            }
         }
     }
 
     MGG_TRY(devs_[0]->set_current());
     RankState& rs0 = ranks_[0];
     HipStream& s0  = devs_[0]->compute_stream();
+
+    if (return_lattice) {
+        const size_t   id_cnt   = static_cast<size_t>(draft_k) * kMgDfTopK;
+        const size_t   sc_cnt   = static_cast<size_t>(draft_k) * kMgDfTopK * kMgDfTopK;
+        const uint64_t id_bytes = static_cast<uint64_t>(id_cnt) * sizeof(int32_t);
+        const uint64_t sc_bytes = static_cast<uint64_t>(sc_cnt) * sizeof(float);
+        MGG_TRY(s0.download_async(rs0.d_df_top_ids.view(),
+                                  rs0.h_download_buf.view(kDownloadLatIdsOff, id_bytes), id_bytes));
+        MGG_TRY(s0.download_async(rs0.d_df_lattice.view(),
+                                  rs0.h_download_buf.view(kDownloadLatScOff, sc_bytes), sc_bytes));
+        MGG_TRY(s0.synchronize_spin());
+
+        out_lattice->depth = draft_k;
+        out_lattice->cand_ids.resize(id_cnt);
+        out_lattice->scores.resize(sc_cnt);
+        const auto* base = static_cast<const uint8_t*>(rs0.h_download_buf.host_ptr());
+        std::memcpy(out_lattice->cand_ids.data(), base + kDownloadLatIdsOff, static_cast<size_t>(id_bytes));
+        std::memcpy(out_lattice->scores.data(), base + kDownloadLatScOff, static_cast<size_t>(sc_bytes));
+        return Status::Ok();
+    }
+
     MGG_TRY(s0.download_async(rs0.d_df_pack_out.view(),
                               rs0.h_download_buf.view(kDownloadPackOff, 33u * sizeof(int32_t)),
                               33u * sizeof(int32_t)));
@@ -1164,14 +1446,14 @@ Status MuseGlimmerGraph::dflash_propose(uint32_t slot_id, uint32_t anchor_pos, i
     const auto* pack = reinterpret_cast<const int32_t*>(
         static_cast<const uint8_t*>(rs0.h_download_buf.host_ptr()) + kDownloadPackOff);
     const uint32_t nk = static_cast<uint32_t>(std::clamp(pack[0], 0, static_cast<int32_t>(draft_k)));
-    out->k = nk;
-    out->ids.resize(nk);
-    out->probs.resize(nk);
+    out_draft->k = nk;
+    out_draft->ids.resize(nk);
+    out_draft->probs.resize(nk);
     for (uint32_t i = 0; i < nk; ++i) {
-        out->ids[i] = pack[1u + i];
+        out_draft->ids[i] = pack[1u + i];
         float p = 0.0f;
         std::memcpy(&p, &pack[1u + kMgDfTopK + i], sizeof(float));
-        out->probs[i] = p;
+        out_draft->probs[i] = p;
     }
     return Status::Ok();
 }

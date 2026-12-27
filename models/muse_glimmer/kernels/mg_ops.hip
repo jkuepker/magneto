@@ -269,8 +269,8 @@ __global__ __launch_bounds__(256) void mg_standard_rmsnorm_kernel(
 
 __global__ __launch_bounds__(128) void mg_qk_norm_rope_kernel(
     uint16_t* __restrict__ x, uint32_t rows, uint32_t num_heads, uint32_t head_dim,
-    uint32_t pos0_val, const uint32_t* __restrict__ d_pos0, float eps, float qk_scale,
-    float log_rope_theta, bool apply_rope) {
+    uint32_t pos0_val, const uint32_t* __restrict__ d_pos0, const uint32_t* __restrict__ d_tree_depth,
+    float eps, float qk_scale, float log_rope_theta, bool apply_rope) {
     const uint32_t total_heads = rows * num_heads;
     const uint32_t flat = blockIdx.x;
     if (flat >= total_heads) return;
@@ -302,7 +302,8 @@ __global__ __launch_bounds__(128) void mg_qk_norm_rope_kernel(
         return;
     }
 
-    const float pos = static_cast<float>(pos0 + r);
+    const uint32_t pos_u = d_tree_depth ? d_tree_depth[r] : (pos0 + r);
+    const float pos = static_cast<float>(pos_u);
     const float inv_head_dim = 2.0f / static_cast<float>(head_dim);
     for (uint32_t i = threadIdx.x; i < half; i += 128u) {
         const float exponent = static_cast<float>(i) * inv_head_dim;
@@ -657,6 +658,29 @@ __global__ __launch_bounds__(256) void mg_kv_write_kernel(
     v_cache[dst_off] = v_step[src_off];
 }
 
+// Commits accepted (potentially non-contiguous) verify rows from separate `k_step`/`v_step` staging
+// into `k_cache`/`v_cache` starting at `base_pos`. `d_path` layout: `[count, base_pos, path[0..count-1]]`.
+__global__ __launch_bounds__(256) void mg_kv_commit_path_kernel(
+    const uint16_t* __restrict__ k_step, const uint16_t* __restrict__ v_step,
+    uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
+    const uint32_t* __restrict__ d_path, uint32_t max_rows,
+    uint32_t kv_dim, uint32_t cache_cap, bool is_ring) {
+    const uint32_t count = d_path[0];
+    const uint32_t r     = blockIdx.y;
+    if (r >= count || r >= max_rows) return;
+    if (is_ring && (count - r) > cache_cap) return;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= kv_dim) return;
+    const uint32_t base_pos = d_path[1];
+    const uint32_t src_row  = d_path[2u + r];
+    const uint32_t dst_slot = is_ring ? ((base_pos + r) % cache_cap) : (base_pos + r);
+    if (dst_slot >= cache_cap) return;
+    const size_t src_off = static_cast<size_t>(src_row) * kv_dim + c;
+    const size_t dst_off = static_cast<size_t>(dst_slot) * kv_dim + c;
+    k_cache[dst_off] = k_step[src_off];
+    v_cache[dst_off] = v_step[src_off];
+}
+
 __device__ __forceinline__ float4 mg_ld_bf4_u2(const uint16_t* p) {
     const uint2 u = *reinterpret_cast<const uint2*>(p);
     return make_float4(bf2f(static_cast<uint16_t>(u.x & 0xFFFFu)),
@@ -679,13 +703,15 @@ __device__ __forceinline__ uint32_t mg_splitk_active(uint32_t n_vis) {
 
 // IEEE-strict Wave32 Split-KV GQA Decode/Verify Attention (`head_dim == 128`, 4 Q-heads per block).
 // Zero LDS barriers in KV loop, 0-ULP rows-exact (`active_splits` & `[lo, hi)` depend ONLY on `(start_kp, pos)`),
-// HipGraph-invariant via `d_pos0` and 1-instruction early exit on inactive splits.
+// HipGraph-invariant via `d_pos0` / `d_tree_depth` / `d_tree_ancestors` and 1-instruction early exit on inactive splits.
 __global__ __launch_bounds__(128) void mg_gqa_attn_splitk_dh128_kernel(
     const uint16_t* __restrict__ q_buf, const uint16_t* __restrict__ k_step,
     const uint16_t* __restrict__ v_step, const uint16_t* __restrict__ k_cache,
     const uint16_t* __restrict__ v_cache, float* __restrict__ partial_f32,
     uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads, uint32_t pos0_val,
-    const uint32_t* __restrict__ d_pos0, uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
+    const uint32_t* __restrict__ d_pos0, const uint32_t* __restrict__ d_tree_depth,
+    const uint32_t* __restrict__ d_tree_ancestors,
+    uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
     constexpr uint32_t kDh = 128u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -695,7 +721,7 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_splitk_dh128_kernel(
     if (h >= num_heads || r >= rows || sp >= kMgAttnMaxSplits) return;
 
     const uint32_t pos0          = d_pos0 ? *d_pos0 : pos0_val;
-    const uint32_t pos           = pos0 + r;
+    const uint32_t pos           = d_tree_depth ? d_tree_depth[r] : (pos0 + r);
     const uint32_t start_kp      = is_full ? 0u : ((pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u);
     const uint32_t n_vis         = pos - start_kp + 1u;
     const uint32_t active_splits = mg_splitk_active(n_vis);
@@ -704,6 +730,15 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_splitk_dh128_kernel(
     const uint32_t chunk = (n_vis + active_splits - 1u) / active_splits;
     const uint32_t lo    = start_kp + sp * chunk;
     const uint32_t hi    = (lo + chunk < pos + 1u) ? (lo + chunk) : (pos + 1u);
+
+    uint32_t rem_mask = 0u;
+    if (d_tree_ancestors && hi > pos0) {
+        rem_mask = d_tree_ancestors[r];
+        const uint32_t skip = (lo > pos0) ? (lo - pos0) : 0u;
+        for (uint32_t s = 0u; s < skip; ++s) {
+            rem_mask &= (rem_mask - 1u);
+        }
+    }
 
     const uint32_t kvh    = h / (num_heads / num_kv_heads);
     const size_t   kv_dim = static_cast<size_t>(num_kv_heads) * kDh;
@@ -721,7 +756,12 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_splitk_dh128_kernel(
         const uint16_t* k_ptr;
         const uint16_t* v_ptr;
         if (kp >= pos0) {
-            const size_t step_off = static_cast<size_t>(kp - pos0) * kv_dim + static_cast<size_t>(kvh) * kDh + d0;
+            uint32_t step_row = kp - pos0;
+            if (d_tree_ancestors) {
+                step_row = (rem_mask != 0u) ? static_cast<uint32_t>(__ffs(static_cast<int>(rem_mask)) - 1) : 0u;
+                rem_mask &= (rem_mask - 1u);
+            }
+            const size_t step_off = static_cast<size_t>(step_row) * kv_dim + static_cast<size_t>(kvh) * kDh + d0;
             k_ptr = k_step + step_off;
             v_ptr = v_step + step_off;
         } else {
@@ -764,7 +804,8 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_splitk_dh128_kernel(
 __global__ __launch_bounds__(128) void mg_gqa_attn_combine_dh128_kernel(
     const float* __restrict__ partial_f32, const uint16_t* __restrict__ gate_buf,
     uint16_t* __restrict__ out_buf, uint32_t rows, uint32_t num_heads, uint32_t pos0_val,
-    const uint32_t* __restrict__ d_pos0, uint32_t sliding_window, bool is_full) {
+    const uint32_t* __restrict__ d_pos0, const uint32_t* __restrict__ d_tree_depth,
+    uint32_t sliding_window, bool is_full) {
     constexpr uint32_t kDh = 128u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -773,7 +814,7 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_combine_dh128_kernel(
     if (h >= num_heads || r >= rows) return;
 
     const uint32_t pos0          = d_pos0 ? *d_pos0 : pos0_val;
-    const uint32_t pos           = pos0 + r;
+    const uint32_t pos           = d_tree_depth ? d_tree_depth[r] : (pos0 + r);
     const uint32_t start_kp      = is_full ? 0u : ((pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u);
     const uint32_t n_vis         = pos - start_kp + 1u;
     const uint32_t active_splits = mg_splitk_active(n_vis);
@@ -821,7 +862,9 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_kernel(
     const uint16_t* __restrict__ k_step, const uint16_t* __restrict__ v_step,
     const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
     uint16_t* __restrict__ out_buf, uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads,
-    uint32_t head_dim, uint32_t pos0, uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
+    uint32_t head_dim, uint32_t pos0, const uint32_t* __restrict__ d_tree_depth,
+    const uint32_t* __restrict__ d_tree_ancestors,
+    uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
     const uint32_t h = blockIdx.x;
     const uint32_t r = blockIdx.y;
     if (h >= num_heads || r >= rows) return;
@@ -832,9 +875,18 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_kernel(
     const uint32_t kvh      = h / (num_heads / num_kv_heads);
     const size_t   kv_dim   = static_cast<size_t>(num_kv_heads) * head_dim;
     const size_t   q_off    = (static_cast<size_t>(r) * num_heads + h) * head_dim;
-    const uint32_t pos      = pos0 + r;
+    const uint32_t pos      = d_tree_depth ? d_tree_depth[r] : (pos0 + r);
     const uint32_t start_kp = is_full ? 0u : ((pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u);
     const float    scale    = 1.0f / sqrtf(static_cast<float>(head_dim));
+
+    uint32_t rem_mask = 0u;
+    if (d_tree_ancestors) {
+        rem_mask = d_tree_ancestors[r];
+        const uint32_t skip = (start_kp > pos0) ? (start_kp - pos0) : 0u;
+        for (uint32_t s = 0u; s < skip; ++s) {
+            rem_mask &= (rem_mask - 1u);
+        }
+    }
 
     __shared__ float lds_w[2][4];
 
@@ -850,7 +902,12 @@ __global__ __launch_bounds__(128) void mg_gqa_attn_kernel(
         const uint16_t* k_row;
         const uint16_t* v_row;
         if (kp >= pos0) {
-            const size_t step_off = static_cast<size_t>(kp - pos0) * kv_dim + static_cast<size_t>(kvh) * head_dim;
+            uint32_t step_row = kp - pos0;
+            if (d_tree_ancestors) {
+                step_row = (rem_mask != 0u) ? static_cast<uint32_t>(__ffs(static_cast<int>(rem_mask)) - 1) : 0u;
+                rem_mask &= (rem_mask - 1u);
+            }
+            const size_t step_off = static_cast<size_t>(step_row) * kv_dim + static_cast<size_t>(kvh) * head_dim;
             k_row = k_step + step_off;
             v_row = v_step + step_off;
         } else {
@@ -1023,7 +1080,8 @@ Status launch_mg_standard_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceVi
 
 Status launch_mg_qk_norm_rope(HipStream& stream, DeviceView x_bf16, uint32_t rows, uint32_t num_heads,
                               uint32_t head_dim, uint32_t pos0, float eps, float qk_scale,
-                              float rope_theta, bool apply_rope, DeviceView d_pos0) {
+                              float rope_theta, bool apply_rope, DeviceView d_pos0,
+                              DeviceView d_tree_depth) {
     if (rows == 0u || num_heads == 0u) return Status::Ok();
     if (head_dim == 0u || (head_dim & 1u) != 0u) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_qk_norm_rope: head_dim must be positive even");
@@ -1033,6 +1091,9 @@ Status launch_mg_qk_norm_rope(HipStream& stream, DeviceView x_bf16, uint32_t row
     }
     if (d_pos0.dev_ptr && d_pos0.size < sizeof(uint32_t)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_qk_norm_rope: d_pos0 too small");
+    }
+    if (d_tree_depth.dev_ptr && d_tree_depth.size < static_cast<uint64_t>(rows) * sizeof(uint32_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_qk_norm_rope: d_tree_depth too small");
     }
     const uint64_t total_heads_u64 = static_cast<uint64_t>(rows) * num_heads;
     if (total_heads_u64 > std::numeric_limits<uint32_t>::max()) {
@@ -1047,6 +1108,7 @@ Status launch_mg_qk_norm_rope(HipStream& stream, DeviceView x_bf16, uint32_t row
     hipLaunchKernelGGL(mg_qk_norm_rope_kernel, dim3(gx), dim3(128u), 0, raw_stream(stream),
                        static_cast<uint16_t*>(x_bf16.dev_ptr), rows, num_heads, head_dim, pos0,
                        static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       static_cast<const uint32_t*>(d_tree_depth.dev_ptr),
                        eps, qk_scale, log_rope_theta, apply_rope);
     return hip_check_launch("mg_qk_norm_rope_kernel");
 }
@@ -1244,16 +1306,56 @@ Status launch_mg_kv_write(HipStream& stream, DeviceView k_step_bf16, DeviceView 
     return hip_check_launch("mg_kv_write_kernel");
 }
 
+Status launch_mg_kv_commit_path(HipStream& stream, DeviceView k_step_bf16, DeviceView v_step_bf16,
+                                DeviceView k_cache_bf16, DeviceView v_cache_bf16,
+                                DeviceView d_path_u32, uint32_t max_rows, uint32_t num_kv_heads,
+                                uint32_t head_dim, uint32_t cache_cap, bool is_ring) {
+    if (max_rows == 0u) return Status::Ok();
+    if (num_kv_heads == 0u || head_dim == 0u || cache_cap == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_kv_commit_path: invalid geometry");
+    }
+    const uint64_t kv_dim     = static_cast<uint64_t>(num_kv_heads) * head_dim;
+    const uint64_t step_bytes = kv_dim * sizeof(uint16_t);
+    const uint64_t cap_bytes  = static_cast<uint64_t>(cache_cap) * kv_dim * sizeof(uint16_t);
+    const uint64_t path_bytes = (2ULL + max_rows) * sizeof(uint32_t);
+    if (!k_step_bf16.dev_ptr || !v_step_bf16.dev_ptr || !k_cache_bf16.dev_ptr ||
+        !v_cache_bf16.dev_ptr || !d_path_u32.dev_ptr ||
+        k_step_bf16.size < step_bytes || v_step_bf16.size < step_bytes ||
+        k_cache_bf16.size < cap_bytes || v_cache_bf16.size < cap_bytes ||
+        d_path_u32.size < path_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_kv_commit_path: buffer too small");
+    }
+    const uint32_t gx_raw = static_cast<uint32_t>((kv_dim + 255ULL) / 256ULL);
+    const uint32_t gx     = kernels::avoid_2048_wave_stall(gx_raw, max_rows, 256u);
+    hipLaunchKernelGGL(mg_kv_commit_path_kernel, dim3(gx, max_rows), dim3(256u), 0, raw_stream(stream),
+                       static_cast<const uint16_t*>(k_step_bf16.dev_ptr),
+                       static_cast<const uint16_t*>(v_step_bf16.dev_ptr),
+                       static_cast<uint16_t*>(k_cache_bf16.dev_ptr),
+                       static_cast<uint16_t*>(v_cache_bf16.dev_ptr),
+                       static_cast<const uint32_t*>(d_path_u32.dev_ptr),
+                       max_rows, static_cast<uint32_t>(kv_dim), cache_cap, is_ring);
+    return hip_check_launch("mg_kv_commit_path_kernel");
+}
+
 Status launch_mg_gqa_attn(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
                           DeviceView k_step_bf16, DeviceView v_step_bf16,
                           DeviceView k_cache_bf16, DeviceView v_cache_bf16,
                           DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
                           uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
-                          uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
+                          uint32_t cache_cap, uint32_t sliding_window, bool is_full,
+                          DeviceView d_tree_depth, DeviceView d_tree_ancestors) {
     if (rows == 0u) return Status::Ok();
     if (num_heads == 0u || num_kv_heads == 0u || (num_heads % num_kv_heads) != 0u ||
         head_dim == 0u || head_dim > 128u || cache_cap == 0u) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn: invalid geometry (head_dim must be 1..128)");
+    }
+    if ((d_tree_depth.dev_ptr != nullptr) != (d_tree_ancestors.dev_ptr != nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn: tree_depth and tree_ancestors must both be set or unset");
+    }
+    if (d_tree_depth.dev_ptr &&
+        (d_tree_depth.size < static_cast<uint64_t>(rows) * sizeof(uint32_t) ||
+         d_tree_ancestors.size < static_cast<uint64_t>(rows) * sizeof(uint32_t))) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn: tree buffer too small");
     }
     if (!is_full && (sliding_window == 0u || cache_cap < sliding_window)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn: SWA cache_cap < sliding_window");
@@ -1280,7 +1382,10 @@ Status launch_mg_gqa_attn(HipStream& stream, DeviceView q_bf16, DeviceView gate_
                        static_cast<const uint16_t*>(k_cache_bf16.dev_ptr),
                        static_cast<const uint16_t*>(v_cache_bf16.dev_ptr),
                        static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       rows, num_heads, num_kv_heads, head_dim, pos0, cache_cap, sliding_window, is_full);
+                       rows, num_heads, num_kv_heads, head_dim, pos0,
+                       static_cast<const uint32_t*>(d_tree_depth.dev_ptr),
+                       static_cast<const uint32_t*>(d_tree_ancestors.dev_ptr),
+                       cache_cap, sliding_window, is_full);
     return hip_check_launch("mg_gqa_attn_kernel");
 }
 
@@ -1290,7 +1395,8 @@ Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceVie
                                  DeviceView split_partial_f32, DeviceView out_bf16,
                                  uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads,
                                  uint32_t head_dim, uint32_t pos0, uint32_t cache_cap,
-                                 uint32_t sliding_window, bool is_full, DeviceView d_pos0) {
+                                 uint32_t sliding_window, bool is_full, DeviceView d_pos0,
+                                 DeviceView d_tree_depth, DeviceView d_tree_ancestors) {
     if (rows == 0u) return Status::Ok();
     if (head_dim != 128u || num_heads == 0u || num_kv_heads == 0u || (num_heads % num_kv_heads) != 0u ||
         cache_cap == 0u) {
@@ -1298,6 +1404,14 @@ Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceVie
     }
     if (d_pos0.dev_ptr && d_pos0.size < sizeof(uint32_t)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn_splitk: d_pos0 too small");
+    }
+    if ((d_tree_depth.dev_ptr != nullptr) != (d_tree_ancestors.dev_ptr != nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn_splitk: tree_depth and tree_ancestors must both be set or unset");
+    }
+    if (d_tree_depth.dev_ptr &&
+        (d_tree_depth.size < static_cast<uint64_t>(rows) * sizeof(uint32_t) ||
+         d_tree_ancestors.size < static_cast<uint64_t>(rows) * sizeof(uint32_t))) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn_splitk: tree buffer too small");
     }
     if (!is_full && (sliding_window == 0u || cache_cap < sliding_window)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_attn_splitk: SWA cache_cap < sliding_window");
@@ -1338,6 +1452,8 @@ Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceVie
                        static_cast<float*>(split_partial_f32.dev_ptr),
                        rows, num_heads, num_kv_heads, pos0,
                        static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       static_cast<const uint32_t*>(d_tree_depth.dev_ptr),
+                       static_cast<const uint32_t*>(d_tree_ancestors.dev_ptr),
                        cache_cap, sliding_window, is_full);
     if (Status st = hip_check_launch("mg_gqa_attn_splitk_dh128_kernel"); !st.ok()) return st;
 
@@ -1347,6 +1463,7 @@ Status launch_mg_gqa_attn_splitk(HipStream& stream, DeviceView q_bf16, DeviceVie
                        static_cast<const uint16_t*>(gate_bf16.dev_ptr),
                        static_cast<uint16_t*>(out_bf16.dev_ptr),
                        rows, num_heads, pos0, static_cast<const uint32_t*>(d_pos0.dev_ptr),
+                       static_cast<const uint32_t*>(d_tree_depth.dev_ptr),
                        sliding_window, is_full);
     return hip_check_launch("mg_gqa_attn_combine_dh128_kernel");
 }

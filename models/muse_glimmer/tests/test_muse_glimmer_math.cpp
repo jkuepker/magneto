@@ -3,6 +3,7 @@
 // softcap monotonicity, TP=1/TP=2 equivalence, and DFlash-2 k=15 contract invariants.
 
 #include "check.hpp"
+#include "../src/mg_draft_tree.hpp"
 #include "muse_glimmer/mg_forward.hpp"
 #include "muse_glimmer/nvfp4.hpp"
 #include "muse_glimmer/weights_muse_glimmer.hpp"
@@ -331,6 +332,124 @@ int main() {
         for (uint32_t r = 0; r < N; ++r) {
             CHECK(approx(y_tp1[r], y_r0[r] + y_r1[r], 1e-5f));
         }
+    }
+
+    // 7. DFlash-2 16-node Draft Tree topology, likeliest-first ordering, and T>0 follow() zero-bias property tests.
+    {
+        std::mt19937 rng(0x1507u);
+        std::uniform_real_distribution<float> sc_dist(-4.0f, 4.0f);
+        for (int trial = 0; trial < 40; ++trial) {
+            MgDFlashLattice lat;
+            lat.depth = 15u;
+            lat.cand_ids.resize(lat.depth * MgDFlashLattice::kCandidates);
+            lat.scores.resize(lat.depth * MgDFlashLattice::kCandidates * MgDFlashLattice::kCandidates);
+            for (uint32_t d = 0; d < lat.depth; ++d) {
+                for (uint32_t c = 0; c < MgDFlashLattice::kCandidates; ++c) {
+                    lat.cand_ids[d * 16u + c] = int32_t(100 + d * 32u + c);
+                }
+            }
+            for (float& s : lat.scores) s = sc_dist(rng);
+
+            const uint32_t pos0 = uint32_t(trial * 17u);
+            MgDFlashTree tree = MgDFlashTree::build(/*anchor=*/42, lat, 16u, pos0);
+            CHECK(tree.size() == 16u);
+            CHECK(tree.ids[0] == 42);
+            CHECK(tree.parents[0] == -1);
+            CHECK(tree.depths[0] == pos0);
+            CHECK(tree.ancestors[0] == 1u);
+            for (uint32_t i = 1u; i < tree.size(); ++i) {
+                const int32_t p = tree.parents[i];
+                CHECK(p >= 0 && uint32_t(p) < i);
+                CHECK(tree.depths[i] == tree.depths[uint32_t(p)] + 1u);
+                CHECK(tree.ancestors[i] == (tree.ancestors[uint32_t(p)] | (1u << i)));
+                // No duplicate sibling token IDs under the same parent.
+                for (uint32_t j = 1u; j < i; ++j) {
+                    if (tree.parents[j] == p) CHECK(tree.ids[j] != tree.ids[i]);
+                }
+            }
+            // Likeliest-first invariant: primary chain from node 0 occupies contiguous rows [0..L-1].
+            uint32_t cur = 0u;
+            while (true) {
+                uint32_t first_child = tree.size();
+                for (uint32_t i = cur + 1u; i < tree.size(); ++i) {
+                    if (tree.parents[i] == static_cast<int32_t>(cur)) {
+                        first_child = i;
+                        break;
+                    }
+                }
+                if (first_child == tree.size()) break;
+                CHECK(first_child == cur + 1u);
+                cur = first_child;
+            }
+        }
+
+        // Statistical zero-bias test of Tree::follow at T > 0 (N = 25,000 trials over a 6-token alphabet).
+        // Exact target distribution at node 0: p = [0.35, 0.25, 0.18, 0.12, 0.06, 0.04].
+        // Tree branches on {0, 1, 2} from root (and misses {3, 4, 5}); marginal first-emitted token MUST match p!
+        MgDFlashTree tree;
+        tree.ids       = {99, 0, 1, 2, 0, 1};
+        tree.parents   = {-1, 0, 0, 0, 1, 2};
+        tree.depths    = {10, 11, 11, 11, 12, 12};
+        tree.ancestors = {1u, 3u, 5u, 9u, 19u, 37u};
+        const std::array<double, 6> p0 = {0.35, 0.25, 0.18, 0.12, 0.06, 0.04};
+        std::array<uint64_t, 6> counts{};
+        std::mt19937_64 trng(0x20261226ULL);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        constexpr uint64_t kTrials = 25000u;
+        for (uint64_t t = 0; t < kTrials; ++t) {
+            auto res = tree.follow([&](uint32_t /*row*/) -> int32_t {
+                double u = u01(trng), acc = 0.0;
+                for (int32_t tok = 0; tok < 6; ++tok) {
+                    acc += p0[size_t(tok)];
+                    if (u < acc) return tok;
+                }
+                return 5;
+            });
+            const int32_t first_emitted = (res.path.size() >= 2u) ? tree.ids[res.path[1]] : res.next_id;
+            CHECK(first_emitted >= 0 && first_emitted < 6);
+            counts[size_t(first_emitted)]++;
+        }
+        double chi2 = 0.0;
+        for (size_t i = 0; i < 6; ++i) {
+            const double exp_c = p0[i] * double(kTrials);
+            const double diff  = double(counts[i]) - exp_c;
+            chi2 += (diff * diff) / exp_c;
+        }
+        // df = 5, p=0.001 critical value is 20.52.
+        CHECK(chi2 < 20.5);
+    }
+
+    // 8. MgContextCopy + MgRareTokenEma property tests.
+    {
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < 64; ++i) prompt.push_back(1000 + i);
+        // Append a 20-token repeat of prompt[10..30) -> should propose prompt[30..30+limit).
+        for (int i = 10; i < 30; ++i) prompt.push_back(1000 + i);
+        MgContextCopy cc;
+        cc.reset(prompt);
+        std::vector<int32_t> prop;
+        CHECK(cc.propose(8u, &prop));
+        CHECK(prop.size() == 8u);
+        for (size_t i = 0; i < 8u; ++i) CHECK(prop[i] == int32_t(1030 + i));
+        // Cooldown after miss (< SHORTEST=4) raises match requirement to 24, then recovers to 16 on hit.
+        cc.observe(2u);
+        CHECK(cc.match_len() == MgContextCopy::kMatchAfterMiss);
+        CHECK(!cc.propose(8u, &prop)); // only 20-token repeat < 24
+        cc.observe(4u);
+        CHECK(cc.match_len() == MgContextCopy::kMatch);
+        CHECK(cc.propose(8u, &prop));
+
+        MgRareTokenEma ema;
+        CHECK(!ema.needs_full_vocab());
+        for (int i = 0; i < 50; ++i) ema.observe(1234);
+        CHECK(!ema.needs_full_vocab());
+        // Two consecutive rare tokens (>= 98304) push EMA above 0.03 (0.03 + 0.0291 = 0.0591 > 0.03).
+        ema.observe(150000);
+        ema.observe(150001);
+        CHECK(ema.needs_full_vocab());
+        // Common tokens decay EMA back below 0.03.
+        for (int i = 0; i < 60; ++i) ema.observe(500);
+        CHECK(!ema.needs_full_vocab());
     }
 
     return finish("test_muse_glimmer_math");

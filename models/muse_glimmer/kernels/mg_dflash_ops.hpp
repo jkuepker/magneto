@@ -21,6 +21,11 @@ inline constexpr uint32_t kMgDfSplitStrideF  = 130u; // 128 O dims + m + l
 Status launch_mg_df_capture_tap(HipStream& stream, DeviceView h_bf16, DeviceView taps_bf16,
                                 uint32_t rows, uint32_t hidden, uint32_t tap_idx, uint32_t num_taps);
 
+// Gathers non-contiguous accepted rows from `taps_in[>=16, row_elems]` indexed by device `d_path_u32`
+// (`[count, base_pos, path[0..count-1]]`) into contiguous `taps_out[max_rows, row_elems]`.
+Status launch_mg_df_gather_taps(HipStream& stream, DeviceView taps_in_bf16, DeviceView d_path_u32,
+                                DeviceView taps_out_bf16, uint32_t max_rows, uint32_t row_elems);
+
 // Grouped dynamic conv (`conv_k` in {1, 2}, `conv_g = 16`, `side` in {0, 1}).
 // When `add_to_res` is false: writes `out_bf16[rows, hidden]`.
 // When `add_to_res` is true:  `out_bf16[i] = bf16(f32(out_bf16[i]) + f32(bf16(y)))`.
@@ -87,5 +92,15 @@ Status launch_mg_df_selector(HipStream& stream, DeviceView hp_f32, DeviceView pc
                              int32_t anchor_token, uint32_t draft_k, uint32_t vocab_size,
                              uint32_t rank, float output_multiplier, float softcap,
                              DeviceView out_pack_i32, DeviceView d_anchor_token = {});
+
+// Full DFlash-2 candidate transition lattice over `draft_k` depths (1..15) for 16-node draft tree construction.
+// Writes `out_scores_f32[draft_k, 16, 16]` where entry `[s, pred_col, j]` is the selector logit for
+// transitioning from predecessor `anchor` (at `s == 0, pred_col == 0`) or `cand_ids[s - 1, pred_col]`
+// (at `s >= 1`) to candidate `cand_ids[s, j]`.
+Status launch_mg_df_lattice(HipStream& stream, DeviceView hp_f32, DeviceView pcb_bf16,
+                            DeviceView scb_bf16, DeviceView cand_ids_i32, DeviceView cand_vals_f32,
+                            int32_t anchor_token, uint32_t draft_k, uint32_t vocab_size,
+                            uint32_t rank, float output_multiplier, float softcap,
+                            DeviceView out_scores_f32, DeviceView d_anchor_token = {});
 
 } // namespace magneto::muse_glimmer
