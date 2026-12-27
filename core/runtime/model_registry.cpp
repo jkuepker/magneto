@@ -3,6 +3,7 @@
 // `ModelRegistry` itself is header-only (model.hpp); this TU implements the data-driven probe:
 //   1. Regular file with magic "DYNAMO01"                      -> {Inkling2, Dynamo}
 //   2. Regular file with prefix "FITQ" (or dir w/ one *.fitq)   -> header JSON meta.model.model_type
+//   2b. FITQ 2.0: `fitq_manifest.json` (or dir holding it)      -> meta.model.model_type / config
 //   3. Directory with config.json                               -> model_type / text_config.model_type
 //   Anything else -> ErrorCode::Unsupported (never guess).
 
@@ -188,6 +189,47 @@ Status probe_hf_config(const std::string& dir, const std::string& config_path, M
     return Status::Ok();
 }
 
+// FITQ 2.0: `meta.model.model_type`, then `meta.model.config`, then the sibling `config.json`. Integrity
+// is validated by `Fitq2Checkpoint::open`, not here.
+Status probe_fitq2(const fs::path& manifest, const std::string& root, ModelProbe* out) {
+    std::string candidates[3];
+    try {
+        simdjson::padded_string  json = simdjson::padded_string::load(manifest.string());
+        simdjson::dom::parser    parser;
+        simdjson::dom::element   doc = parser.parse(json);
+        simdjson::dom::object    model;
+        if (doc["meta"]["model"].get(model) == simdjson::SUCCESS) {
+            std::string_view v;
+            if (model["model_type"].get(v) == simdjson::SUCCESS) candidates[0] = v;
+            if (model["config"]["model_type"].get(v) == simdjson::SUCCESS) candidates[1] = v;
+        }
+    } catch (const simdjson::simdjson_error& e) {
+        return Status::Err(ErrorCode::FormatError,
+                           "probe_model: cannot parse '" + manifest.string() + "': " + e.what());
+    }
+
+    ModelArch arch{};
+    for (int i = 0; i < 2; ++i) {
+        if (!candidates[i].empty() && arch_from_model_type(candidates[i], &arch)) {
+            out->arch       = arch;
+            out->kind       = CheckpointKind::Fitq2;
+            out->model_type = candidates[i];
+            out->root       = root;
+            return Status::Ok();
+        }
+    }
+    std::error_code ec;
+    const fs::path  config = manifest.parent_path() / "config.json";
+    if (fs::is_regular_file(config, ec)) {
+        if (Status st = probe_hf_config(root, config.string(), out); !st.ok()) return st;
+        out->kind = CheckpointKind::Fitq2;
+        return Status::Ok();
+    }
+    return Status::Err(ErrorCode::Unsupported,
+                       "probe_model: unsupported FITQ 2.0 model_type '" + candidates[0] + "' in '" +
+                           manifest.string() + "'");
+}
+
 // Mistral consolidated directory (`params.json` with `hybrid_layer_pattern` / `gdp` / `wide_residual`).
 Status probe_mistral_params(const std::string& dir, const std::string& params_path, ModelProbe* out) {
     bool has_hybrid_pattern = false;
@@ -262,6 +304,12 @@ Status probe_model(const std::string& path, ModelProbe* out) {
 
     ModelProbe probe;
 
+    if (fs::is_regular_file(fst) && p.filename() == "fitq_manifest.json") {
+        if (Status st = probe_fitq2(p, path, &probe); !st.ok()) return st;
+        *out = std::move(probe);
+        return Status::Ok();
+    }
+
     if (fs::is_regular_file(fst)) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -305,6 +353,16 @@ Status probe_model(const std::string& path, ModelProbe* out) {
                 fitq_files.push_back(entry.path());
             }
         }
+        const fs::path manifest = p / "fitq_manifest.json";
+        if (fs::is_regular_file(manifest, ec)) {
+            if (!fitq_files.empty()) {
+                return Status::Err(ErrorCode::Unsupported,
+                                   "probe_model: '" + path + "' contains both fitq_manifest.json and *.fitq");
+            }
+            if (Status st = probe_fitq2(manifest, path, &probe); !st.ok()) return st;
+            *out = std::move(probe);
+            return Status::Ok();
+        }
         if (fitq_files.size() == 1) {
             if (Status st = probe_fitq_file(fitq_files[0].string(), &probe); !st.ok()) return st;
             *out = std::move(probe);
@@ -328,7 +386,7 @@ Status probe_model(const std::string& path, ModelProbe* out) {
             return Status::Ok();
         }
         return Status::Err(ErrorCode::Unsupported,
-                           "probe_model: directory '" + path + "' has neither a single *.fitq, config.json, nor params.json");
+                           "probe_model: directory '" + path + "' has no fitq_manifest.json, single *.fitq, config.json, or params.json");
     }
 
     return Status::Err(ErrorCode::Unsupported, "probe_model: '" + path + "' is not a file or directory");

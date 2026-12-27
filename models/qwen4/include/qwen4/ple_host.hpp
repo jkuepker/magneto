@@ -22,6 +22,7 @@
 // If the Python reference disagrees, only `kPleCurrentFirst` below needs flipping.
 
 #include "magneto/fitq.hpp"
+#include "magneto/fitq2.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/safetensors.hpp"
 #include "magneto/types.hpp"
@@ -118,12 +119,19 @@ enum class PleStorage : uint8_t {
     // row) + one FP16 scale per row; the gather decodes `bf16_rne(fitq_packed_weight(code, q, unit, scale))`
     // exactly like `FitqFile::decode_packedrow_f32`. Host RAM stays at the container footprint (no u8 expansion).
     PackedRow = 4,
+    // FITQ 2.0 `packedrow`: 15-code (`fq0p5..fq6`) trellis-coded u32 streams + one FP16 scale per row;
+    // the gather decodes `bf16_rne(fitq2_packed_weight_f32(code, q, unit, f16_to_f32(scale)))`.
+    Fitq2PackedRow = 5,
 };
 
 // FITQ `packedrow` row decode to BF16 (`d % 32 == 0`): full 256-value rings then a `d % 256` tail ring, each value
 // `bf16_rne(fitq_packed_weight(code, q, unit, scale_f16))`. `words` = the row's `fitq_packedrow_stride_words` u32.
 void ple_dequant_packedrow_bf16(FitqCodeType code, const uint32_t* words, uint16_t scale_f16, float unit, uint32_t d,
                                 uint16_t* out) noexcept;
+
+// FITQ 2.0 `packedrow` row decode to BF16 (`d % 32 == 0`; `d % 64 == 0` for V=16).
+void ple_dequant_fitq2_packedrow_bf16(Fitq2CodeType code, const uint32_t* words, uint16_t scale_f16, float unit,
+                                      uint32_t d, uint16_t* out) noexcept;
 
 class PleHostTables {
 public:
@@ -140,6 +148,17 @@ public:
     // Shards are `pread` straight into the anonymous arenas (u8 + FP16 scales) by a few worker threads.
     static Status load_fitq(const FitqFile& file, const Qwen4Config& cfg, uint32_t layer,
                             std::unique_ptr<PleHostTables>* out);
+
+    // FITQ 2.0 loader: supports `exact` (BF16 / F16), `int8row` (biased u8 + FP16 scale), and `packedrow`
+    // (`fq0p5..fq6` streams + FP16 scale). Shards are `pread` straight into the anonymous arena and immediately
+    // evicted from Linux page cache (`POSIX_FADV_DONTNEED`) per shard so 38 GiB BF16 tables never double RAM usage.
+    static Status load_fitq2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t layer,
+                             std::unique_ptr<PleHostTables>* out);
+    static Status get_or_load_fitq2(const std::string& path, const Qwen4Config& cfg, uint32_t layer,
+                                    std::shared_ptr<const PleHostTables>* out);
+    static Status get_or_load_fitq2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t layer,
+                                    std::shared_ptr<const PleHostTables>* out);
+    static std::string cache_key_for_fitq2(const std::string& manifest_file, uint32_t layer);
 
     // EXL3 loader: opens ONE file of `<dir>/optional/ngram_embedding.q8.safetensors`, `<dir>/ngram_embedding.q8.safetensors`,
     // `<dir>/ngram_embedding.safetensors` (first that exists; `.q8` => Int8SymGroup32, else BF16 rows) and
@@ -184,8 +203,9 @@ public:
                                       std::unique_ptr<PleHostTables>* out);
 
     // PackedRow only.
-    FitqCodeType packedrow_code() const noexcept { return code_; }
-    uint32_t     packedrow_stride_words() const noexcept { return uint32_t(row_stride_ / 4u); }
+    FitqCodeType  packedrow_code() const noexcept { return code_; }
+    Fitq2CodeType fitq2_packedrow_code() const noexcept { return code2_; }
+    uint32_t      packedrow_stride_words() const noexcept { return uint32_t(row_stride_ / 4u); }
     // `unit` of the shard holding `global_row` (shards of one table may carry different units).
     float unit_for_row(uint64_t global_row) const noexcept;
 
@@ -259,7 +279,8 @@ private:
     // `row_bytes != 0` overrides the per-row stride (PackedRow: `stride_words * 4`).
     Status alloc_arenas(uint64_t rows, uint32_t scales_per_row, uint32_t elem_bytes = 1, uint64_t row_bytes = 0);
 
-    FitqCodeType         code_           = FitqCodeType::Unknown; // PackedRow
+    FitqCodeType         code_           = FitqCodeType::Unknown;  // PackedRow (FITQ 1.0)
+    Fitq2CodeType        code2_          = Fitq2CodeType::Unknown; // Fitq2PackedRow (FITQ 2.0)
     float                unit_           = 1.0f;                  // PackedRow (shard 0 / uniform unit)
     bool                 unit_uniform_   = true;
     std::vector<uint64_t> shard_row_start_; // PackedRow: first global row of each shard

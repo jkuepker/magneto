@@ -207,6 +207,28 @@ void ple_dequant_packedrow_bf16(FitqCodeType code, const uint32_t* words, uint16
     }
 }
 
+void ple_dequant_fitq2_packedrow_bf16(Fitq2CodeType code, const uint32_t* words, uint16_t scale_f16, float unit,
+                                      uint32_t d, uint16_t* out) noexcept {
+    const Fitq2CodeSpec* sp = fitq2_code_spec(code);
+    if (sp == nullptr) return;
+    const float    sc_f32 = fitq_f16_to_f32(scale_f16);
+    uint8_t        q[256];
+    const uint32_t full = d / 256u;
+    const uint32_t tail = d % 256u;
+    for (uint32_t p = 0; p < full; ++p) {
+        fitq2_decode_ring(code, words + size_t(p) * sp->W, 256u, q);
+        for (uint32_t j = 0; j < 256u; ++j) {
+            out[p * 256u + j] = ple_f32_to_bf16_rne(fitq2_packed_weight_f32(code, q[j], unit, sc_f32));
+        }
+    }
+    if (tail > 0u) {
+        fitq2_decode_ring(code, words + size_t(full) * sp->W, tail, q);
+        for (uint32_t j = 0; j < tail; ++j) {
+            out[full * 256u + j] = ple_f32_to_bf16_rne(fitq2_packed_weight_f32(code, q[j], unit, sc_f32));
+        }
+    }
+}
+
 bool ple_w11_enabled() noexcept {
     static const bool enabled = []() {
         const char* v = std::getenv("MAGNETO_Q4_PLE_W11");
@@ -630,6 +652,275 @@ Status PleHostTables::get_or_load_fitq(const std::string& fitq_path, const Qwen4
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// FITQ 2.0 (`exact` BF16 / `int8row` / `packedrow`) path with per-shard `POSIX_FADV_DONTNEED`
+namespace {
+
+Status read_exact_ints_fitq2(const Fitq2Checkpoint& ckpt, const std::string& name, uint64_t expect_n,
+                             std::vector<int64_t>* out) {
+    const Fitq2TensorRecord* rec = ckpt.find_tensor(name);
+    if (rec == nullptr) return err(ErrorCode::FormatError, "missing FITQ2 tensor " + name);
+    if (rec->kind != FitqStorageKind::Exact || rec->shape.size() != 1 || rec->shape[0] != expect_n) {
+        return err(ErrorCode::FormatError,
+                   "bad kind/shape for " + name + " (want exact [" + std::to_string(expect_n) + "])");
+    }
+    const FitqExactDType dt = rec->exact_dtype;
+    if (dt != FitqExactDType::I32 && dt != FitqExactDType::I64 && dt != FitqExactDType::U32 &&
+        dt != FitqExactDType::U64) {
+        return err(ErrorCode::FormatError,
+                   name + ": exact dtype must be I32/I64/U32/U64 (got " + rec->exact_dtype_raw + ")");
+    }
+    const size_t         esz = fitq_exact_dtype_size(dt);
+    std::vector<uint8_t> raw;
+    if (auto s = ckpt.read_part_bytes(*rec, "data", &raw); !s.ok()) return s;
+    if (raw.size() != expect_n * esz) return err(ErrorCode::FormatError, name + ": unexpected byte size");
+    out->assign(size_t(expect_n), 0);
+    for (uint64_t i = 0; i < expect_n; ++i) {
+        const uint8_t* p = raw.data() + i * esz;
+        int64_t        v = 0;
+        switch (dt) {
+            case FitqExactDType::I32: { int32_t x; std::memcpy(&x, p, 4); v = x; break; }
+            case FitqExactDType::U32: { uint32_t x; std::memcpy(&x, p, 4); v = int64_t(x); break; }
+            case FitqExactDType::U64: { uint64_t x; std::memcpy(&x, p, 8); v = std::bit_cast<int64_t>(x); break; }
+            default:                  { std::memcpy(&v, p, 8); break; }
+        }
+        (*out)[size_t(i)] = v;
+    }
+    return Status::Ok();
+}
+
+} // namespace
+
+Status PleHostTables::load_fitq2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t layer,
+                                 std::unique_ptr<PleHostTables>* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "null out");
+    if (cfg.split_ngram_parts == 0) return err(ErrorCode::FormatError, "split_ngram_parts == 0");
+    const uint32_t nh = cfg.ple_num_heads();
+    if (nh == 0) return err(ErrorCode::FormatError, "zero PLE heads");
+    const std::string base = "model.language_model.layers." + std::to_string(layer) + ".ple.ple_embedding.";
+
+    auto t = std::unique_ptr<PleHostTables>(new PleHostTables());
+    t->eos_             = cfg.ple_eos();
+    t->heads_per_ngram_ = cfg.heads_per_ngram;
+    t->row_dim_         = cfg.ple_row_dim();
+    t->weight_scale_    = 1.0f;
+
+    std::vector<int64_t> mult;
+    if (auto s = read_exact_ints_fitq2(ckpt, base + "layer_multipliers", 3, &mult); !s.ok()) return s;
+    std::memcpy(t->mult_, mult.data(), sizeof(t->mult_));
+    if (auto s = read_exact_ints_fitq2(ckpt, base + "ngram_heads_offsets", nh, &t->offsets_); !s.ok()) return s;
+    if (auto s = read_exact_ints_fitq2(ckpt, base + "ngram_heads_vocab_sizes", nh, &t->vocabs_); !s.ok()) return s;
+    for (int64_t v : t->vocabs_) {
+        if (v <= 0) return err(ErrorCode::FormatError, "ngram_heads_vocab_sizes must be > 0");
+    }
+
+    // Shards: integer order 0..split_ngram_parts-1 (NEVER lexicographic).
+    std::vector<const Fitq2TensorRecord*> shards;
+    std::vector<uint64_t>                 row_off;
+    uint64_t                              rows         = 0;
+    FitqStorageKind                       shard_kind   = FitqStorageKind::Unknown;
+    FitqExactDType                        exact_dt     = FitqExactDType::Unknown;
+    uint32_t                              stride_words = 0;
+
+    for (uint32_t i = 0; i < cfg.split_ngram_parts; ++i) {
+        const std::string        n = base + "ngram_embedding.shard_" + std::to_string(i) + ".weight";
+        const Fitq2TensorRecord* s = ckpt.find_tensor(n);
+        if (s == nullptr) return err(ErrorCode::FormatError, "missing FITQ2 tensor " + n);
+        if (i == 0) {
+            shard_kind = s->kind;
+            if (shard_kind != FitqStorageKind::Exact && shard_kind != FitqStorageKind::Int8Row &&
+                shard_kind != FitqStorageKind::PackedRow) {
+                return err(ErrorCode::FormatError,
+                           n + ": FITQ2 PLE shard must be exact, int8row, or packedrow (got " + s->kind_raw + ")");
+            }
+            if (shard_kind == FitqStorageKind::Exact) {
+                exact_dt = s->exact_dtype;
+                if (exact_dt != FitqExactDType::BF16 && exact_dt != FitqExactDType::F16) {
+                    return err(ErrorCode::FormatError,
+                               n + ": FITQ2 exact PLE shard must be BF16 or F16 (got " + s->exact_dtype_raw + ")");
+                }
+            }
+        }
+        if (s->kind != shard_kind || s->shape.size() != 2 || s->shape[1] != t->row_dim_) {
+            return err(ErrorCode::FormatError,
+                       "bad kind/shape for " + n + " (want consistent [rows, " + std::to_string(t->row_dim_) + "])");
+        }
+        if (shard_kind == FitqStorageKind::Exact) {
+            if (s->exact_dtype != exact_dt) {
+                return err(ErrorCode::FormatError, n + ": exact dtype differs across PLE shards");
+            }
+            const auto pd = s->parts.find("data");
+            if (pd == s->parts.end() || pd->second.nbytes != s->shape[0] * t->row_dim_ * 2ull) {
+                return err(ErrorCode::FormatError, n + ": exact PLE shard missing/mismatched 'data' part");
+            }
+        } else if (shard_kind == FitqStorageKind::Int8Row) {
+            const auto pu = s->parts.find("u8");
+            const auto ps = s->parts.find("scale");
+            if (pu == s->parts.end() || ps == s->parts.end() ||
+                pu->second.nbytes != s->shape[0] * t->row_dim_ || ps->second.nbytes != s->shape[0] * 2ull) {
+                return err(ErrorCode::FormatError, n + ": int8row PLE shard missing/mismatched 'u8'/'scale' parts");
+            }
+        } else { // PackedRow
+            if (fitq2_code_spec(s->code) == nullptr) {
+                return err(ErrorCode::FormatError, n + ": unsupported FITQ2 packedrow code type");
+            }
+            const uint32_t sw = fitq2_packedrow_stride_words(s->code, t->row_dim_);
+            if (sw == 0u) {
+                return err(ErrorCode::FormatError, n + ": invalid row_dim for FITQ2 packedrow code");
+            }
+            if (i == 0) {
+                t->code2_    = s->code;
+                stride_words = sw;
+            } else if (s->code != t->code2_) {
+                return err(ErrorCode::FormatError, n + ": FITQ2 packedrow code type differs across shards");
+            }
+            const auto pst = s->parts.find("streams");
+            const auto psc = s->parts.find("scale");
+            if (pst == s->parts.end() || psc == s->parts.end() ||
+                pst->second.nbytes != s->shape[0] * stride_words * 4ull || psc->second.nbytes != s->shape[0] * 2ull) {
+                return err(ErrorCode::FormatError, n + ": packedrow part sizes do not match [rows, row_dim]");
+            }
+            t->shard_row_start_.push_back(rows);
+            t->shard_unit_.push_back(s->unit);
+        }
+        row_off.push_back(rows);
+        rows += s->shape[0];
+        shards.push_back(s);
+    }
+
+    const uint64_t want_rows = uint64_t(t->offsets_.back() + t->vocabs_.back());
+    if (rows < want_rows) {
+        return err(ErrorCode::FormatError, "summed shard rows " + std::to_string(rows) +
+                                               " < offsets.back()+vocab_sizes.back() " + std::to_string(want_rows));
+    }
+    for (uint32_t h = 0; h < nh; ++h) {
+        if (t->offsets_[h] < 0 || uint64_t(t->offsets_[h] + t->vocabs_[h]) > rows) {
+            return err(ErrorCode::FormatError, "head " + std::to_string(h) + " range exceeds table rows");
+        }
+    }
+
+    const char* payload_part = "data";
+    const bool  has_scale    = (shard_kind != FitqStorageKind::Exact);
+    const bool  f16_rows     = (shard_kind == FitqStorageKind::Exact && exact_dt == FitqExactDType::F16);
+    if (shard_kind == FitqStorageKind::Exact) {
+        t->storage_  = PleStorage::Bf16;
+        payload_part = "data";
+        if (auto s = t->alloc_arenas(rows, /*scales_per_row=*/0, /*elem_bytes=*/2); !s.ok()) return s;
+    } else if (shard_kind == FitqStorageKind::Int8Row) {
+        t->storage_  = PleStorage::Int8Row;
+        payload_part = "u8";
+        if (auto s = t->alloc_arenas(rows, /*scales_per_row=*/1, /*elem_bytes=*/1); !s.ok()) return s;
+    } else {
+        t->storage_      = PleStorage::Fitq2PackedRow;
+        payload_part     = "streams";
+        t->unit_         = t->shard_unit_.empty() ? 1.0f : t->shard_unit_[0];
+        t->unit_uniform_ = true;
+        for (float u : t->shard_unit_) t->unit_uniform_ = t->unit_uniform_ && (u == t->unit_);
+        if (auto s = t->alloc_arenas(rows, /*scales_per_row=*/1, /*elem_bytes=*/1, uint64_t(stride_words) * 4u);
+            !s.ok()) {
+            return s;
+        }
+    }
+    const uint64_t row_bytes = t->row_stride_;
+
+    // Parallel `pread` straight into the anonymous arena with immediate per-shard `POSIX_FADV_DONTNEED` so
+    // Linux page cache never doubles the 38+ GiB host-RAM PLE footprint on 61 GiB hosts (`tatooine`).
+    std::atomic<uint32_t> next{0};
+    std::atomic<bool>     failed{false};
+    std::mutex            emu;
+    Status                first_err = Status::Ok();
+    auto                  worker    = [&] {
+        for (;;) {
+            const uint32_t i = next.fetch_add(1);
+            if (i >= shards.size() || failed.load()) return;
+            const Fitq2TensorRecord& rec   = *shards[i];
+            uint8_t* const           dst_p = t->arena_ + row_off[i] * row_bytes;
+            Status                   st    = ckpt.read_part(rec, payload_part, dst_p);
+            if (st.ok() && f16_rows) {
+                const uint64_t nbytes = rec.shape[0] * row_bytes;
+                for (uint64_t k = 0; k < nbytes; k += 2) {
+                    uint16_t h = 0;
+                    std::memcpy(&h, dst_p + k, 2);
+                    h = ple_f32_to_bf16_rne(fitq_f16_to_f32(h));
+                    std::memcpy(dst_p + k, &h, 2);
+                }
+            }
+            if (st.ok() && has_scale) {
+                st = ckpt.read_part(rec, "scale", reinterpret_cast<uint8_t*>(t->scales_) + row_off[i] * sizeof(uint16_t));
+            }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+            {
+                const auto it_p = rec.parts.find(payload_part);
+                if (it_p != rec.parts.end() && it_p->second.nbytes > 0) {
+                    const int sfd = ckpt.shard_fd(it_p->second.shard_idx);
+                    if (sfd >= 0) {
+                        (void)::posix_fadvise(sfd, static_cast<off_t>(it_p->second.file_offset),
+                                              static_cast<off_t>(it_p->second.nbytes), POSIX_FADV_DONTNEED);
+                    }
+                }
+                if (has_scale) {
+                    const auto it_s = rec.parts.find("scale");
+                    if (it_s != rec.parts.end() && it_s->second.nbytes > 0) {
+                        const int sfd = ckpt.shard_fd(it_s->second.shard_idx);
+                        if (sfd >= 0) {
+                            (void)::posix_fadvise(sfd, static_cast<off_t>(it_s->second.file_offset),
+                                                  static_cast<off_t>(it_s->second.nbytes), POSIX_FADV_DONTNEED);
+                        }
+                    }
+                }
+            }
+#endif
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(emu);
+                if (!failed.exchange(true)) first_err = err(st.code, "shard " + std::to_string(i) + ": " + st.message);
+                return;
+            }
+        }
+    };
+    const uint32_t           nthreads = std::max<uint32_t>(1, std::min<uint32_t>(4, uint32_t(shards.size())));
+    std::vector<std::thread> pool;
+    for (uint32_t i = 0; i < nthreads; ++i) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+    if (failed.load()) return first_err;
+
+    *out = std::move(t);
+    return Status::Ok();
+}
+
+std::string PleHostTables::cache_key_for_fitq2(const std::string& manifest_file, uint32_t layer) {
+    std::error_code       ec;
+    std::filesystem::path canon = std::filesystem::weakly_canonical(std::filesystem::path(manifest_file), ec);
+    if (ec) canon = std::filesystem::absolute(std::filesystem::path(manifest_file), ec);
+    return canon.string() + "#ple_fitq2_layer=" + std::to_string(layer);
+}
+
+Status PleHostTables::get_or_load_fitq2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t layer,
+                                        std::shared_ptr<const PleHostTables>* out) {
+    const std::string key = cache_key_for_fitq2(ckpt.manifest_path(), layer);
+    return get_or_load(
+        key, [&](std::unique_ptr<PleHostTables>* o) -> Status { return load_fitq2(ckpt, cfg, layer, o); }, out);
+}
+
+Status PleHostTables::get_or_load_fitq2(const std::string& path, const Qwen4Config& cfg, uint32_t layer,
+                                        std::shared_ptr<const PleHostTables>* out) {
+    Qwen4Fitq2Paths paths;
+    if (auto s = resolve_qwen4_fitq2_paths(path, &paths); !s.ok()) return s;
+    const std::string key = cache_key_for_fitq2(paths.manifest_file, layer);
+    return get_or_load(
+        key,
+        [&](std::unique_ptr<PleHostTables>* o) -> Status {
+            Fitq2OpenOptions opts{};
+            opts.verify_signature      = false;
+            opts.verify_weights_sha256 = false;
+            opts.verify_tensor_sha256  = false;
+            opts.verify_source_files   = false;
+            Fitq2Checkpoint ckpt;
+            if (auto s = Fitq2Checkpoint::open(paths.manifest_file, &ckpt, opts); !s.ok()) return s;
+            return load_fitq2(ckpt, cfg, layer, o);
+        },
+        out);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // EXL3 (`ngram_embedding.q8.safetensors` Int8SymGroup32 / `ngram_embedding.safetensors` BF16) path
 Status PleHostTables::from_int8sym32_host(const Qwen4Config& cfg, const int64_t mult[3], std::vector<int64_t> offsets,
                                           std::vector<int64_t> vocabs, uint32_t row_dim, std::span<const int8_t> q,
@@ -866,7 +1157,8 @@ void PleHostTables::prefetch_rows(const int64_t* idx) const noexcept {
     for (uint32_t h = 0; h < nh; ++h) {
         const uint64_t g = uint64_t(idx[h]);
         prefetch_span(row(g), row_stride_);
-        if (storage_ == PleStorage::Int8Row || storage_ == PleStorage::PackedRow) {
+        if (storage_ == PleStorage::Int8Row || storage_ == PleStorage::PackedRow ||
+            storage_ == PleStorage::Fitq2PackedRow) {
             __builtin_prefetch(scales_ + g, 0, 0);
         } else if (storage_ == PleStorage::Int8SymGroup32) {
             prefetch_span(group_scales(g), uint64_t(row_dim_ / 32u) * sizeof(uint16_t));
@@ -891,6 +1183,14 @@ void PleHostTables::emit_rows(const int64_t* idx, uint8_t* dst) const noexcept {
                 const uint64_t g = uint64_t(idx[h]);
                 ple_dequant_packedrow_bf16(code_, reinterpret_cast<const uint32_t*>(row(g)), scales_[g], unit_for_row(g), row_dim_,
                                            reinterpret_cast<uint16_t*>(dst + uint64_t(h) * row_dim_ * 2u));
+            }
+            return;
+        case PleStorage::Fitq2PackedRow:
+            for (uint32_t h = 0; h < nh; ++h) {
+                const uint64_t g = uint64_t(idx[h]);
+                ple_dequant_fitq2_packedrow_bf16(code2_, reinterpret_cast<const uint32_t*>(row(g)), scales_[g],
+                                                 unit_for_row(g), row_dim_,
+                                                 reinterpret_cast<uint16_t*>(dst + uint64_t(h) * row_dim_ * 2u));
             }
             return;
         case PleStorage::Int8SymGroup32:

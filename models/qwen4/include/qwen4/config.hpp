@@ -76,6 +76,12 @@ struct Qwen4Config {
     // `.fitq` records (exact / plain8 / packed / int8row), never FP8 (`fp8_block` is forced to 0).
     bool is_fitq = false;
 
+    // True when parsed from a FITQ 2.0 checkpoint (`load_fitq2`): weights are sharded safetensors +
+    // `fitq_manifest.json` (`version = 2`, `tile_order = "input_major"`), never FP8 (`fp8_block = 0`).
+    // `fitq2_a8_block_size` is read from `meta.a8_block_size` (default 128; 0 => whole-token A8).
+    bool     is_fitq2            = false;
+    uint32_t fitq2_a8_block_size = 128u;
+
     // True for EXL3 (`quantization_config.quant_method == "exl3"`): trellis-coded weights, never FP8
     // (`fp8_block` is forced to 0). `exl3_codebook` is "mul1"; `exl3_bits` is the nominal average bpw (0 = unset).
     bool        is_exl3 = false;
@@ -130,6 +136,11 @@ struct Qwen4Config {
     // header (16 B prefix + H bytes via pread, no payload hashing); falls back to sibling `config.json`.
     static Status load_fitq(const std::string& path, Qwen4Config* out);
 
+    // FITQ 2.0: `path` = directory containing `fitq_manifest.json` or direct path to `fitq_manifest.json`.
+    // Reads `meta.model.config` from `fitq_manifest.json` or falls back to sibling `config.json`; sets
+    // `is_fitq2 = true`, `is_fitq = false`, `fp8_block = 0`, and reads `meta.a8_block_size` (default 128).
+    static Status load_fitq2(const std::string& path, Qwen4Config* out);
+
     // TP divisibility (phase-2 plan §1 + FP8 128-block rule + vocab-parallel lm_head).
     Status validate_tp(uint32_t tp) const;
 };
@@ -143,5 +154,14 @@ struct Qwen4FitqPaths {
 
 // `.fitq` file path -> {file, parent dir}; directory with exactly one `*.fitq` -> {that file, directory}.
 Status resolve_qwen4_fitq_paths(const std::string& path, Qwen4FitqPaths* out);
+
+// Resolved FITQ 2.0 checkpoint location (`fitq_manifest.json` + sharded `*.safetensors` directory).
+struct Qwen4Fitq2Paths {
+    std::string manifest_file; // `<dir>/fitq_manifest.json`
+    std::string dir;           // checkpoint directory (holds config.json, tokenizer, shards)
+};
+
+// Directory containing `fitq_manifest.json`, or direct path to `fitq_manifest.json`.
+Status resolve_qwen4_fitq2_paths(const std::string& path, Qwen4Fitq2Paths* out);
 
 } // namespace magneto::qwen4

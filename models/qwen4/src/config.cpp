@@ -423,6 +423,115 @@ Status resolve_qwen4_fitq_paths(const std::string& path, Qwen4FitqPaths* out) {
     return Status::Err(ErrorCode::IoError, "qwen4 fitq: '" + path + "' is neither a .fitq file nor a directory");
 }
 
+Status resolve_qwen4_fitq2_paths(const std::string& path, Qwen4Fitq2Paths* out) {
+    namespace fs = std::filesystem;
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 fitq2: null out");
+    std::error_code ec;
+    const fs::path  p(path);
+    if (fs::is_directory(p, ec)) {
+        const fs::path mf = p / "fitq_manifest.json";
+        if (!fs::is_regular_file(mf, ec)) {
+            return Status::Err(ErrorCode::FormatError, "qwen4 fitq2: directory '" + path + "' has no fitq_manifest.json");
+        }
+        out->manifest_file = mf.string();
+        out->dir           = p.string();
+        while (out->dir.size() > 1 && out->dir.back() == '/') out->dir.pop_back();
+        return Status::Ok();
+    }
+    if (fs::is_regular_file(p, ec) && p.filename() == "fitq_manifest.json") {
+        out->manifest_file    = p.string();
+        const fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
+        out->dir              = parent.string();
+        while (out->dir.size() > 1 && out->dir.back() == '/') out->dir.pop_back();
+        return Status::Ok();
+    }
+    return Status::Err(ErrorCode::FormatError,
+                       "qwen4 fitq2: '" + path + "' is neither fitq_manifest.json nor a directory containing it");
+}
+
+Status Qwen4Config::load_fitq2(const std::string& path, Qwen4Config* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 config: null out");
+    Qwen4Fitq2Paths paths;
+    if (auto s = resolve_qwen4_fitq2_paths(path, &paths); !s.ok()) return s;
+
+    std::ifstream mf(paths.manifest_file, std::ios::binary);
+    if (!mf) return Status::Err(ErrorCode::IoError, "qwen4 config: cannot open " + paths.manifest_file);
+    std::ostringstream mss;
+    mss << mf.rdbuf();
+    const std::string manifest_str = mss.str();
+
+    simdjson::dom::parser parser;
+    element               root;
+    if (auto err = parser.parse(manifest_str).get(root)) {
+        return bad(std::string("FITQ 2.0 manifest JSON parse: ") + simdjson::error_message(err));
+    }
+    object top;
+    if (root.get(top) != simdjson::SUCCESS) return bad("FITQ 2.0 manifest root is not an object");
+    std::string_view fmt;
+    int64_t          ver = 0;
+    if (top["format"].get(fmt) != simdjson::SUCCESS || fmt != "FITQ") {
+        return bad("FITQ 2.0 manifest missing format == \"FITQ\"");
+    }
+    if (top["version"].get(ver) != simdjson::SUCCESS || ver != 2) {
+        return bad("FITQ 2.0 manifest version must be 2");
+    }
+
+    uint32_t a8_block = 128u;
+    bool     have_cfg = false;
+    Qwen4Config c;
+    std::string why;
+
+    element meta_el;
+    object  meta;
+    if (top["meta"].get(meta_el) == simdjson::SUCCESS && meta_el.get(meta) == simdjson::SUCCESS) {
+        element a8_el;
+        if (meta["a8_block_size"].get(a8_el) == simdjson::SUCCESS) {
+            if (a8_el.type() == element_type::NULL_VALUE) {
+                a8_block = 0u;
+            } else {
+                uint64_t v = 0;
+                if (a8_el.type() == element_type::INT64) {
+                    int64_t iv = 0;
+                    if (a8_el.get(iv) != simdjson::SUCCESS || iv < 16) {
+                        return bad("FITQ 2.0 meta.a8_block_size must be null or a power of 2 >= 16");
+                    }
+                    v = static_cast<uint64_t>(iv);
+                } else if (a8_el.get(v) != simdjson::SUCCESS || v < 16) {
+                    return bad("FITQ 2.0 meta.a8_block_size must be null or a power of 2 >= 16");
+                }
+                if ((v & (v - 1u)) != 0u || v > 4294967295ULL) {
+                    return bad("FITQ 2.0 meta.a8_block_size must be a power of 2 >= 16");
+                }
+                a8_block = static_cast<uint32_t>(v);
+            }
+        }
+        element model_el, cfg_el;
+        object  model_obj, cfg_obj;
+        if (meta["model"].get(model_el) == simdjson::SUCCESS && model_el.get(model_obj) == simdjson::SUCCESS &&
+            model_obj["config"].get(cfg_el) == simdjson::SUCCESS && cfg_el.get(cfg_obj) == simdjson::SUCCESS) {
+            const Status s = parse_top(cfg_obj, &c);
+            if (s.ok()) have_cfg = true;
+            else why = s.message;
+        }
+    }
+
+    if (!have_cfg) {
+        const std::string sibling = paths.dir + "/config.json";
+        if (auto s = load_file(sibling, &c); !s.ok()) {
+            return Status::Err(s.code, why.empty() ? s.message
+                                                   : (s.message + " (embedded FITQ 2.0 config unusable: " + why + ")"));
+        }
+    }
+
+    c.is_fitq2            = true;
+    c.is_fitq             = false;
+    c.is_exl3             = false;
+    c.fp8_block           = 0u;
+    c.fitq2_a8_block_size = a8_block;
+    *out                  = std::move(c);
+    return Status::Ok();
+}
+
 Status Qwen4Config::load_file(const std::string& path, Qwen4Config* out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return Status::Err(ErrorCode::IoError, "qwen4 config: cannot open " + path);

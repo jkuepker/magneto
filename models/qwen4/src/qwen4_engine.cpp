@@ -373,9 +373,11 @@ public:
         {
             const bool        explicit_dir = !cfg_.tokenizer_dir.empty();
             std::string       dir          = explicit_dir ? cfg_.tokenizer_dir : probe.root;
-            if (!explicit_dir) {  // FITQ: probe.root is the .fitq file; tokenizer files live in its directory
-                Qwen4FitqPaths fp;
-                if (resolve_qwen4_fitq_paths(probe.root, &fp).ok()) dir = fp.dir;
+            if (!explicit_dir) {  // FITQ / FITQ 2.0: resolve checkpoint root dir for tokenizer files
+                Qwen4Fitq2Paths fp2;
+                Qwen4FitqPaths  fp;
+                if (resolve_qwen4_fitq2_paths(probe.root, &fp2).ok()) dir = fp2.dir;
+                else if (resolve_qwen4_fitq_paths(probe.root, &fp).ok()) dir = fp.dir;
             }
             Status            st           = Qwen4Tokenizer::load(dir, &tokenizer_);
             if (!st.ok()) {
@@ -665,9 +667,10 @@ public:
         server_info_.system_fingerprint = "magneto-dev-qwen4-" + graph_->config().model_type + "-tp" + std::to_string(tp);
         server_info_.device_name        = caps.name;
         server_info_.gcn_arch           = caps.gcn_arch_name;
-        server_info_.weight_tier        = graph_->config().is_exl3   ? "exl3"
-                                          : graph_->config().is_fitq ? "fitq"
-                                                                     : (graph_->config().fp8_block != 0u ? "fp8" : "bf16");
+        server_info_.weight_tier        = graph_->config().is_exl3    ? "exl3"
+                                          : graph_->config().is_fitq2 ? "fitq2"
+                                          : graph_->config().is_fitq  ? "fitq"
+                                                                      : (graph_->config().fp8_block != 0u ? "fp8" : "bf16");
         server_info_.draft_tier         = mtp_ ? (graph_->config().is_exl3 ? "exl3" : "bf16")
                                                : (dflash_ ? dflash_->weights_tier() : "");  // "fitq" | "bf16" (safetensors)
         server_info_.dflash_model       = df_path_;
@@ -3060,8 +3063,9 @@ Status create_qwen4_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out
     ModelProbe probe;
     Q4E_TRY(probe_model(cfg.model_path, &probe));
     if (probe.arch != ModelArch::Qwen4) return unsupported("checkpoint '" + cfg.model_path + "' is not a qwen4 model");
-    if (probe.kind != CheckpointKind::HfSafetensors && probe.kind != CheckpointKind::Fitq) {
-        return unsupported("qwen4 loads HF safetensors or FITQ checkpoints (got " +
+    if (probe.kind != CheckpointKind::HfSafetensors && probe.kind != CheckpointKind::Fitq &&
+        probe.kind != CheckpointKind::Fitq2) {
+        return unsupported("qwen4 loads HF safetensors, FITQ, or FITQ 2.0 checkpoints (got " +
                            std::string(checkpoint_kind_name(probe.kind)) + ")");
     }
     if (cfg.ep_size > 1u) return unsupported("qwen4 uses tensor parallelism (tp_size=2); ep_size must be 1");

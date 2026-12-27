@@ -36,11 +36,13 @@
 #include "qwen4/ple_host.hpp"
 #include "qwen4/weights_exl3.hpp"
 #include "qwen4/weights_fitq.hpp"
+#include "qwen4/weights_fitq2.hpp"
 #include "qwen4/weights_qwen4.hpp"
 
 #include "exl3_head_screen.hpp"
 #include "fitq_head_screen.hpp"
 #include "fitq_launchers.hpp"
+#include "fitq2_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
 #include "p2p_allreduce.hpp"
 #include "qwen4_embed_host.hpp"
@@ -422,6 +424,21 @@ struct Qwen4FitqLinear {
     bool            valid() const noexcept { return kind == FitqStorageKind::Exact ? exact_bf16.valid() : payload.valid(); }
 };
 
+// FITQ 2.0 matrix view (LOCAL shape, by value; payload views point into `Qwen4Fitq2DeviceWeights::slabs`).
+// `kind == FitqStorageKind::Exact` => plain BF16 `[rows, cols]` matrix in `exact_bf16`. `s_row` is FP32 `[rows]`.
+struct Qwen4Fitq2Linear {
+    FitqStorageKind kind    = FitqStorageKind::Exact;
+    Fitq2CodeType   code    = Fitq2CodeType::Unknown;
+    float           unit    = 1.0f;
+    uint32_t        rows    = 0;  // local N
+    uint32_t        cols    = 0;  // local K
+    uint32_t        rot_in  = 1;
+    uint32_t        rot_out = 1;
+    DeviceView      payload, s_row, sign_in, out_signs;
+    DeviceView      exact_bf16;
+    bool            valid() const noexcept { return kind == FitqStorageKind::Exact ? exact_bf16.valid() : payload.valid(); }
+};
+
 // Resolved per-rank weight views (no string lookups on the hot path).
 struct Qwen4LayerViews {
     uint32_t  layer          = 0;
@@ -452,6 +469,14 @@ struct Qwen4LayerViews {
     Qwen4FitqLinear f_shared_gate, f_shared_up, f_shared_down;
     const Qwen4FitqMoeLayer* fitq_moe = nullptr;
 
+    // FITQ 2.0 only (`cfg.is_fitq2`): quantized-or-exact projections (packed fq0p5..fq6 / plain8 / exact BF16,
+    // FP32 `s_row`, native `input_major`) and routed-expert slabs (`Qwen4Graph::fitq2_[r].moe`).
+    Qwen4Fitq2Linear f2_ple_key, f2_ple_value;
+    Qwen4Fitq2Linear f2_gdn_qkv, f2_gdn_z, f2_gdn_a, f2_gdn_b, f2_gdn_out;
+    Qwen4Fitq2Linear f2_q, f2_k, f2_v, f2_o, f2_idx_qk;
+    Qwen4Fitq2Linear f2_shared_gate, f2_shared_up, f2_shared_down;
+    const Qwen4Fitq2MoeLayer* fitq2_moe = nullptr;
+
     // EXL3 only (`cfg.is_exl3`): trellis-quantized-or-exact projections (the BF16 DeviceViews above stay empty for
     // these) and the routed-expert groups (points into `Qwen4Graph::exl3_[r].moe`; null otherwise). The router,
     // `shared.gate_inp`, norms and mHC / PLE tensors stay BF16 views.
@@ -464,8 +489,9 @@ struct Qwen4LayerViews {
 struct Qwen4RankViews {
     DeviceView embed_tokens;                     // BF16 [V, H] (replicated); empty on FITQ
     DeviceView lm_head;                          // BF16 [V / tp, H] (vocab-parallel); empty on FITQ
-    FitqInt8RowTable f_embed;                    // FITQ `int8row` [V, H] (replicated)
+    FitqInt8RowTable f_embed;                    // FITQ / FITQ 2.0 `int8row` [V, H] (replicated)
     Qwen4FitqLinear  f_lm_head;                  // FITQ `plain8` [V / tp, H]
+    Qwen4Fitq2Linear f2_lm_head;                 // FITQ 2.0 `packed` / `plain8` / `exact` [V / tp, H]
     HcWeights  final_hc;                         // model.language_model.hyper_connection_mixer
     std::vector<Qwen4LayerViews> layers;         // num_hidden_layers
     // MTP (qwen4_mtp, Slice D2b)
@@ -870,19 +896,24 @@ private:
     // exact EXL3 lm_head HeadScreen (group-32 4-bit + optional 2-bit screening tables + workspace)
     DeviceView ehs_q4, ehs_gscale, ehs_beta, ehs_srow, ehs_wl2, ehs_q2, ehs_beta2, ehs_ws;
     DeviceView am_ids, am_vals;                            // I32 / F32 [logits_rows]
-        // FITQ dense scratch (carved only when cfg.is_fitq; rows = max(max_tokens, logits_rows)):
+        // FITQ dense scratch (carved when cfg.is_fitq or cfg.is_fitq2; rows = max(max_tokens, logits_rows)):
         //   fitq_a_i8 I8 [rows, fitq_max_k_] | fitq_amax F32 [rows] | fitq_suma I32 [rows] | fitq_splitk I32 (fixed)
+        //   FITQ 2.0 block-128 A8: fitq2_scale_blk F32 [rows, fitq2_max_blks_] | fitq2_wsuma F32 [rows]
         DeviceView fitq_a_i8, fitq_amax, fitq_suma, fitq_splitk;
+        DeviceView fitq2_scale_blk, fitq2_wsuma;
         // [P31W3] Optional hipBLASLt I8xI8->I32 prefill workspace + signed weight cache (startup-only, zero runtime alloc).
         DeviceBuffer                                  fitq_p31_ws;
         std::unordered_map<const void*, DeviceBuffer> fitq_p31_w_s8;
-        // FITQ routed-MoE scratch (MoE union; carved only when cfg.is_fitq; P = max_tokens * topk pairs):
+        // FITQ routed-MoE scratch (MoE union; carved when cfg.is_fitq or cfg.is_fitq2; P = max_tokens * topk pairs):
         //   mid_bf16 BF16 [P, I] | mid_i8 I8 [P, I] | mid_amax F32 [P] | mid_suma I32 [P]
         //   a_sorted I8 [P, H] | amax_sorted F32 [P] | suma_sorted I32 [P] | wts_sorted F32 [P]
         //   pair_pos I32 [P] | src_pair I32 [P] | exp_cnt I32 [E] | exp_off I32 [E+1]
-        //   ypair BF16 [P, H] | moe_splitk I32 (fixed, SIMT split-K w2 + combine, T <= 5)
+        //   ypair BF16 [P, H] | moe_splitk I32 (fixed, SIMT split-K w2 + combine / tile_ws)
+        //   FITQ 2.0 block-128 A8: mid_scale_blk / mid_wsuma / scale_blk_sorted / wsuma_sorted (all F32)
         DeviceView fitq_moe_mid_bf16, fitq_moe_mid_i8, fitq_moe_mid_amax, fitq_moe_mid_suma;
+        DeviceView fitq2_moe_mid_scale_blk, fitq2_moe_mid_wsuma;
         DeviceView fitq_moe_a_sorted, fitq_moe_amax_sorted, fitq_moe_suma_sorted, fitq_moe_wts_sorted;
+        DeviceView fitq2_moe_scale_blk_sorted, fitq2_moe_wsuma_sorted;
         DeviceView fitq_moe_pair_pos, fitq_moe_src_pair, fitq_moe_exp_cnt, fitq_moe_exp_off;
         DeviceView fitq_moe_ypair, fitq_moe_splitk;
         // EXL3 dense scratch (carved only when cfg.is_exl3; PERSISTENT, never inside a phase union because
@@ -942,6 +973,7 @@ private:
     Status init_devices(std::span<HipDevice* const> devices);
     Status init_weights();
     Status init_weights_fitq();
+    Status init_weights_fitq2();
     void   init_fitq_p31_blaslt();
     Status init_weights_exl3();
     Status resolve_views(uint32_t r);
@@ -989,6 +1021,12 @@ private:
     Status linear_fitq(uint32_t r, const DeviceView& x, const Qwen4FitqLinear& w, const DeviceView& y, uint32_t m,
                        bool out_is_f32, bool rows_exact, bool reuse_quant = false,
                        const DeviceView* y2 = nullptr, uint32_t split_n = 0u);
+    // FITQ 2.0 MoE compute phase (block-128 A8, FP32 `s_row`, 15-code heterogeneous `input_major` experts).
+    Status fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
+    // y[m, rows] = x[m, cols] @ w^T for a FITQ 2.0 packed / plain8 / exact matrix on rank r's stream.
+    Status linear_fitq2(uint32_t r, const DeviceView& x, const Qwen4Fitq2Linear& w, const DeviceView& y, uint32_t m,
+                        bool out_is_f32, bool rows_exact, bool reuse_quant = false,
+                        const DeviceView* y2 = nullptr, uint32_t split_n = 0u);
     // EXL3 MoE compute phase (hc_collapse -> router -> routed trellis experts + quantized shared expert into `rt`/`y`).
     Status exl3_moe_compute(uint32_t r, const Qwen4LayerViews& L, const Qwen4LayerExec& ex);
     // y[m, N] = x[m, K] @ w^T for an EXL3 trellis / exact matrix. `rows_exact` (or m < exl3_wmma_min_m()):
@@ -1001,6 +1039,8 @@ private:
     Status fitq_embed_lookup(uint32_t r, uint32_t T);
     Status fitq_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
     Status fitq_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4FitqLinear* out);
+    Status fitq2_bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
+    Status fitq2_lin(uint32_t r, const std::string& name, uint64_t rows, uint64_t cols, Qwen4Fitq2Linear* out);
     Status head_rank(uint32_t r, bool mtp, std::span<const uint32_t> rows, uint32_t row_offset, bool rows_exact,
                      bool greedy_hs, bool hc_rows_exact);
     Status build_head_screen(uint32_t r);
@@ -1026,6 +1066,7 @@ private:
     Qwen4Config                             cfg_;
     std::vector<Qwen4DeviceWeights>         weights_;     // safetensors checkpoints
     std::vector<Qwen4FitqDeviceWeights>     fitq_;        // FITQ checkpoints (owns the slabs every FITQ view points into)
+    std::vector<Qwen4Fitq2DeviceWeights>    fitq2_;       // FITQ 2.0 checkpoints (owns the slabs every FITQ2 view points into)
     std::vector<Qwen4Exl3DeviceWeights>     exl3_;        // EXL3 checkpoints (owns the slabs every EXL3 view points into)
     std::vector<std::vector<DeviceBuffer>>  converted_;  // per rank: F32 -> BF16 converted small tensors
     std::vector<DeviceBuffer>               hc_i8_slabs_; // per rank: INT8 shadow weights + scales for mHC Class X
@@ -1071,7 +1112,9 @@ private:
     bool     has_qsa_ = false;
     bool     has_mtp_ = false;
     std::string fitq_file_;                // resolved `.fitq` path (FITQ only)
-    uint32_t fitq_max_k_ = 0;              // FITQ: max K (cols) over every quantized matrix (>= H)
+    std::string fitq2_dir_;                // resolved FITQ 2.0 checkpoint dir (FITQ 2.0 only)
+    uint32_t fitq_max_k_ = 0;              // FITQ / FITQ 2.0: max K (cols) over every quantized matrix (>= H)
+    uint32_t fitq2_max_blks_ = 1;          // FITQ 2.0: max `K / b_a8` blocks per token row over all quantized matrices
     // EXL3 scratch geometry (filled by scan_exl3_dims() after resolve_views, identical across ranks):
     uint32_t exl3_max_k_ = 0;              // max K over every EXL3 matrix (incl. lm_head)
     uint32_t exl3_max_n_ = 0;              // max N over every non-lm_head matrix
