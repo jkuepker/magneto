@@ -3609,3 +3609,147 @@ int32_t launch_dflash_kv_rope_ring_layers_p19(void* hip_stream, const void* kv_i
 }
 
 } // namespace magneto::qwen4::k_dflash_p19
+
+namespace magneto::qwen4::k_dflash_short {
+namespace {
+
+constexpr float kShortU8ToNorm = 2.0f / 255.0f;
+constexpr float kShortStep     = 2.0f / (255.0f * 15.0f);
+
+template <uint32_t kM>
+__global__ __launch_bounds__(256) void k_exl3_q4_short_logits_f32(const uint16_t* __restrict__ x_rot_f16,
+                                                                  const uint32_t* __restrict__ q4_u32,
+                                                                  const uint16_t* __restrict__ gscale_u16,
+                                                                  const float* __restrict__ srow_f32,
+                                                                  float* __restrict__ out_logits_f32,
+                                                                  uint32_t V_short, uint32_t K) {
+    static_assert(kM >= 1u && kM <= 8u, "kM in [1, 8]");
+    __shared__ uint16_t s_x[kM][256];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wid   = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t rbase = blockIdx.x * 8u;
+    if (rbase >= V_short) return;  // block-uniform early exit (stall-padding blocks)
+
+    const uint32_t r      = rbase + wid;
+    const bool     r_ok   = r < V_short;
+    const uint32_t G      = K >> 5;
+    const uint32_t g_loc  = lane >> 2;
+    const uint32_t w_idx  = lane & 3u;
+    const uint32_t x_loc  = (g_loc << 5) + (w_idx << 3);
+
+    float acc[kM];
+#pragma unroll
+    for (uint32_t m = 0u; m < kM; ++m) acc[m] = 0.0f;
+
+    const uint64_t q4_row_off = static_cast<uint64_t>(r) * (static_cast<uint64_t>(G) * 4u);
+    const uint64_t gs_row_off = static_cast<uint64_t>(r) * static_cast<uint64_t>(G);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 256u) {
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            s_x[m][tid] = x_rot_f16[static_cast<uint64_t>(m) * K + k0 + tid];
+        }
+        k_dflash_q8::lds_barrier();
+
+        if (r_ok) {
+            const uint32_t g    = (k0 >> 5) + g_loc;
+            const uint32_t wpk  = q4_u32[q4_row_off + static_cast<uint64_t>(g) * 4u + w_idx];
+            const uint32_t gs   = static_cast<uint32_t>(gscale_u16[gs_row_off + g]);
+            const float    lo_r = static_cast<float>(gs & 0xFFu) * kShortU8ToNorm - 1.0f;
+            const float    step = static_cast<float>(gs >> 8) * kShortStep;
+
+            const float w0 = fmaf(static_cast<float>(wpk & 0xFu), step, lo_r);
+            const float w4 = fmaf(static_cast<float>((wpk >> 4) & 0xFu), step, lo_r);
+            const float w1 = fmaf(static_cast<float>((wpk >> 8) & 0xFu), step, lo_r);
+            const float w5 = fmaf(static_cast<float>((wpk >> 12) & 0xFu), step, lo_r);
+            const float w2 = fmaf(static_cast<float>((wpk >> 16) & 0xFu), step, lo_r);
+            const float w6 = fmaf(static_cast<float>((wpk >> 20) & 0xFu), step, lo_r);
+            const float w3 = fmaf(static_cast<float>((wpk >> 24) & 0xFu), step, lo_r);
+            const float w7 = fmaf(static_cast<float>((wpk >> 28) & 0xFu), step, lo_r);
+
+#pragma unroll
+            for (uint32_t m = 0u; m < kM; ++m) {
+                float s = acc[m];
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 0u])), w0, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 1u])), w1, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 2u])), w2, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 3u])), w3, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 4u])), w4, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 5u])), w5, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 6u])), w6, s);
+                s = fmaf(__half2float(__ushort_as_half(s_x[m][x_loc + 7u])), w7, s);
+                acc[m] = s;
+            }
+        }
+        k_dflash_q8::lds_barrier();
+    }
+
+    if (r_ok) {
+        const float sr = srow_f32[r];
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            float sum = acc[m];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+            if (lane == 0u) out_logits_f32[static_cast<uint64_t>(m) * V_short + r] = sum * sr;
+        }
+    }
+}
+
+uint32_t short_grid_avoid_stall(uint32_t gx) noexcept {
+    // 8 waves/block: avoid 2048*k +- 64 waves (256*k +- 8 blocks).
+    const uint32_t rem = gx & 255u;
+    if (gx >= 248u && (rem <= 8u || rem >= 248u)) return ((gx + 255u) & ~255u) + 12u;
+    return gx;
+}
+
+template <uint32_t kM>
+hipError_t launch_m(hipStream_t st, const uint16_t* x, const uint32_t* q4, const uint16_t* gs, const float* sr,
+                    float* out, uint32_t V_short, uint32_t K) {
+    const uint32_t gx = short_grid_avoid_stall((V_short + 7u) / 8u);
+    hipLaunchKernelGGL((k_exl3_q4_short_logits_f32<kM>), dim3(gx), dim3(256u), 0, st, x, q4, gs, sr, out, V_short, K);
+    return hipGetLastError();
+}
+
+} // namespace
+
+int32_t launch_exl3_q4_short_logits_f32(void* hip_stream, const void* x_rot_f16, const void* q4_data,
+                                        const void* gscale_u16, const void* srow_f32, void* out_logits_f32,
+                                        uint32_t M, uint32_t V_short, uint32_t K) {
+    if (M == 0u || V_short == 0u) return 0;
+    if (x_rot_f16 == nullptr || q4_data == nullptr || gscale_u16 == nullptr || srow_f32 == nullptr ||
+        out_logits_f32 == nullptr || M > 16u || K == 0u || (K & 255u) != 0u) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipStream_t     st = static_cast<hipStream_t>(hip_stream);
+    const uint16_t* x  = static_cast<const uint16_t*>(x_rot_f16);
+    const uint32_t* q4 = static_cast<const uint32_t*>(q4_data);
+    const uint16_t* gs = static_cast<const uint16_t*>(gscale_u16);
+    const float*    sr = static_cast<const float*>(srow_f32);
+    float*          y  = static_cast<float*>(out_logits_f32);
+
+    uint32_t off = 0u;
+    while (off < M) {
+        const uint32_t mc = (M - off >= 8u) ? 8u : (M - off);
+        hipError_t     e  = hipSuccess;
+        const uint16_t* xm = x + static_cast<uint64_t>(off) * K;
+        float*          ym = y + static_cast<uint64_t>(off) * V_short;
+        switch (mc) {
+            case 1u: e = launch_m<1u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 2u: e = launch_m<2u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 3u: e = launch_m<3u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 4u: e = launch_m<4u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 5u: e = launch_m<5u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 6u: e = launch_m<6u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            case 7u: e = launch_m<7u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+            default: e = launch_m<8u>(st, xm, q4, gs, sr, ym, V_short, K); break;
+        }
+        if (e != hipSuccess) return static_cast<int32_t>(e);
+        off += mc;
+    }
+    return 0;
+}
+
+} // namespace magneto::qwen4::k_dflash_short

@@ -11149,6 +11149,55 @@ int main() {
     CHECK(qwen4_p33_mhc_wmma_dec_gpu_test());
     CHECK(qwen4_p33_fitq_moe_dec_gpu_test());
 
+    // Enigma-labz 1-pass sampled QSA block top-k cutoff (`k_qsa_select_cutoff`): 0-bit-diff vs `k_qsa_select` across
+    // uniform, peaked, heavy ties, all-equal (fallback), adversarial anti-sample (fallback), and L<=2051 exact-dense.
+    {
+        std::printf("[enigma-qsa] 1-pass sampled QSA cutoff 0-bit-diff parity test\n");
+        Rng r(0x20261226ULL);
+        const std::vector<uint32_t> n_groups_list = {512u, 513u, 2048u, 2049u, 4096u, 8192u, 16384u, 32768u};
+        for (uint32_t ng : n_groups_list) {
+            const uint32_t T = 6u;
+            const uint32_t L = ng * 4u + 2u;
+            std::vector<int32_t> pos(T, static_cast<int32_t>(L - 1u));
+            std::vector<int32_t> slot(T, 0);
+            std::vector<float>   scores(size_t(T) * ng, 0.0f);
+            // Row 0: uniform random
+            for (uint32_t g = 0; g < ng; ++g) scores[0 * ng + g] = static_cast<float>(r.uni(-5.0, 5.0));
+            // Row 1: heavy-tail / peaked
+            for (uint32_t g = 0; g < ng; ++g) scores[1 * ng + g] = (g % 37u == 0u) ? 10.0f + float(g) * 1e-4f : -1.0f;
+            // Row 2: heavy ties at cutoff
+            for (uint32_t g = 0; g < ng; ++g) scores[2 * ng + g] = float(g % 7u);
+            // Row 3: all identical (forces count > CAP fallback)
+            for (uint32_t g = 0; g < ng; ++g) scores[3 * ng + g] = 1.25f;
+            // Row 4: adversarial anti-sample (low values at strided sample points, high elsewhere)
+            for (uint32_t g = 0; g < ng; ++g) scores[4 * ng + g] = (g % 8u == 0u) ? -100.0f : 5.0f + float(g % 13u);
+            // Row 5: L <= 2051 exact-dense check on row 5
+            pos[5] = 2050; // L = 2051 -> exact dense [0..2050]
+
+            auto dpos = dup(pos), dslot = dup(slot), dsc = dup(scores);
+            auto dsel_ref = dalloc(T * kSelStride * 4u), dcnt_ref = dalloc(T * 4u);
+            auto dsel_cut = dalloc(T * kSelStride * 4u), dcnt_cut = dalloc(T * 4u);
+            CHECK_OK(qwen4_launch_qsa_select_ref_for_test(*gpu.st, dpos.view(), dslot.view(), dsc.view(), ng, T,
+                                                          dsel_ref.view(), dcnt_ref.view()));
+            CHECK_OK(qwen4_launch_qsa_select_cutoff_for_test(*gpu.st, dpos.view(), dslot.view(), dsc.view(), ng, T,
+                                                             dsel_cut.view(), dcnt_cut.view()));
+            sync();
+            auto sref = dl<int32_t>(dsel_ref.view(), T * kSelStride), cref = dl<int32_t>(dcnt_ref.view(), T);
+            auto scut = dl<int32_t>(dsel_cut.view(), T * kSelStride), ccut = dl<int32_t>(dcnt_cut.view(), T);
+            for (uint32_t t = 0; t < T; ++t) {
+                CHECK(ccut[t] == cref[t]);
+                const uint32_t n = static_cast<uint32_t>(std::max(0, cref[t]));
+                for (uint32_t i = 0; i < n; ++i) {
+                    CHECK(scut[t * kSelStride + i] == sref[t * kSelStride + i]);
+                }
+            }
+            // Verify L <= 2051 exact dense invariant on row 5.
+            CHECK(ccut[5] == 2051);
+            for (int32_t i = 0; i < 2051; ++i) CHECK(scut[5 * kSelStride + size_t(i)] == i);
+        }
+        std::printf("  ok   1-pass sampled QSA cutoff 0-bit-diff PASS across ng=512..32768 + exact-dense L<=2051\n");
+    }
+
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures != 0) {

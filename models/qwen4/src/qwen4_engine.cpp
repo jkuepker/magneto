@@ -113,6 +113,7 @@
 #include "magneto/types.hpp"
 
 #include "../../../core/runtime/scheduler.hpp"
+#include "qwen4_sampled_window.hpp"
 #include "../../../core/runtime/suffix_automaton.hpp"
 
 #include <algorithm>
@@ -350,6 +351,9 @@ struct Seq {
     Qwen4P28Hold      p28_hold{};        // [P28] copy_hold hysteresis (reset with the request)
     Qwen4P29SlotAcc   p29_acc{};         // [P29] per-slot acceptance EMA (MAGNETO_Q4_DF_ADAPT_CUT_P29)
     Qwen4P29CopyCool  p29_cool{};        // [P29] >7-row copy cooldown (MAGNETO_Q4_DF_COPY_HYB_P29)
+    Qwen4RareTokenEma  rare_ema{};       // short-vocab DFlash-2 head EMA (COMMON_IDS = 98304, fallback > 0.03)
+    Qwen4SampledWindow sampled_win{};    // T > 0 SampledWindow causal draft-length controller
+    uint64_t           draft_rng = 0;    // independent RNG for T > 0 draft draws (never touches target `rng`)
     RequestMetrics    m;
     Clock::time_point t_admit;
     Clock::time_point t_first;
@@ -999,10 +1003,14 @@ private:
         uint32_t                                   tok_off = 0;  // first token row inside the forward
         uint32_t                                   row0 = std::numeric_limits<uint32_t>::max();
         std::optional<SamplingParams>              eff;     // min_tokens stop-token mask
+        bool                                       sampled_spec = false;  // T > 0 SampledWindow speculative verify
+        std::array<Qwen4SparseDist16, kQ4MaxVerifyRows> sampled_q{};      // sharpened draft distributions q_0..q_{m-1}
+        Clock::time_point                          sampled_t0{};          // step timing start for SampledWindow cost EMA
     };
     struct RowSpec {
         const SamplingParams* p;
         uint64_t*             rng;
+        bool                  skip = false;  // sampled_spec rows verified via exact rejection sampling
     };
 
     uint32_t prefill_chunk() const noexcept {
@@ -1133,6 +1141,7 @@ private:
             const uint32_t gen = ++s.completion;
             used.push_back(t);
             s.gen_tokens.push_back(t);
+            s.rare_ema.observe(t);
             if (s.pl_on) s.pl_hist.push_back(t);  // capacity reserved at admission (no reallocation while serving)
             s.anchor = t;
             fin = finish_reason_of(s, t, gen);
@@ -1323,11 +1332,14 @@ private:
         const bool     spec   = runtime_spec_.load(std::memory_order_relaxed);
         const bool     greedy = !(s.req.sampling.temperature > 0.0f);
         const uint32_t smax   = spec_max_batch();
+        s.draft_rng           = s.rng ^ 0x85EBCA6BULL;
+        s.rare_ema.reset();
+        s.sampled_win.reset();
         s.use_mtp             = qwen4_request_spec_allowed(spec, mtp_ != nullptr, greedy, admit_demand_, smax);
         s.use_suffix          = qwen4_request_spec_allowed(spec, !suffix_.empty(), greedy, admit_demand_, smax);
-        // DFlash2 only drafts for greedy requests at low load (spec batches are <= spec_max_batch() sequences): above
-        // that the draft KV would have to be ingested for nothing, and a missed ingest cannot be recovered.
-        s.use_dflash          = qwen4_request_spec_allowed(spec, dflash_ != nullptr, greedy, admit_demand_, smax);
+        // DFlash2 drafts for greedy requests at low load, AND for T > 0 requests when SampledWindow is enabled.
+        const bool     df_temp_ok = greedy || (qwen4_sampled_window_enabled() && s.req.sampling.logit_bias.empty());
+        s.use_dflash          = qwen4_request_spec_allowed(spec, dflash_ != nullptr, df_temp_ok, admit_demand_, smax);
         if (mtp_) mtp_->rollback_slot(slot, 0u);
         if (p29_pf_meta_.valid && p29_pf_meta_.slot == slot) drain_p29_prefetch();
         if (dflash_) dflash_->reset_slot_index(slot);
@@ -1402,10 +1414,10 @@ private:
         const size_t n = rowspec_.size();
         sampled_.assign(n, 0);
         bool any_plain = false;
-        for (const RowSpec& r : rowspec_) any_plain = any_plain || is_plain_greedy(*r.p);
+        for (const RowSpec& r : rowspec_) any_plain = any_plain || (!r.skip && is_plain_greedy(*r.p));
         if (any_plain) Q4E_TRY(graph_->greedy(std::span<int32_t>(sampled_.data(), n)));
         for (size_t r = 0; r < n; ++r) {
-            if (is_plain_greedy(*rowspec_[r].p)) continue;
+            if (rowspec_[r].skip || is_plain_greedy(*rowspec_[r].p)) continue;
             Q4E_TRY(graph_->sample_row(uint32_t(r), *rowspec_[r].p, rowspec_[r].rng, &sampled_[r]));
         }
         return Status::Ok();
@@ -1590,7 +1602,6 @@ private:
         Seq&                  s  = *it.s;
         const SamplingParams& sp = s.req.sampling;
         if (!(s.use_mtp || s.use_suffix || s.use_dflash)) return;
-        if (sp.temperature > 0.0f) return;                  // greedy only (exact T=0 parity)
         if (!sp.ignore_eos && s.completion + 1u < sp.min_tokens) return;  // stop-token masking active
         const uint32_t remaining = sp.max_tokens > s.completion ? sp.max_tokens - s.completion : 0u;
         const uint32_t room      = cfg_.max_model_len > it.L + 1u ? cfg_.max_model_len - it.L - 1u : 0u;
@@ -1600,10 +1611,52 @@ private:
         if (h_cap == 0u) return;
         it.hybrid_cap = h_cap;
 
+        // T > 0 SampledWindow speculative drafting via DFlash-2 (exact rejection verification in step_decode).
+        if (sp.temperature > 0.0f) {
+            if (!(s.use_dflash && qwen4_sampled_window_enabled() && sp.logit_bias.empty() && m_cap > 0u)) return;
+            if (dflash_->kv_len(s.slot) < it.L) {
+                dflash_failed(s);
+                return;
+            }
+            drain_p29_prefetch();
+            dflash_->set_short_vocab(!s.rare_ema.needs_full_vocab());
+            it.sampled_t0 = Clock::now();
+            Qwen4DFlashDraft cands{};
+            const uint32_t   k_req = std::min<uint32_t>(m_cap, dflash_->config().block_size - 1u);
+            if (!dflash_->propose_sampled_cands(s.slot, s.anchor, it.L, k_req, &cands).ok()) {
+                dflash_failed(s);
+                return;
+            }
+            const float    sc    = dflash_->config().softcap > 0.0f ? dflash_->config().softcap : 0.0f;
+            const uint32_t vocab = graph_->config().vocab_size;
+            s.sampled_win.start(cands.cand_rows);
+            uint32_t n_sw = 0u;
+            for (uint32_t j = 0u; j < cands.cand_rows; ++j) {
+                const int32_t* row_ids = cands.cand_ids.data() + size_t(j) * Qwen4DFlashDrafter::kTopK;
+                const float*   row_lgs = cands.cand_logits.data() + size_t(j) * Qwen4DFlashDrafter::kTopK;
+                const float    p_max   = qwen4_untempered_max_prob(row_ids, row_lgs, Qwen4DFlashDrafter::kTopK, sc, vocab);
+                if (!s.sampled_win.draw(p_max)) break;
+                const Qwen4SparseDist16 q = qwen4_build_sharpened_nucleus(
+                    row_ids, row_lgs, Qwen4DFlashDrafter::kTopK, sp.temperature, sp.top_p, sp.top_k, sp.min_p, sc, vocab);
+                if (q.count == 0u) break;
+                const int32_t tok = q.sample(&s.draft_rng);
+                if (tok < 0 || static_cast<uint32_t>(tok) >= vocab) break;
+                it.tok[1u + n_sw]   = tok;
+                it.sampled_q[n_sw]  = q;
+                ++n_sw;
+            }
+            it.m            = n_sw;
+            it.dflash_m     = n_sw;
+            it.dflash_ok    = n_sw;
+            it.sampled_spec = true;
+            return;
+        }
+
         std::array<int32_t, kMaxDraftTokens> buf{};
         uint32_t                             n = 0;
         bool                                 suffix = false;
         if (s.use_dflash) {
+            dflash_->set_short_vocab(!s.rare_ema.needs_full_vocab());
             // Synchronous per-slot block proposal (greedy; requests with T > 0 never get use_dflash). Needs every
             // position < L ingested (no hole), which dflash_failed() guarantees by dropping the request otherwise.
             const uint32_t k      = std::min(m_cap, mtp_m_sel_);
@@ -2475,7 +2528,48 @@ private:
             for (Item& it : items_) {
                 if (it.m == 0u) continue;
                 it.m = std::min({it.m, budget, scratch_left});
-                if (it.tree) {
+                if (it.sampled_spec) {
+                    // Exact speculative rejection sampling (SampledWindow, T > 0): zero bias vs target distribution p.
+                    const SamplingParams& sp = it.eff ? *it.eff : s.req.sampling;
+                    const uint32_t        V  = graph_->config().vocab_size;
+                    std::vector<float>    lg_raw(V), lg_work;
+                    std::vector<int32_t>  tids;
+                    std::vector<double>   tprobs;
+                    bool                  rejected = false;
+                    bool                  ver_err  = false;
+                    for (uint32_t j = 0u; j < it.m; ++j) {
+                        Status ls = graph_->logits_row(it.row0 + j, lg_raw);
+                        if (!ls.ok()) {
+                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
+                            fail_seq(s, ls);
+                            ver_err = true;
+                            break;
+                        }
+                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
+                        bool    acc_j = false;
+                        int32_t tok_j = 0;
+                        qwen4_rejection_verify_step(it.tok[1u + j], it.sampled_q[j], tids, tprobs, &s.rng, &acc_j, &tok_j);
+                        out[n_out++] = tok_j;
+                        if (acc_j) {
+                            ++a;
+                        } else {
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (ver_err) continue;
+                    if (!rejected) {
+                        Status ls = graph_->logits_row(it.row0 + it.m, lg_raw);
+                        if (!ls.ok()) {
+                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
+                            fail_seq(s, ls);
+                            continue;
+                        }
+                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
+                        out[n_out++] = qwen4_sample_from_dist(tids, tprobs, &s.rng);
+                    }
+                    s.sampled_win.record_outcome(a, ms_since(it.sampled_t0));
+                } else if (it.tree) {
                     // [P25] a node prefix of a topological tree is a tree; alternatives (after the chain) go first. With no
                     // alternative left the window is a chain prefix: back to the linear verify.
                     // [P27-A] a P27 tree exists only at its prewarmed node count: a truncated one verifies its chain linearly.
@@ -2549,7 +2643,7 @@ private:
         for (uint32_t r = 0; r < res.num_logit_rows; ++r) {
             Item& it = items_[res.rows[r].seq];
             if (it.row0 == std::numeric_limits<uint32_t>::max()) it.row0 = r;
-            rowspec_.push_back(RowSpec{it.eff ? &*it.eff : &it.s->req.sampling, &it.s->rng});
+            rowspec_.push_back(RowSpec{it.eff ? &*it.eff : &it.s->req.sampling, &it.s->rng, it.sampled_spec && it.m > 0u});
         }
         st = sample_all();
         if (!st.ok()) {
@@ -2573,7 +2667,48 @@ private:
             uint32_t       n_out = 0;
             if (it.m > 0u) {
                 Qwen4TreeWalk tw{};
-                if (it.tree) {
+                if (it.sampled_spec) {
+                    // Exact speculative rejection sampling (SampledWindow, T > 0): zero bias vs target distribution p.
+                    const SamplingParams& sp = it.eff ? *it.eff : s.req.sampling;
+                    const uint32_t        V  = graph_->config().vocab_size;
+                    std::vector<float>    lg_raw(V), lg_work;
+                    std::vector<int32_t>  tids;
+                    std::vector<double>   tprobs;
+                    bool                  rejected = false;
+                    bool                  ver_err  = false;
+                    for (uint32_t j = 0u; j < it.m; ++j) {
+                        Status ls = graph_->logits_row(it.row0 + j, lg_raw);
+                        if (!ls.ok()) {
+                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
+                            fail_seq(s, ls);
+                            ver_err = true;
+                            break;
+                        }
+                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
+                        bool    acc_j = false;
+                        int32_t tok_j = 0;
+                        qwen4_rejection_verify_step(it.tok[1u + j], it.sampled_q[j], tids, tprobs, &s.rng, &acc_j, &tok_j);
+                        out[n_out++] = tok_j;
+                        if (acc_j) {
+                            ++a;
+                        } else {
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (ver_err) continue;
+                    if (!rejected) {
+                        Status ls = graph_->logits_row(it.row0 + it.m, lg_raw);
+                        if (!ls.ok()) {
+                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
+                            fail_seq(s, ls);
+                            continue;
+                        }
+                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
+                        out[n_out++] = qwen4_sample_from_dist(tids, tprobs, &s.rng);
+                    }
+                    s.sampled_win.record_outcome(a, ms_since(it.sampled_t0));
+                } else if (it.tree) {
                     // [P25] greedy tree walk: accept the child matching the target's argmax after the current node, emit the
                     // target's own tokens only (accepted path tokens == target argmaxes, then the bonus) => T = 0 parity.
                     tw = qwen4_tree_greedy_walk(it.tree_spec, it.tok.data(), sampled_.data() + it.row0);

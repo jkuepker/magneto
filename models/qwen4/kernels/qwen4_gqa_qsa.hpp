@@ -31,4 +31,21 @@ int      qwen4_gqa_get_qsa_t16_p29w6_override_for_test() noexcept;
 uint64_t qwen4_gqa_qsa_t16_p29w6_launches_for_test() noexcept;           // T >= 16 fused P22 enqueues through the P29W6 slot
 void     qwen4_gqa_reset_qsa_t16_p29w6_launches_for_test() noexcept;
 
+// ---- MAGNETO_Q4_QSA_CUTOFF_1PASS (default 1, "0" disables) ---------------------------------------------------------------------------
+// 1-pass sampled QSA block top-k cutoff kernel (`k_qsa_select_cutoff`): for n_c > 2048 (ctx > 8192) and n_c <= 131072, samples
+// min(n_c / 8, 4096) scores to pick a 4.5-sigma cutoff guess, compacts `key >= guess` in one 4x-unrolled wave32-ballot pass into
+// LDS (cap 2048), runs exact 4-pass radix select + position-ordered bitmap compaction (0-bit-diff vs `k_qsa_select`), and falls back
+// seamlessly to `qsa_select_opt_row` whenever `count < K || count > 2048 || n_c > 131072`. `L <= 2051` exact-dense invariant unchanged.
+bool     qwen4_qsa_cutoff_1pass_enabled() noexcept;
+void     qwen4_qsa_set_cutoff_1pass_override_for_test(int mode) noexcept;  // -1 = env/default (1), 0 = off, other = on (stored 1)
+int      qwen4_qsa_get_cutoff_1pass_override_for_test() noexcept;
+uint64_t qwen4_qsa_cutoff_1pass_launches_for_test() noexcept;
+void     qwen4_qsa_reset_cutoff_1pass_launches_for_test() noexcept;
+
+// Direct test launchers (return 0 on hipSuccess, else hipError_t int): compare `k_qsa_select_cutoff` against `k_qsa_select` directly.
+int qwen4_launch_qsa_select_ref_for_test(void* stream, const void* tok_pos, const void* tok_slot, const void* scores,
+                                         uint32_t max_groups, void* sel, void* sel_count, uint32_t T) noexcept;
+int qwen4_launch_qsa_select_cutoff_for_test(void* stream, const void* tok_pos, const void* tok_slot, const void* scores,
+                                            uint32_t max_groups, void* sel, void* sel_count, uint32_t T) noexcept;
+
 } // namespace magneto::qwen4

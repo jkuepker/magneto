@@ -1851,6 +1851,280 @@ __global__ __launch_bounds__(kSelThreads) void k_qsa_select_opt(const int32_t* _
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// 1-pass sampled QSA block top-k cutoff (`MAGNETO_Q4_QSA_CUTOFF_1PASS`, default 1):
+//   - Preserves `L <= 2051` exact-dense invariant verbatim.
+//   - For `n_c <= 131072`: samples `min(n_c / 8, 4096)` scores when `n_c > 2048` (else `guess = 0`), finds a 4.5-sigma
+//     cutoff `guess`, runs ONE 4x-unrolled global scan with wave32 ballot compaction (`v >= guess`, `g != forced`) into
+//     LDS `VALUES[2048] + IDS[2048]`. If `K <= count <= 2048`, runs exact 4-pass radix select on the candidates in LDS and
+//     reconstructs the exact ascending-group selection (`> thr`, lowest `m_ties` ties at `== thr`, plus `forced`) via a
+//     position bitmap in LDS — 0-bit-diff vs `k_qsa_select`.
+//   - Whenever `count < K || count > 2048 || n_c > 131072 || K == 0`: falls back seamlessly to `qsa_select_opt_row<false>`,
+//     reusing `s_pool[0..4095]` as `s_keys`. LDS-only barriers (`q4_lds_barrier`, `g_inv=0`), `PRIV=0, VSP=0, SSP=0`.
+// ---------------------------------------------------------------------------------------------------------
+constexpr uint32_t kSelCutoffCap      = 2048u;
+constexpr uint32_t kSelCutoffBitWords = 4096u;  // covers n_c <= 131,072 groups (524K ctx)
+constexpr uint32_t kSelCutoffPoolVals = 4096u;
+constexpr uint32_t kSelCutoffPoolIds  = 6144u;
+constexpr uint32_t kSelCutoffPoolSize = 8192u;
+static_assert(kSelCutoffPoolSize >= kSelLdsCap, "s_pool must fit fallback s_keys[kSelLdsCap]");
+
+// 4-pass MSB-first 8-bit descending radix select over `vals[0..count)` in LDS (returns 1-based `k_rank`-th largest).
+// Precondition & postcondition: `s_hist[0..255]` is all zeros (cleared on read-out before each barrier).
+__device__ __forceinline__ uint32_t qsa_lds_radix_select_desc(const uint32_t* vals, uint32_t count, uint32_t k_rank,
+                                                              uint32_t (&s_hist)[256], uint32_t (&wtot)[kSelWaves],
+                                                              uint32_t (&s_rsel)[2]) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid  = tid >> 5;
+    uint32_t       prefix = 0u;
+    uint32_t       mask   = 0u;
+    uint32_t       k_rem  = k_rank;
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = 24u - 8u * pass;
+        for (uint32_t i = tid; i < count; i += kSelThreads) {
+            const uint32_t v = vals[i];
+            if ((v & mask) == prefix) atomicAdd(&s_hist[(v >> shift) & 0xFFu], 1u);
+        }
+        q4_lds_barrier();
+        const uint32_t digit = 255u - tid;
+        const uint32_t h     = s_hist[digit];
+        s_hist[digit]        = 0u;
+        const uint32_t excl  = wave32_excl_scan_u32(h, lane);
+        if (lane == 31u) wtot[wid] = excl + h;
+        q4_lds_barrier();
+        uint32_t before = 0u;
+        uint32_t total  = 0u;
+#pragma unroll
+        for (uint32_t i = 0u; i < kSelWaves; ++i) {
+            before += (i < wid) ? wtot[i] : 0u;
+            total  += wtot[i];
+        }
+        const uint32_t cum_excl = before + excl;
+        if (cum_excl < k_rem && k_rem <= cum_excl + h) {
+            s_rsel[0] = digit;
+            s_rsel[1] = k_rem - cum_excl;
+        }
+        q4_lds_barrier();
+        if (total < k_rem) return 0u;
+        prefix |= s_rsel[0] << shift;
+        mask   |= 0xFFu << shift;
+        k_rem   = s_rsel[1];
+    }
+    return prefix;
+}
+
+__device__ __forceinline__ uint32_t qsa_block_excl_scan(uint32_t val, uint32_t (&wtot)[kSelWaves], uint32_t& out_total) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t excl = wave32_excl_scan_u32(val, lane);
+    if (lane == 31u) wtot[wid] = excl + val;
+    q4_lds_barrier();
+    uint32_t before = 0u;
+    uint32_t total  = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kSelWaves; ++i) {
+        before += (i < wid) ? wtot[i] : 0u;
+        total  += wtot[i];
+    }
+    q4_lds_barrier();
+    out_total = total;
+    return before + excl;
+}
+
+__global__ __launch_bounds__(kSelThreads) void k_qsa_select_cutoff(const int32_t* __restrict__ tok_pos,
+                                                                   const int32_t* __restrict__ tok_slot,
+                                                                   const float* __restrict__ scores, uint32_t max_groups,
+                                                                   int32_t* __restrict__ sel,
+                                                                   int32_t* __restrict__ sel_count) {
+    static_assert(kSelThreads == 256u, "radix select: one histogram bin per thread");
+    __shared__ uint32_t s_pool[kSelCutoffPoolSize];  // 32,768 B (samples/bitmap/fallback s_keys | vals[2048] | ids[2048])
+    __shared__ uint32_t red[kSelWaves];              //     32 B
+    __shared__ uint32_t wtot[2][kSelWaves];          //     64 B
+    __shared__ uint32_t s_hist[256];                 //  1,024 B
+    __shared__ uint32_t s_rsel[2];                   //      8 B
+    __shared__ uint32_t s_tail;                      //      4 B
+    __shared__ uint32_t s_tie_bound;                 //      4 B
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t t    = blockIdx.x;
+    const int32_t  pos  = tok_pos[t];
+    const int32_t  slot = tok_slot[t];
+    int32_t*       out  = sel + uint64_t(t) * kSelCap;
+    if (slot < 0 || pos < 0) {
+        if (tid == 0u) sel_count[t] = 0;
+        return;
+    }
+    const uint32_t L = uint32_t(pos) + 1u;
+    if (L <= kSelCap) {  // exact dense: every causal token (invariant preserved verbatim)
+        for (uint32_t i = tid; i < L; i += kSelThreads) out[i] = int32_t(i);
+        if (tid == 0u) sel_count[t] = int32_t(L);
+        return;
+    }
+    const uint32_t n_c_raw = L / kCmp;
+    const uint32_t n_c     = n_c_raw < max_groups ? n_c_raw : max_groups;
+    const uint32_t forced  = ((L % kCmp) == 0u) ? (n_c_raw - 1u) : 0xFFFFFFFFu;
+    const uint32_t K       = kQ4QsaTopkGroups - ((forced != 0xFFFFFFFFu) ? 1u : 0u);
+    const float*   sc      = scores + uint64_t(t) * max_groups;
+
+    if (K > 0u && n_c <= kSelCutoffBitWords * 32u) {
+        s_hist[tid] = 0u;
+        if (tid == 0u) s_tail = 0u;
+        q4_lds_barrier();
+
+        uint32_t guess = 0u;
+        if (n_c > kSelCutoffCap) {
+            const uint32_t samples = ((n_c >> 3) < kSelCutoffBitWords) ? (n_c >> 3) : kSelCutoffBitWords;
+            for (uint32_t base = 0u; base < samples; base += 4u * kSelThreads) {
+                const uint32_t i0 = base + tid;
+                const uint32_t i1 = i0 + kSelThreads;
+                const uint32_t i2 = i1 + kSelThreads;
+                const uint32_t i3 = i2 + kSelThreads;
+                const float    f0 = (i0 < samples) ? sc[(i0 * n_c) / samples] : 0.0f;
+                const float    f1 = (i1 < samples) ? sc[(i1 * n_c) / samples] : 0.0f;
+                const float    f2 = (i2 < samples) ? sc[(i2 * n_c) / samples] : 0.0f;
+                const float    f3 = (i3 < samples) ? sc[(i3 * n_c) / samples] : 0.0f;
+                if (i0 < samples) s_pool[i0] = score_key(f0);
+                if (i1 < samples) s_pool[i1] = score_key(f1);
+                if (i2 < samples) s_pool[i2] = score_key(f2);
+                if (i3 < samples) s_pool[i3] = score_key(f3);
+            }
+            q4_lds_barrier();
+            const float expected = float(K) * float(samples) / float(n_c);
+            uint32_t    aim      = static_cast<uint32_t>(expected + 4.5f * sqrtf(expected) + 2.0f);
+            if (aim < 1u) aim = 1u;
+            if (aim > samples) aim = samples;
+            guess = qsa_lds_radix_select_desc(s_pool, samples, aim, s_hist, wtot[0], s_rsel);
+        }
+
+        const uint32_t lane_mask_lt = (1u << lane) - 1u;
+        auto           compact_one  = [&](uint32_t g, uint32_t key) __attribute__((always_inline)) {
+            const bool     member  = (g < n_c) && (g != forced) && (key >= guess);
+            const uint32_t mask32  = static_cast<uint32_t>(__ballot(member));
+            const uint32_t matches = __popc(mask32);
+            if (matches != 0u) {
+                uint32_t start = 0u;
+                if (lane == 0u) start = atomicAdd(&s_tail, matches);
+                start = static_cast<uint32_t>(__shfl(static_cast<int>(start), 0)) + __popc(mask32 & lane_mask_lt);
+                if (member && start < kSelCutoffCap) {
+                    s_pool[kSelCutoffPoolVals + start] = key;
+                    s_pool[kSelCutoffPoolIds + start]  = g;
+                }
+            }
+        };
+        for (uint32_t base = 0u; base < n_c; base += 4u * kSelThreads) {
+            const uint32_t g0 = base + tid;
+            const uint32_t g1 = g0 + kSelThreads;
+            const uint32_t g2 = g1 + kSelThreads;
+            const uint32_t g3 = g2 + kSelThreads;
+            const float    f0 = (g0 < n_c) ? sc[g0] : 0.0f;
+            const float    f1 = (g1 < n_c) ? sc[g1] : 0.0f;
+            const float    f2 = (g2 < n_c) ? sc[g2] : 0.0f;
+            const float    f3 = (g3 < n_c) ? sc[g3] : 0.0f;
+            compact_one(g0, score_key(f0));
+            compact_one(g1, score_key(f1));
+            compact_one(g2, score_key(f2));
+            compact_one(g3, score_key(f3));
+        }
+        q4_lds_barrier();
+
+        const uint32_t count = s_tail;
+        if (count >= K && count <= kSelCutoffCap) {
+            const uint32_t thr = qsa_lds_radix_select_desc(s_pool + kSelCutoffPoolVals, count, K, s_hist, wtot[0], s_rsel);
+            uint32_t       cgt = 0u;
+            for (uint32_t i = tid; i < count; i += kSelThreads) {
+                cgt += (s_pool[kSelCutoffPoolVals + i] > thr) ? 1u : 0u;
+            }
+            const uint32_t total_gt = block_count(cgt, red);
+            const uint32_t m_ties   = (K > total_gt) ? (K - total_gt) : 0u;
+            const uint32_t words    = (n_c + 31u) >> 5;
+            const uint32_t a        = (words * tid) >> 8;
+            const uint32_t b        = (words * (tid + 1u)) >> 8;
+            for (uint32_t w = tid; w < words; w += kSelThreads) s_pool[w] = 0u;
+            q4_lds_barrier();
+
+            if (m_ties > 0u) {
+                for (uint32_t i = tid; i < count; i += kSelThreads) {
+                    if (s_pool[kSelCutoffPoolVals + i] == thr) {
+                        const uint32_t id = s_pool[kSelCutoffPoolIds + i];
+                        atomicOr(&s_pool[id >> 5], 1u << (id & 31u));
+                    }
+                }
+                q4_lds_barrier();
+                uint32_t here = 0u;
+                for (uint32_t w = a; w < b; ++w) here += __popc(s_pool[w]);
+                uint32_t       tie_tot = 0u;
+                const uint32_t before  = qsa_block_excl_scan(here, wtot[0], tie_tot);
+                (void)tie_tot;
+                if (before >= m_ties) {
+                    for (uint32_t w = a; w < b; ++w) s_pool[w] = 0u;
+                } else if (before + here > m_ties) {
+                    uint32_t rem = m_ties - before;
+                    for (uint32_t w = a; w < b; ++w) {
+                        uint32_t word = s_pool[w];
+                        if (rem == 0u) {
+                            s_pool[w] = 0u;
+                        } else {
+                            const uint32_t pc = __popc(word);
+                            if (pc <= rem) {
+                                rem -= pc;
+                            } else {
+                                uint32_t kept = 0u;
+                                while (rem > 0u) {
+                                    const uint32_t lsb = word & (~word + 1u);
+                                    kept |= lsb;
+                                    word ^= lsb;
+                                    --rem;
+                                }
+                                s_pool[w] = kept;
+                            }
+                        }
+                    }
+                }
+                q4_lds_barrier();
+            }
+
+            for (uint32_t i = tid; i < count; i += kSelThreads) {
+                if (s_pool[kSelCutoffPoolVals + i] > thr) {
+                    const uint32_t id = s_pool[kSelCutoffPoolIds + i];
+                    atomicOr(&s_pool[id >> 5], 1u << (id & 31u));
+                }
+            }
+            if (tid == 0u && forced < n_c) {
+                atomicOr(&s_pool[forced >> 5], 1u << (forced & 31u));
+            }
+            q4_lds_barrier();
+
+            uint32_t here = 0u;
+            for (uint32_t w = a; w < b; ++w) here += __popc(s_pool[w]);
+            uint32_t out_groups = 0u;
+            uint32_t at         = qsa_block_excl_scan(here, wtot[0], out_groups);
+            for (uint32_t w = a; w < b; ++w) {
+                uint32_t word = s_pool[w];
+                while (word != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(word)) - 1);
+                    const uint32_t g   = (w << 5) + bit;
+                    const uint32_t si  = at++;
+#pragma unroll
+                    for (uint32_t qq = 0u; qq < kCmp; ++qq) out[si * kCmp + qq] = int32_t(g * kCmp + qq);
+                    word &= word - 1u;
+                }
+            }
+            const uint32_t tail0 = n_c_raw * kCmp;
+            const uint32_t ntail = L - tail0;
+            if (tid < ntail) out[out_groups * kCmp + tid] = int32_t(tail0 + tid);
+            if (tid == 0u) sel_count[t] = int32_t(out_groups * kCmp + ntail);
+            return;
+        }
+        q4_lds_barrier();
+    }
+
+    // Fallback: exact `qsa_select_opt_row<false>`, reusing `s_pool[0..kSelLdsCap)` as `s_keys`.
+    qsa_select_opt_row<false>(t, tok_pos, tok_slot, scores, max_groups, sel, sel_count,
+                              *reinterpret_cast<uint32_t (*)[kSelLdsCap]>(s_pool), red, wtot, s_hist, s_rsel, s_tie_bound);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // [P22-W2] k_qsa_score_select_fused_p22 (MAGNETO_Q4_GQA_DECODE_FUSE_P22, T <= 16): k_qsa_score_opt + k_qsa_select_opt in ONE launch.
 //   Grid = k_qsa_score_opt's (gx = min(ceil(gbound / 16), 240) x-blocks per row, gy = stall-padded T rows; padding rows t >= T
 //   exit), block 256 = k_qsa_select_opt's 8 waves, LDS = k_qsa_select_opt's 17.5 KB. Per row t (block-uniform branches):
@@ -1957,6 +2231,21 @@ __global__ __launch_bounds__(kSelThreads) void k_qsa_score_select_fused_p22(cons
     }
     qsa_select_opt_row<true>(t, tok_pos, tok_slot, scores, max_groups, sel, sel_count, s_keys, red, wtot, s_hist, s_rsel,
                              s_tie_bound);
+}
+
+// MAGNETO_Q4_QSA_CUTOFF_1PASS (default 1, "0" disables): 1-pass sampled QSA block top-k cutoff (`k_qsa_select_cutoff`)
+// when `ctx > kSelCutoffCap * kCmp` (n_c > 2048). Read ONCE per process (HipGraph-invariant).
+std::atomic<int>      g_qsa_cutoff_1pass_override{-1};
+std::atomic<uint64_t> g_qsa_cutoff_1pass_launches{0};
+
+bool qsa_cutoff_1pass_on() noexcept {
+    const int ov = g_qsa_cutoff_1pass_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_QSA_CUTOFF_1PASS");
+        return !(e != nullptr && std::string_view(e) == "0");
+    }();
+    return enabled;
 }
 
 std::atomic<int> g_qsa_7b_opt_override{-1};
@@ -2714,9 +3003,16 @@ static Status qsa_score_select_tail(hipStream_t st, const Q4Batch& batch, const 
         if (!s.ok()) return s;
     }
     if (use_7b) {
-        hipLaunchKernelGGL(k_qsa_select_opt, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
-                           static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
-                           static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+        if (qsa_cutoff_1pass_on() && ctx > uint64_t(kSelCutoffCap) * kCmp) {
+            hipLaunchKernelGGL(k_qsa_select_cutoff, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
+                               static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
+                               static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+            g_qsa_cutoff_1pass_launches.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            hipLaunchKernelGGL(k_qsa_select_opt, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
+                               static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
+                               static_cast<int32_t*>(sel_idx.dev_ptr), static_cast<int32_t*>(sel_count.dev_ptr));
+        }
     } else {
         hipLaunchKernelGGL(k_qsa_select, dim3(batch.num_tokens), dim3(kSelThreads), 0, st, pos, slot,
                            static_cast<const float*>(scores.dev_ptr), bufs.max_groups,
@@ -2998,6 +3294,46 @@ uint64_t qwen4_gqa_qsa_t16_p29w6_launches_for_test() noexcept {
 
 void qwen4_gqa_reset_qsa_t16_p29w6_launches_for_test() noexcept {
     g_qsa_t16_p29w6_launches.store(0u, std::memory_order_relaxed);
+}
+
+// ---- MAGNETO_Q4_QSA_CUTOFF_1PASS hooks (declared in qwen4_gqa_qsa.hpp) -----------------------------------------------------------
+bool qwen4_qsa_cutoff_1pass_enabled() noexcept { return qsa_cutoff_1pass_on(); }
+
+void qwen4_qsa_set_cutoff_1pass_override_for_test(int mode) noexcept {
+    g_qsa_cutoff_1pass_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int qwen4_qsa_get_cutoff_1pass_override_for_test() noexcept {
+    return g_qsa_cutoff_1pass_override.load(std::memory_order_relaxed);
+}
+
+uint64_t qwen4_qsa_cutoff_1pass_launches_for_test() noexcept {
+    return g_qsa_cutoff_1pass_launches.load(std::memory_order_relaxed);
+}
+
+void qwen4_qsa_reset_cutoff_1pass_launches_for_test() noexcept {
+    g_qsa_cutoff_1pass_launches.store(0u, std::memory_order_relaxed);
+}
+
+int qwen4_launch_qsa_select_ref_for_test(void* stream, const void* tok_pos, const void* tok_slot, const void* scores,
+                                         uint32_t max_groups, void* sel, void* sel_count, uint32_t T) noexcept {
+    if (T == 0u) return 0;
+    hipLaunchKernelGGL(k_qsa_select, dim3(T), dim3(kSelThreads), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const int32_t*>(tok_pos), static_cast<const int32_t*>(tok_slot),
+                       static_cast<const float*>(scores), max_groups, static_cast<int32_t*>(sel),
+                       static_cast<int32_t*>(sel_count));
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4_launch_qsa_select_cutoff_for_test(void* stream, const void* tok_pos, const void* tok_slot, const void* scores,
+                                            uint32_t max_groups, void* sel, void* sel_count, uint32_t T) noexcept {
+    if (T == 0u) return 0;
+    hipLaunchKernelGGL(k_qsa_select_cutoff, dim3(T), dim3(kSelThreads), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const int32_t*>(tok_pos), static_cast<const int32_t*>(tok_slot),
+                       static_cast<const float*>(scores), max_groups, static_cast<int32_t*>(sel),
+                       static_cast<int32_t*>(sel_count));
+    g_qsa_cutoff_1pass_launches.fetch_add(1u, std::memory_order_relaxed);
+    return static_cast<int>(hipGetLastError());
 }
 
 // ---- [P22-W2] MAGNETO_Q4_GQA_DECODE_FUSE_P22 hooks (declared in qwen4_gqa_internal.hpp) ----------------------------------------
