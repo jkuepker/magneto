@@ -3,6 +3,7 @@
 // per rank + pinned staging, all sized at create()).
 
 #include "nemochonk_graph.hpp"
+#include "nemochonk_spec_helpers.hpp"
 
 #include "nemochonk/config.hpp"
 #include "nemochonk/weights_nemochonk.hpp"
@@ -296,7 +297,7 @@ bool is_ffn_side_slot(NemoChonkSlot s) noexcept {
 }
 
 Status bind_core(const NemoChonkDims& dims, uint32_t tp, const NcBindSource& src, const NcPackWqkvFn* pack_wqkv,
-                 NemoChonkRankViews* out) {
+                 NemoChonkRankViews* out, bool allow_host_embed = false) {
     if (out == nullptr || !src.get || !src.name) return bad("bind: null out / source");
     NC_TRY(dims.validate(tp));
     using S = NemoChonkSlot;
@@ -327,7 +328,9 @@ Status bind_core(const NemoChonkDims& dims, uint32_t tp, const NcBindSource& src
     const uint64_t dim  = dims.dim;
     const uint64_t nres = dims.num_residuals;
     NemoChonkRankViews rv;
-    rv.embed          = need(-1, S::TokEmbeddings, uint64_t(dims.vocab_local(tp)) * dim * kBf16);
+    if (!allow_host_embed) {
+        rv.embed = need(-1, S::TokEmbeddings, uint64_t(dims.vocab_local(tp)) * dim * kBf16);
+    }
     rv.output         = need(-1, S::OutputWeight, uint64_t(dims.vocab_local(tp)) * dim * kBf16);
     rv.final_norm     = need(-1, S::NormWeight, dim * kBf16);
     rv.readout_logits = need(-1, S::WideResidualReadLogit, nres * kF32);
@@ -734,8 +737,16 @@ Status bind_rank_views_from_weights(const NemoChonkDims& dims, const NemoChonkDe
         return "block " + std::to_string(b) + " (layers." + std::to_string(blk.mixer_sublayer) + ") " +
                std::string(nemochonk_slot_name(s));
     };
+    const bool use_host_embed = static_cast<bool>(w.host_tok_embeddings);
+    if (use_host_embed) {
+        const uint64_t expect = uint64_t(dims.vocab_size) * dims.dim;
+        if (w.host_tok_embeddings->size() != expect) {
+            return fmt_err("weights: host_tok_embeddings element count mismatch");
+        }
+    }
     NemoChonkRankViews rv;
-    NC_TRY(bind_core(dims, tp, src, nullptr, &rv));
+    NC_TRY(bind_core(dims, tp, src, nullptr, &rv, use_host_embed));
+    rv.host_embed  = w.host_tok_embeddings;
     rv.vocab_begin = w.v_begin;
     rv.vocab_end   = w.v_end;
     *out = std::move(rv);
@@ -766,6 +777,7 @@ NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) 
         o.mtp_depth = std::clamp<uint32_t>(e.spec.max_draft_k == 0u ? kNcMtpMaxDepth : e.spec.max_draft_k, 1u,
                                            kNcMtpMaxDepth);
     }
+    o.embed_host = env_flag("MAGNETO_NC_EMBED_HOST", false);
     return o;
 }
 
@@ -951,9 +963,11 @@ uint64_t nc_graph_key(uint32_t T, uint32_t R, bool sparse, uint32_t stride) noex
 // Max rows of a captured (uniform decode / verify) step: 64 sequences x R <= 4.
 constexpr uint32_t kNcGraphMaxRows = kNcMaxBatchSeqs * kNcExactMaxRows;
 // Graph-key tag of MTP steps (trunk keys never set bit 63: stride <= 2^31).
-constexpr uint64_t kNcGraphKeyMtp = uint64_t(1) << 63;
+constexpr uint64_t kNcGraphKeyMtp       = uint64_t(1) << 63;
 // [NC-W5] Graph-key tag for trunk steps that use HeadScreen directly (compute `am`, skip full `logits`).
-constexpr uint64_t kNcGraphKeyHs  = uint64_t(1) << 62;
+constexpr uint64_t kNcGraphKeyHs        = uint64_t(1) << 62;
+// Graph-key tag for MTP steps requesting full draft logits (never uses HeadScreen).
+constexpr uint64_t kNcGraphKeyMtpLogits = uint64_t(1) << 61;
 
 } // namespace
 
@@ -987,6 +1001,7 @@ struct NemoChonkGraph::Workspace {
     DeviceView chain_out;
     PinnedBuffer chain_host;                                          // D2H chain drafts
     PinnedBuffer stage;                                               // H2D step blob
+    PinnedBuffer embed_stage;                                         // H2D host-gathered embeddings (embed_host only)
     PinnedBuffer logits_host;                                         // D2H logits shard [rows_cap, V_local] F32
     PinnedBuffer am_host;                                             // D2H argmax rows (ids | vals)
     k_p2p::P2PAllReduceState ar;
@@ -1030,6 +1045,7 @@ struct NemoChonkGraph::Impl {
 
     // Phase 2 Wave 1 state.
     bool     gemv_on      = true;
+    bool     embed_host   = false;  // host-RAM tok_embeddings (gather + async H2D into x_embed)
     bool     fuse_mix_moe = false;  // TP = 2 MoE blocks: one P2P AllReduce over [moe_y | mix_out]
     bool     exact        = false;  // current step is rows-exact (every sequence <= kNcExactMaxRows tokens)
     // MTP
@@ -1698,6 +1714,7 @@ Status NemoChonkGraph::Impl::init_workspace() {
         // Zero everything once so padded GEMM rows never read uninitialised (possibly non-finite) bytes.
         NC_TRY(stream(r).memset_async(w.arena->base_view(), 0u, w.arena->used_bytes()));
         NC_TRY(dev.alloc_pinned(uint64_t(blob_ints_all) * kI32, &w.stage));
+        if (embed_host) NC_TRY(dev.alloc_pinned(uint64_t(mp) * dim * kBf16, &w.embed_stage));
         if (mtp_on) NC_TRY(dev.alloc_pinned(uint64_t(kNcMtpMaxDepth) * max_seqs * kI32, &w.chain_host));
         NC_TRY(dev.alloc_pinned(uint64_t(rows_capp) * Vl * kF32, &w.logits_host));
         NC_TRY(dev.alloc_pinned(uint64_t(rows_capp) * 2u * kI32, &w.am_host));
@@ -2254,13 +2271,15 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
     const uint32_t       dim  = D.dim;
     const uint32_t       nres = D.num_residuals;
 
-    // ---- embedding (vocab-sharded gather + AllReduce) -> wide residual streams ----
-    NC_TRY(each([&](uint32_t r) {
-        const NemoChonkRankViews& rv = g.views_[r];
-        return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
-                                    rv.vocab_end);
-    }));
-    NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    // ---- embedding (vocab-sharded gather + AllReduce; skipped when host-gathered into x_embed) -> wide residual ----
+    if (!embed_host) {
+        NC_TRY(each([&](uint32_t r) {
+            const NemoChonkRankViews& rv = g.views_[r];
+            return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
+                                        rv.vocab_end);
+        }));
+        NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    }
     NC_TRY(each([&](uint32_t r) {
         NC_TRY(nck::wide_init(stream(r), ws[r].x_embed, ws[r].streams, T, nres, dim));
         // Block 0's inputs (xn [+ sc]) in one pass over the fresh streams.
@@ -2314,13 +2333,15 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
     const float          eps = D.rms_eps;
     auto M = [&](uint32_t r) -> const NcMtpViews& { return g.views_[r].mtp; };
 
-    // 1. en = rmsnorm(embed(next token), mtp_norm_e) (vocab-sharded gather + AllReduce, like the trunk embedding).
-    NC_TRY(each([&](uint32_t r) {
-        const NemoChonkRankViews& rv = g.views_[r];
-        return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
-                                    rv.vocab_end);
-    }));
-    NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    // 1. en = rmsnorm(embed(next token), mtp_norm_e) (vocab-sharded gather + AllReduce, or host-gathered into x_embed).
+    if (!embed_host) {
+        NC_TRY(each([&](uint32_t r) {
+            const NemoChonkRankViews& rv = g.views_[r];
+            return nck::embed_gather_tp(stream(r), dsc[r].token_ids, rv.embed, ws[r].x_embed, T, dim, rv.vocab_begin,
+                                        rv.vocab_end);
+        }));
+        NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    }
     // 2. x0 = mtp_linear @ [first | second] (first / second = en / hn, swapped by MAGNETO_NC_MTP_SWAP_EH): TP = 2
     //    rank r multiplies its column half with its half of the concatenation, the partials meet in ONE AllReduce;
     //    TP = 1 sums the two half products (each rounded to BF16, like the TP = 2 wire).
@@ -2440,12 +2461,24 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
     const uint64_t blob_bytes = uint64_t(blob_ints) * kI32;
     const uint64_t rb         = uint64_t(D.dim) * kBf16;
+    const uint64_t ebytes     = uint64_t(T) * rb;
+    if (embed_host) {
+        NC_TRY(nc_gather_host_embed_rows(std::span<const int32_t>(blob_host.data() + off_tok, T),
+                                         g.views_[0].host_embed->data(), D.vocab_size, D.dim,
+                                         static_cast<uint16_t*>(ws[0].embed_stage.host_ptr())));
+        for (uint32_t r = 1; r < tp(); ++r) {
+            std::memcpy(ws[r].embed_stage.host_ptr(), ws[0].embed_stage.host_ptr(), ebytes);
+        }
+    }
     NC_TRY_P(each([&](uint32_t r) {
         Workspace& w = ws[r];
         HipStream& s = stream(r);
         std::memcpy(w.stage.host_ptr(), blob_host.data(), blob_bytes);
         dsc[r] = desc(r, T, S, max_ctx, sparse, stride);
         NC_TRY(s.upload_async(w.stage.view(), w.blob, blob_bytes));
+        if (embed_host) {
+            NC_TRY(s.upload_async(w.embed_stage.view(0, ebytes), w.x_embed, ebytes));
+        }
         // Gather the h inputs: trunk rows (contiguous per sequence) or the previous MTP step's last rows.
         uint32_t t0 = 0;
         for (uint32_t i = 0; i < S; ++i) {
@@ -2472,38 +2505,53 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     for (uint32_t i = 1; i < S && uniform; ++i) uniform = req.seqs[i].tokens.size() == n0;
     NcPairedGraph* pg = nullptr;
     if (graphs_on && uniform) {
-        pg = &graphs[nc_graph_key(T, n0, sparse, stride) | kNcGraphKeyMtp];
+        const uint64_t key_tag = kNcGraphKeyMtp | (req.want_logits ? kNcGraphKeyMtpLogits : 0u);
+        pg                     = &graphs[nc_graph_key(T, n0, sparse, stride) | key_tag];
         if (pg->g[0] && launcher) launcher->prewake();
     }
     const uint64_t ab   = uint64_t(rows_capp) * kI32;
+    const uint32_t Vl   = D.vocab_local(tp());
     auto           body = [&]() -> Status {
         NC_TRY(mtp_body(dspan, T, nd));
         if (nd == 0u) return Status::Ok();
         return each([&](uint32_t r) {
             Workspace& w = ws[r];
             HipStream& s = stream(r);
+            auto run_head = [&](const DeviceView& hx) -> Status {
+                if (!req.want_logits) return head_and_argmax(r, hx, nd);
+                NC_TRY(head(r, hx, nd));
+                return launch_nc_argmax_f32(s, w.logits, nd, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
+            };
             if (n0 == 1u && uniform) {
-                return head_and_argmax(r, w.xr, nd);   // one row per sequence: the rows already are 0 .. nd - 1
+                return run_head(w.xr);   // one row per sequence: the rows already are 0 .. nd - 1
             }
             for (uint32_t k = 0; k < nd; ++k) {
                 NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(drow[k]) * rb, rb), w.lg_in.slice(uint64_t(k) * rb, rb),
                                         rb));
             }
-            return head_and_argmax(r, w.lg_in, nd);
+            return run_head(w.lg_in);
         });
     };
     NC_TRY(run_graphed(pg, body, "mtp_forward"));
     if (nd > 0u) {
+        const uint64_t lb = uint64_t(nd) * Vl * kF32;
         NC_TRY_P(each([&](uint32_t r) {
-            return stream(r).download_async(ws[r].am.slice(0, 2u * ab), ws[r].am_host.view(0, 2u * ab), 2u * ab);
+            HipStream& s = stream(r);
+            NC_TRY(s.download_async(ws[r].am.slice(0, 2u * ab), ws[r].am_host.view(0, 2u * ab), 2u * ab));
+            if (req.want_logits) {
+                NC_TRY(s.download_async(ws[r].logits.slice(0, lb), ws[r].logits_host.view(0, lb), lb));
+            }
+            return Status::Ok();
         }));
     }
     NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
 #undef NC_TRY_P
-    // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers).
-    num_rows       = 0;
-    logits_on_host = false;
+    // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers). When `req.want_logits` is
+    // true, expose the `nd` downloaded draft logits rows via `logits_row(k, ...)`.
+    num_rows       = req.want_logits ? nd : 0u;
+    logits_on_host = req.want_logits && nd > 0u;
     am_on_host     = false;
+    hs_used_last   = false;
     rows.clear();
     row_tok.clear();
     mtp_prev_last = std::move(last);
@@ -2543,6 +2591,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         return Status::Err(ErrorCode::Unsupported, std::string("nemochonk_graph: mtp_forward_chain: ") + m);
     };
     // ---- validation: NOTHING below touches state before every check passed ----
+    if (embed_host) return unsup("embed_host requires per-depth host embedding gather");
     if (S == 0u || S > max_seqs) return bad("mtp_forward_chain: seqs must be in [1, max_slots]");
     if (K == 0u) return bad("mtp_forward_chain: chain_depth must be >= 1");
     if (uint64_t(out.size()) < uint64_t(K) * S) return bad("mtp_forward_chain: out_drafts_col_major < chain_depth * S");
@@ -2958,10 +3007,23 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
 
     std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
     const uint64_t blob_bytes = uint64_t(blob_ints) * kI32;
+    const uint64_t ebytes     = uint64_t(T) * D.dim * kBf16;
+    if (embed_host) {
+        NC_TRY(nc_gather_host_embed_rows(std::span<const int32_t>(blob_host.data() + off_tok, T),
+                                         g.views_[0].host_embed->data(), D.vocab_size, D.dim,
+                                         static_cast<uint16_t*>(ws[0].embed_stage.host_ptr())));
+        for (uint32_t r = 1; r < tp(); ++r) {
+            std::memcpy(ws[r].embed_stage.host_ptr(), ws[0].embed_stage.host_ptr(), ebytes);
+        }
+    }
     NC_TRY_P(each([&](uint32_t r) {
         std::memcpy(ws[r].stage.host_ptr(), blob_host.data(), blob_bytes);
         dsc[r] = desc(r, T, S, max_ctx, sparse, stride);
-        return stream(r).upload_async(ws[r].stage.view(), ws[r].blob, blob_bytes);
+        NC_TRY(stream(r).upload_async(ws[r].stage.view(), ws[r].blob, blob_bytes));
+        if (embed_host) {
+            NC_TRY(stream(r).upload_async(ws[r].embed_stage.view(0, ebytes), ws[r].x_embed, ebytes));
+        }
+        return Status::Ok();
     }));
     const std::span<const NcStepDesc> dspan(dsc.data(), tp());
 
@@ -3117,6 +3179,20 @@ Status NemoChonkGraph::init() {
     if (env_set("MAGNETO_NC_DEVICE_ARGMAX")) opts_.device_argmax = env_flag("MAGNETO_NC_DEVICE_ARGMAX", true);
     if (env_set("MAGNETO_NC_FUSE_AR")) opts_.fuse_mix_moe_ar = env_flag("MAGNETO_NC_FUSE_AR", true);
     if (env_set("MAGNETO_NC_KV_FP8")) opts_.kv_fp8 = env_flag("MAGNETO_NC_KV_FP8", false);
+    if (env_set("MAGNETO_NC_EMBED_HOST")) opts_.embed_host = env_flag("MAGNETO_NC_EMBED_HOST", false);
+
+    const bool has_host_embed = !views_.empty() && static_cast<bool>(views_[0].host_embed);
+    if (opts_.embed_host && !has_host_embed) {
+        return bad("embed_host requested but rank views have no host_embed table");
+    }
+    if (has_host_embed) {
+        const uint64_t expect = uint64_t(dims_.vocab_size) * dims_.dim;
+        for (uint32_t r = 0; r < opts_.tp; ++r) {
+            if (!views_[r].host_embed || views_[r].host_embed->size() != expect) {
+                return bad("views: rank " + std::to_string(r) + " host_embed missing or wrong size");
+            }
+        }
+    }
 
     // MTP: requested depth AND bound MTP weights on every rank.
     bool mtp_views = !views_.empty();
@@ -3159,6 +3235,7 @@ Status NemoChonkGraph::init() {
     impl_->head_screen_4b_w6 = nc_head_screen_4b_w6_enabled();
     impl_->hs4_stats         = env_flag("MAGNETO_NC_HEAD_SCREEN_4B_STATS", false);
     impl_->gemv_on    = opts_.use_gemv;
+    impl_->embed_host = has_host_embed;
     impl_->graphs_on  = opts_.use_hip_graphs;
     impl_->dev_argmax = opts_.device_argmax;
     impl_->warmup     = std::max<uint32_t>(1u, opts_.graph_warmup_steps);
@@ -3227,6 +3304,7 @@ Status NemoChonkGraph::create_from_checkpoint(const std::string& root, const Nem
 
     std::unique_ptr<NemoChonkGraph> g(new NemoChonkGraph());
     g->opts_ = opts;
+    if (env_set("MAGNETO_NC_EMBED_HOST")) g->opts_.embed_host = env_flag("MAGNETO_NC_EMBED_HOST", false);
     NC_TRY(dims_from_config(cfg, &g->dims_));
     for (uint32_t r = 0; r < opts.tp; ++r) {
         std::unique_ptr<HipDevice> dev;
@@ -3242,11 +3320,17 @@ Status NemoChonkGraph::create_from_checkpoint(const std::string& root, const Nem
     lo.tp          = opts.tp;
     lo.load_mtp    = opts.mtp_depth > 0u;   // built-in MTP: sharded like a trunk DSA + MoE block
     lo.mtp_sharded = true;
+    lo.embed_host  = g->opts_.embed_host;
     lo.strict      = true;
     auto weights = std::make_shared<std::vector<NemoChonkDeviceWeights>>();
     NemoChonkLoadStats stats;
     NC_TRY(load_nemochonk_checkpoint(root, cfg, lo, devs, weights.get(), &stats));
     if (weights->size() != opts.tp) return fmt_err("weight loader returned the wrong rank count");
+    if (g->opts_.embed_host && (*weights)[0].host_tok_embeddings) {
+        const uint64_t hb = uint64_t((*weights)[0].host_tok_embeddings->size()) * sizeof(uint16_t);
+        std::fprintf(stderr, "nemochonk_graph: host-RAM tok_embeddings enabled (%.2f GiB host RAM, 0 VRAM)\n",
+                     double(hb) / double(1ULL << 30));
+    }
 
     // shared_experts hidden width is not in params.json: take it from the loaded (TP-local) w1 rows.
     for (const NemoChonkBlockWeights& bw : (*weights)[0].blocks) {

@@ -9,16 +9,20 @@
 #include "nemochonk/nemochonk_tokenizer.hpp"
 #include "nemochonk/weights_nemochonk.hpp"
 #include "../src/nemochonk_prefix_cache.hpp"
+#include "../src/nemochonk_spec_helpers.hpp"
 
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1084,6 +1088,501 @@ void test_finish_seq_capture_ordering_property() {
     }
 }
 
+// =========================================================================================================
+// 5. ContextCopy property tests (exact port of context-copy.patch)
+// =========================================================================================================
+void test_context_copy_property() {
+    uint64_t rng = 0xC0CC0001ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return uint32_t(rng);
+    };
+    auto rand_range = [&](uint32_t lo, uint32_t hi) -> uint32_t {
+        return lo + (next_u32() % (hi - lo + 1u));
+    };
+
+    auto brute_matches = [](const std::vector<int32_t>& ids, uint32_t need) {
+        std::vector<uint32_t> pos;
+        if (ids.size() <= need) return pos;
+        const size_t n = ids.size();
+        for (size_t p = need; p < n; ++p) {
+            bool eq = true;
+            for (size_t k = 0; k < need; ++k) {
+                if (ids[p - need + k] != ids[n - need + k]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) pos.push_back(uint32_t(p));
+        }
+        return pos;
+    };
+
+    // Randomized streams with injected repeats (len 12..60), random seed/push split.
+    uint32_t found = 0, missed = 0;
+    for (int trial = 0; trial < 300; ++trial) {
+        const uint32_t base_n = rand_range(30u, 200u);
+        std::vector<int32_t> base(base_n);
+        for (uint32_t i = 0; i < base_n; ++i) base[i] = (next_u32() % 5u < 4u) ? int32_t(next_u32() % 50u) : 7;
+        const uint32_t at  = rand_range(0u, base_n - 20u);
+        const uint32_t len = rand_range(12u, std::min<uint32_t>(60u, base_n - at));
+        std::vector<int32_t> ids = base;
+        const uint32_t gap = rand_range(0u, 9u);
+        for (uint32_t i = 0; i < gap; ++i) ids.push_back(int32_t(next_u32() % 50u));
+        for (uint32_t i = 0; i < len; ++i) ids.push_back(base[at + i]);
+
+        const uint32_t cut = rand_range(1u, uint32_t(ids.size()));
+        NcContextCopy cc(std::span<const int32_t>(ids.data(), cut));
+        for (size_t i = cut; i < ids.size(); ++i) cc.push(ids[i]);
+
+        const auto srcs = brute_matches(ids, NcContextCopy::kMatch);
+        std::vector<std::vector<int32_t>> valid_conts;
+        for (uint32_t p : srcs) {
+            const uint32_t cnt = std::min<uint32_t>(7u, uint32_t(ids.size()) - p);
+            if (cnt >= NcContextCopy::kShortest) {
+                valid_conts.emplace_back(ids.begin() + std::ptrdiff_t(p), ids.begin() + std::ptrdiff_t(p + cnt));
+            }
+        }
+        const auto got = cc.propose(7u);
+        if (!got.empty()) {
+            ++found;
+            CHECK(std::find(valid_conts.begin(), valid_conts.end(), got) != valid_conts.end());
+        } else if (!valid_conts.empty()) {
+            ++missed;
+        }
+    }
+    CHECK(found > 150u);
+    CHECK(missed == 0u);
+
+    // Empty, short, and short-period streams.
+    CHECK(NcContextCopy({}).propose(7u).empty());
+    CHECK(NcContextCopy(std::vector<int32_t>{1}).propose(7u).empty());
+    CHECK(NcContextCopy(std::vector<int32_t>(7, 1)).propose(7u).empty());
+    {
+        std::vector<int32_t> rep;
+        for (int i = 0; i < 20; ++i) { rep.push_back(1); rep.push_back(2); rep.push_back(3); }
+        const auto got = NcContextCopy(rep).propose(7u);
+        if (!got.empty()) {
+            const std::vector<int32_t> exp{1, 2, 3, 1, 2, 3, 1};
+            CHECK(std::equal(got.begin(), got.end(), exp.begin()));
+        }
+        const auto got5 = NcContextCopy(std::vector<int32_t>(40, 5)).propose(7u);
+        for (int32_t x : got5) CHECK(x == 5);
+    }
+
+    // Cooldown: MATCH(16) -> miss -> MATCH_AFTER_MISS(24) -> hit -> MATCH(16).
+    {
+        std::vector<int32_t> seq;
+        for (int32_t i = 1; i <= 24; ++i) seq.push_back(i);          // 1..24
+        for (int32_t i = 100; i < 120; ++i) seq.push_back(i);        // continuation 100..119
+        for (int32_t i = 9; i <= 24; ++i) seq.push_back(i);          // 16-token repeat (9..24)
+        NcContextCopy cc(seq);
+        CHECK(cc.current_match_len() == NcContextCopy::kMatch);
+        const auto p1 = cc.propose(7u);
+        CHECK((p1 == std::vector<int32_t>{100, 101, 102, 103, 104, 105, 106}));
+        cc.observe(0u);
+        CHECK(cc.current_match_len() == NcContextCopy::kMatchAfterMiss);
+        CHECK(cc.propose(7u).empty()); // 16-token match is now rejected (needs 24)
+        // Push a full 24-token match (1..24) -> should match again and reset to 16 on observe(>=4).
+        for (int32_t i = 1; i <= 24; ++i) cc.push(i);
+        const auto p2 = cc.propose(7u);
+        CHECK((p2 == std::vector<int32_t>{100, 101, 102, 103, 104, 105, 106}));
+        cc.observe(4u);
+        CHECK(cc.current_match_len() == NcContextCopy::kMatch);
+    }
+
+    // REACH=65536 sliding window: tokens beyond REACH are dropped on seed; repeats inside REACH are found.
+    {
+        const uint32_t total = NcContextCopy::kReach + 200u;
+        std::vector<int32_t> big(total);
+        for (uint32_t i = 0; i < total; ++i) big[i] = int32_t(i + 1000u);
+        // Repeat the first 16 tokens (which fall outside the last 65536 tokens) at the end -> must NOT match.
+        for (uint32_t i = 0; i < 16u; ++i) big.push_back(big[i]);
+        NcContextCopy cc_old(big);
+        CHECK(cc_old.size() == NcContextCopy::kReach);
+        CHECK(cc_old.propose(7u).empty());
+        // Repeat tokens inside the last 65536 window -> MUST match.
+        const uint32_t in_pos = 500u;
+        for (uint32_t i = 0; i < 16u; ++i) big.push_back(big[in_pos + i]);
+        NcContextCopy cc_in(big);
+        const auto got = cc_in.propose(7u);
+        CHECK(got.size() == 7u);
+        for (uint32_t i = 0; i < 7u; ++i) CHECK(got[i] == big[in_pos + 16u + i]);
+    }
+
+    // NemoChonk spec_k=3 mode (shortest=3): proposes 3 tokens when >= 3 available, stays at MATCH=16 on observe(3).
+    {
+        std::vector<int32_t> seq;
+        for (int32_t i = 1; i <= 16; ++i) seq.push_back(i);
+        seq.push_back(501); seq.push_back(502); seq.push_back(503); seq.push_back(504);
+        for (int32_t i = 1; i <= 16; ++i) seq.push_back(i);
+        NcContextCopy cc(seq, /*shortest=*/3u);
+        const auto got = cc.propose(3u);
+        CHECK((got == std::vector<int32_t>{501, 502, 503}));
+        cc.observe(3u);
+        CHECK(cc.current_match_len() == NcContextCopy::kMatch);
+        cc.observe(2u);
+        CHECK(cc.current_match_len() == NcContextCopy::kMatchAfterMiss);
+    }
+}
+
+// =========================================================================================================
+// 6. SampledWindow + exact speculative rejection sampling statistical property test
+// =========================================================================================================
+void test_sampled_window_and_rejection_sampling_property() {
+    // 6a. Exact distribution equivalence vs brute-force full sort across random params.
+    {
+        uint64_t rng = 0x5A11D157ULL;
+        auto next_f = [&]() { return float(nc_splitmix_uniform(&rng) * 16.0 - 8.0); };
+        for (int trial = 0; trial < 40; ++trial) {
+            const uint32_t V = 257u;
+            std::vector<float> lg(V);
+            for (uint32_t i = 0; i < V; ++i) lg[i] = next_f();
+            if (trial % 5 == 0) lg[13] = std::numeric_limits<float>::quiet_NaN();
+            SamplingParams sp;
+            sp.temperature = 0.25f + float(trial % 7) * 0.25f;
+            sp.top_k       = (trial % 3 == 0) ? 0 : (5 + (trial % 4) * 10);
+            sp.top_p       = (trial % 4 == 0) ? 1.0f : (0.5f + float(trial % 4) * 0.15f);
+            sp.min_p       = (trial % 2 == 0) ? 0.0f : 0.05f;
+
+            const NcSparseDist got = nc_build_target_dist(lg, sp);
+            // Reference: full sort over V.
+            const uint32_t n = sp.top_k > 0 ? std::min<uint32_t>(V, uint32_t(sp.top_k)) : V;
+            std::vector<int32_t> idx(V);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + n, idx.end(), [&](int32_t a, int32_t b) {
+                const float va = nc_sane_logit(lg[size_t(a)]), vb = nc_sane_logit(lg[size_t(b)]);
+                return va > vb || (va == vb && a < b);
+            });
+            const double inv_t = 1.0 / double(sp.temperature);
+            const double mx    = double(nc_sane_logit(lg[size_t(idx[0])])) * inv_t;
+            std::vector<double> pr(n);
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) {
+                pr[i] = std::exp(double(nc_sane_logit(lg[size_t(idx[i])])) * inv_t - mx);
+                sum += pr[i];
+            }
+            for (double& v : pr) v /= sum;
+            uint32_t keep = n;
+            if (sp.min_p > 0.0f) {
+                const double thr = double(sp.min_p) * pr[0];
+                keep = 1u;
+                while (keep < n && pr[keep] >= thr) ++keep;
+            }
+            if (sp.top_p < 1.0f) {
+                double c = 0.0;
+                uint32_t m = 0u;
+                while (m < keep) { c += pr[m++]; if (c >= double(sp.top_p)) break; }
+                keep = std::max<uint32_t>(1u, m);
+            }
+            double tot = 0.0;
+            for (uint32_t i = 0; i < keep; ++i) tot += pr[i];
+            double max_err = 0.0;
+            std::vector<double> ref(V, 0.0);
+            for (uint32_t i = 0; i < keep; ++i) ref[size_t(idx[i])] = pr[i] / tot;
+            for (uint32_t v = 0; v < V; ++v) max_err = std::max(max_err, std::abs(got.prob_of(int32_t(v)) - ref[v]));
+            CHECK(max_err < 1e-11);
+        }
+    }
+
+    // 6b. Exact rejection sampling with deterministic ContextCopy q(d)=1.0 (N = 50,000): zero bias vs p.
+    {
+        const std::vector<float> lg{2.0f, 1.5f, 1.0f, 0.3f, -0.5f, -1.2f};
+        SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.top_p       = 0.95f;
+        const NcSparseDist p = nc_build_target_dist(lg, sp);
+        const NcSparseDist q = NcSparseDist::deterministic(2);
+        uint64_t rng = 0xDEADBEEFCAFEULL;
+        const int N = 50000;
+        std::array<int, 6> counts{};
+        for (int t = 0; t < N; ++t) {
+            int32_t out = 0;
+            nc_spec_reject_step(p, q, 2, &rng, &out);
+            CHECK(out >= 0 && out < 6);
+            ++counts[size_t(out)];
+        }
+        double chi2 = 0.0, tvd = 0.0;
+        int df = -1;
+        for (int v = 0; v < 6; ++v) {
+            const double pv = p.prob_of(v);
+            if (pv > 0.0) {
+                const double exp_c = pv * N;
+                chi2 += (counts[size_t(v)] - exp_c) * (counts[size_t(v)] - exp_c) / exp_c;
+                tvd += 0.5 * std::abs(double(counts[size_t(v)]) / N - pv);
+                ++df;
+            } else {
+                CHECK(counts[size_t(v)] == 0);
+            }
+        }
+        const double z = (chi2 - df) / std::sqrt(2.0 * std::max(1, df));
+        CHECK(std::abs(z) < 4.5);
+        CHECK(tvd < 0.01);
+    }
+
+    // 6c. Multi-step Markov chain with NcSampledWindow (N = 40,000): zero bias vs exact 2-step target joint p,
+    //     plus negative control proving that peeking at draft token values breaks unbiasedness (z > 10).
+    {
+        constexpr uint32_t V = 12u;
+        uint64_t init_rng = 0x77777ULL;
+        std::array<std::array<float, V>, V> target_lg{}, draft_lg{};
+        for (uint32_t k = 0; k < V; ++k) {
+            for (uint32_t j = 0; j < V; ++j) {
+                const double scale = (k % 2u == 0u) ? 7.5 : 1.3;
+                target_lg[k][j]    = float(scale * nc_splitmix_uniform(&init_rng));
+                draft_lg[k][j]     = target_lg[k][j] + float(0.8 * (nc_splitmix_uniform(&init_rng) - 0.5));
+            }
+        }
+        SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.top_p       = 0.95f;
+        std::array<NcSparseDist, V> target_p{};
+        for (uint32_t k = 0; k < V; ++k) target_p[k] = nc_build_target_dist(target_lg[k], sp);
+
+        auto run_chain = [&](int trials, bool peek_bug, size_t* distinct_lengths_out) -> double {
+            uint64_t rng = 0x111111ULL, draft_rng = 0x222222ULL;
+            NcSampledWindow win(/*max_drafts=*/3u);
+            std::map<std::pair<int32_t, int32_t>, int> seen;
+            std::map<uint32_t, int> lengths;
+            for (int t = 0; t < trials; ++t) {
+                std::vector<int32_t> out{3};
+                while (out.size() < 3u) {
+                    win.start();
+                    std::vector<int32_t>      drafts;
+                    std::vector<NcSparseDist> qdists;
+                    int32_t prev_tok = out.back();
+                    for (uint32_t d = 0; d < 3u; ++d) {
+                        const double pmax = nc_untempered_max_prob(draft_lg[size_t(prev_tok)]);
+                        if (!win.draw(pmax)) break;
+                        NcSparseDist q  = nc_build_draft_nucleus(draft_lg[size_t(prev_tok)], sp);
+                        const int32_t x = nc_sample_dist(q, &draft_rng);
+                        if (peek_bug && (x % 2 != 0)) break; // deliberate bias: depends on drawn token value!
+                        drafts.push_back(x);
+                        qdists.push_back(std::move(q));
+                        prev_tok = x;
+                    }
+                    lengths[uint32_t(drafts.size())]++;
+                    uint32_t accepted = 0;
+                    int32_t  bonus    = 0;
+                    bool     rejected = false;
+                    int32_t  ctx_tok  = out.back();
+                    for (uint32_t j = 0; j < drafts.size(); ++j) {
+                        int32_t emitted = 0;
+                        if (nc_spec_reject_step(target_p[size_t(ctx_tok)], qdists[j], drafts[j], &rng, &emitted)) {
+                            out.push_back(emitted);
+                            ctx_tok = emitted;
+                            ++accepted;
+                        } else {
+                            bonus    = emitted;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) bonus = nc_sample_dist(target_p[size_t(ctx_tok)], &rng);
+                    out.push_back(bonus);
+                    win.observe(accepted, 0.007 + 0.0012 * double(drafts.size()));
+                }
+                ++seen[{out[1], out[2]}];
+            }
+            if (distinct_lengths_out) *distinct_lengths_out = lengths.size();
+            double chi2 = 0.0, other_obs = 0.0, other_exp = 0.0;
+            int df = 0;
+            int total_obs = 0;
+            for (const auto& [k, c] : seen) total_obs += c;
+            CHECK(total_obs == trials);
+            for (const auto& pa : target_p[3].entries) {
+                for (const auto& pb : target_p[size_t(pa.id)].entries) {
+                    const double exp_c = double(trials) * pa.prob * pb.prob;
+                    const int    obs_c = seen.count({pa.id, pb.id}) ? seen.at({pa.id, pb.id}) : 0;
+                    if (exp_c >= 10.0) {
+                        chi2 += (obs_c - exp_c) * (obs_c - exp_c) / exp_c;
+                        ++df;
+                    } else {
+                        other_obs += obs_c;
+                        other_exp += exp_c;
+                    }
+                }
+            }
+            if (other_exp > 0.0) chi2 += (other_obs - other_exp) * (other_obs - other_exp) / other_exp;
+            // Verify zero impossible outcomes.
+            for (const auto& [pair, cnt] : seen) {
+                CHECK(target_p[3].prob_of(pair.first) > 0.0);
+                CHECK(target_p[size_t(pair.first)].prob_of(pair.second) > 0.0);
+                (void)cnt;
+            }
+            return (chi2 - df) / std::sqrt(2.0 * std::max(1, df));
+        };
+
+        size_t distinct_lens = 0;
+        const double z_ok = run_chain(40000, /*peek_bug=*/false, &distinct_lens);
+        CHECK(distinct_lens >= 3u);
+        CHECK(std::abs(z_ok) < 4.5);
+
+        const double z_bad = run_chain(25000, /*peek_bug=*/true, nullptr);
+        CHECK(z_bad > 10.0);
+    }
+}
+
+// =========================================================================================================
+// 7. Tekken system-message boundary detection + pinned prefix cache LRU property test
+// =========================================================================================================
+void test_system_checkpoint_and_pinned_cache_property(const fs::path& root) {
+    // 7a. detect_tekken_system_end unit checks.
+    {
+        // <s> [SYSTEM_PROMPT] x y z [/SYSTEM_PROMPT] [INST] hi [/INST]
+        const std::vector<int32_t> s1{kTokBos, kTokSystemPrompt, 100, 101, 102, kTokSystemPromptEnd, kTokInst, 200, kTokInstEnd};
+        CHECK(detect_tekken_system_end(s1) == 6u);
+        // <s> [SYSTEM_PROMPT] x [/SYSTEM_PROMPT] [AVAILABLE_TOOLS] t1 t2 [/AVAILABLE_TOOLS] [INST] hi [/INST]
+        const std::vector<int32_t> s2{kTokBos, kTokSystemPrompt, 100, kTokSystemPromptEnd,
+                                      kTokAvailableTools, 300, 301, kTokAvailableToolsEnd, kTokInst, 200, kTokInstEnd};
+        CHECK(detect_tekken_system_end(s2) == 8u);
+        // Multiple leading system prompts.
+        const std::vector<int32_t> s3{kTokBos, kTokSystemPrompt, 10, kTokSystemPromptEnd,
+                                      kTokSystemPrompt, 20, 21, kTokSystemPromptEnd, kTokInst, 30, kTokInstEnd};
+        CHECK(detect_tekken_system_end(s3) == 8u);
+        // Leading [AVAILABLE_TOOLS] without [SYSTEM_PROMPT].
+        const std::vector<int32_t> s4{kTokBos, kTokAvailableTools, 300, 301, kTokAvailableToolsEnd, kTokInst, 200, kTokInstEnd};
+        CHECK(detect_tekken_system_end(s4) == 5u);
+        // No system prompt -> 0.
+        const std::vector<int32_t> s5{kTokBos, kTokInst, 200, kTokInstEnd};
+        CHECK(detect_tekken_system_end(s5) == 0u);
+        // Unclosed [SYSTEM_PROMPT] -> 0.
+        const std::vector<int32_t> s6{kTokBos, kTokSystemPrompt, 100, 101};
+        CHECK(detect_tekken_system_end(s6) == 0u);
+        // Real Tekken chat renderer integration.
+        std::unique_ptr<TekkenTokenizer> tok;
+        CHECK_OK(TekkenTokenizer::from_parts(tiny_parts(), &tok));
+        if (tok) {
+            std::vector<ChatMessage> msgs(2);
+            msgs[0].role = "system"; msgs[0].content = "hello world";
+            msgs[1].role = "user";   msgs[1].content = "hi";
+            ChatRenderOptions opts;
+            ToolDeclaration td;
+            td.name = "get"; td.description = "d"; td.parameters_json = "{}";
+            opts.tools.push_back(td);
+            std::vector<int32_t> ids;
+            CHECK_OK(tok->chat().render(msgs, opts, &ids));
+            const uint32_t se = detect_tekken_system_end(ids);
+            CHECK(se > 2u && se < ids.size());
+            CHECK(ids[se - 1u] == kTokAvailableToolsEnd);
+            CHECK(ids[se] == kTokInst);
+        }
+    }
+
+    // 7b. NemoChonkPrefixCache pinned-entry RAM & SSD LRU eviction property test.
+    {
+        NcPrefixCacheConfig cfg;
+        cfg.ram_max_bytes = 4096u; // holds 4 entries of 1024 B each
+        cfg.ssd_dir       = (root / "ncpc_pin_ssd").string();
+        cfg.ssd_max_bytes = 128u * 1024u; // holds 4 entries of 32 KiB (16 KiB header + 16 KiB aligned payload)
+        cfg.tp            = 1u;
+        cfg.build_fp[0]   = 0x42u;
+        std::unique_ptr<NemoChonkPrefixCache> pc;
+        CHECK_OK(NemoChonkPrefixCache::create_cpu_for_test(cfg, &pc));
+        CHECK(pc != nullptr);
+        if (!pc) return;
+
+        // Insert pinned system checkpoint (1024 B).
+        std::vector<int32_t> sys_toks(1024u, 17);
+        CHECK_OK(pc->put_raw_for_test(sys_toks, std::vector<uint8_t>(1024u, 0xAAu), 0u, /*pinned=*/true));
+        CHECK(pc->in_ram(sys_toks) && pc->is_pinned(sys_toks));
+
+        // Hammer cache with 60 distinct unpinned entries (60 KiB > 15x RAM budget): pinned entry MUST survive!
+        for (int i = 0; i < 60; ++i) {
+            std::vector<int32_t> u(100u + uint32_t(i % 10), 1000 + i);
+            CHECK_OK(pc->put_raw_for_test(u, std::vector<uint8_t>(1024u, uint8_t(i)), 0u, /*pinned=*/false));
+            CHECK(pc->in_ram(sys_toks));
+            CHECK(pc->is_pinned(sys_toks));
+            CHECK(pc->stats().ram_bytes <= cfg.ram_max_bytes);
+            CHECK(pc->stats().ssd_bytes <= cfg.ssd_max_bytes);
+        }
+
+        // Promoting an existing unpinned entry via pin() also protects it from subsequent eviction.
+        std::vector<int32_t> promoted{9000, 9001, 9002};
+        CHECK_OK(pc->put_raw_for_test(promoted, std::vector<uint8_t>(1024u, 0x55u), 0u, /*pinned=*/false));
+        CHECK(pc->in_ram(promoted) && !pc->is_pinned(promoted));
+        pc->pin(promoted);
+        CHECK(pc->is_pinned(promoted));
+        for (int i = 0; i < 20; ++i) {
+            std::vector<int32_t> u{20000 + i, 20001 + i};
+            CHECK_OK(pc->put_raw_for_test(u, std::vector<uint8_t>(1024u, uint8_t(i)), 0u, /*pinned=*/false));
+            CHECK(pc->in_ram(sys_toks));
+            CHECK(pc->in_ram(promoted));
+            CHECK(pc->stats().ram_bytes <= cfg.ram_max_bytes);
+        }
+
+        // Budget overflow with ONLY pinned entries: oldest pinned entry yields so ram_bytes <= ram_max_bytes holds.
+        for (int i = 0; i < 6; ++i) {
+            std::vector<int32_t> p_extra{30000 + i, 30001 + i};
+            CHECK_OK(pc->put_raw_for_test(p_extra, std::vector<uint8_t>(1024u, 0xCCu), 0u, /*pinned=*/true));
+            CHECK(pc->stats().ram_bytes <= cfg.ram_max_bytes);
+        }
+    }
+}
+
+// =========================================================================================================
+// 8. Host-RAM embed row-gather parity + embed_host load plan property test
+// =========================================================================================================
+void test_embed_host_property(const fs::path& root) {
+    // 8a. Bit-exact BF16 row gather parity + out-of-range zero guard.
+    uint64_t rng = 0xE11BED01ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return uint32_t(rng);
+    };
+    const uint32_t V = 512u, D = 64u;
+    std::vector<uint16_t> table(size_t(V) * D);
+    for (size_t i = 0; i < table.size(); ++i) table[i] = uint16_t(next_u32() & 0xFFFFu);
+
+    for (int trial = 0; trial < 50; ++trial) {
+        const uint32_t T = 1u + (next_u32() % 32u);
+        std::vector<int32_t> ids(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t r = next_u32() % 10u;
+            if (r == 0u) ids[t] = -1;
+            else if (r == 1u) ids[t] = int32_t(V + (next_u32() % 5u));
+            else ids[t] = int32_t(next_u32() % V);
+        }
+        std::vector<uint16_t> dst(size_t(T) * D, 0xBEEFu);
+        CHECK_OK(nc_gather_host_embed_rows(ids, table.data(), V, D, dst.data()));
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t d = 0; d < D; ++d) {
+                const uint16_t expect = (ids[t] >= 0 && uint32_t(ids[t]) < V)
+                                            ? table[size_t(ids[t]) * D + d]
+                                            : uint16_t(0u);
+                CHECK(dst[size_t(t) * D + d] == expect);
+            }
+        }
+    }
+    // Null/zero argument error checks.
+    std::vector<int32_t> one{0};
+    std::vector<uint16_t> out(D, 0);
+    CHECK(!nc_gather_host_embed_rows(one, nullptr, V, D, out.data()).ok());
+    CHECK(!nc_gather_host_embed_rows(one, table.data(), V, 0u, out.data()).ok());
+
+    // 8b. build_nemochonk_load_plan with embed_host = true validates tok_embeddings and marks plan.embed_host.
+    NemoChonkConfig cfg;
+    CHECK_OK(NemoChonkConfig::parse(kTinyParams, &cfg));
+    const fs::path dir = root / "tiny_embed_host";
+    CHECK(write_ckpt(dir, tiny_tensors()));
+    SafetensorsIndex idx;
+    CHECK_OK(SafetensorsIndex::load_directory_index(dir.string(), &idx));
+    for (uint32_t tp : {1u, 2u}) {
+        NemoChonkLoadOptions o;
+        o.tp         = tp;
+        o.embed_host = true;
+        NemoChonkLoadPlan plan;
+        CHECK_OK(build_nemochonk_load_plan(cfg, idx, o, &plan));
+        CHECK(plan.embed_host);
+        const NemoChonkPlanEntry* e = entry(plan, "tok_embeddings.weight");
+        CHECK(e != nullptr && e->slot == NemoChonkSlot::TokEmbeddings && e->dtype == SafetensorsDType::BF16);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1096,6 +1595,10 @@ int main() {
     test_chat();
     test_load_plan(root);
     test_finish_seq_capture_ordering_property();
+    test_context_copy_property();
+    test_sampled_window_and_rejection_sampling_property();
+    test_system_checkpoint_and_pinned_cache_property(root);
+    test_embed_host_property(root);
 
     std::error_code ec;
     fs::remove_all(root, ec);

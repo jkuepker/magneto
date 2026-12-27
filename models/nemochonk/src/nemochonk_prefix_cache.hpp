@@ -97,15 +97,27 @@ public:
     static Status create(const NcPrefixCacheConfig& cfg, std::span<HipDevice* const> devices,
                          std::unique_ptr<NemoChonkPrefixCache>* out);
 
+    // Pure-CPU factory (no GPU devices / PinnedBuffers) for unit testing RAM/SSD LRU and pinning logic.
+    static Status create_cpu_for_test(const NcPrefixCacheConfig& cfg, std::unique_ptr<NemoChonkPrefixCache>* out);
+
     static Hash256 compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept;
 
     bool ssd_cache_on() const noexcept { return ssd_on_; }
 
     // True iff the exact sequence is cached with at least `mtp_rows` MTP rows (nothing to capture).
     bool contains(std::span<const int32_t> tokens, uint32_t mtp_rows = 0) const;
+    bool in_ram(std::span<const int32_t> tokens) const;
+    bool is_pinned(std::span<const int32_t> tokens) const;
+    void pin(std::span<const int32_t> tokens) noexcept;
 
     // Captures slot state; `tokens` are exactly the pool.seq_len(slot) tokens the state was built from.
-    Status capture(uint32_t slot, std::span<const int32_t> tokens, NemoChonkStatePool& pool, uint32_t mtp_rows = 0);
+    // `pinned = true` protects the entry from normal RAM/SSD LRU eviction while any unpinned entries exist.
+    Status capture(uint32_t slot, std::span<const int32_t> tokens, NemoChonkStatePool& pool, uint32_t mtp_rows = 0,
+                   bool pinned = false);
+
+    // CPU-only insert helper (shares exact RAM/SSD insertion and eviction logic with `capture`).
+    Status put_raw_for_test(std::span<const int32_t> tokens, std::vector<uint8_t> payload, uint32_t mtp_rows = 0,
+                            bool pinned = false);
 
     // Restores the longest cached strict prefix of `prompt_tokens` into the (empty) slot. A miss is Ok() with
     // matched_tokens == 0; an error leaves the slot empty.
@@ -119,6 +131,7 @@ private:
     struct Entry {
         uint32_t                     token_count = 0;
         uint32_t                     mtp_rows    = 0;
+        bool                         pinned      = false;
         Payload                      ram;               // null = not in L1
         std::list<Hash256>::iterator ram_it{};
         uint64_t                     ssd_file_bytes = 0;  // 0 = not in L2
@@ -144,7 +157,8 @@ private:
                           uint64_t* file_bytes);
     Status      read_ssd(const Hash256& key, uint32_t n, Payload* out, uint64_t* file_bytes);
 
-    Entry& entry(const Hash256& key, uint32_t n);
+    Status      insert_payload(std::span<const int32_t> tokens, Payload data, uint32_t mtp_rows, bool pinned);
+    Entry&      entry(const Hash256& key, uint32_t n);
     void   put_ram(const Hash256& key, Entry& e, Payload data);
     void   put_ssd(const Hash256& key, Entry& e, uint64_t file_bytes);
     void   drop_ram(Entry& e);

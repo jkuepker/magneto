@@ -623,6 +623,7 @@ Status build_nemochonk_load_plan(const NemoChonkConfig& cfg, const SafetensorsIn
     NemoChonkLoadPlan plan;
     plan.tp                 = opts.tp;
     plan.load_mtp           = opts.load_mtp;
+    plan.embed_host         = opts.embed_host;
     plan.checkpoint_tensors = index.size();
     Builder b{cfg, blocks, s2b, index, opts, plan, {}, {}, {}, {}, {}};
     if (cfg.num_moe_blocks() > 0) {
@@ -774,6 +775,10 @@ Status load_rank(const NemoChonkConfig& cfg, const NemoChonkLoadPlan& plan, cons
 
     HipStream& stream = *tgt.stream;
     for (const NemoChonkPlanEntry& e : plan.entries) {
+        if (plan.embed_host && e.slot == NemoChonkSlot::TokEmbeddings) {
+            ++*n_loaded;
+            continue;
+        }
         const SafetensorsTensorInfo* info = index.find(e.name);
         if (info == nullptr) return Status::Err(ErrorCode::FormatError, "nemochonk loader: tensor vanished: " + e.name);
         NemoChonkTensor* t = resolve(*out, e);
@@ -845,6 +850,38 @@ Status load_nemochonk_weights(const NemoChonkConfig& cfg, const SafetensorsIndex
     if (staging_total > kDefaultPinnedCapBytes)
         return Status::Err(ErrorCode::OutOfMemory, "nemochonk loader: total pinned staging exceeds the 512 MiB PinnedPool cap");
 
+    std::shared_ptr<std::vector<uint16_t>> host_embed;
+    if (plan.embed_host) {
+        const NemoChonkPlanEntry* emb_entry = nullptr;
+        for (const NemoChonkPlanEntry& e : plan.entries) {
+            if (e.slot == NemoChonkSlot::TokEmbeddings) {
+                emb_entry = &e;
+                break;
+            }
+        }
+        if (emb_entry == nullptr) {
+            return Status::Err(ErrorCode::FormatError, "nemochonk loader: embed_host requested but tok_embeddings missing");
+        }
+        if (emb_entry->dtype != SafetensorsDType::BF16 || emb_entry->shape.size() != 2u ||
+            emb_entry->shape[0] != cfg.vocab_size || emb_entry->shape[1] != cfg.dim) {
+            return Status::Err(ErrorCode::FormatError,
+                               "nemochonk loader: embed_host requires BF16 [vocab_size, dim] tok_embeddings.weight");
+        }
+        const SafetensorsTensorInfo* info = index.find(emb_entry->name);
+        if (info == nullptr) {
+            return Status::Err(ErrorCode::FormatError, "nemochonk loader: tensor vanished: " + emb_entry->name);
+        }
+        const uint64_t elems = uint64_t(cfg.vocab_size) * cfg.dim;
+        const uint64_t bytes = elems * sizeof(uint16_t);
+        if (info->nbytes() != bytes) {
+            return Status::Err(ErrorCode::FormatError, "nemochonk loader: tok_embeddings byte size mismatch");
+        }
+        host_embed = std::make_shared<std::vector<uint16_t>>(size_t(elems));
+        if (auto s = index.pread_tensor(*info, host_embed->data(), bytes, 0u); !s.ok()) {
+            return Status::Err(s.code, emb_entry->name + " (host): " + s.message);
+        }
+    }
+
     out->clear();
     out->resize(plan.tp);
     std::vector<Status>      results(plan.tp);
@@ -852,6 +889,7 @@ Status load_nemochonk_weights(const NemoChonkConfig& cfg, const SafetensorsIndex
     std::vector<std::thread> threads;
     threads.reserve(plan.tp);
     for (uint32_t r = 0; r < plan.tp; ++r) {
+        if (host_embed) (*out)[r].host_tok_embeddings = host_embed;
         threads.emplace_back([&, r] {
             results[r] = load_rank(cfg, plan, index, r, ranks[r], &(*out)[r], &loaded[r], &vram[r]);
         });
