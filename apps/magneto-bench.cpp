@@ -189,6 +189,12 @@ bool probe_is_nemochonk(const std::string& model_path) {
     return magneto::probe_model(model_path, &probe).ok() && probe.arch == magneto::ModelArch::NemoChonk;
 }
 
+bool probe_is_muse_glimmer(const std::string& model_path) {
+    if (model_path.empty()) return false;
+    magneto::ModelProbe probe{};
+    return magneto::probe_model(model_path, &probe).ok() && probe.arch == magneto::ModelArch::MuseGlimmer;
+}
+
 // Arch-specific prompt framing. Nothing arch-specific is hardcoded in `PromptBuilder` itself: inkling2's / nemochonk's
 // synthetic ids are only ever installed by `inkling2_specials()` / `nemochonk_specials()`, the tokenizer-backed
 // framing comes from the loaded tokenizer.
@@ -1416,6 +1422,8 @@ BenchCli parse_cli(int argc, char** argv) {
     const bool model_is_qwen4 = c.mode != "qwen4-check" && probe_is_qwen4(c.engine_cfg.model_path);
     const bool model_is_nc    = !model_is_qwen4 && c.mode != "qwen4-check" && c.mode != "tiny-check" &&
                              !c.engine_cfg.model_path.empty() && probe_is_nemochonk(c.engine_cfg.model_path);
+    const bool model_is_mg    = !model_is_qwen4 && !model_is_nc && c.mode != "qwen4-check" && c.mode != "tiny-check" &&
+                             !c.engine_cfg.model_path.empty() && probe_is_muse_glimmer(c.engine_cfg.model_path);
     constexpr uint32_t kQwen4MtpMaxK     = 7u;
     constexpr uint32_t kQwen4MtpDefaultK = 3u;
     constexpr uint32_t kNemoChonkMtpMaxK = 3u;   // built-in depth-3 MTP
@@ -1433,6 +1441,8 @@ BenchCli parse_cli(int argc, char** argv) {
     } else if (c.engine_cfg.spec.mode == magneto::SpecMode::DFlash2) {
         if (model_is_qwen4) {
             c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, 15u) : 0u;
+        } else if (model_is_mg) {
+            c.engine_cfg.spec.max_draft_k = have_raw_spec_k ? std::clamp<uint32_t>(raw_spec_k, 1u, 15u) : 15u;
         } else {
             c.engine_cfg.spec.max_draft_k =
                 std::min<uint32_t>(c.engine_cfg.spec.max_draft_k, magneto::inkling2::kDFlashMaxDraft);

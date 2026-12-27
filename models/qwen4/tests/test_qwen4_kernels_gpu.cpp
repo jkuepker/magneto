@@ -11162,7 +11162,7 @@ int main() {
             std::vector<int32_t> slot(T, 0);
             std::vector<float>   scores(size_t(T) * ng, 0.0f);
             // Row 0: uniform random
-            for (uint32_t g = 0; g < ng; ++g) scores[0 * ng + g] = static_cast<float>(r.uni(-5.0, 5.0));
+            for (uint32_t g = 0; g < ng; ++g) scores[0 * ng + g] = static_cast<float>(r.uni() * 10.0 - 5.0);
             // Row 1: heavy-tail / peaked
             for (uint32_t g = 0; g < ng; ++g) scores[1 * ng + g] = (g % 37u == 0u) ? 10.0f + float(g) * 1e-4f : -1.0f;
             // Row 2: heavy ties at cutoff
@@ -11177,11 +11177,11 @@ int main() {
             auto dpos = dup(pos), dslot = dup(slot), dsc = dup(scores);
             auto dsel_ref = dalloc(T * kSelStride * 4u), dcnt_ref = dalloc(T * 4u);
             auto dsel_cut = dalloc(T * kSelStride * 4u), dcnt_cut = dalloc(T * 4u);
-            CHECK_OK(qwen4_launch_qsa_select_ref_for_test(*gpu.st, dpos.view(), dslot.view(), dsc.view(), ng, T,
-                                                          dsel_ref.view(), dcnt_ref.view()));
-            CHECK_OK(qwen4_launch_qsa_select_cutoff_for_test(*gpu.st, dpos.view(), dslot.view(), dsc.view(), ng, T,
-                                                             dsel_cut.view(), dcnt_cut.view()));
-            sync();
+            CHECK(qwen4_launch_qsa_select_ref_for_test(gpu.st->native_handle(), dpos.dev_ptr(), dslot.dev_ptr(),
+                                                       dsc.dev_ptr(), ng, dsel_ref.dev_ptr(), dcnt_ref.dev_ptr(), T) == 0);
+            CHECK(qwen4_launch_qsa_select_cutoff_for_test(gpu.st->native_handle(), dpos.dev_ptr(), dslot.dev_ptr(),
+                                                          dsc.dev_ptr(), ng, dsel_cut.dev_ptr(), dcnt_cut.dev_ptr(), T) == 0);
+            CHECK_OK(gpu.st->synchronize());
             auto sref = dl<int32_t>(dsel_ref.view(), T * kSelStride), cref = dl<int32_t>(dcnt_ref.view(), T);
             auto scut = dl<int32_t>(dsel_cut.view(), T * kSelStride), ccut = dl<int32_t>(dcnt_cut.view(), T);
             for (uint32_t t = 0; t < T; ++t) {

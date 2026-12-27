@@ -665,7 +665,7 @@ void test_phase3_kernels(HipDevice& dev) {
         upload_vec(dev, &pos0, sizeof(pos0), &dpos0);
         upload_vec(dev, depths.data(), depths.size() * 4, &ddepth);
         upload_vec(dev, ancs.data(), ancs.size() * 4, &danc);
-        CHECK_OK(dev.alloc_device(R * Hq * kMgAttnMaxSplits * kMgSplitStrideF * sizeof(float), &dsplit));
+        CHECK_OK(dev.alloc_device(R * Hq * kMgAttnMaxSplits * kMgAttnSplitStrideF * sizeof(float), &dsplit));
         CHECK_OK(dev.alloc_device(R * Hq * Dh * 2, &dout_tree));
 
         for (bool is_full : {false, true}) {
@@ -678,7 +678,8 @@ void test_phase3_kernels(HipDevice& dev) {
 
             // Compare a non-contiguous branch path [0, 4, 5, 11, 14] against sequential R=1 runs!
             const std::array<uint32_t, 5> branch = {0u, 4u, 5u, 11u, 14u};
-            std::vector<uint16_t> seq_kc = bkc, seq_vc = bvc;
+            std::vector<uint16_t> seq_kc(bkc.begin(), bkc.begin() + cap * Hkv * Dh);
+            std::vector<uint16_t> seq_vc(bvc.begin(), bvc.begin() + cap * Hkv * Dh);
             for (size_t step = 0; step < branch.size(); ++step) {
                 const uint32_t node = branch[step];
                 const uint32_t cur_pos = pos0 + static_cast<uint32_t>(step);
@@ -706,13 +707,16 @@ void test_phase3_kernels(HipDevice& dev) {
             }
 
             // Test mg_kv_commit_path on the exact same non-contiguous branch [0, 4, 5, 11, 14].
-            std::vector<uint32_t> path_words = {5u, pos0, 0u, 4u, 5u, 11u, 14u};
+            std::vector<uint32_t> path_words(2u + R, 0u);
+            path_words[0] = 5u;
+            path_words[1] = pos0;
+            path_words[2] = 0u; path_words[3] = 4u; path_words[4] = 5u; path_words[5] = 11u; path_words[6] = 14u;
             DeviceBuffer dpath, dkc2, dvc2;
             upload_vec(dev, path_words.data(), path_words.size() * 4, &dpath);
             upload_vec(dev, bkc.data(), cap * Hkv * Dh * 2, &dkc2);
             upload_vec(dev, bvc.data(), cap * Hkv * Dh * 2, &dvc2);
             CHECK_OK(launch_mg_kv_commit_path(s, dks.view(), dvs.view(), dkc2.view(), dvc2.view(),
-                                              dpath.view(), R, Hkv * Dh, cap));
+                                              dpath.view(), R, Hkv, Dh, cap, !is_full));
             auto got_kc = download_vec<uint16_t>(dev, dkc2, cap * Hkv * Dh);
             auto got_vc = download_vec<uint16_t>(dev, dvc2, cap * Hkv * Dh);
             CHECK(got_kc == seq_kc);
@@ -724,11 +728,14 @@ void test_phase3_kernels(HipDevice& dev) {
             const uint32_t tap_dim = 256;
             std::vector<uint16_t> taps(R * tap_dim);
             for (size_t i = 0; i < taps.size(); ++i) taps[i] = static_cast<uint16_t>(i & 0xFFFFu);
-            const std::vector<uint32_t> path_words = {5u, pos0, 0u, 4u, 5u, 11u, 14u};
+            std::vector<uint32_t> path_words(2u + R, 0u);
+            path_words[0] = 5u;
+            path_words[1] = pos0;
+            path_words[2] = 0u; path_words[3] = 4u; path_words[4] = 5u; path_words[5] = 11u; path_words[6] = 14u;
             DeviceBuffer dtaps, dpath, dout;
             upload_vec(dev, taps.data(), taps.size() * 2, &dtaps);
             upload_vec(dev, path_words.data(), path_words.size() * 4, &dpath);
-            CHECK_OK(dev.alloc_device(5u * tap_dim * 2, &dout));
+            CHECK_OK(dev.alloc_device(R * tap_dim * 2, &dout));
             CHECK_OK(launch_mg_df_gather_taps(s, dtaps.view(), dpath.view(), dout.view(), R, tap_dim));
             auto got = download_vec<uint16_t>(dev, dout, 5u * tap_dim);
             const std::array<uint32_t, 5> branch = {0u, 4u, 5u, 11u, 14u};

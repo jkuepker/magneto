@@ -773,13 +773,16 @@ int main(int argc, char** argv) {
                        magneto::inkling2::kDFlashMaxDraft, pending_spec_k);
             return 2;
         }
-        const uint32_t max_df_k = (is_dflash_mode && is_qwen4) ? 15u : magneto::inkling2::kDFlashMaxDraft;
+        const uint32_t max_df_k =
+            (is_dflash_mode && (is_qwen4 || is_muse_glimmer)) ? 15u : magneto::inkling2::kDFlashMaxDraft;
         engine_cfg.spec.max_draft_k = std::min<uint32_t>(pending_spec_k, max_df_k);
         if (is_dflash_mode && launch_meta.dflash_k == 0) {
             launch_meta.dflash_k = engine_cfg.spec.max_draft_k;
         }
-    } else if (is_dflash_mode && !is_qwen4 && launch_meta.dflash_k > 0) {
+    } else if (is_dflash_mode && !is_qwen4 && !is_muse_glimmer && launch_meta.dflash_k > 0) {
         engine_cfg.spec.max_draft_k = std::min<uint32_t>(launch_meta.dflash_k, magneto::inkling2::kDFlashMaxDraft);
+    } else if (is_dflash_mode && is_muse_glimmer && launch_meta.dflash_k > 0) {
+        engine_cfg.spec.max_draft_k = std::min<uint32_t>(launch_meta.dflash_k, 15u);
     } else if (is_dflash_mode && is_qwen4 && launch_meta.dflash_k == 0) {
         engine_cfg.spec.max_draft_k = 0u;
     }

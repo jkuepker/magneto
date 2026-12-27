@@ -403,9 +403,23 @@ private:
 
         const uint32_t P = static_cast<uint32_t>(req.prompt_tokens.size());
         const uint32_t max_df_k = graph_->dflash_max_draft_k();
-        const bool tree_enabled         = env_flag_default_on("MAGNETO_MG_DRAFT_TREE");
+        // MAGNETO_MG_DRAFT_TREE: 0 = off, 1 (default) = 16-node tree at T > 0 (+43.9% measured) + linear k=15 at T == 0
+        // (preserves 180.6 tok/s edit / 99.4 tok/s code), 2/always = 16-node tree at both T == 0 and T > 0.
+        const uint32_t tree_mode = []() -> uint32_t {
+            const char* v = std::getenv("MAGNETO_MG_DRAFT_TREE");
+            if (!v || v[0] == '\0') return 1u;
+            if (std::string_view(v) == "always") return 2u;
+            if (v[0] == '0' && v[1] == '\0') return 0u;
+            if (v[0] == '2' && v[1] == '\0') return 2u;
+            return 1u;
+        }();
+        const bool tree_enabled         = (tree_mode >= 2u) || (tree_mode == 1u && sp.temperature > 0.0f);
         const bool context_copy_enabled = env_flag_default_on("MAGNETO_MG_CONTEXT_COPY");
-        const bool short_vocab_enabled  = env_flag_default_on("MAGNETO_MG_DF_SHORT_VOCAB");
+        // Opt-in (=0 default): Muse-Glimmer's o200k-style vocab places code/indent merges >= 98304 (-9.9% T=0 code).
+        const bool short_vocab_enabled  = []() -> bool {
+            const char* v = std::getenv("MAGNETO_MG_DF_SHORT_VOCAB");
+            return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+        }();
         const bool allow_temp           = (sp.temperature <= 0.0f) || tree_enabled;
         const bool use_spec = spec_enabled_.load(std::memory_order_relaxed) && max_df_k > 0u &&
                               allow_temp && sp.logit_bias.empty() && req.json_schema.empty();
@@ -541,7 +555,7 @@ private:
                     tree = MgDFlashTree::from_linear(next_tok, copied_ids, pos);
                 } else {
                     const bool use_full_vocab = (!short_vocab_enabled) || rare_ema.needs_full_vocab();
-                    if (tree_enabled) {
+                    if (tree_enabled && (max_nodes == MgDFlashTree::kMaxNodes || is_sampled)) {
                         MgDFlashLattice lattice;
                         Status st = graph_->dflash_propose_lattice(
                             0u, pos, next_tok, k_req, use_full_vocab, &lattice);

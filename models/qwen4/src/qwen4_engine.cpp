@@ -1632,12 +1632,12 @@ private:
             s.sampled_win.start(cands.cand_rows);
             uint32_t n_sw = 0u;
             for (uint32_t j = 0u; j < cands.cand_rows; ++j) {
-                const int32_t* row_ids = cands.cand_ids.data() + size_t(j) * Qwen4DFlashDrafter::kTopK;
-                const float*   row_lgs = cands.cand_logits.data() + size_t(j) * Qwen4DFlashDrafter::kTopK;
-                const float    p_max   = qwen4_untempered_max_prob(row_ids, row_lgs, Qwen4DFlashDrafter::kTopK, sc, vocab);
+                const int32_t* row_ids = cands.cand_ids.data() + size_t(j) * Qwen4SparseDist16::kCap;
+                const float*   row_lgs = cands.cand_logits.data() + size_t(j) * Qwen4SparseDist16::kCap;
+                const float    p_max   = qwen4_untempered_max_prob(row_ids, row_lgs, Qwen4SparseDist16::kCap, sc, vocab);
                 if (!s.sampled_win.draw(p_max)) break;
                 const Qwen4SparseDist16 q = qwen4_build_sharpened_nucleus(
-                    row_ids, row_lgs, Qwen4DFlashDrafter::kTopK, sp.temperature, sp.top_p, sp.top_k, sp.min_p, sc, vocab);
+                    row_ids, row_lgs, Qwen4SparseDist16::kCap, sp.temperature, sp.top_p, sp.top_k, sp.min_p, sc, vocab);
                 if (q.count == 0u) break;
                 const int32_t tok = q.sample(&s.draft_rng);
                 if (tok < 0 || static_cast<uint32_t>(tok) >= vocab) break;
@@ -2528,48 +2528,7 @@ private:
             for (Item& it : items_) {
                 if (it.m == 0u) continue;
                 it.m = std::min({it.m, budget, scratch_left});
-                if (it.sampled_spec) {
-                    // Exact speculative rejection sampling (SampledWindow, T > 0): zero bias vs target distribution p.
-                    const SamplingParams& sp = it.eff ? *it.eff : s.req.sampling;
-                    const uint32_t        V  = graph_->config().vocab_size;
-                    std::vector<float>    lg_raw(V), lg_work;
-                    std::vector<int32_t>  tids;
-                    std::vector<double>   tprobs;
-                    bool                  rejected = false;
-                    bool                  ver_err  = false;
-                    for (uint32_t j = 0u; j < it.m; ++j) {
-                        Status ls = graph_->logits_row(it.row0 + j, lg_raw);
-                        if (!ls.ok()) {
-                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
-                            fail_seq(s, ls);
-                            ver_err = true;
-                            break;
-                        }
-                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
-                        bool    acc_j = false;
-                        int32_t tok_j = 0;
-                        qwen4_rejection_verify_step(it.tok[1u + j], it.sampled_q[j], tids, tprobs, &s.rng, &acc_j, &tok_j);
-                        out[n_out++] = tok_j;
-                        if (acc_j) {
-                            ++a;
-                        } else {
-                            rejected = true;
-                            break;
-                        }
-                    }
-                    if (ver_err) continue;
-                    if (!rejected) {
-                        Status ls = graph_->logits_row(it.row0 + it.m, lg_raw);
-                        if (!ls.ok()) {
-                            (void)graph_->state_pool().commit_verify(s.slot, 1u);
-                            fail_seq(s, ls);
-                            continue;
-                        }
-                        qwen4_target_dist_from_logits(lg_raw, sp, lg_work, tids, tprobs);
-                        out[n_out++] = qwen4_sample_from_dist(tids, tprobs, &s.rng);
-                    }
-                    s.sampled_win.record_outcome(a, ms_since(it.sampled_t0));
-                } else if (it.tree) {
+                if (it.tree) {
                     // [P25] a node prefix of a topological tree is a tree; alternatives (after the chain) go first. With no
                     // alternative left the window is a chain prefix: back to the linear verify.
                     // [P27-A] a P27 tree exists only at its prewarmed node count: a truncated one verifies its chain linearly.
