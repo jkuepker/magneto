@@ -54,6 +54,7 @@
 #include <bit>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -228,6 +229,7 @@ struct NemoChonkLoadOptions {
     bool     mtp_sharded = false;
     bool     strict   = true;  // unclaimed tensors fail the plan (false: listed in `unclaimed` and skipped)
     bool     gdp_householder_rank_major = false; // checkpoint is head-major; true = [H_r][heads][d] SegRowSplit
+    bool     embed_host                 = false; // keep `tok_embeddings.weight` in host RAM (zero VRAM for embed)
     uint64_t staging_bytes_per_rank     = 64ULL << 20; // `load_nemochonk_checkpoint` staging (sum <= 512 MiB)
 };
 
@@ -235,6 +237,7 @@ struct NemoChonkLoadPlan {
     uint32_t                        tp      = 1;
     bool                            has_mtp = false; // checkpoint carries MTP tensors
     bool                            load_mtp = false;
+    bool                            embed_host = false; // load tok_embeddings into host RAM instead of VRAM
     std::vector<NemoChonkPlanEntry> entries;
     std::vector<std::string>        unclaimed;       // non-strict only
     uint64_t checkpoint_tensors = 0;
@@ -305,7 +308,8 @@ struct NemoChonkDeviceWeights {
     bool     has_mtp = false; // checkpoint carries MTP
     bool     mtp_loaded = false;
 
-    NemoChonkTensor tok_embeddings;               // [V_local, dim] BF16
+    NemoChonkTensor tok_embeddings;               // [V_local, dim] BF16 (invalid when host_tok_embeddings is used)
+    std::shared_ptr<const std::vector<uint16_t>> host_tok_embeddings; // [V, dim] BF16 host RAM (embed_host == true)
     NemoChonkTensor output_weight;                // [V_local, dim] BF16
     NemoChonkTensor norm_weight;                  // [dim] BF16
     NemoChonkTensor wide_residual_read_logit_f32; // [num_residuals] F32

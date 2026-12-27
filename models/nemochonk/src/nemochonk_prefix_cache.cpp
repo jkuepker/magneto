@@ -104,6 +104,18 @@ Status NemoChonkPrefixCache::create(const NcPrefixCacheConfig& cfg, std::span<Hi
     return Status::Ok();
 }
 
+Status NemoChonkPrefixCache::create_cpu_for_test(const NcPrefixCacheConfig& cfg,
+                                                 std::unique_ptr<NemoChonkPrefixCache>* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "null out");
+    out->reset();
+    std::unique_ptr<NemoChonkPrefixCache> pc(new NemoChonkPrefixCache(cfg));
+    if (!cfg.ssd_dir.empty() && cfg.ssd_max_bytes >= 2u * kSsdFileAlign) {
+        if (Status st = pc->init_ssd(); !st.ok()) return st;
+    }
+    *out = std::move(pc);
+    return Status::Ok();
+}
+
 // ---------------------------------------------------------------------------------------------- L2 (SSD)
 std::string NemoChonkPrefixCache::ssd_path(const Hash256& key) const {
     return ssd_dir_ + "/" + cache::hash_to_hex(key) + ".ncpc";
@@ -287,19 +299,46 @@ void NemoChonkPrefixCache::erase_if_orphaned(Map::iterator it) {
 }
 
 void NemoChonkPrefixCache::evict_ram(uint64_t need) {
+    // Pass 1: evict unpinned entries from LRU tail first so pinned system checkpoints stay resident.
+    auto it = ram_lru_.end();
+    while (stats_.ram_bytes + need > cfg_.ram_max_bytes && it != ram_lru_.begin()) {
+        --it;
+        const auto mit = entries_.find(*it);
+        if (mit == entries_.end() || mit->second.pinned) continue;
+        auto next_it = it;
+        ++next_it;
+        drop_ram(mit->second);
+        erase_if_orphaned(mit);
+        it = next_it;
+    }
+    // Pass 2: only if no unpinned entries remain and the RAM budget still requires it, evict pinned entries.
     while (!ram_lru_.empty() && stats_.ram_bytes + need > cfg_.ram_max_bytes) {
-        const auto it = entries_.find(ram_lru_.back());
-        drop_ram(it->second);
-        erase_if_orphaned(it);
+        const auto it2 = entries_.find(ram_lru_.back());
+        drop_ram(it2->second);
+        erase_if_orphaned(it2);
     }
 }
 
 void NemoChonkPrefixCache::evict_ssd(uint64_t need) {
+    // Pass 1: evict unpinned entries from SSD LRU tail first.
+    auto it = ssd_lru_.end();
+    while (stats_.ssd_bytes + need > cfg_.ssd_max_bytes && it != ssd_lru_.begin()) {
+        --it;
+        const Hash256 key = *it;
+        const auto    mit = entries_.find(key);
+        if (mit == entries_.end() || mit->second.pinned) continue;
+        auto next_it = it;
+        ++next_it;
+        drop_ssd(key, mit->second, true);
+        erase_if_orphaned(mit);
+        it = next_it;
+    }
+    // Pass 2: only if no unpinned entries remain and SSD budget requires it, evict pinned entries.
     while (!ssd_lru_.empty() && stats_.ssd_bytes + need > cfg_.ssd_max_bytes) {
         const Hash256 key = ssd_lru_.back();
-        const auto    it  = entries_.find(key);
-        drop_ssd(key, it->second, true);
-        erase_if_orphaned(it);
+        const auto    it2 = entries_.find(key);
+        drop_ssd(key, it2->second, true);
+        erase_if_orphaned(it2);
     }
 }
 
@@ -327,8 +366,63 @@ bool NemoChonkPrefixCache::contains(std::span<const int32_t> tokens, uint32_t mt
     return it != entries_.end() && it->second.mtp_rows >= mtp_rows;
 }
 
+bool NemoChonkPrefixCache::in_ram(std::span<const int32_t> tokens) const {
+    if (tokens.empty()) return false;
+    const auto it = entries_.find(compute_key(cfg_.build_fp, tokens));
+    return it != entries_.end() && static_cast<bool>(it->second.ram);
+}
+
+bool NemoChonkPrefixCache::is_pinned(std::span<const int32_t> tokens) const {
+    if (tokens.empty()) return false;
+    const auto it = entries_.find(compute_key(cfg_.build_fp, tokens));
+    return it != entries_.end() && it->second.pinned;
+}
+
+void NemoChonkPrefixCache::pin(std::span<const int32_t> tokens) noexcept {
+    if (tokens.empty()) return;
+    const auto it = entries_.find(compute_key(cfg_.build_fp, tokens));
+    if (it != entries_.end()) it->second.pinned = true;
+}
+
+Status NemoChonkPrefixCache::insert_payload(std::span<const int32_t> tokens, Payload data, uint32_t mtp_rows,
+                                            bool pinned) {
+    if (tokens.empty() || !data || data->empty()) {
+        return err(ErrorCode::InvalidArgument, "insert_payload: empty tokens or payload");
+    }
+    const uint32_t n      = uint32_t(tokens.size());
+    const uint64_t bytes  = data->size();
+    mtp_rows              = cfg_.mtp_layer == UINT32_MAX ? 0u : std::min(mtp_rows, n);
+    const bool to_ram     = bytes <= cfg_.ram_max_bytes;
+    const bool to_ssd     = ssd_on_ && align_file(kSsdFileAlign + bytes) <= cfg_.ssd_max_bytes;
+    if (!to_ram && !to_ssd) return Status::Ok();
+
+    const Hash256 key        = compute_key(cfg_.build_fp, tokens);
+    uint64_t      file_bytes = 0;
+    Status        ssd_st     = Status::Ok();
+    if (to_ssd) ssd_st = write_ssd(key, *data, n, mtp_rows, &file_bytes);
+
+    // Replace any older entry of this key (fewer MTP rows), preserving any existing pin.
+    bool keep_pinned = pinned;
+    if (const auto it = entries_.find(key); it != entries_.end()) {
+        keep_pinned = keep_pinned || it->second.pinned;
+        drop_ram(it->second);
+        drop_ssd(key, it->second, file_bytes == 0u);
+        erase_if_orphaned(it);
+    }
+    if (to_ram) evict_ram(bytes);
+    if (file_bytes != 0u) evict_ssd(file_bytes);
+    if (to_ram || file_bytes != 0u) {
+        Entry& e   = entry(key, n);
+        e.mtp_rows = mtp_rows;
+        e.pinned   = keep_pinned;
+        if (to_ram) put_ram(key, e, std::move(data));
+        if (file_bytes != 0u) put_ssd(key, e, file_bytes);
+    }
+    return ssd_st;
+}
+
 Status NemoChonkPrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens, NemoChonkStatePool& pool,
-                                     uint32_t mtp_rows) {
+                                     uint32_t mtp_rows, bool pinned) {
     if (tokens.empty() || tokens.size() != pool.seq_len(slot)) {
         return err(ErrorCode::InvalidArgument, "capture length != seq_len(slot)");
     }
@@ -346,27 +440,13 @@ Status NemoChonkPrefixCache::capture(uint32_t slot, std::span<const int32_t> tok
         return err(ErrorCode::OutOfMemory, "payload alloc failed");
     }
     if (Status st = pool.export_slot_prefix(slot, stage_, *data, cfg_.mtp_layer, mtp_rows); !st.ok()) return st;
+    return insert_payload(tokens, std::move(data), mtp_rows, pinned);
+}
 
-    const Hash256 key        = compute_key(cfg_.build_fp, tokens);
-    uint64_t      file_bytes = 0;
-    Status        ssd_st     = Status::Ok();
-    if (to_ssd) ssd_st = write_ssd(key, *data, n, mtp_rows, &file_bytes);
-
-    // Replace any older entry of this key (fewer MTP rows).
-    if (const auto it = entries_.find(key); it != entries_.end()) {
-        drop_ram(it->second);
-        drop_ssd(key, it->second, file_bytes == 0u);
-        erase_if_orphaned(it);
-    }
-    if (to_ram) evict_ram(bytes);
-    if (file_bytes != 0u) evict_ssd(file_bytes);
-    if (to_ram || file_bytes != 0u) {
-        Entry& e   = entry(key, n);
-        e.mtp_rows = mtp_rows;
-        if (to_ram) put_ram(key, e, std::move(data));
-        if (file_bytes != 0u) put_ssd(key, e, file_bytes);
-    }
-    return ssd_st;
+Status NemoChonkPrefixCache::put_raw_for_test(std::span<const int32_t> tokens, std::vector<uint8_t> payload,
+                                              uint32_t mtp_rows, bool pinned) {
+    auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
+    return insert_payload(tokens, std::move(data), mtp_rows, pinned);
 }
 
 Status NemoChonkPrefixCache::lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens,

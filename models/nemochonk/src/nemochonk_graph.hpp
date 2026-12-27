@@ -309,7 +309,8 @@ struct NcMtpViews {
 };
 
 struct NemoChonkRankViews {
-    DeviceView embed;                // BF16 [V_local, dim] (vocab-sharded rows [vocab_begin, vocab_end))
+    DeviceView embed;                // BF16 [V_local, dim] (vocab-sharded rows [vocab_begin, vocab_end); invalid when host_embed is set)
+    std::shared_ptr<const std::vector<uint16_t>> host_embed; // optional full [V, dim] BF16 in host RAM (`embed_host`)
     DeviceView output;               // BF16 [V_local, dim] (invalid when output_q carries the lm_head)
     NcQuantView output_q;            // optional FP8 lm_head shard [V_local, dim] (`lm_head_fp8`)
     DeviceView final_norm;           // BF16 [dim]
@@ -381,6 +382,9 @@ struct NemoChonkGraphOptions {
     // Phase 2 Wave 3: built-in MTP speculative decoding with `mtp_depth` (1..3) chained drafts (0 = off). Loads the
     // MTP weights (sharded), adds one DSA KV layer for the MTP layer and `mtp_depth` private GDP records per slot.
     uint32_t mtp_depth            = 0;
+    // Opt-in host-RAM tok_embeddings (`MAGNETO_NC_EMBED_HOST=1`, default 0): keeps [V, dim] BF16 in host RAM and
+    // gathers active step rows asynchronously via PinnedPool (frees ~805 MiB/card at TP = 2, 1.61 GiB at TP = 1).
+    bool     embed_host           = false;
 
     static NemoChonkGraphOptions from_engine(const EngineConfig& e);
 };
@@ -430,6 +434,9 @@ struct NcMtpSeq {
 
 struct NcMtpRequest {
     std::span<const NcMtpSeq> seqs;
+    // When true (T > 0 sampled MTP drafting), also downloads the full F32 draft logits rows for `want_draft` sequences
+    // so the caller can read them via `logits_row(k, ...)` right after `mtp_forward`.
+    bool                      want_logits = false;
 };
 
 struct NcForwardResult {
