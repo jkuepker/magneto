@@ -2402,6 +2402,7 @@ void test_mtp(Gpu& g0, Gpu* g1) {
 
 // ---- Phase 2 Wave 6 suites (inside anonymous namespace) ----
 #include "test_nc_w6_prefix_cache.inc" // closes / reopens anonymous namespace around its own includes
+#include "test_nc_dsa_cutoff.inc"      // inside anonymous namespace
 
 } // namespace
 
@@ -2456,6 +2457,7 @@ int main() {
         {"nc_w6_prefix_cache", [&] { test_nc_w6_prefix_cache(g0, g1p); }},
         {"nc_w6_headscreen_4b", [&] { test_nc_w6_headscreen_4b(g0); }},
         {"nc_w6_prefill_wmma", [&] { test_nc_w6_prefill_wmma(g0); }},
+        {"nc_dsa_cutoff", [&] { test_nc_dsa_cutoff(g0); }},
     };
     for (const Case& c : cases) {
         (void)g0.dev->set_current();

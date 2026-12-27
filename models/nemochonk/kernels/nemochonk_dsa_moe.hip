@@ -1130,6 +1130,377 @@ __global__ __launch_bounds__(kSelThreads) void k_nc_idx_select(const float* __re
 }
 
 // =====================================================================================================================
+// 6b. 1-Pass Sampled Block-Cutoff DSA Top-K Select (`k_nc_idx_select_sampled`, 0-bit-diff vs `k_nc_idx_select`).
+//     Ported from `block-cutoff.patch` for gfx1201 wave32 (256 threads = 8 waves, <= 31.1 KiB LDS -> 2 WGs/CU):
+//       * L <= topk: trivial dense pass-through `0..L-1`, then `-1`.
+//       * topk < L <= kSampledCap (3840): direct 1-pass load into LDS (no sampling, no atomics), exact LDS radix select.
+//       * L > kSampledCap (and topk <= kSampledCap): sample S = min(L / 8, 7680) scores uniformly across [0, L) into
+//         `pool[0..S-1]`, pick a cutoff guess `4.25 sigma` above `E[winners in sample]`, then scan all L scores ONCE
+//         (`kSampledLoads = 8` coalesced loads in flight/lane) with wave-ballot LDS compaction of `key >= guess` into
+//         `VALUES = pool[0..3839]` / `IDS = pool[3840..7679]`.
+//       * If `topk <= count <= kSampledCap` (mathematically guarantees every true top-k element is in `VALUES`), run
+//         exact 4-pass MSB-first radix select in LDS (`thr`, `rem_eq`, `eq_total`), pack a 2-bit class tag into bits
+//         30..31 of `IDS[i]` (freeing `pool[0..3839]` for a 122,880-position windowed bitmap), trim ties if
+//         `eq_total > rem_eq`, and emit all `topk` winning positions in STRICTLY ASCENDING position order.
+//       * Otherwise (adversarial sample, massive ties, or `topk > kSampledCap`), fall back cleanly to the exact 4-pass
+//         radix select + stable compaction over `sc[0..L-1]`.
+//     LDS budget: pool[7680] (30,720 B) + s_hist[256] (1,024 B) + s_waves[8] (32 B) + s_sel[4] (16 B) = 31,792 B.
+//     Zero spills (PRIV=0, VSP=0, SSP=0): all local arrays compile-time indexed after full unroll; LDS-only barriers.
+// =====================================================================================================================
+constexpr uint32_t kSampledThreads = 256u;
+constexpr uint32_t kSampledWaves   = kSampledThreads / kWave;  // 8
+constexpr uint32_t kSampledLoads   = 8u;
+constexpr uint32_t kSampledCap     = 3840u;                    // > topk=2048 + 4.25*sigma margin up to L=128K+
+constexpr uint32_t kSampledPool    = kSampledCap * 2u;         // 7680 uint32 = 30,720 B
+constexpr uint32_t kSampledIdMask  = 0x3FFFFFFFu;
+constexpr uint32_t kSampledTagEq   = 1u << 30;
+constexpr uint32_t kSampledTagGt   = 2u << 30;
+
+// Exclusive prefix sum across 256 threads (8 waves). Writes `out_total` uniformly on every thread.
+// Caller must execute `nc_lds_barrier()` before writing `s_waves` again.
+__device__ __forceinline__ uint32_t nc_block_excl_scan(uint32_t v, uint32_t (&s_waves)[kSampledWaves],
+                                                       uint32_t& out_total) {
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t incl = nc_wave_incl_scan(v);
+    if (lane == kWave - 1u) s_waves[wid] = incl;
+    nc_lds_barrier();
+    uint32_t before = 0u, tot = 0u;
+#pragma unroll
+    for (uint32_t w = 0u; w < kSampledWaves; ++w) {
+        const uint32_t sw = s_waves[w];
+        if (w < wid) before += sw;
+        tot += sw;
+    }
+    out_total = tot;
+    return before + incl - v;
+}
+
+// Descending 4 x 8-bit MSB-first radix select of the `rank_from_top`-th largest uint32 key in LDS `pool_vals[0..count)`.
+// Returns uniform `(out_thr, out_rem_eq, out_eq_total)` with `1 <= out_rem_eq <= out_eq_total`.
+__device__ __forceinline__ void nc_select_rank_lds(const uint32_t* pool_vals, uint32_t count, uint32_t rank_from_top,
+                                                   uint32_t (&s_hist)[256], uint32_t (&s_waves)[kSampledWaves],
+                                                   uint32_t (&s_sel)[4], uint32_t& out_thr, uint32_t& out_rem_eq,
+                                                   uint32_t& out_eq_total) {
+    const uint32_t tid      = threadIdx.x;
+    uint32_t       prefix   = 0u;
+    uint32_t       mask     = 0u;
+    uint32_t       rem      = rank_from_top;
+    uint32_t       eq_total = 0u;
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = 24u - 8u * pass;
+        s_hist[tid]          = 0u;
+        nc_lds_barrier();
+        for (uint32_t i = tid; i < count; i += kSampledThreads) {
+            const uint32_t key = pool_vals[i];
+            if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
+        }
+        nc_lds_barrier();
+        // 1 digit per thread, descending from 255 down to 0 (no local register array).
+        const uint32_t digit = 255u - tid;
+        const uint32_t here  = s_hist[digit];
+        uint32_t       dummy = 0u;
+        const uint32_t excl  = nc_block_excl_scan(here, s_waves, dummy);
+        if (excl < rem && rem <= excl + here) {
+            s_sel[0] = digit;
+            s_sel[1] = rem - excl;
+            s_sel[2] = here;
+        }
+        nc_lds_barrier();
+        prefix |= s_sel[0] << shift;
+        mask |= 255u << shift;
+        rem      = s_sel[1];
+        eq_total = s_sel[2];
+    }
+    out_thr      = prefix;
+    out_rem_eq   = rem;
+    out_eq_total = eq_total;
+}
+
+__global__ __launch_bounds__(kSampledThreads) void k_nc_idx_select_sampled(
+    const float* __restrict__ scratch, const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ tok_pos,
+    int32_t* __restrict__ out, uint32_t num_tokens, uint32_t stride, uint32_t topk, uint32_t num_slots) {
+    __shared__ uint32_t pool[kSampledPool];        // 30,720 B
+    __shared__ uint32_t s_hist[256];               //  1,024 B
+    __shared__ uint32_t s_waves[kSampledWaves];    //     32 B
+    __shared__ uint32_t s_sel[4];                  //     16 B (digit, rem, eq_total, tail)
+
+    const uint32_t t = blockIdx.x;
+    if (t >= num_tokens) return;  // padded grid (2048-wave stall avoidance); block-uniform, before any barrier
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t wid  = tid >> 5;
+    int32_t*       o    = out + uint64_t(t) * topk;
+    const uint32_t L    = nc_idx_len(tok_pos[t], tok_slot[t], num_slots, stride);
+
+    if (L <= topk) {  // block-uniform
+        for (uint32_t i = tid; i < topk; i += kSampledThreads) o[i] = i < L ? static_cast<int32_t>(i) : -1;
+        return;
+    }
+
+    const float* sc    = scratch + uint64_t(t) * stride;
+    uint32_t     count = 0u;
+    bool         found = false;
+
+    if (topk <= kSampledCap) {
+        if (L <= kSampledCap) {
+            // Entire row fits in LDS: single coalesced read, zero sampling, zero atomics.
+            for (uint32_t j = tid; j < L; j += kSampledThreads) {
+                pool[j]               = nc_okey(sc[j]);
+                pool[kSampledCap + j] = j;
+            }
+            nc_lds_barrier();
+            count = L;
+            found = true;
+        } else {
+            // Phase 0: sample S = min(L / 8, 7680) positions uniformly across [0, L) via Q16 fixed-point stride.
+            const uint32_t l_div8   = L >> 3;
+            const uint32_t samples  = l_div8 < kSampledPool ? l_div8 : kSampledPool;
+            const uint32_t step_q16 = static_cast<uint32_t>((uint64_t(L) << 16) / samples);
+            for (uint32_t base = 0u; base < samples; base += kSampledThreads * kSampledLoads) {
+                float raw[kSampledLoads];
+#pragma unroll
+                for (uint32_t j = 0u; j < kSampledLoads; ++j) {
+                    const uint32_t s   = base + j * kSampledThreads + tid;
+                    const uint32_t cs  = s < samples ? s : (samples - 1u);
+                    uint32_t       pos = static_cast<uint32_t>((uint64_t(cs) * step_q16) >> 16);
+                    if (pos >= L) pos = L - 1u;
+                    raw[j] = sc[pos];
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < kSampledLoads; ++j) {
+                    const uint32_t s = base + j * kSampledThreads + tid;
+                    if (s < samples) pool[s] = nc_okey(raw[j]);
+                }
+            }
+
+            // Aim 4.25 standard deviations above expected sample winners -> <1e-5 undershoot AND fits kSampledCap=3840.
+            const float expected = static_cast<float>(topk) * static_cast<float>(samples) / static_cast<float>(L);
+            const float p_win    = static_cast<float>(topk) / static_cast<float>(L);
+            const float sigma    = sqrtf(expected * fmaxf(0.0f, 1.0f - p_win));
+            uint32_t    want_k   = static_cast<uint32_t>(expected + 4.25f * sigma + 2.0f);
+            if (want_k < 1u) want_k = 1u;
+            if (want_k > samples) want_k = samples;
+
+            uint32_t guess = 0u, dummy_rem = 0u, dummy_eq = 0u;
+            nc_select_rank_lds(pool, samples, want_k, s_hist, s_waves, s_sel, guess, dummy_rem, dummy_eq);
+            if (tid == 0u) s_sel[3] = 0u;
+            nc_lds_barrier();
+
+            // Phase 1: 1-pass coalesced scan over [0, L) with wave-ballot compaction of all `key >= guess`.
+            for (uint32_t base = 0u; base < L; base += kSampledThreads * kSampledLoads) {
+                float raw[kSampledLoads];
+#pragma unroll
+                for (uint32_t j = 0u; j < kSampledLoads; ++j) {
+                    const uint32_t idx = base + j * kSampledThreads + tid;
+                    raw[j]             = sc[idx < L ? idx : (L - 1u)];
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < kSampledLoads; ++j) {
+                    const uint32_t idx    = base + j * kSampledThreads + tid;
+                    const uint32_t vk     = nc_okey(raw[j]);
+                    const bool     member = (idx < L) && (vk >= guess);
+                    const uint32_t mask   = static_cast<uint32_t>(__ballot(member ? 1 : 0));
+                    const uint32_t cnt    = static_cast<uint32_t>(__popc(mask));
+                    if (cnt != 0u) {
+                        uint32_t start = 0u;
+                        if (lane == 0u) start = atomicAdd(&s_sel[3], cnt);
+                        start = nc_bperm(0u, start) + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                        if (member && start < kSampledCap) {
+                            pool[start]               = vk;
+                            pool[kSampledCap + start] = idx;
+                        }
+                    }
+                }
+            }
+            nc_lds_barrier();
+            count = s_sel[3];
+            found = (count >= topk) && (count <= kSampledCap);
+        }
+
+        if (found) {
+            // Phase 2: exact top-k threshold among the `count` collected candidates in LDS.
+            uint32_t thr = 0u, rem_eq = 0u, eq_total = 0u;
+            nc_select_rank_lds(pool, count, topk, s_hist, s_waves, s_sel, thr, rem_eq, eq_total);
+
+            // Phase 3: pack 2-bit class tag into bits 30..31 of IDS (`id < 2^24`), freeing `pool[0..kSampledCap)` for BITS.
+            for (uint32_t i = tid; i < count; i += kSampledThreads) {
+                const uint32_t v   = pool[i];
+                const uint32_t tag = (v > thr) ? kSampledTagGt : ((v == thr) ? kSampledTagEq : 0u);
+                pool[kSampledCap + i] |= tag;
+            }
+            nc_lds_barrier();
+
+            // Phase 4: windowed bitmap (122,880 positions/window; single window for all L <= 122,880) emits exact
+            // ascending position order, matching `k_nc_idx_select` 0-bit-diff.
+            constexpr uint32_t kBitWords     = kSampledCap;       // 3840 words
+            constexpr uint32_t kBitSpan      = kBitWords * 32u;   // 122,880 positions
+            const bool         need_tie_trim = (eq_total > rem_eq);
+            uint32_t           out_written   = 0u;
+            uint32_t           eq_left       = rem_eq;
+
+            for (uint32_t w0 = 0u; w0 < L && out_written < topk; w0 += kBitSpan) {
+                const uint32_t win_len   = (L - w0 < kBitSpan) ? (L - w0) : kBitSpan;
+                const uint32_t win_words = (win_len + 31u) >> 5;
+                for (uint32_t w = tid; w < win_words; w += kSampledThreads) pool[w] = 0u;
+                nc_lds_barrier();
+
+                const uint32_t wa = (win_words * tid) >> 8;
+                const uint32_t wb = (win_words * (tid + 1u)) >> 8;
+
+                if (!need_tie_trim) {
+                    for (uint32_t i = tid; i < count; i += kSampledThreads) {
+                        const uint32_t tagged = pool[kSampledCap + i];
+                        if ((tagged >> 30) != 0u) {
+                            const uint32_t id = tagged & kSampledIdMask;
+                            if (id >= w0 && id < w0 + win_len) {
+                                const uint32_t rel = id - w0;
+                                atomicOr(&pool[rel >> 5], 1u << (rel & 31u));
+                            }
+                        }
+                    }
+                    nc_lds_barrier();
+                } else {
+                    if (eq_left > 0u) {
+                        for (uint32_t i = tid; i < count; i += kSampledThreads) {
+                            const uint32_t tagged = pool[kSampledCap + i];
+                            if ((tagged & (3u << 30)) == kSampledTagEq) {
+                                const uint32_t id = tagged & kSampledIdMask;
+                                if (id >= w0 && id < w0 + win_len) {
+                                    const uint32_t rel = id - w0;
+                                    atomicOr(&pool[rel >> 5], 1u << (rel & 31u));
+                                }
+                            }
+                        }
+                        nc_lds_barrier();
+
+                        uint32_t here_eq = 0u;
+                        for (uint32_t w = wa; w < wb; ++w) here_eq += static_cast<uint32_t>(__popc(pool[w]));
+                        uint32_t       win_eq_total = 0u;
+                        const uint32_t eq_before    = nc_block_excl_scan(here_eq, s_waves, win_eq_total);
+                        nc_lds_barrier();
+
+                        uint32_t cur_eq = eq_before;
+                        for (uint32_t w = wa; w < wb; ++w) {
+                            uint32_t bits = pool[w];
+                            if (bits != 0u) {
+                                const uint32_t c = static_cast<uint32_t>(__popc(bits));
+                                if (cur_eq >= eq_left) {
+                                    pool[w] = 0u;
+                                } else if (cur_eq + c > eq_left) {
+                                    uint32_t keep = eq_left - cur_eq;
+                                    uint32_t kept = 0u;
+                                    while (keep > 0u) {
+                                        const uint32_t lsb = bits & (~bits + 1u);
+                                        kept |= lsb;
+                                        bits ^= lsb;
+                                        --keep;
+                                    }
+                                    pool[w] = kept;
+                                }
+                                cur_eq += c;
+                            }
+                        }
+                        eq_left = (eq_left > win_eq_total) ? (eq_left - win_eq_total) : 0u;
+                        nc_lds_barrier();
+                    }
+
+                    for (uint32_t i = tid; i < count; i += kSampledThreads) {
+                        const uint32_t tagged = pool[kSampledCap + i];
+                        if ((tagged & (3u << 30)) == kSampledTagGt) {
+                            const uint32_t id = tagged & kSampledIdMask;
+                            if (id >= w0 && id < w0 + win_len) {
+                                const uint32_t rel = id - w0;
+                                atomicOr(&pool[rel >> 5], 1u << (rel & 31u));
+                            }
+                        }
+                    }
+                    nc_lds_barrier();
+                }
+
+                uint32_t here = 0u;
+                for (uint32_t w = wa; w < wb; ++w) here += static_cast<uint32_t>(__popc(pool[w]));
+                uint32_t win_total = 0u;
+                uint32_t at        = out_written + nc_block_excl_scan(here, s_waves, win_total);
+                nc_lds_barrier();
+
+                for (uint32_t w = wa; w < wb; ++w) {
+                    uint32_t bits = pool[w];
+                    while (bits != 0u && at < topk) {
+                        const uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(bits)) - 1);
+                        o[at++]          = static_cast<int32_t>(w0 + (w << 5) + b);
+                        bits &= bits - 1u;
+                    }
+                }
+                out_written += win_total;
+                if (w0 + kBitSpan < L && out_written < topk) nc_lds_barrier();
+            }
+            return;
+        }
+    }
+
+    // ---- Exact fallback path (adversarial sample, >kSampledCap ties, or topk > kSampledCap): identical to k_nc_idx_select ----
+    uint32_t prefix = 0u, mask = 0u, rem = topk;
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = 24u - 8u * pass;
+        s_hist[tid]          = 0u;
+        nc_lds_barrier();
+        for (uint32_t j = tid; j < L; j += kSampledThreads) {
+            const uint32_t key = nc_okey(sc[j]);
+            if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
+        }
+        nc_lds_barrier();
+        const uint32_t digit = 255u - tid;
+        const uint32_t here  = s_hist[digit];
+        uint32_t       dummy = 0u;
+        const uint32_t excl  = nc_block_excl_scan(here, s_waves, dummy);
+        if (excl < rem && rem <= excl + here) {
+            s_sel[0] = digit;
+            s_sel[1] = rem - excl;
+        }
+        nc_lds_barrier();
+        prefix |= s_sel[0] << shift;
+        mask |= 255u << shift;
+        rem = s_sel[1];
+    }
+    const uint32_t thr    = prefix;
+    const uint32_t rem_eq = rem;
+
+    uint32_t G = 0u, Q = 0u, tile = 0u;
+    for (uint32_t base = 0u; base < L; base += kSampledThreads, ++tile) {
+        const uint32_t j      = base + tid;
+        const bool     in     = j < L;
+        const uint32_t key    = in ? nc_okey(sc[j]) : 0u;
+        const uint32_t gt     = (in && key > thr) ? 1u : 0u;
+        const uint32_t eq     = (in && key == thr) ? 1u : 0u;
+        const uint32_t packed = gt | (eq << 16);  // per-tile counts <= 256: no carry between 16-bit fields
+        const uint32_t incl   = nc_wave_incl_scan(packed);
+        uint32_t*      wsum   = &pool[(tile & 1u) * kSampledWaves];  // double-buffered in pool[0..15]
+        if (lane == kWave - 1u) wsum[wid] = incl;
+        nc_lds_barrier();
+        uint32_t before = 0u, total = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < kSampledWaves; ++w) {
+            const uint32_t v = wsum[w];
+            if (w < wid) before += v;
+            total += v;
+        }
+        const uint32_t excl     = before + incl - packed;
+        const uint32_t g_before = G + (excl & 0xFFFFu);
+        const uint32_t e_before = Q + (excl >> 16);
+        if (gt != 0u) {
+            o[g_before + (e_before < rem_eq ? e_before : rem_eq)] = static_cast<int32_t>(j);
+        } else if (eq != 0u && e_before < rem_eq) {
+            o[g_before + e_before] = static_cast<int32_t>(j);
+        }
+        G += total & 0xFFFFu;
+        Q += total >> 16;
+        if (G + (Q < rem_eq ? Q : rem_eq) >= topk) break;  // uniform: all topk slots written
+    }
+}
+
+// =====================================================================================================================
 // 7. Sparse / dense BF16 MQA (NoPE): block = (token t, kHG query heads), 16 waves split the position list
 //    (idx = wave + 16 i); lane owns kDPL of the D = 32 kDPL dims; exact FP32 online softmax per wave; fixed-order merge.
 // =====================================================================================================================
@@ -1623,6 +1994,7 @@ uint32_t nc_num_pages_fp8(const DeviceView& slab, const DeviceView& scale, uint3
 // ---- [NC-W5] env knobs + Split-K MQA launch helpers -----------------------------------------------------------------
 std::atomic<int> g_nc_mqa_splitk_w5_override{-1};
 std::atomic<int> g_nc_moe_dedup_w5_override{-1};
+std::atomic<int> g_nc_dsa_cutoff_1pass_override{-1};
 
 bool nc_env_default_on(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -1637,6 +2009,25 @@ bool nc_mqa_splitk_w5_env() noexcept {
 bool nc_moe_dedup_w5_env() noexcept {
     static const bool on = nc_env_default_on("MAGNETO_NC_MOE_DEDUP_W5");
     return on;
+}
+
+bool nc_dsa_cutoff_1pass_env() noexcept {
+    static const bool on = nc_env_default_on("MAGNETO_NC_DSA_CUTOFF_1PASS");
+    return on;
+}
+
+Status nc_launch_dsa_select_impl(hipStream_t st, const float* scores, const int32_t* tok_slot, const int32_t* tok_pos,
+                                 int32_t* out, uint32_t num_tokens, uint32_t scores_stride, uint32_t topk,
+                                 uint32_t num_slots, bool use_1pass, const char* op) {
+    if (use_1pass) {
+        const uint32_t gx = nc_avoid_2048(num_tokens, kSampledWaves);
+        hipLaunchKernelGGL(k_nc_idx_select_sampled, dim3(gx), dim3(kSampledThreads), 0, st, scores, tok_slot, tok_pos,
+                           out, num_tokens, scores_stride, topk, num_slots);
+    } else {
+        hipLaunchKernelGGL(k_nc_idx_select, dim3(num_tokens), dim3(kSelThreads), 0, st, scores, tok_slot, tok_pos, out,
+                           scores_stride, topk, num_slots);
+    }
+    return nc_hip(hipGetLastError(), op);
 }
 
 template <uint32_t kHG, uint32_t kDPL, bool kFp8>
@@ -1774,6 +2165,16 @@ bool nc_moe_dedup_w5_enabled() noexcept {
 
 void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept {
     g_nc_moe_dedup_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool nc_dsa_cutoff_1pass_enabled() noexcept {
+    const int ov = g_nc_dsa_cutoff_1pass_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_dsa_cutoff_1pass_env();
+}
+
+void nc_set_dsa_cutoff_1pass_override_for_test(int mode) noexcept {
+    g_nc_dsa_cutoff_1pass_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 // =====================================================================================================================
@@ -2199,7 +2600,7 @@ Status launch_dsa_indexer_topk(HipStream& stream, DeviceView q_idx_bf16, DeviceV
     if (topk == 0u || scores_stride == 0u || max_pages_per_slot == 0u || page_tokens == 0u) {
         return nc_bad(fn, "topk, scores_stride, max_pages_per_slot, page_tokens must be > 0");
     }
-    if (num_tokens > kMaxGridX) return nc_bad(fn, "num_tokens too large");
+    if (num_tokens > kMaxGridX - 4096u) return nc_bad(fn, "num_tokens too large");
     const uint64_t jtiles = (uint64_t(scores_stride) + kIdxThreads - 1u) / kIdxThreads;
     if (jtiles > kMaxGridY) return nc_bad(fn, "scores_stride too large (> 65535 * 256)");
     const uint64_t T = num_tokens;
@@ -2238,11 +2639,36 @@ Status launch_dsa_indexer_topk(HipStream& stream, DeviceView q_idx_bf16, DeviceV
     }
     const Status s = nc_hip(hipGetLastError(), "launch_dsa_indexer_topk(scores)");
     if (!s.ok()) return s;
-    hipLaunchKernelGGL(k_nc_idx_select, dim3(num_tokens), dim3(kSelThreads), 0, st,
-                       static_cast<const float*>(scores_scratch_f32.dev_ptr), static_cast<const int32_t*>(tok_slot_i32.dev_ptr),
-                       static_cast<const int32_t*>(tok_pos_i32.dev_ptr), static_cast<int32_t*>(out_topk_pos_i32.dev_ptr),
-                       scores_stride, topk, num_slots);
-    return nc_hip(hipGetLastError(), "launch_dsa_indexer_topk(select)");
+    return nc_launch_dsa_select_impl(st, static_cast<const float*>(scores_scratch_f32.dev_ptr),
+                                     static_cast<const int32_t*>(tok_slot_i32.dev_ptr),
+                                     static_cast<const int32_t*>(tok_pos_i32.dev_ptr),
+                                     static_cast<int32_t*>(out_topk_pos_i32.dev_ptr), num_tokens, scores_stride, topk,
+                                     num_slots, nc_dsa_cutoff_1pass_enabled(), "launch_dsa_indexer_topk(select)");
+}
+
+Status launch_dsa_indexer_select(HipStream& stream, DeviceView scores_scratch_f32, DeviceView tok_slot_i32,
+                                 DeviceView tok_pos_i32, DeviceView out_topk_pos_i32, uint32_t num_tokens,
+                                 uint32_t scores_stride, uint32_t topk, uint32_t num_slots, bool use_1pass) {
+    constexpr const char* fn = "launch_dsa_indexer_select";
+    if (num_tokens == 0u) return Status::Ok();
+    if (topk == 0u || scores_stride == 0u || num_slots == 0u) {
+        return nc_bad(fn, "topk, scores_stride, num_slots must be > 0");
+    }
+    if (num_tokens > kMaxGridX - 4096u) return nc_bad(fn, "num_tokens too large");
+    const uint64_t T = num_tokens;
+    if (!nc_holds(scores_scratch_f32, T * scores_stride * 4u) || !nc_holds(tok_slot_i32, T * 4u) ||
+        !nc_holds(tok_pos_i32, T * 4u) || !nc_holds(out_topk_pos_i32, T * topk * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(scores_scratch_f32, 4u) || !nc_aligned(tok_slot_i32, 4u) || !nc_aligned(tok_pos_i32, 4u) ||
+        !nc_aligned(out_topk_pos_i32, 4u)) {
+        return nc_bad(fn, "4 B alignment required");
+    }
+    return nc_launch_dsa_select_impl(nc_stream(stream), static_cast<const float*>(scores_scratch_f32.dev_ptr),
+                                     static_cast<const int32_t*>(tok_slot_i32.dev_ptr),
+                                     static_cast<const int32_t*>(tok_pos_i32.dev_ptr),
+                                     static_cast<int32_t*>(out_topk_pos_i32.dev_ptr), num_tokens, scores_stride, topk,
+                                     num_slots, use_1pass, fn);
 }
 
 Status launch_dsa_sparse_mqa(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,

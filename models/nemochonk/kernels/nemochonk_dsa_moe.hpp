@@ -95,12 +95,15 @@ inline constexpr uint64_t nc_mxfp4_moe_small_dedup_scratch_bytes(uint32_t max_to
 }
 
 // [NC-W5] Env knobs (read once and cached; test override wins: -1 = env/default, 0 = off, other = on):
-//   MAGNETO_NC_MQA_SPLITK_W5 (default 1; "0" falls back to launch_dsa_sparse_mqa)
-//   MAGNETO_NC_MOE_DEDUP_W5  (default 1; "0" falls back to launch_mxfp4_moe_forward)
+//   MAGNETO_NC_MQA_SPLITK_W5    (default 1; "0" falls back to launch_dsa_sparse_mqa)
+//   MAGNETO_NC_MOE_DEDUP_W5     (default 1; "0" falls back to launch_mxfp4_moe_forward)
+//   MAGNETO_NC_DSA_CUTOFF_1PASS (default 1; "0" forces legacy 4-pass radix k_nc_idx_select)
 bool nc_mqa_splitk_w5_enabled() noexcept;
 void nc_set_mqa_splitk_w5_override_for_test(int mode) noexcept;
 bool nc_moe_dedup_w5_enabled() noexcept;
 void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept;
+bool nc_dsa_cutoff_1pass_enabled() noexcept;
+void nc_set_dsa_cutoff_1pass_override_for_test(int mode) noexcept;
 
 // out[i] = bf16(pow(max(0.0f, clamp_scale * tanhf(f32(in[i]) / clamp_scale)), 2))   (clamp_scale > 0)
 Status launch_clamped_relu2_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out_bf16, uint64_t num_elems,
@@ -217,6 +220,15 @@ Status launch_dsa_indexer_topk(HipStream& stream, DeviceView q_idx_bf16, DeviceV
                                uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
                                uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk, float weights_scale,
                                DeviceView idx_k_scale_f32 = {});   // valid => FP8 E4M3FN idx_k_slab (see kv write)
+
+// Select-only stage of the lightning indexer on pre-populated `scores_scratch_f32 [num_tokens, scores_stride]` F32.
+// Exact 0-bit-diff semantics as `launch_dsa_indexer_topk`: L = min(tok_pos[t] + 1, scores_stride) (0 if padding or
+// tok_slot[t] outside [0, num_slots)); L <= topk -> 0..L-1 then -1; else topk highest-scoring positions (score desc,
+// position asc on ties) emitted in strictly ascending position order. `use_1pass = true` dispatches the 1-pass sampled
+// block-cutoff kernel (`k_nc_idx_select_sampled`); `false` dispatches the legacy 4-pass radix kernel (`k_nc_idx_select`).
+Status launch_dsa_indexer_select(HipStream& stream, DeviceView scores_scratch_f32, DeviceView tok_slot_i32,
+                                 DeviceView tok_pos_i32, DeviceView out_topk_pos_i32, uint32_t num_tokens,
+                                 uint32_t scores_stride, uint32_t topk, uint32_t num_slots, bool use_1pass);
 
 // Sparse / dense BF16 MQA (NoPE). q [T, num_q_heads_local * kv_head_dim] BF16. If topk_pos_i32 is invalid (null / empty
 // view) OR tok_pos[t] + 1 <= topk: dense over all j in [0, tok_pos[t]]. Else gather the valid j (0 <= j <= tok_pos[t])
