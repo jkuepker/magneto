@@ -40,6 +40,7 @@
 #include "qwen4/weights_qwen4.hpp"
 
 #include "exl3_head_screen.hpp"
+#include "fitq2_head_screen.hpp"
 #include "fitq_head_screen.hpp"
 #include "fitq_launchers.hpp"
 #include "fitq2_launchers.hpp"
@@ -745,7 +746,7 @@ public:
     // sync_all() before reading the shards). Not graph-capturable (eager only).
     Status project_lm_head_f32(const DeviceView& hidden_bf16_rank0, uint32_t n,
                                std::array<DeviceView, kQ4MaxTpRanks>* out_logits_shards, bool exact = true);
-    bool fitq_head_screen_top16_ready() const noexcept { return cfg_.is_fitq && fitq_hs_on_; }
+    bool fitq_head_screen_top16_ready() const noexcept { return (cfg_.is_fitq || cfg_.is_fitq2) && fitq_hs_on_; }
     bool exl3_head_screen_top16_ready() const noexcept { return cfg_.is_exl3 && exl3_hs_on_; }
     // Fast 4-bit WMMA Top-16 + exact Plain8 top-64 rescore directly into per-rank caller buffers (`[k, 16]`).
     // HipGraph-capturable when `tp == 1`; copies `hidden_bf16_rank0` over P2P when `tp == 2`.

@@ -712,10 +712,11 @@ Status   launch_hc_bf16_fused_p30(HipStream& stream, const HcWeights& w, const D
 // Knob off: launch_hc_read / mixer + launch_q4_hc_router_shared_p28 (standalone, same bits) + the quantizer.
 struct Q4FitqRotQuantP30 {
     bool       enabled = false;
+    bool       is_fitq2 = false; // FITQ 2.0 block-128 A8 (`rot_in == 128`, `amax` = `scale_blk_f32 [T, 16]`, `suma` = `wsuma_f32 [T]`)
     DeviceView sign_in;    // U32 signs of the gate_up R_in rotation (required iff rot_in > 1)
     DeviceView a_i8;       // I8  [T, 2048]
-    DeviceView amax;       // F32 [T]
-    DeviceView suma;       // I32 [T]
+    DeviceView amax;       // F32 [T] (FITQ 1.0) or F32 [T, 16] `scale_blk` (FITQ 2.0)
+    DeviceView suma;       // I32 [T] (FITQ 1.0) or F32 [T] `wsuma` (FITQ 2.0)
     uint32_t   rot_in = 1;
     // [P30W2] fused-quantizer workspace (>= q4_hc_quant1_p30w2_ws_bytes(), 16 B aligned, first kQ4HcQuantP30W2ZeroBytes zeroed ONCE).
     // Null view => the quantizer always runs as its own launch (the pre-P30W2 behaviour).

@@ -740,4 +740,180 @@ Status launch_q4_gdn_gated_rmsnorm_fitq_quant_p17(HipStream& stream, const Devic
     return hip_err(hipGetLastError(), "launch_q4_gdn_gated_rmsnorm_fitq_quant_p17");
 }
 
+namespace {
+
+// FITQ 2.0 fused GDN gated RMSNorm + `rot_in == 128` block-128 dynamic A8 quantization (`kQ4GdnHeadDim == 128`).
+// Each GDN head IS one exact 128-element rotation & A8 block! 0-bit-diff vs `launch_gated_rmsnorm_bf16` +
+// `launch_fitq2_rotate_quant_a8_b128` (`k_fitq2_rotate_quant_a8_b128_fast128`).
+template <uint32_t NV>
+__global__ __launch_bounds__(256, 4) void k_gdn_gated_rms_fitq2_quant(
+    const uint16_t* __restrict__ o, const uint16_t* __restrict__ z, const uint16_t* __restrict__ w,
+    const uint32_t* __restrict__ sign_in_u32, int8_t* __restrict__ a_i8_out, float* __restrict__ scale_blk_out,
+    float* __restrict__ wsuma_out, uint32_t T, float eps) {
+    static_assert(NV == 16u || NV == 32u, "nv must be 16 or 32");
+    const uint32_t row = blockIdx.x;
+    if (row >= T) return;
+
+    __shared__ uint16_t s_head[8][128] __attribute__((aligned(16)));
+    __shared__ float    s_wsuma[NV];
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t wave     = tid >> 5;
+    const uint32_t lane     = tid & 31u;
+    constexpr uint32_t K    = NV * 128u;
+    const float    inv_s128 = 1.0f / sqrtf(128.0f);
+
+    float wv[4];
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) wv[k] = bf2f(w[lane + k * 32u]);
+
+    int8_t* const ar       = a_i8_out + static_cast<uint64_t>(row) * K;
+    float* const  sc_row   = scale_blk_out + static_cast<uint64_t>(row) * NV;
+
+    for (uint32_t h = wave; h < NV; h += 8u) {
+        const uint64_t base = static_cast<uint64_t>(row) * K + static_cast<uint64_t>(h) * 128u;
+        // 1. Exact `k_rmsnorm<uint16_t, uint16_t, 32u, true>` gated RMSNorm (identical lane order).
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const float v = bf2f(o[base + lane + k * 32u]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss            = wave32_sum(ss);
+        const float r = 1.0f / sqrtf(ss / 128.0f + eps);
+#pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t col = lane + k * 32u;
+            const float    v   = bf2f(o[base + col]);
+            const float    zz  = bf2f(z[base + col]);
+            const float    sg  = 1.0f / (1.0f + expf(-zz));
+            const float    yv  = ((v * r) * wv[k]) * sg;
+            s_head[wave][col]  = f2bf_rne(yv);
+        }
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+        // 2. Exact `fitq2_rot128_quant_b128_row` wave32 body verbatim.
+        const uint2 raw = reinterpret_cast<const uint2*>(s_head[wave])[lane];
+        float       v0  = bf2f(static_cast<uint16_t>(raw.x & 0xFFFFu));
+        float       v1  = bf2f(static_cast<uint16_t>(raw.x >> 16));
+        float       v2  = bf2f(static_cast<uint16_t>(raw.y & 0xFFFFu));
+        float       v3  = bf2f(static_cast<uint16_t>(raw.y >> 16));
+
+        const uint32_t sw = sign_in_u32[h * 4u + (lane >> 3)] >> ((lane & 7u) << 2);
+        if (sw & 1u) v0 = -v0;
+        if (sw & 2u) v1 = -v1;
+        if (sw & 4u) v2 = -v2;
+        if (sw & 8u) v3 = -v3;
+
+        {
+            const float t0 = v0 + v1, t1 = v0 - v1;
+            const float t2 = v2 + v3, t3 = v2 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+        {
+            const float t0 = v0 + v2, t2 = v0 - v2;
+            const float t1 = v1 + v3, t3 = v1 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+#pragma unroll
+        for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+            const bool  hi = (lane & mask) != 0u;
+            const float b0 = __shfl_xor(v0, static_cast<int>(mask));
+            const float b1 = __shfl_xor(v1, static_cast<int>(mask));
+            const float b2 = __shfl_xor(v2, static_cast<int>(mask));
+            const float b3 = __shfl_xor(v3, static_cast<int>(mask));
+            v0 = hi ? (b0 - v0) : (v0 + b0);
+            v1 = hi ? (b1 - v1) : (v1 + b1);
+            v2 = hi ? (b2 - v2) : (v2 + b2);
+            v3 = hi ? (b3 - v3) : (v3 + b3);
+        }
+
+        v0 *= inv_s128;
+        v1 *= inv_s128;
+        v2 *= inv_s128;
+        v3 *= inv_s128;
+
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax       = fmaxf(amax, 1e-8f);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+
+        const float s_inv = 127.0f / amax;
+        const float sc    = amax / 127.0f;
+
+        int32_t q0 = static_cast<int32_t>(rintf(v0 * s_inv));
+        int32_t q1 = static_cast<int32_t>(rintf(v1 * s_inv));
+        int32_t q2 = static_cast<int32_t>(rintf(v2 * s_inv));
+        int32_t q3 = static_cast<int32_t>(rintf(v3 * s_inv));
+        if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+        if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+        if (q2 > 127) q2 = 127; else if (q2 < -127) q2 = -127;
+        if (q3 > 127) q3 = 127; else if (q3 < -127) q3 = -127;
+
+        const uint32_t packed = (static_cast<uint32_t>(q0 & 0xFF)) |
+                                (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                                (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                                (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        reinterpret_cast<uint32_t*>(ar + h * 128u)[lane] = packed;
+
+        int32_t lsum = q0 + q1 + q2 + q3;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off);
+        if (lane == 0u) {
+            sc_row[h]  = sc;
+            s_wsuma[h] = sc * static_cast<float>(lsum);
+        }
+    }
+    q4_lds_barrier();
+
+    if (tid == 0u) {
+        float wsuma = 0.0f;
+#pragma unroll
+        for (uint32_t h = 0u; h < NV; ++h) wsuma += s_wsuma[h];
+        wsuma_out[row] = wsuma;
+    }
+}
+
+} // namespace
+
+Status launch_q4_gdn_gated_rmsnorm_fitq2_quant(HipStream& stream, const DeviceView& o, const DeviceView& z,
+                                               const DeviceView& norm_w, const DeviceView& sign_in_u32,
+                                               const DeviceView& a_i8_out, const DeviceView& scale_blk_out,
+                                               const DeviceView& wsuma_out, uint32_t T, uint32_t nv, float eps) {
+    if (T == 0u) return Status::Ok();
+    if (nv != 16u && nv != 32u) return bad("gdn_rms_fitq2: nv must be 16 or 32");
+    if (!(eps > 0.0f)) return bad("gdn_rms_fitq2: eps must be > 0");
+    const uint32_t K          = nv * kQ4GdnHeadDim;
+    const uint64_t bf16_bytes = uint64_t(T) * K * 2u;
+    if (!fits(o, bf16_bytes) || !fits(z, bf16_bytes)) return bad("gdn_rms_fitq2: o/z too small");
+    if (!fits(norm_w, uint64_t(kQ4GdnHeadDim) * 2u)) return bad("gdn_rms_fitq2: norm_w too small");
+    if (!fits(sign_in_u32, uint64_t(K / 32u) * 4u)) return bad("gdn_rms_fitq2: sign_in too small");
+    if (!fits(a_i8_out, uint64_t(T) * K)) return bad("gdn_rms_fitq2: a_i8_out too small");
+    if (!fits(scale_blk_out, uint64_t(T) * nv * 4u) || !fits(wsuma_out, uint64_t(T) * 4u)) {
+        return bad("gdn_rms_fitq2: scale_blk/wsuma too small");
+    }
+    auto misaligned = [](const DeviceView& v, uintptr_t a) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & (a - 1u)) != 0u; };
+    if (misaligned(o, 16u) || misaligned(z, 16u) || misaligned(norm_w, 16u) || misaligned(a_i8_out, 16u)) {
+        return bad("gdn_rms_fitq2: o/z/norm_w/a_i8_out must be 16-byte aligned");
+    }
+    if (misaligned(sign_in_u32, 4u) || misaligned(scale_blk_out, 4u) || misaligned(wsuma_out, 4u)) {
+        return bad("gdn_rms_fitq2: sign_in/scale_blk/wsuma must be 4-byte aligned");
+    }
+    const auto      st = static_cast<hipStream_t>(stream.native_handle());
+    const uint16_t* op = static_cast<const uint16_t*>(o.dev_ptr);
+    const uint16_t* zp = static_cast<const uint16_t*>(z.dev_ptr);
+    const uint16_t* wp = static_cast<const uint16_t*>(norm_w.dev_ptr);
+    const uint32_t* sp = static_cast<const uint32_t*>(sign_in_u32.dev_ptr);
+    int8_t* const   ap = static_cast<int8_t*>(a_i8_out.dev_ptr);
+    float* const    sc = static_cast<float*>(scale_blk_out.dev_ptr);
+    float* const    ws = static_cast<float*>(wsuma_out.dev_ptr);
+    if (nv == 16u) {
+        hipLaunchKernelGGL((k_gdn_gated_rms_fitq2_quant<16u>), dim3(T), dim3(256), 0, st, op, zp, wp, sp, ap, sc, ws, T, eps);
+    } else {
+        hipLaunchKernelGGL((k_gdn_gated_rms_fitq2_quant<32u>), dim3(T), dim3(256), 0, st, op, zp, wp, sp, ap, sc, ws, T, eps);
+    }
+    return hip_err(hipGetLastError(), "launch_q4_gdn_gated_rmsnorm_fitq2_quant");
+}
+
 } // namespace magneto::qwen4

@@ -25,6 +25,7 @@ int main() {
 }
 #else
 
+#include "fitq2_head_screen.hpp"
 #include "fitq2_launchers.hpp"
 #include "fitq_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
@@ -406,6 +407,7 @@ void test_dense_simt_and_wmma(HipDevice& dev) {
     CHECK_OK(dev.alloc_device(static_cast<size_t>(M_max) * num_blks * sizeof(float), &d_sc));
     CHECK_OK(dev.alloc_device(M_max * sizeof(float), &d_ws));
     CHECK_OK(dev.alloc_device(kFitqDenseSplitkScratchBytes, &d_splitk));
+    CHECK_OK(st.memset_async(d_splitk.view(), 0, d_splitk.size()));
 
     CHECK_OK(st.upload_sync(h_x_bf16.data(), d_x.view(), d_x.size()));
     CHECK_OK(st.upload_sync(h_sig_in.data(), d_sig_in.view(), d_sig_in.size()));
@@ -1069,6 +1071,26 @@ void test_het_moe_simt_and_wmma(HipDevice& dev) {
         Fitq2MoeParams p2 = p13;
         p2.code_mask      = mask_w2;
 
+        launch_fitq2_moe_w13_het_a8_wmma_gather(
+            st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+            d_ewts.dev_ptr(), d_src_pair.dev_ptr(), d_off.dev_ptr(),
+            d_w13_slab.dev_ptr(), static_cast<const Fitq2ExpertDesc*>(d_w13_desc.dev_ptr()),
+            d_w13_sr.dev_ptr(), d_w13_os.dev_ptr(), d_w2_sin.dev_ptr(), 128u,
+            d_tile_ws.dev_ptr(), d_mid_bf.dev_ptr(), d_mid_a8.dev_ptr(), d_mid_sc.dev_ptr(),
+            d_mid_ws.dev_ptr(), P, T, p13);
+        p2.reuse_tiles = (T <= 64u);
+        launch_fitq2_moe_w2_het_a8_wmma(
+            st.native_handle(), d_mid_a8.dev_ptr(), d_mid_sc.dev_ptr(), d_mid_ws.dev_ptr(),
+            d_off.dev_ptr(), d_w2_slab.dev_ptr(), static_cast<const Fitq2ExpertDesc*>(d_w2_desc.dev_ptr()),
+            d_w2_sr.dev_ptr(), d_w2_os.dev_ptr(), d_tile_ws.dev_ptr(), d_y_pair.dev_ptr(), P, T, p2);
+        launch_fitq_moe_scatter_combine_bf16(st.native_handle(), d_y_pair.dev_ptr(), d_pair_pos.dev_ptr(),
+                                             d_y_out.dev_ptr(), T, topk, H, false, nullptr);
+        CHECK_OK(st.synchronize());
+
+        std::vector<uint16_t> h_out_gather(static_cast<size_t>(T) * H);
+        CHECK_OK(st.download_sync(d_y_out.view(), h_out_gather.data(), d_y_out.size()));
+        p2.reuse_tiles = false;
+
         launch_fitq2_moe_w13_het_a8_wmma(
             st.native_handle(), d_a_sort.dev_ptr(), d_sc_sort.dev_ptr(), d_ws_sort.dev_ptr(),
             d_wts_sort.dev_ptr(), d_off.dev_ptr(),
@@ -1086,6 +1108,8 @@ void test_het_moe_simt_and_wmma(HipDevice& dev) {
 
         std::vector<uint16_t> h_out(static_cast<size_t>(T) * H);
         CHECK_OK(st.download_sync(d_y_out.view(), h_out.data(), d_y_out.size()));
+        CHECK(std::memcmp(h_out_gather.data(), h_out.data(), h_out.size() * sizeof(uint16_t)) == 0,
+              "MoE WMMA fused-gather T=%u != sorted WMMA", T);
 
         float max_abs = 0.0f, max_ref = 1e-6f;
         for (uint32_t t = 0u; t < T; ++t) {
@@ -1110,6 +1134,686 @@ void test_het_moe_simt_and_wmma(HipDevice& dev) {
     std::printf("  [PASS] Het MoE SIMT (single+Split-K+shared, rows_exact T=1==T=4) & WMMA (T=16/64/80)\n");
 }
 
+// ============================================================================
+// Test 5: FITQ 2.0 Phase 17-33 Fusions & HeadScreen (0-bit-diff & rows_exact)
+// ============================================================================
+
+void test_fitq2_fusions_and_head_screen(HipDevice& dev) {
+    HipStream& st = dev.compute_stream();
+    uint32_t rng  = 0xF1720005u;
+
+    // 5a. FITQ 2.0 HeadScreen (`fq6` Packed + `Plain8`, 4-bit + 2-bit, full + short-vocab, top-16)
+    {
+        const uint32_t V       = 4096u;
+        const uint32_t V_short = 2048u;
+        const uint32_t K       = 512u;
+        const uint32_t M       = 8u;
+        const uint32_t num_blks = K / 128u;
+        const auto h_x    = make_random_bf16(size_t(M) * K, 1.0f, rng);
+        const auto h_sin  = make_random_signs(K, rng);
+        const auto h_srow = make_random_srow(V, rng);
+
+        DeviceBuffer d_x, d_sin, d_a8, d_sc, d_ws, d_sr, d_logits;
+        CHECK_OK(dev.alloc_device(h_x.size() * 2u, &d_x));
+        CHECK_OK(dev.alloc_device(h_sin.size() * 4u, &d_sin));
+        CHECK_OK(dev.alloc_device(size_t(M) * K, &d_a8));
+        CHECK_OK(dev.alloc_device(size_t(M) * num_blks * 4u, &d_sc));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_ws));
+        CHECK_OK(dev.alloc_device(h_srow.size() * 4u, &d_sr));
+        CHECK_OK(dev.alloc_device(size_t(M) * V * 4u, &d_logits));
+        CHECK_OK(st.upload_sync(h_x.data(), d_x.view(), d_x.size()));
+        CHECK_OK(st.upload_sync(h_sin.data(), d_sin.view(), d_sin.size()));
+        CHECK_OK(st.upload_sync(h_srow.data(), d_sr.view(), d_sr.size()));
+
+        launch_fitq2_rotate_quant_a8_b128(st.native_handle(), d_x.dev_ptr(), d_sin.dev_ptr(),
+                                          d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(), M, K, 128u, 128u);
+
+        const auto sz4 = fitq_plain8_hs_table_sizes(V, K);
+        const auto sz2 = fitq_plain8_hs2_table_sizes(V, K);
+        const uint64_t ws_bytes = fitq_plain8_hs_workspace_bytes(16u, V);
+        DeviceBuffer d_q4, d_gs, d_b4, d_q2, d_b2, d_hws, d_ids, d_vals, d_t16_ids, d_t16_vals;
+        CHECK_OK(dev.alloc_device(sz4.q4_bytes, &d_q4));
+        CHECK_OK(dev.alloc_device(sz4.gscale_bytes, &d_gs));
+        CHECK_OK(dev.alloc_device(sz4.beta_bytes, &d_b4));
+        CHECK_OK(dev.alloc_device(sz2.q2_bytes, &d_q2));
+        CHECK_OK(dev.alloc_device(sz2.beta_bytes, &d_b2));
+        CHECK_OK(dev.alloc_device(ws_bytes, &d_hws));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_ids));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_vals));
+        CHECK_OK(dev.alloc_device(M * 16u * 4u, &d_t16_ids));
+        CHECK_OK(dev.alloc_device(M * 16u * 4u, &d_t16_vals));
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool            is_p8 = (mode == 1);
+            const FitqStorageKind kind  = is_p8 ? FitqStorageKind::Plain8 : FitqStorageKind::Packed;
+            const Fitq2CodeType   code  = Fitq2CodeType::FQ6;
+            const float           unit  = is_p8 ? 1.0f : fitq2_code_spec(code)->default_unit;
+            DeviceBuffer          d_w;
+            if (is_p8) {
+                std::vector<uint8_t> h_p8(size_t(V) * K);
+                for (size_t i = 0; i < h_p8.size(); ++i) h_p8[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+                CHECK_OK(dev.alloc_device(h_p8.size(), &d_w));
+                CHECK_OK(st.upload_sync(h_p8.data(), d_w.view(), d_w.size()));
+            } else {
+                auto h_st = make_packed_matrix_input_major(code, V, K, rng);
+                CHECK_OK(dev.alloc_device(h_st.size() * 4u, &d_w));
+                CHECK_OK(st.upload_sync(h_st.data(), d_w.view(), d_w.size()));
+            }
+
+            // Reference exact logits via single-pass `launch_fitq2_dense_a8_simt` (`splitk = nullptr`)
+            Fitq2DenseParams dp{};
+            dp.M = M; dp.N = V; dp.K = K; dp.rot_in = 128u; dp.rot_out = 1u; dp.a8_block_size = 128u;
+            dp.unit = unit; dp.kind = kind; dp.code = code; dp.out_is_f32 = true;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w.dev_ptr(), d_sr.dev_ptr(), nullptr, d_logits.dev_ptr(), dp);
+
+            launch_fitq2_hs_build(st.native_handle(), d_w.dev_ptr(), d_sr.dev_ptr(), kind, code,
+                                  d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(), d_q2.dev_ptr(), d_b2.dev_ptr(), V, K);
+
+            // Full V (M=8 with q4, M=1 with q2) + short-vocab V_short
+            launch_fitq2_hs_pipeline(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                     d_w.dev_ptr(), d_sr.dev_ptr(), kind, code, unit, 128u,
+                                     d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(), d_hws.dev_ptr(),
+                                     d_ids.dev_ptr(), d_vals.dev_ptr(), M, V, V, K, nullptr, nullptr, nullptr);
+            CHECK_OK(st.synchronize());
+
+            std::vector<float>   h_lg(size_t(M) * V), h_vals(M);
+            std::vector<int32_t> h_ids(M);
+            CHECK_OK(st.download_sync(d_logits.view(), h_lg.data(), d_logits.size()));
+            CHECK_OK(st.download_sync(d_ids.view(), h_ids.data(), d_ids.size()));
+            CHECK_OK(st.download_sync(d_vals.view(), h_vals.data(), d_vals.size()));
+            for (uint32_t m = 0u; m < M; ++m) {
+                int32_t best_id = 0;
+                float   best_v  = h_lg[size_t(m) * V];
+                for (uint32_t v = 1u; v < V; ++v) {
+                    const float x = h_lg[size_t(m) * V + v];
+                    if (x > best_v) { best_v = x; best_id = int32_t(v); }
+                }
+                uint32_t vb = 0, rb = 0;
+                std::memcpy(&vb, &h_vals[m], 4u);
+                std::memcpy(&rb, &best_v, 4u);
+                CHECK(h_ids[m] == best_id && vb == rb,
+                      "FITQ2 HeadScreen (is_p8=%d, full) m=%u mismatch: got (%d, %08x) ref (%d, %08x)",
+                      int(is_p8), m, h_ids[m], vb, best_id, rb);
+            }
+
+            // M=1 with 2-bit table
+            launch_fitq2_hs_pipeline(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                     d_w.dev_ptr(), d_sr.dev_ptr(), kind, code, unit, 128u,
+                                     d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(), d_hws.dev_ptr(),
+                                     d_ids.dev_ptr(), d_vals.dev_ptr(), 1u, V, V, K,
+                                     d_q2.dev_ptr(), d_b2.dev_ptr(), nullptr);
+            CHECK_OK(st.synchronize());
+            int32_t id1 = -1; float val1 = 0.0f;
+            CHECK_OK(st.download_sync(d_ids.view(0, 4u), &id1, 4u));
+            CHECK_OK(st.download_sync(d_vals.view(0, 4u), &val1, 4u));
+            uint32_t vb1 = 0, rb1 = 0;
+            std::memcpy(&vb1, &val1, 4u); std::memcpy(&rb1, &h_vals[0], 4u);
+            CHECK(id1 == h_ids[0] && vb1 == rb1, "FITQ2 HeadScreen 2-bit M=1 mismatch (is_p8=%d)", int(is_p8));
+
+            // Short-vocab V_short < V
+            launch_fitq2_hs_pipeline(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                     d_w.dev_ptr(), d_sr.dev_ptr(), kind, code, unit, 128u,
+                                     d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(), d_hws.dev_ptr(),
+                                     d_ids.dev_ptr(), d_vals.dev_ptr(), M, V_short, V, K, nullptr, nullptr, nullptr);
+            CHECK_OK(st.synchronize());
+            CHECK_OK(st.download_sync(d_ids.view(), h_ids.data(), d_ids.size()));
+            CHECK_OK(st.download_sync(d_vals.view(), h_vals.data(), d_vals.size()));
+            for (uint32_t m = 0u; m < M; ++m) {
+                int32_t best_id = 0;
+                float   best_v  = h_lg[size_t(m) * V];
+                for (uint32_t v = 1u; v < V_short; ++v) {
+                    const float x = h_lg[size_t(m) * V + v];
+                    if (x > best_v) { best_v = x; best_id = int32_t(v); }
+                }
+                uint32_t vb = 0, rb = 0;
+                std::memcpy(&vb, &h_vals[m], 4u); std::memcpy(&rb, &best_v, 4u);
+                CHECK(h_ids[m] == best_id && vb == rb, "FITQ2 HeadScreen short-vocab m=%u mismatch", m);
+            }
+
+            // Top-16 WMMA smoke + descending order check
+            launch_fitq2_hs_top16_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w.dev_ptr(), d_sr.dev_ptr(), kind, code, unit, 128u,
+                                       d_q4.dev_ptr(), d_gs.dev_ptr(), d_hws.dev_ptr(),
+                                       d_t16_ids.dev_ptr(), d_t16_vals.dev_ptr(), M, V, V, K);
+            CHECK_OK(st.synchronize());
+            std::vector<int32_t> t16i(M * 16u);
+            std::vector<float>   t16v(M * 16u);
+            CHECK_OK(st.download_sync(d_t16_ids.view(), t16i.data(), d_t16_ids.size()));
+            CHECK_OK(st.download_sync(d_t16_vals.view(), t16v.data(), d_t16_vals.size()));
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const int32_t id = t16i[m * 16u + j];
+                    CHECK(id >= 0 && uint32_t(id) < V, "top16 id out of range");
+                    uint32_t vb = 0, rb = 0;
+                    std::memcpy(&vb, &t16v[m * 16u + j], 4u);
+                    std::memcpy(&rb, &h_lg[size_t(m) * V + uint32_t(id)], 4u);
+                    CHECK(vb == rb, "top16 value not exact logit");
+                    if (j > 0u) CHECK(t16v[m * 16u + j - 1u] >= t16v[m * 16u + j], "top16 not descending");
+                }
+            }
+        }
+    }
+
+    // 5b. Multi-projection dense SIMT + Plain8 rot_in=128 fused decode + 2-launch Shared MLP
+    {
+        const uint32_t H = 512u, Is = 256u, M = 4u, num_blks = H / 128u;
+        const auto h_x    = make_random_bf16(size_t(M) * H, 1.0f, rng);
+        const auto h_ginp = make_random_bf16(H, 1.0f, rng);
+        const auto h_sin  = make_random_signs(H, rng);
+        const auto h_dsin = make_random_signs(Is, rng);
+        const auto h_os_i = make_random_signs(Is, rng);
+        const auto h_os_h = make_random_signs(H, rng);
+        const auto h_sr_i = make_random_srow(Is, rng);
+        const auto h_sr_h = make_random_srow(H, rng);
+        const auto h_wg   = make_packed_matrix_input_major(Fitq2CodeType::FQ5, Is, H, rng);
+        const auto h_wu   = make_packed_matrix_input_major(Fitq2CodeType::FQ5, Is, H, rng);
+        std::vector<uint8_t> h_wd(size_t(H) * Is);
+        for (size_t i = 0; i < h_wd.size(); ++i) h_wd[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+        std::vector<uint8_t> h_p8(size_t(Is) * H);
+        for (size_t i = 0; i < h_p8.size(); ++i) h_p8[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+
+        DeviceBuffer d_x, d_ginp, d_sin, d_dsin, d_osi, d_osh, d_sri, d_srh, d_wg, d_wu, d_wd, d_p8;
+        DeviceBuffer d_a8, d_sc, d_ws, d_a8_p, d_sc_p, d_ws_p, d_sk;
+        DeviceBuffer d_y0a, d_y1a, d_y0b, d_y1b, d_p8_ref, d_p8_fus;
+        CHECK_OK(dev.alloc_device(h_x.size() * 2u, &d_x));
+        CHECK_OK(dev.alloc_device(h_ginp.size() * 2u, &d_ginp));
+        CHECK_OK(dev.alloc_device(h_sin.size() * 4u, &d_sin));
+        CHECK_OK(dev.alloc_device(h_dsin.size() * 4u, &d_dsin));
+        CHECK_OK(dev.alloc_device(h_os_i.size() * 4u, &d_osi));
+        CHECK_OK(dev.alloc_device(h_os_h.size() * 4u, &d_osh));
+        CHECK_OK(dev.alloc_device(h_sr_i.size() * 4u, &d_sri));
+        CHECK_OK(dev.alloc_device(h_sr_h.size() * 4u, &d_srh));
+        CHECK_OK(dev.alloc_device(h_wg.size() * 4u, &d_wg));
+        CHECK_OK(dev.alloc_device(h_wu.size() * 4u, &d_wu));
+        CHECK_OK(dev.alloc_device(h_wd.size(), &d_wd));
+        CHECK_OK(dev.alloc_device(h_p8.size(), &d_p8));
+        CHECK_OK(dev.alloc_device(size_t(M) * H, &d_a8));
+        CHECK_OK(dev.alloc_device(size_t(M) * num_blks * 4u, &d_sc));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_ws));
+        CHECK_OK(dev.alloc_device(size_t(M) * H, &d_a8_p));
+        CHECK_OK(dev.alloc_device(size_t(M) * num_blks * 4u, &d_sc_p));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_ws_p));
+        CHECK_OK(dev.alloc_device(kFitqDenseSplitkScratchBytes, &d_sk));
+        CHECK_OK(st.memset_async(d_sk.view(), 0, d_sk.size()));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_y0a));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_y1a));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_y0b));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_y1b));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_p8_ref));
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_p8_fus));
+        CHECK_OK(st.upload_sync(h_x.data(), d_x.view(), d_x.size()));
+        CHECK_OK(st.upload_sync(h_ginp.data(), d_ginp.view(), d_ginp.size()));
+        CHECK_OK(st.upload_sync(h_sin.data(), d_sin.view(), d_sin.size()));
+        CHECK_OK(st.upload_sync(h_dsin.data(), d_dsin.view(), d_dsin.size()));
+        CHECK_OK(st.upload_sync(h_os_i.data(), d_osi.view(), d_osi.size()));
+        CHECK_OK(st.upload_sync(h_os_h.data(), d_osh.view(), d_osh.size()));
+        CHECK_OK(st.upload_sync(h_sr_i.data(), d_sri.view(), d_sri.size()));
+        CHECK_OK(st.upload_sync(h_sr_h.data(), d_srh.view(), d_srh.size()));
+        CHECK_OK(st.upload_sync(h_wg.data(), d_wg.view(), d_wg.size()));
+        CHECK_OK(st.upload_sync(h_wu.data(), d_wu.view(), d_wu.size()));
+        CHECK_OK(st.upload_sync(h_wd.data(), d_wd.view(), d_wd.size()));
+        CHECK_OK(st.upload_sync(h_p8.data(), d_p8.view(), d_p8.size()));
+
+        launch_fitq2_rotate_quant_a8_b128(st.native_handle(), d_x.dev_ptr(), d_sin.dev_ptr(),
+                                          d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(), M, H, 128u, 128u);
+
+        // Multi-proj vs single-proj 0-bit-diff
+        const float u5 = fitq2_code_spec(Fitq2CodeType::FQ5)->default_unit;
+        Fitq2DenseParams dp{};
+        dp.M = M; dp.N = Is; dp.K = H; dp.rot_in = 128u; dp.rot_out = 128u; dp.a8_block_size = 128u;
+        dp.unit = u5; dp.kind = FitqStorageKind::Packed; dp.code = Fitq2CodeType::FQ5; dp.out_is_f32 = false;
+        launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                   d_wg.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_y0a.dev_ptr(), dp,
+                                   d_sk.dev_ptr(), d_sk.size());
+        launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                   d_wu.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_y1a.dev_ptr(), dp,
+                                   d_sk.dev_ptr(), d_sk.size());
+        const Fitq2DenseMultiTarget mt[2] = {
+            {d_wg.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_y0b.dev_ptr(), Is, u5, false},
+            {d_wu.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_y1b.dev_ptr(), Is, u5, false},
+        };
+        CHECK(launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                               mt, 2u, M, H, 128u, 128u, FitqStorageKind::Packed, Fitq2CodeType::FQ5,
+                                               d_sk.dev_ptr(), d_sk.size()),
+              "launch_fitq2_dense_multi_a8_simt returned false");
+
+        // Plain8 rot128 fused decode vs unfused 0-bit-diff
+        Fitq2DenseParams dp8 = dp;
+        dp8.kind = FitqStorageKind::Plain8; dp8.unit = 1.0f;
+        launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                   d_p8.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_p8_ref.dev_ptr(), dp8,
+                                   d_sk.dev_ptr(), d_sk.size());
+        CHECK(launch_fitq2_dense_p8_r128_dec(st.native_handle(), d_x.dev_ptr(), d_sin.dev_ptr(),
+                                             d_a8_p.dev_ptr(), d_sc_p.dev_ptr(), d_ws_p.dev_ptr(),
+                                             d_p8.dev_ptr(), d_sri.dev_ptr(), d_osi.dev_ptr(), d_p8_fus.dev_ptr(),
+                                             dp8, d_sk.dev_ptr(), d_sk.size()),
+              "launch_fitq2_dense_p8_r128_dec returned false");
+
+        // Shared MLP 2-launch fused (`Packed fq5` gate/up + `Plain8` down) T=1 == T=4 0-bit-diff
+        DeviceBuffer d_mid, d_sg, d_rt, d_out1, d_out4;
+        CHECK_OK(dev.alloc_device(size_t(M) * Is * 2u, &d_mid));
+        CHECK_OK(dev.alloc_device(M * 4u, &d_sg));
+        CHECK_OK(dev.alloc_device(size_t(M) * H * 4u, &d_rt));
+        CHECK_OK(dev.alloc_device(size_t(M) * H * 4u, &d_out1));
+        CHECK_OK(dev.alloc_device(size_t(M) * H * 4u, &d_out4));
+        std::vector<float> h_rt(size_t(M) * H, 0.25f);
+        CHECK_OK(st.upload_sync(h_rt.data(), d_rt.view(), d_rt.size()));
+
+        for (uint32_t r = 0u; r < M; ++r) {
+            Fitq2SharedMlpArgs sp{};
+            sp.x_bf16 = static_cast<const uint8_t*>(d_x.dev_ptr()) + size_t(r) * H * 2u;
+            sp.a_i8 = static_cast<const int8_t*>(d_a8.dev_ptr()) + size_t(r) * H;
+            sp.scale_blk_f32 = static_cast<const float*>(d_sc.dev_ptr()) + size_t(r) * num_blks;
+            sp.wsuma_f32 = static_cast<const float*>(d_ws.dev_ptr()) + r;
+            sp.gate_payload = d_wg.dev_ptr(); sp.gate_srow_f32 = d_sri.dev_ptr(); sp.gate_osigns = d_osi.dev_ptr();
+            sp.gate_kind = FitqStorageKind::Packed; sp.gate_code = Fitq2CodeType::FQ5; sp.gate_unit = u5; sp.gate_rot_out = 128u;
+            sp.up_payload = d_wu.dev_ptr(); sp.up_srow_f32 = d_sri.dev_ptr(); sp.up_osigns = d_osi.dev_ptr();
+            sp.up_kind = FitqStorageKind::Packed; sp.up_code = Fitq2CodeType::FQ5; sp.up_unit = u5; sp.up_rot_out = 128u;
+            sp.down_payload = d_wd.dev_ptr(); sp.down_srow_f32 = d_srh.dev_ptr(); sp.down_sign_in = d_dsin.dev_ptr();
+            sp.down_osigns = d_osh.dev_ptr(); sp.down_kind = FitqStorageKind::Plain8; sp.down_unit = 1.0f;
+            sp.down_rot_in = 128u; sp.down_rot_out = 128u;
+            sp.gate_inp_bf16 = d_ginp.dev_ptr();
+            sp.mid_bf16 = static_cast<uint8_t*>(d_mid.dev_ptr()) + size_t(r) * Is * 2u;
+            sp.sg_f32 = static_cast<float*>(d_sg.dev_ptr()) + r;
+            sp.splitk_ws = d_sk.dev_ptr(); sp.splitk_bytes = d_sk.size();
+            sp.rt_f32 = static_cast<const float*>(d_rt.dev_ptr()) + size_t(r) * H;
+            sp.out = static_cast<float*>(d_out1.dev_ptr()) + size_t(r) * H;
+            sp.Is = Is; sp.a8_block_size = 128u; sp.out_is_f32 = true;
+            CHECK(launch_fitq2_shared_mlp_add_simt(st.native_handle(), sp, 1u, H), "shared mlp T=1 returned false");
+        }
+        {
+            Fitq2SharedMlpArgs sp{};
+            sp.x_bf16 = d_x.dev_ptr(); sp.a_i8 = d_a8.dev_ptr(); sp.scale_blk_f32 = d_sc.dev_ptr(); sp.wsuma_f32 = d_ws.dev_ptr();
+            sp.gate_payload = d_wg.dev_ptr(); sp.gate_srow_f32 = d_sri.dev_ptr(); sp.gate_osigns = d_osi.dev_ptr();
+            sp.gate_kind = FitqStorageKind::Packed; sp.gate_code = Fitq2CodeType::FQ5; sp.gate_unit = u5; sp.gate_rot_out = 128u;
+            sp.up_payload = d_wu.dev_ptr(); sp.up_srow_f32 = d_sri.dev_ptr(); sp.up_osigns = d_osi.dev_ptr();
+            sp.up_kind = FitqStorageKind::Packed; sp.up_code = Fitq2CodeType::FQ5; sp.up_unit = u5; sp.up_rot_out = 128u;
+            sp.down_payload = d_wd.dev_ptr(); sp.down_srow_f32 = d_srh.dev_ptr(); sp.down_sign_in = d_dsin.dev_ptr();
+            sp.down_osigns = d_osh.dev_ptr(); sp.down_kind = FitqStorageKind::Plain8; sp.down_unit = 1.0f;
+            sp.down_rot_in = 128u; sp.down_rot_out = 128u;
+            sp.gate_inp_bf16 = d_ginp.dev_ptr(); sp.mid_bf16 = d_mid.dev_ptr(); sp.sg_f32 = d_sg.dev_ptr();
+            sp.splitk_ws = d_sk.dev_ptr(); sp.splitk_bytes = d_sk.size();
+            sp.rt_f32 = d_rt.dev_ptr(); sp.out = d_out4.dev_ptr();
+            sp.Is = Is; sp.a8_block_size = 128u; sp.out_is_f32 = true;
+            CHECK(launch_fitq2_shared_mlp_add_simt(st.native_handle(), sp, M, H), "shared mlp T=4 returned false");
+        }
+        CHECK_OK(st.synchronize());
+
+        std::vector<uint16_t> y0a(M * Is), y1a(M * Is), y0b(M * Is), y1b(M * Is), p8r(M * Is), p8f(M * Is);
+        std::vector<int8_t>   a8a(M * H), a8b(M * H);
+        std::vector<float>    o1(M * H), o4(M * H);
+        CHECK_OK(st.download_sync(d_y0a.view(), y0a.data(), d_y0a.size()));
+        CHECK_OK(st.download_sync(d_y1a.view(), y1a.data(), d_y1a.size()));
+        CHECK_OK(st.download_sync(d_y0b.view(), y0b.data(), d_y0b.size()));
+        CHECK_OK(st.download_sync(d_y1b.view(), y1b.data(), d_y1b.size()));
+        CHECK_OK(st.download_sync(d_p8_ref.view(), p8r.data(), d_p8_ref.size()));
+        CHECK_OK(st.download_sync(d_p8_fus.view(), p8f.data(), d_p8_fus.size()));
+        CHECK_OK(st.download_sync(d_a8.view(), a8a.data(), d_a8.size()));
+        CHECK_OK(st.download_sync(d_a8_p.view(), a8b.data(), d_a8_p.size()));
+        CHECK_OK(st.download_sync(d_out1.view(), o1.data(), d_out1.size()));
+        CHECK_OK(st.download_sync(d_out4.view(), o4.data(), d_out4.size()));
+
+        CHECK(std::memcmp(y0a.data(), y0b.data(), y0a.size() * 2u) == 0, "multi-proj target 0 diff");
+        CHECK(std::memcmp(y1a.data(), y1b.data(), y1a.size() * 2u) == 0, "multi-proj target 1 diff");
+        CHECK(std::memcmp(p8r.data(), p8f.data(), p8r.size() * 2u) == 0, "p8_r128_dec output diff");
+        CHECK(std::memcmp(a8a.data(), a8b.data(), a8a.size()) == 0, "p8_r128_dec a_i8 scratch diff");
+        CHECK(std::memcmp(o1.data(), o4.data(), o1.size() * 4u) == 0, "shared_mlp T=1 != T=4 rows_exact diff");
+    }
+
+    // 5c. Property test for Qwen4-scale shapes (H=2048, num_blks=16):
+    //   - Dense SIMT 8-way Split-K (N=2048, K=2048) `rows_exact` M=1 == M=4 == M=8 (0-bit-diff)
+    //   - Dense WMMA BM=128 (M=144, N=256, K=2048, Packed fq6 & Plain8) exact parity vs SIMT
+    //   - Shared MLP 16-way Split-K (H=2048, Is=256, fq6) T=1 == T=4 (0-bit-diff)
+    //   - HeadScreen multi-block rescore & M=7 dedup fallback at K=2048, V=4096 (fq6 + Plain8, 0-bit-diff)
+    {
+        const uint32_t H = 2048u, Is = 256u, N = 2048u, M_simt = 8u, M_pf = 144u;
+        const uint32_t num_blks = H / 128u; // 16
+        const auto h_x    = make_random_bf16(size_t(M_pf) * H, 1.0f, rng);
+        const auto h_ginp = make_random_bf16(H, 1.0f, rng);
+        const auto h_sin  = make_random_signs(H, rng);
+        const auto h_dsin = make_random_signs(Is, rng);
+        const auto h_osh  = make_random_signs(H, rng);
+        const auto h_osi  = make_random_signs(Is, rng);
+        const auto h_srh  = make_random_srow(H, rng);
+        const auto h_sri  = make_random_srow(Is, rng);
+        const auto h_w2k  = make_packed_matrix_input_major(Fitq2CodeType::FQ6, N, H, rng);
+        const auto h_wg   = make_packed_matrix_input_major(Fitq2CodeType::FQ6, Is, H, rng);
+        const auto h_wu   = make_packed_matrix_input_major(Fitq2CodeType::FQ6, Is, H, rng);
+        const auto h_wd   = make_packed_matrix_input_major(Fitq2CodeType::FQ6, H, Is, rng);
+        std::vector<uint8_t> h_p8(size_t(Is) * H);
+        for (size_t i = 0; i < h_p8.size(); ++i) h_p8[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+
+        DeviceBuffer d_x, d_ginp, d_sin, d_dsin, d_osh, d_osi, d_srh, d_sri, d_w2k, d_wg, d_wu, d_wd, d_p8;
+        DeviceBuffer d_a8, d_sc, d_ws, d_sk, d_y1, d_y8, d_ypf_simt, d_ypf_wmma;
+        CHECK_OK(dev.alloc_device(h_x.size() * 2u, &d_x));
+        CHECK_OK(dev.alloc_device(h_ginp.size() * 2u, &d_ginp));
+        CHECK_OK(dev.alloc_device(h_sin.size() * 4u, &d_sin));
+        CHECK_OK(dev.alloc_device(h_dsin.size() * 4u, &d_dsin));
+        CHECK_OK(dev.alloc_device(h_osh.size() * 4u, &d_osh));
+        CHECK_OK(dev.alloc_device(h_osi.size() * 4u, &d_osi));
+        CHECK_OK(dev.alloc_device(h_srh.size() * 4u, &d_srh));
+        CHECK_OK(dev.alloc_device(h_sri.size() * 4u, &d_sri));
+        CHECK_OK(dev.alloc_device(h_w2k.size() * 4u, &d_w2k));
+        CHECK_OK(dev.alloc_device(h_wg.size() * 4u, &d_wg));
+        CHECK_OK(dev.alloc_device(h_wu.size() * 4u, &d_wu));
+        CHECK_OK(dev.alloc_device(h_wd.size() * 4u, &d_wd));
+        CHECK_OK(dev.alloc_device(h_p8.size(), &d_p8));
+        CHECK_OK(dev.alloc_device(size_t(M_pf) * H, &d_a8));
+        CHECK_OK(dev.alloc_device(size_t(M_pf) * num_blks * 4u, &d_sc));
+        CHECK_OK(dev.alloc_device(M_pf * 4u, &d_ws));
+        CHECK_OK(dev.alloc_device(kFitqDenseSplitkScratchBytes, &d_sk));
+        CHECK_OK(st.memset_async(d_sk.view(), 0, d_sk.size()));
+        CHECK_OK(dev.alloc_device(size_t(M_simt) * N * 2u, &d_y1));
+        CHECK_OK(dev.alloc_device(size_t(M_simt) * N * 2u, &d_y8));
+        CHECK_OK(dev.alloc_device(size_t(M_pf) * Is * 2u, &d_ypf_simt));
+        CHECK_OK(dev.alloc_device(size_t(M_pf) * Is * 2u, &d_ypf_wmma));
+
+        CHECK_OK(st.upload_sync(h_x.data(), d_x.view(), d_x.size()));
+        CHECK_OK(st.upload_sync(h_ginp.data(), d_ginp.view(), d_ginp.size()));
+        CHECK_OK(st.upload_sync(h_sin.data(), d_sin.view(), d_sin.size()));
+        CHECK_OK(st.upload_sync(h_dsin.data(), d_dsin.view(), d_dsin.size()));
+        CHECK_OK(st.upload_sync(h_osh.data(), d_osh.view(), d_osh.size()));
+        CHECK_OK(st.upload_sync(h_osi.data(), d_osi.view(), d_osi.size()));
+        CHECK_OK(st.upload_sync(h_srh.data(), d_srh.view(), d_srh.size()));
+        CHECK_OK(st.upload_sync(h_sri.data(), d_sri.view(), d_sri.size()));
+        CHECK_OK(st.upload_sync(h_w2k.data(), d_w2k.view(), d_w2k.size()));
+        CHECK_OK(st.upload_sync(h_wg.data(), d_wg.view(), d_wg.size()));
+        CHECK_OK(st.upload_sync(h_wu.data(), d_wu.view(), d_wu.size()));
+        CHECK_OK(st.upload_sync(h_wd.data(), d_wd.view(), d_wd.size()));
+        CHECK_OK(st.upload_sync(h_p8.data(), d_p8.view(), d_p8.size()));
+
+        launch_fitq2_rotate_quant_a8_b128(st.native_handle(), d_x.dev_ptr(), d_sin.dev_ptr(),
+                                          d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(), M_pf, H, 128u, 128u);
+
+        const float u6 = fitq2_code_spec(Fitq2CodeType::FQ6)->default_unit;
+        Fitq2DenseParams dp{};
+        dp.N = N; dp.K = H; dp.rot_in = 128u; dp.rot_out = 128u; dp.a8_block_size = 128u;
+        dp.unit = u6; dp.kind = FitqStorageKind::Packed; dp.code = Fitq2CodeType::FQ6; dp.out_is_f32 = false;
+
+        // 8-way Split-K dense SIMT: M=1 sequentially vs M=8 batched (0-bit-diff!)
+        for (uint32_t r = 0u; r < M_simt; ++r) {
+            dp.M = 1u;
+            launch_fitq2_dense_a8_simt(st.native_handle(),
+                                       static_cast<const int8_t*>(d_a8.dev_ptr()) + size_t(r) * H,
+                                       static_cast<const float*>(d_sc.dev_ptr()) + size_t(r) * num_blks,
+                                       static_cast<const float*>(d_ws.dev_ptr()) + r,
+                                       d_w2k.dev_ptr(), d_srh.dev_ptr(), d_osh.dev_ptr(),
+                                       static_cast<uint16_t*>(d_y1.dev_ptr()) + size_t(r) * N,
+                                       dp, d_sk.dev_ptr(), d_sk.size());
+        }
+        dp.M = M_simt;
+        launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                   d_w2k.dev_ptr(), d_srh.dev_ptr(), d_osh.dev_ptr(), d_y8.dev_ptr(),
+                                   dp, d_sk.dev_ptr(), d_sk.size());
+        CHECK_OK(st.synchronize());
+        std::vector<uint16_t> h1(size_t(M_simt) * N), h8(size_t(M_simt) * N);
+        CHECK_OK(st.download_sync(d_y1.view(), h1.data(), d_y1.size()));
+        CHECK_OK(st.download_sync(d_y8.view(), h8.data(), d_y8.size()));
+        CHECK(std::memcmp(h1.data(), h8.data(), h1.size() * 2u) == 0, "8-way Split-K dense SIMT M=1 != M=8");
+
+        // Dense WMMA BM=128 (M=144 > 64) for BOTH Packed fq6 and Plain8 vs SIMT
+        for (int is_p8 = 0; is_p8 < 2; ++is_p8) {
+            Fitq2DenseParams dpf{};
+            dpf.M = M_pf; dpf.N = Is; dpf.K = H; dpf.rot_in = 128u; dpf.rot_out = 128u; dpf.a8_block_size = 128u;
+            dpf.unit = is_p8 ? 1.0f : u6;
+            dpf.kind = is_p8 ? FitqStorageKind::Plain8 : FitqStorageKind::Packed;
+            dpf.code = Fitq2CodeType::FQ6;
+            dpf.out_is_f32 = false;
+            const void* wp = is_p8 ? d_p8.dev_ptr() : d_wg.dev_ptr();
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       wp, d_sri.dev_ptr(), d_osi.dev_ptr(), d_ypf_simt.dev_ptr(), dpf);
+            launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       wp, d_sri.dev_ptr(), d_osi.dev_ptr(), d_ypf_wmma.dev_ptr(), dpf);
+            CHECK_OK(st.synchronize());
+            std::vector<uint16_t> hs(size_t(M_pf) * Is), hw(size_t(M_pf) * Is);
+            CHECK_OK(st.download_sync(d_ypf_simt.view(), hs.data(), d_ypf_simt.size()));
+            CHECK_OK(st.download_sync(d_ypf_wmma.view(), hw.data(), d_ypf_wmma.size()));
+            float max_abs = 0.0f, max_ref = 1e-6f;
+            for (size_t i = 0; i < hs.size(); ++i) {
+                const float sv = host_bf16_to_f32(hs[i]);
+                const float wv = host_bf16_to_f32(hw[i]);
+                CHECK(std::isfinite(wv), "WMMA BM=128 non-finite (is_p8=%d, idx=%zu)", is_p8, i);
+                max_abs = std::max(max_abs, std::fabs(sv - wv));
+                max_ref = std::max(max_ref, std::fabs(sv));
+            }
+            CHECK(max_abs <= 1e-2f * max_ref + 1e-3f,
+                  "WMMA BM=128 parity FAIL (is_p8=%d): max_abs=%.6g max_ref=%.6g", is_p8, max_abs, max_ref);
+        }
+
+        // 16-way Split-K Shared MLP (H=2048, Is=256, fq6) T=1 == T=4 (0-bit-diff!)
+        DeviceBuffer d_mid, d_sg, d_rt, d_o1, d_o4;
+        CHECK_OK(dev.alloc_device(4u * Is * 2u, &d_mid));
+        CHECK_OK(dev.alloc_device(4u * 4u, &d_sg));
+        CHECK_OK(dev.alloc_device(4u * H * 4u, &d_rt));
+        CHECK_OK(dev.alloc_device(4u * H * 4u, &d_o1));
+        CHECK_OK(dev.alloc_device(4u * H * 4u, &d_o4));
+        std::vector<float> h_rt(4u * H, -0.125f);
+        CHECK_OK(st.upload_sync(h_rt.data(), d_rt.view(), d_rt.size()));
+
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            Fitq2SharedMlpArgs sp{};
+            sp.x_bf16 = static_cast<const uint8_t*>(d_x.dev_ptr()) + size_t(r) * H * 2u;
+            sp.a_i8 = static_cast<const int8_t*>(d_a8.dev_ptr()) + size_t(r) * H;
+            sp.scale_blk_f32 = static_cast<const float*>(d_sc.dev_ptr()) + size_t(r) * num_blks;
+            sp.wsuma_f32 = static_cast<const float*>(d_ws.dev_ptr()) + r;
+            sp.gate_payload = d_wg.dev_ptr(); sp.gate_srow_f32 = d_sri.dev_ptr(); sp.gate_osigns = d_osi.dev_ptr();
+            sp.gate_kind = FitqStorageKind::Packed; sp.gate_code = Fitq2CodeType::FQ6; sp.gate_unit = u6; sp.gate_rot_out = 128u;
+            sp.up_payload = d_wu.dev_ptr(); sp.up_srow_f32 = d_sri.dev_ptr(); sp.up_osigns = d_osi.dev_ptr();
+            sp.up_kind = FitqStorageKind::Packed; sp.up_code = Fitq2CodeType::FQ6; sp.up_unit = u6; sp.up_rot_out = 128u;
+            sp.down_payload = d_wd.dev_ptr(); sp.down_srow_f32 = d_srh.dev_ptr(); sp.down_sign_in = d_dsin.dev_ptr();
+            sp.down_osigns = d_osh.dev_ptr(); sp.down_kind = FitqStorageKind::Packed; sp.down_code = Fitq2CodeType::FQ6;
+            sp.down_unit = u6; sp.down_rot_in = 128u; sp.down_rot_out = 128u;
+            sp.gate_inp_bf16 = d_ginp.dev_ptr();
+            sp.mid_bf16 = static_cast<uint8_t*>(d_mid.dev_ptr()) + size_t(r) * Is * 2u;
+            sp.sg_f32 = static_cast<float*>(d_sg.dev_ptr()) + r;
+            sp.splitk_ws = d_sk.dev_ptr(); sp.splitk_bytes = d_sk.size();
+            sp.rt_f32 = static_cast<const float*>(d_rt.dev_ptr()) + size_t(r) * H;
+            sp.out = static_cast<float*>(d_o1.dev_ptr()) + size_t(r) * H;
+            sp.Is = Is; sp.a8_block_size = 128u; sp.out_is_f32 = true;
+            CHECK(launch_fitq2_shared_mlp_add_simt(st.native_handle(), sp, 1u, H), "shared mlp 16-split T=1 false");
+        }
+        {
+            Fitq2SharedMlpArgs sp{};
+            sp.x_bf16 = d_x.dev_ptr(); sp.a_i8 = d_a8.dev_ptr(); sp.scale_blk_f32 = d_sc.dev_ptr(); sp.wsuma_f32 = d_ws.dev_ptr();
+            sp.gate_payload = d_wg.dev_ptr(); sp.gate_srow_f32 = d_sri.dev_ptr(); sp.gate_osigns = d_osi.dev_ptr();
+            sp.gate_kind = FitqStorageKind::Packed; sp.gate_code = Fitq2CodeType::FQ6; sp.gate_unit = u6; sp.gate_rot_out = 128u;
+            sp.up_payload = d_wu.dev_ptr(); sp.up_srow_f32 = d_sri.dev_ptr(); sp.up_osigns = d_osi.dev_ptr();
+            sp.up_kind = FitqStorageKind::Packed; sp.up_code = Fitq2CodeType::FQ6; sp.up_unit = u6; sp.up_rot_out = 128u;
+            sp.down_payload = d_wd.dev_ptr(); sp.down_srow_f32 = d_srh.dev_ptr(); sp.down_sign_in = d_dsin.dev_ptr();
+            sp.down_osigns = d_osh.dev_ptr(); sp.down_kind = FitqStorageKind::Packed; sp.down_code = Fitq2CodeType::FQ6;
+            sp.down_unit = u6; sp.down_rot_in = 128u; sp.down_rot_out = 128u;
+            sp.gate_inp_bf16 = d_ginp.dev_ptr(); sp.mid_bf16 = d_mid.dev_ptr(); sp.sg_f32 = d_sg.dev_ptr();
+            sp.splitk_ws = d_sk.dev_ptr(); sp.splitk_bytes = d_sk.size();
+            sp.rt_f32 = d_rt.dev_ptr(); sp.out = d_o4.dev_ptr();
+            sp.Is = Is; sp.a8_block_size = 128u; sp.out_is_f32 = true;
+            CHECK(launch_fitq2_shared_mlp_add_simt(st.native_handle(), sp, 4u, H), "shared mlp 16-split T=4 false");
+        }
+        CHECK_OK(st.synchronize());
+        std::vector<float> ho1(4u * H), ho4(4u * H);
+        CHECK_OK(st.download_sync(d_o1.view(), ho1.data(), d_o1.size()));
+        CHECK_OK(st.download_sync(d_o4.view(), ho4.data(), d_o4.size()));
+        CHECK(std::memcmp(ho1.data(), ho4.data(), ho1.size() * 4u) == 0, "shared_mlp 16-split H=2048 T=1 != T=4");
+
+        // HeadScreen K=2048, V=4096, M=7 (DFlash shape!) exact 0-bit-diff + forced fallback (q4=nullptr) check
+        {
+            const uint32_t V7 = 4096u, M7 = 7u;
+            const auto h_sr7 = make_random_srow(V7, rng);
+            const auto h_w7  = make_packed_matrix_input_major(Fitq2CodeType::FQ6, V7, H, rng);
+            const auto sz4   = fitq_plain8_hs_table_sizes(V7, H);
+            DeviceBuffer d_w7, d_sr7, d_q4, d_gs, d_b4, d_hws, d_lg7, d_i7, d_v7, d_ifb, d_vfb;
+            CHECK_OK(dev.alloc_device(h_w7.size() * 4u, &d_w7));
+            CHECK_OK(dev.alloc_device(h_sr7.size() * 4u, &d_sr7));
+            CHECK_OK(dev.alloc_device(sz4.q4_bytes, &d_q4));
+            CHECK_OK(dev.alloc_device(sz4.gscale_bytes, &d_gs));
+            CHECK_OK(dev.alloc_device(sz4.beta_bytes, &d_b4));
+            CHECK_OK(dev.alloc_device(fitq_plain8_hs_workspace_bytes(16u, V7), &d_hws));
+            CHECK_OK(dev.alloc_device(size_t(M7) * V7 * 4u, &d_lg7));
+            CHECK_OK(dev.alloc_device(M7 * 4u, &d_i7));
+            CHECK_OK(dev.alloc_device(M7 * 4u, &d_v7));
+            CHECK_OK(dev.alloc_device(M7 * 4u, &d_ifb));
+            CHECK_OK(dev.alloc_device(M7 * 4u, &d_vfb));
+            CHECK_OK(st.upload_sync(h_w7.data(), d_w7.view(), d_w7.size()));
+            CHECK_OK(st.upload_sync(h_sr7.data(), d_sr7.view(), d_sr7.size()));
+
+            Fitq2DenseParams dpl{};
+            dpl.M = M7; dpl.N = V7; dpl.K = H; dpl.rot_in = 128u; dpl.rot_out = 1u; dpl.a8_block_size = 128u;
+            dpl.unit = u6; dpl.kind = FitqStorageKind::Packed; dpl.code = Fitq2CodeType::FQ6; dpl.out_is_f32 = true;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w7.dev_ptr(), d_sr7.dev_ptr(), nullptr, d_lg7.dev_ptr(), dpl);
+            launch_fitq2_hs_build(st.native_handle(), d_w7.dev_ptr(), d_sr7.dev_ptr(), FitqStorageKind::Packed,
+                                  Fitq2CodeType::FQ6, d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(),
+                                  nullptr, nullptr, V7, H);
+            // Normal multi-block rescore path
+            launch_fitq2_hs_pipeline(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                     d_w7.dev_ptr(), d_sr7.dev_ptr(), FitqStorageKind::Packed, Fitq2CodeType::FQ6,
+                                     u6, 128u, d_q4.dev_ptr(), d_gs.dev_ptr(), d_b4.dev_ptr(), d_hws.dev_ptr(),
+                                     d_i7.dev_ptr(), d_v7.dev_ptr(), M7, V7, V7, H, nullptr, nullptr, nullptr);
+            // Forced dedup fallback path (q4 = nullptr)
+            launch_fitq2_hs_pipeline(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                     d_w7.dev_ptr(), d_sr7.dev_ptr(), FitqStorageKind::Packed, Fitq2CodeType::FQ6,
+                                     u6, 128u, nullptr, nullptr, nullptr, d_hws.dev_ptr(),
+                                     d_ifb.dev_ptr(), d_vfb.dev_ptr(), M7, V7, V7, H, nullptr, nullptr, nullptr);
+            CHECK_OK(st.synchronize());
+
+            std::vector<float>   hlg(size_t(M7) * V7), hv7(M7), hvfb(M7);
+            std::vector<int32_t> hi7(M7), hifb(M7);
+            CHECK_OK(st.download_sync(d_lg7.view(), hlg.data(), d_lg7.size()));
+            CHECK_OK(st.download_sync(d_i7.view(), hi7.data(), d_i7.size()));
+            CHECK_OK(st.download_sync(d_v7.view(), hv7.data(), d_v7.size()));
+            CHECK_OK(st.download_sync(d_ifb.view(), hifb.data(), d_ifb.size()));
+            CHECK_OK(st.download_sync(d_vfb.view(), hvfb.data(), d_vfb.size()));
+            for (uint32_t m = 0u; m < M7; ++m) {
+                int32_t bid = 0; float bv = hlg[size_t(m) * V7];
+                for (uint32_t v = 1u; v < V7; ++v) {
+                    const float x = hlg[size_t(m) * V7 + v];
+                    if (x > bv) { bv = x; bid = int32_t(v); }
+                }
+                uint32_t rb = 0, b7 = 0, bfb = 0;
+                std::memcpy(&rb, &bv, 4u);
+                std::memcpy(&b7, &hv7[m], 4u);
+                std::memcpy(&bfb, &hvfb[m], 4u);
+                CHECK(hi7[m] == bid && b7 == rb, "HeadScreen K=2048 M=7 rescore mismatch m=%u", m);
+                CHECK(hifb[m] == bid && bfb == rb, "HeadScreen K=2048 M=7 dedup-fallback mismatch m=%u", m);
+            }
+        }
+
+        // Property test: 0-bit-diff Split-K agreement across `dense_a8_simt`, `dense_multi_a8_simt`,
+        // and `dense_p8_r128_dec` for Qwen4 TP=2 mixed-N targets (`4096 + 2048`, `4096 + 256 + 256 + 512`),
+        // and clean rejection of mismatched split-count groups (`8192 + 2048`).
+        {
+            const uint32_t N4 = 4096u, N2 = 2048u, N256 = 256u, M4 = 4u;
+            const auto h_w4   = make_packed_matrix_input_major(Fitq2CodeType::FQ6, N4, H, rng);
+            const auto h_w256 = make_packed_matrix_input_major(Fitq2CodeType::FQ6, N256, H, rng);
+            const auto h_sr4  = make_random_srow(N4, rng);
+            const auto h_sr25 = make_random_srow(N256, rng);
+            std::vector<uint8_t> h_p8_2k(size_t(N2) * H);
+            for (size_t i = 0; i < h_p8_2k.size(); ++i) h_p8_2k[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+
+            DeviceBuffer d_w4, d_w256, d_sr4, d_sr25, d_p8_2k;
+            DeviceBuffer d_s4, d_s2, d_s25, d_m4, d_m2, d_m25, d_p8_ref, d_p8_fus, d_a8_t, d_sc_t, d_ws_t;
+            CHECK_OK(dev.alloc_device(h_w4.size() * 4u, &d_w4));
+            CHECK_OK(dev.alloc_device(h_w256.size() * 4u, &d_w256));
+            CHECK_OK(dev.alloc_device(h_sr4.size() * 4u, &d_sr4));
+            CHECK_OK(dev.alloc_device(h_sr25.size() * 4u, &d_sr25));
+            CHECK_OK(dev.alloc_device(h_p8_2k.size(), &d_p8_2k));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N4 * 2u, &d_s4));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N2 * 2u, &d_s2));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N256 * 2u, &d_s25));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N4 * 2u, &d_m4));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N2 * 2u, &d_m2));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N256 * 2u, &d_m25));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N2 * 2u, &d_p8_ref));
+            CHECK_OK(dev.alloc_device(size_t(M4) * N2 * 2u, &d_p8_fus));
+            CHECK_OK(dev.alloc_device(size_t(M4) * H, &d_a8_t));
+            CHECK_OK(dev.alloc_device(size_t(M4) * num_blks * 4u, &d_sc_t));
+            CHECK_OK(dev.alloc_device(M4 * 4u, &d_ws_t));
+            CHECK_OK(st.upload_sync(h_w4.data(), d_w4.view(), d_w4.size()));
+            CHECK_OK(st.upload_sync(h_w256.data(), d_w256.view(), d_w256.size()));
+            CHECK_OK(st.upload_sync(h_sr4.data(), d_sr4.view(), d_sr4.size()));
+            CHECK_OK(st.upload_sync(h_sr25.data(), d_sr25.view(), d_sr25.size()));
+            CHECK_OK(st.upload_sync(h_p8_2k.data(), d_p8_2k.view(), d_p8_2k.size()));
+
+            // Single-target Split-K vs multi-target Split-K on (N=4096, N=2048, N=256)
+            Fitq2DenseParams p4{};
+            p4.M = M4; p4.N = N4; p4.K = H; p4.rot_in = 128u; p4.rot_out = 1u; p4.a8_block_size = 128u;
+            p4.unit = u6; p4.kind = FitqStorageKind::Packed; p4.code = Fitq2CodeType::FQ6;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_s4.dev_ptr(), p4,
+                                       d_sk.dev_ptr(), d_sk.size());
+            Fitq2DenseParams p2 = p4; p2.N = N2;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_s2.dev_ptr(), p2,
+                                       d_sk.dev_ptr(), d_sk.size());
+            Fitq2DenseParams p25 = p4; p25.N = N256;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_s25.dev_ptr(), p25,
+                                       d_sk.dev_ptr(), d_sk.size());
+
+            // Multi (4096 + 2048 = 6144 cols == 1.5 MiB exact fit)
+            const Fitq2DenseMultiTarget tg2[2] = {
+                {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_m4.dev_ptr(), N4, u6, false},
+                {d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_m2.dev_ptr(), N2, u6, false},
+            };
+            CHECK(launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                   tg2, 2u, M4, H, 1u, 128u, FitqStorageKind::Packed,
+                                                   Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                  "multi (4096+2048) 8-way Split-K should succeed");
+            // Multi (4096 + 256)
+            const Fitq2DenseMultiTarget tg2b[2] = {
+                {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_m4.dev_ptr(), N4, u6, false},
+                {d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_m25.dev_ptr(), N256, u6, false},
+            };
+            CHECK(launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                   tg2b, 2u, M4, H, 1u, 128u, FitqStorageKind::Packed,
+                                                   Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                  "multi (4096+256) 8-way Split-K should succeed");
+            // Mixed split counts (8192 + 2048) must cleanly reject rather than silently diverge
+            const Fitq2DenseMultiTarget tg_bad[2] = {
+                {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_m4.dev_ptr(), 8192u, u6, false},
+                {d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_m2.dev_ptr(), N2, u6, false},
+            };
+            CHECK(!launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                    tg_bad, 2u, M4, H, 1u, 128u, FitqStorageKind::Packed,
+                                                    Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                  "multi (8192+2048) must reject mismatched split count");
+
+            // Plain8 `dense_p8_r128_dec` vs `dense_a8_simt` at N=2048, K=2048 (both 8-way Split-K!)
+            Fitq2DenseParams pp8{};
+            pp8.M = M4; pp8.N = N2; pp8.K = H; pp8.rot_in = 128u; pp8.rot_out = 1u; pp8.a8_block_size = 128u;
+            pp8.unit = 1.0f; pp8.kind = FitqStorageKind::Plain8;
+            launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                       d_p8_2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_p8_ref.dev_ptr(), pp8,
+                                       d_sk.dev_ptr(), d_sk.size());
+            CHECK(launch_fitq2_dense_p8_r128_dec(st.native_handle(), d_x.dev_ptr(), d_sin.dev_ptr(),
+                                                 d_a8_t.dev_ptr(), d_sc_t.dev_ptr(), d_ws_t.dev_ptr(),
+                                                 d_p8_2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_p8_fus.dev_ptr(),
+                                                 pp8, d_sk.dev_ptr(), d_sk.size()),
+                  "dense_p8_r128_dec N=2048 8-way Split-K should succeed");
+            CHECK_OK(st.synchronize());
+
+            std::vector<uint16_t> hs4(size_t(M4) * N4), hm4(size_t(M4) * N4);
+            std::vector<uint16_t> hs2(size_t(M4) * N2), hm2(size_t(M4) * N2);
+            std::vector<uint16_t> hs25(size_t(M4) * N256), hm25(size_t(M4) * N256);
+            std::vector<uint16_t> hp8r(size_t(M4) * N2), hp8f(size_t(M4) * N2);
+            CHECK_OK(st.download_sync(d_s4.view(), hs4.data(), d_s4.size()));
+            CHECK_OK(st.download_sync(d_m4.view(), hm4.data(), d_m4.size()));
+            CHECK_OK(st.download_sync(d_s2.view(), hs2.data(), d_s2.size()));
+            CHECK_OK(st.download_sync(d_m2.view(), hm2.data(), d_m2.size()));
+            CHECK_OK(st.download_sync(d_s25.view(), hs25.data(), d_s25.size()));
+            CHECK_OK(st.download_sync(d_m25.view(), hm25.data(), d_m25.size()));
+            CHECK_OK(st.download_sync(d_p8_ref.view(), hp8r.data(), d_p8_ref.size()));
+            CHECK_OK(st.download_sync(d_p8_fus.view(), hp8f.data(), d_p8_fus.size()));
+            CHECK(hs4 == hm4, "multi(4096) != single(4096) 0-bit-diff");
+            CHECK(hs2 == hm2, "multi(2048) != single(2048) 0-bit-diff");
+            CHECK(hs25 == hm25, "multi(256) != single(256) 0-bit-diff");
+            CHECK(hp8r == hp8f, "p8_r128_dec(2048) != single(2048) 0-bit-diff");
+        }
+    }
+
+    std::printf("  [PASS] FITQ 2.0 HeadScreen (fq6+Plain8, 4b+2b, short-vocab, top16, K=2048 M=7) & SIMT/WMMA Fusions\n");
+}
+
 } // namespace
 
 int main() {
@@ -1125,6 +1829,7 @@ int main() {
     if (g_failures == 0) test_rotate_quant_a8_b128(*dev);
     if (g_failures == 0) test_dense_simt_and_wmma(*dev);
     if (g_failures == 0) test_het_moe_simt_and_wmma(*dev);
+    if (g_failures == 0) test_fitq2_fusions_and_head_screen(*dev);
 
     std::printf("test_fitq2_kernels_gpu: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

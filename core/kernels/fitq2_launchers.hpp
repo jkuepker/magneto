@@ -59,6 +59,65 @@ struct Fitq2MoeParams {
     FitqMoeActivation activation    = FitqMoeActivation::SiluSwiglu;
     // Bit `ct` (0..14) set iff some expert of THIS projection uses Fitq2CodeType(ct).
     uint32_t          code_mask     = 0x7FFFu;
+    // When true, `w2` reuses `tile_ws` already built by `w13` (identical BM & expert offsets).
+    bool              reuse_tiles   = false;
+};
+
+// One output target of a fused multi-projection FITQ 2.0 dense SIMT launch (all targets share `a_i8`, `K`, `rot_out`,
+// `a8_block_size`, `kind`, and `code`; e.g., `gdn_qkv + gdn_z` or `q + k + v + idx_qk`).
+struct Fitq2DenseMultiTarget {
+    const void* w_payload     = nullptr;
+    const void* s_row_f32     = nullptr;
+    const void* out_signs_u32 = nullptr; // nullptr if rot_out == 1
+    void*       y_out         = nullptr; // [M, N] bf16 (or fp32 if out_is_f32)
+    uint32_t    N             = 0u;      // output features (multiple of 128 when rot_out == 128)
+    float       unit          = 1.0f;
+    bool        out_is_f32    = false;
+};
+
+// Fused 2-launch FITQ 2.0 shared-expert MLP (`Packed` any `fq*` code OR `Plain8`, `rot_in == 128`, `rot_out in {1, 128}`,
+// `Is in {256, 512}`, `T <= 8`, `rows_exact` 0-bit-diff):
+//   Launch 1: `gate` + `up` (consuming pre-quantized `a_i8/scale_blk/wsuma` shared with routed experts) ->
+//             `R_out^{-1}` -> `mid = bf16(silu(g) * u)` -> in-kernel `rot_in=128` block-128 A8 quant of `mid` + `sg`.
+//   Launch 2: `down` -> `R_out^{-1}` -> `out = rt + sg * down` (F32 in-place for TP=2, BF16 for TP=1).
+struct Fitq2SharedMlpArgs {
+    const void*     x_bf16         = nullptr; // [T, H] BF16 (for `sg = sigmoid(gate_inp . x)` + fallback quant)
+    const void*     a_i8           = nullptr; // [T, H] int8 (already quantized with gate/up sign_in)
+    const void*     scale_blk_f32  = nullptr; // [T, H / b_a8] fp32
+    const void*     wsuma_f32      = nullptr; // [T] fp32
+    const void*     gate_payload   = nullptr;
+    const void*     gate_srow_f32  = nullptr;
+    const void*     gate_osigns    = nullptr;
+    FitqStorageKind gate_kind      = FitqStorageKind::Packed;
+    Fitq2CodeType   gate_code      = Fitq2CodeType::FQ6;
+    float           gate_unit      = 1.0f;
+    uint32_t        gate_rot_out   = 128u;
+    const void*     up_payload     = nullptr;
+    const void*     up_srow_f32    = nullptr;
+    const void*     up_osigns      = nullptr;
+    FitqStorageKind up_kind        = FitqStorageKind::Packed;
+    Fitq2CodeType   up_code        = Fitq2CodeType::FQ6;
+    float           up_unit        = 1.0f;
+    uint32_t        up_rot_out     = 128u;
+    const void*     down_payload   = nullptr;
+    const void*     down_srow_f32  = nullptr;
+    const void*     down_sign_in   = nullptr; // [Is / 32] u32 (rot_in == 128)
+    const void*     down_osigns    = nullptr;
+    FitqStorageKind down_kind      = FitqStorageKind::Packed;
+    Fitq2CodeType   down_code      = Fitq2CodeType::FQ6;
+    float           down_unit      = 1.0f;
+    uint32_t        down_rot_in    = 128u;
+    uint32_t        down_rot_out   = 128u;
+    const void*     gate_inp_bf16  = nullptr; // [H] BF16
+    void*           mid_bf16       = nullptr; // [T, Is] BF16 scratch
+    void*           sg_f32         = nullptr; // [T] F32 scratch
+    void*           splitk_ws      = nullptr; // >= 2 MiB dense/MoE split-K workspace (zero-initialized ticket tail)
+    uint64_t        splitk_bytes   = 0u;
+    const void*     rt_f32         = nullptr; // [T, H] F32 routed partial (may alias `out` when `out_is_f32`)
+    void*           out            = nullptr; // [T, H] F32 or BF16
+    uint32_t        Is             = 0u;
+    uint32_t        a8_block_size  = 128u;
+    bool            out_is_f32     = false;
 };
 
 // 1. G0 GPU Conformance: decode `num_rings` rings of `nvals` values on GPU (all 15 codes `fq0p5..fq6`).
@@ -97,6 +156,46 @@ void launch_fitq2_dense_a8_simt(void* stream,
                                 const Fitq2DenseParams& p,
                                 void* splitk_f32_scratch = nullptr,
                                 uint64_t splitk_scratch_bytes = 0u);
+
+// 3b. Fused 1-Launch Multi-Projection Dense A8 SIMT (`M <= 8`, up to 4 targets sharing `a_i8`, `K`, `rot_out`,
+//     `kind`, `code`, e.g. `gdn_qkv + gdn_z` or `q + k + v + idx_qk`, `rows_exact` 0-bit-diff!).
+//     Returns true iff launched fused; false => caller runs per-target `launch_fitq2_dense_a8_simt`.
+bool launch_fitq2_dense_multi_a8_simt(void* stream,
+                                      const void* a_i8,
+                                      const void* scale_blk_f32,
+                                      const void* weighted_suma_f32,
+                                      const Fitq2DenseMultiTarget* targets,
+                                      uint32_t num_targets,
+                                      uint32_t M,
+                                      uint32_t K,
+                                      uint32_t rot_out,
+                                      uint32_t a8_block_size,
+                                      FitqStorageKind kind,
+                                      Fitq2CodeType code,
+                                      void* splitk_f32_scratch = nullptr,
+                                      uint64_t splitk_scratch_bytes = 0u);
+
+// 3c. Fused 1-Launch Plain8 `rot_in == 128` Decode Squeeze (`M <= 8`, `K % 128 == 0`, `K <= 4096`):
+//     In-WG `rot_in=128` block-128 A8 quant + Plain8 GEMV + `R_out^{-1}` (and writes `a_i8/scale_blk/wsuma`
+//     so a following `reuse_quant` projection can consume them!).
+//     Returns true iff launched fused; false => caller runs `rotate_quant` + `dense_a8_simt`.
+bool launch_fitq2_dense_p8_r128_dec(void* stream,
+                                    const void* x_bf16,
+                                    const void* sign_in_u32,
+                                    void* a_i8_ws,
+                                    void* scale_blk_ws,
+                                    void* wsuma_ws,
+                                    const void* w_payload,
+                                    const void* s_row_f32,
+                                    const void* out_signs_u32,
+                                    void* y_out,
+                                    const Fitq2DenseParams& p,
+                                    void* splitk_f32_scratch = nullptr,
+                                    uint64_t splitk_scratch_bytes = 0u);
+
+// 3d. Fused 2-Launch FITQ 2.0 Shared-Expert MLP (`T <= 8`, `Is in {256, 512}`, `Packed` or `Plain8`, `rows_exact`).
+//     Returns true iff launched fused; false => caller runs sequential gate/up/act/down/scale_add.
+bool launch_fitq2_shared_mlp_add_simt(void* stream, const Fitq2SharedMlpArgs& a, uint32_t T, uint32_t H);
 
 // 4. High-Throughput `gfx1201` INT8 WMMA Dense GEMM (`v_wmma_i32_16x16x16_iu8`, 383 TOPS, `g_inv=0`,
 //    direct register-decoded FITQ 2.0 `input_major` tiles, block-128 A8, FP32 `s_row`, fused `R_out^{-1}`).
@@ -194,6 +293,31 @@ void launch_fitq2_moe_w13_het_a8_wmma(void* stream,
                                       uint32_t P,
                                       uint32_t T,
                                       const Fitq2MoeParams& p);
+
+// 6b. Fused-Gather Single-Launch Mixed-Code MoE WMMA `w13`: reads directly from unsorted `a_i8 [T, H]`,
+//     `scale_blk_f32 [T, H/b_a8]`, `wsuma_f32 [T]`, `wts_f32 [P]` via `src_pair_i32 [P]` (eliminating
+//     `launch_fitq2_moe_gather_a8_b128` + `a_sorted` HBM round-trip) and launches ONE mixed-code kernel!
+void launch_fitq2_moe_w13_het_a8_wmma_gather(void* stream,
+                                             const void* a_i8,                 // [T, H] unsorted
+                                             const void* scale_blk_f32,        // [T, H / b_a8] unsorted
+                                             const void* wsuma_f32,            // [T] unsorted
+                                             const void* wts_f32,              // [P] unsorted
+                                             const void* src_pair_i32,         // [P] sorted slot -> pair
+                                             const void* exp_off_i32,          // [E + 1]
+                                             const void* w13_streams,          // slab base u32
+                                             const Fitq2ExpertDesc* w13_desc,  // [E]
+                                             const void* w13_srow_f32,         // [E, 2*I] fp32
+                                             const void* w13_osigns_u32,       // [E, ceil(2*I/32)] or nullptr
+                                             const void* w2_sign_in_u32,       // [E, ceil(I/32)] or nullptr
+                                             uint32_t w2_rot_in,
+                                             void* tile_ws,                    // tile metadata scratch
+                                             void* mid_bf16_tmp,               // [P, I] bf16
+                                             void* mid_a8_out,                 // [P, I] int8
+                                             void* mid_scale_blk_out,          // [P, I / b_a8_mid] fp32
+                                             void* mid_wsuma_out,              // [P] fp32
+                                             uint32_t P,
+                                             uint32_t T,
+                                             const Fitq2MoeParams& p);
 
 void launch_fitq2_moe_w2_het_a8_wmma(void* stream,
                                      const void* mid_a8,            // [P, I]

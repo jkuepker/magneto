@@ -123,6 +123,12 @@ Status launch_q4_gdn_gated_rmsnorm_fitq_quant_p17(HipStream& stream, const Devic
                                                   const DeviceView& norm_w, const DeviceView& sign_in_u32,
                                                   const DeviceView& a_i8_out, const DeviceView& amax_out,
                                                   const DeviceView& suma_out, uint32_t T, uint32_t nv, float eps);
+// FITQ 2.0 twin: fuses GDN gated RMSNorm + `rot_in == 128` block-128 dynamic A8 quantization (`nv in {16, 32}`,
+// `kQ4GdnHeadDim == 128`, 0-bit-diff vs `launch_gated_rmsnorm_bf16` + `launch_fitq2_rotate_quant_a8_b128`).
+Status launch_q4_gdn_gated_rmsnorm_fitq2_quant(HipStream& stream, const DeviceView& o, const DeviceView& z,
+                                               const DeviceView& norm_w, const DeviceView& sign_in_u32,
+                                               const DeviceView& a_i8_out, const DeviceView& scale_blk_out,
+                                               const DeviceView& wsuma_out, uint32_t T, uint32_t nv, float eps);
 
 // Greedy argmax of F32 logits [num_rows, vocab_local] -> out_ids I32 [num_rows] (rank-local column index),
 // out_vals F32 [num_rows] (the winning value). NaN is treated as -inf (never beats a finite value), ties pick

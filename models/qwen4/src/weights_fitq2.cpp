@@ -899,10 +899,12 @@ struct MoeRes2 {
     std::vector<uint32_t>                 osigns, signin;
     uint32_t                              si_rows = 0, si_words = 0;
     Handle2                               slab, desc, s_row, out_signs, sign_in;
+    bool                                  skip_sign_in_upload = false;
 };
 
 Status prep_moe2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t tp, uint32_t rank,
-                 const Qwen4Fitq2MoePlan& mp, bool is_down, SlabPlanner2& alloc, MoeRes2* r) {
+                 const Qwen4Fitq2MoePlan& mp, bool is_down, SlabPlanner2& alloc,
+                 std::unordered_map<SignInKey2, Handle2, SignInKeyHash2>& sign_in_dedup, MoeRes2* r) {
     const uint32_t                   E = cfg.num_experts, H = cfg.hidden_size, I = cfg.moe_intermediate_size;
     const std::vector<FitqRowWindow> gw = {{0, I}, {I, I}};
     const bool                       sep = !is_down && mp.separate_gate_up;
@@ -1093,7 +1095,27 @@ Status prep_moe2(const Fitq2Checkpoint& ckpt, const Qwen4Config& cfg, uint32_t t
     r->desc  = alloc.reserve(uint64_t(E) * sizeof(kernels::Fitq2ExpertDesc));
     r->s_row = alloc.reserve(uint64_t(E) * r->rows * 4u); // FP32 s_row!
     if (r->rot_out > 1u) r->out_signs = alloc.reserve(uint64_t(E) * os_words * 4u);
-    if (r->rot_in > 1u) r->sign_in = alloc.reserve(uint64_t(r->si_rows) * r->si_words * 4u);
+    if (r->rot_in > 1u) {
+        bool deduped = false;
+        if (r->shared && !r->recs.empty() && r->recs[0] != nullptr && r->recs[0]->has_sign_in &&
+            !r->recs[0]->sign_in.empty() && r->slices[0].sign_in.size() == 1u &&
+            (r->slices[0].sign_in[0].runs == 1u ||
+             r->slices[0].sign_in[0].src_stride == r->slices[0].sign_in[0].run_bytes)) {
+            const SignInKey2 key{r->recs[0]->sign_in, r->slices[0].sign_in[0].src_off,
+                                 r->slices[0].sign_in[0].total_bytes()};
+            auto [it, inserted] = sign_in_dedup.emplace(key, Handle2{});
+            if (inserted) {
+                it->second = alloc.reserve(uint64_t(r->si_rows) * r->si_words * 4u);
+            } else {
+                r->skip_sign_in_upload = true;
+            }
+            r->sign_in = it->second;
+            deduped    = true;
+        }
+        if (!deduped) {
+            r->sign_in = alloc.reserve(uint64_t(r->si_rows) * r->si_words * 4u);
+        }
+    }
     return Status::Ok();
 }
 
@@ -1141,7 +1163,9 @@ Status load_rank2(const Qwen4Config& cfg, const Fitq2Checkpoint& ckpt, const Qwe
     for (const auto& ml : plan.moe_layers) {
         for (int d = 0; d < 2; ++d) {
             moes.emplace_back();
-            if (auto s = prep_moe2(ckpt, cfg, tp, rank, ml, d == 1, alloc, &moes.back()); !s.ok()) return s;
+            if (auto s = prep_moe2(ckpt, cfg, tp, rank, ml, d == 1, alloc, sign_in_dedup, &moes.back()); !s.ok()) {
+                return s;
+            }
         }
     }
 
@@ -1271,7 +1295,9 @@ Status load_rank2(const Qwen4Config& cfg, const Fitq2Checkpoint& ckpt, const Qwe
         }
         if (m.rot_in > 1u) {
             g.sign_in = SlabPlanner2::resolve(slabs, m.sign_in);
-            if (auto s = up.upload_host(m.signin.data(), m.signin.size() * 4u, g.sign_in); !s.ok()) return s;
+            if (!m.skip_sign_in_upload) {
+                if (auto s = up.upload_host(m.signin.data(), m.signin.size() * 4u, g.sign_in); !s.ok()) return s;
+            }
         }
         g.num_experts     = m.E;
         g.rows_per_expert = m.rows;

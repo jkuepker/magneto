@@ -309,6 +309,22 @@ __device__ __forceinline__ uint2 fetch_tile2_16x16_regs(const uint32_t* __restri
     return make_uint2(wc, wf);
 }
 
+// Non-temporal streaming variant (`global_load ... nt`) for decode GEMVs & HeadScreen rescore:
+// prevents multi-MB weight streaming from thrashing R9700's 4 MiB L2 and evicting `a_i8` / KV cache.
+// Pure cache-policy hint (identical bytes -> 0-bit-diff).
+template <int CT>
+__device__ __forceinline__ uint2 fetch_tile2_16x16_regs_nt(const uint32_t* __restrict__ tile_ptr,
+                                                           uint32_t lane) {
+    using Tr = Fitq2Traits<CT>;
+    static_assert(Tr::kWc <= 32u && Tr::kWf <= 32u, "Wave32 tile fetch requires W_c <= 32 and W_f <= 32");
+    const uint32_t wc = (lane < Tr::kWc) ? __builtin_nontemporal_load(tile_ptr + lane) : 0u;
+    uint32_t wf = 0u;
+    if constexpr (Tr::kSplit) {
+        wf = (lane < Tr::kWf) ? __builtin_nontemporal_load(tile_ptr + Tr::kWc + lane) : 0u;
+    }
+    return make_uint2(wc, wf);
+}
+
 template <int CT>
 __device__ __forceinline__ uint2 unpack_tile2_16x16_regs(uint2 regs,
                                                          const Fitq2TileLaneMap<CT>& m) {

@@ -88,6 +88,7 @@
 #include "qwen4_mhc.hpp"
 
 #include "common.cuh"
+#include "fitq2_launchers.hpp" // FITQ 2.0 block-128 A8 quantizer fallback
 #include "fitq_launchers.hpp"  // [P30] launch_fitq_rotate_quant_a8 (FITQ HC + router entry; pure C++20 core header)
 
 #include <hip/hip_runtime.h>
@@ -20387,22 +20388,124 @@ bool hc_quant1_p30w2_on() noexcept {
 
 // Host predicate behind q4_hc_quant1_p30w2_supported (knob + operands; see qwen4_mhc.hpp).
 bool p30w2_quant_ok(const Q4FitqRotQuantP30& rq, const DeviceView& x, uint32_t T) noexcept {
-    if (!hc_quant1_p30w2_on() || !rq.enabled || !q4_hc_quant1_p30w2_rot_ok(rq.rot_in)) return false;
+    if (!hc_quant1_p30w2_on() || !rq.enabled) return false;
     if (T == 0u || T > kP30W2MaxT) return false;
+    if (!fits(x, uint64_t(T) * kP28RtK * 2u) || !aligned16(x)) return false;
+    if (!fits(rq.a_i8, uint64_t(T) * kP28RtK)) return false;
+    if (((reinterpret_cast<uintptr_t>(rq.amax.dev_ptr) | reinterpret_cast<uintptr_t>(rq.suma.dev_ptr)) & 3u) != 0u) return false;
+    if (!fits(rq.ws_p30w2, kQ4HcQuantP30W2WsBytes) || !aligned16(rq.ws_p30w2)) return false;
+    if (rq.is_fitq2) {
+        if (rq.rot_in != 128u) return false;
+        if ((reinterpret_cast<uintptr_t>(rq.a_i8.dev_ptr) & 3u) != 0u) return false;
+        if (!fits(rq.sign_in, uint64_t(kP28RtK / 32u) * 4u) || (reinterpret_cast<uintptr_t>(rq.sign_in.dev_ptr) & 3u) != 0u) {
+            return false;
+        }
+        return fits(rq.amax, uint64_t(T) * 16u * 4u) && fits(rq.suma, uint64_t(T) * 4u);
+    }
+    if (!q4_hc_quant1_p30w2_rot_ok(rq.rot_in)) return false;
     if (rq.rot_in == 2048u &&
         (!fits(rq.sign_in, uint64_t(kP28RtK / 32u) * 4u) || (reinterpret_cast<uintptr_t>(rq.sign_in.dev_ptr) & 3u) != 0u)) {
         return false;
     }
-    if (!fits(x, uint64_t(T) * kP28RtK * 2u) || !aligned16(x)) return false;
-    if (!fits(rq.a_i8, uint64_t(T) * kP28RtK) || !fits(rq.amax, uint64_t(T) * 4u) || !fits(rq.suma, uint64_t(T) * 4u)) return false;
-    if (((reinterpret_cast<uintptr_t>(rq.amax.dev_ptr) | reinterpret_cast<uintptr_t>(rq.suma.dev_ptr)) & 3u) != 0u) return false;
-    return fits(rq.ws_p30w2, kQ4HcQuantP30W2WsBytes) && aligned16(rq.ws_p30w2);
+    return fits(rq.amax, uint64_t(T) * 4u) && fits(rq.suma, uint64_t(T) * 4u);
 }
 
 // Same quantizer operands (the armed rq of a fused tail vs the rq handed to the finisher).
 bool p30w2_same_rq(const Q4FitqRotQuantP30& a, const Q4FitqRotQuantP30& b) noexcept {
-    return a.enabled == b.enabled && a.rot_in == b.rot_in && a.a_i8.dev_ptr == b.a_i8.dev_ptr && a.amax.dev_ptr == b.amax.dev_ptr &&
-           a.suma.dev_ptr == b.suma.dev_ptr && (a.rot_in <= 1u || a.sign_in.dev_ptr == b.sign_in.dev_ptr);
+    return a.enabled == b.enabled && a.is_fitq2 == b.is_fitq2 && a.rot_in == b.rot_in && a.a_i8.dev_ptr == b.a_i8.dev_ptr &&
+           a.amax.dev_ptr == b.amax.dev_ptr && a.suma.dev_ptr == b.suma.dev_ptr &&
+           (a.rot_in <= 1u || a.sign_in.dev_ptr == b.sign_in.dev_ptr);
+}
+
+// FITQ 2.0 `rot_in == 128` block-128 dynamic A8 quantizer for ONE 128-column chunk `c` (`0..15`), rows `t = wid, wid + 8` (< m).
+// Exact wave32 body of `fitq2_rot128_quant_b128_row` (0-bit-diff vs `k_fitq2_rotate_quant_a8_b128_fast128`).
+__device__ __forceinline__ void fitq2_q128_chunk(uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
+                                                 int8_t* __restrict__ a_i8, float* __restrict__ scale_blk,
+                                                 float* __restrict__ part_wsuma, uint32_t m, uint32_t c, uint32_t wid,
+                                                 uint32_t lane) {
+    const float    inv_s128 = 1.0f / sqrtf(128.0f);
+    const uint32_t sw       = sign_in[c * 4u + (lane >> 3)] >> ((lane & 7u) << 2);
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t t = wid + i * kP28RtWaves;
+        if (t >= m) continue;  // wave-uniform
+        uint64_t* const xp  = reinterpret_cast<uint64_t*>(x + uint64_t(t) * kP28RtK + c * 128u + lane * 4u);
+        const uint64_t  raw = __hip_atomic_load(xp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t  rx  = static_cast<uint32_t>(raw);
+        const uint32_t  ry  = static_cast<uint32_t>(raw >> 32);
+        float           v0  = bf_lo(rx), v1 = bf_hi(rx), v2 = bf_lo(ry), v3 = bf_hi(ry);
+        if (sw & 1u) v0 = -v0;
+        if (sw & 2u) v1 = -v1;
+        if (sw & 4u) v2 = -v2;
+        if (sw & 8u) v3 = -v3;
+        {
+            const float t0 = v0 + v1, t1 = v0 - v1;
+            const float t2 = v2 + v3, t3 = v2 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+        {
+            const float t0 = v0 + v2, t2 = v0 - v2;
+            const float t1 = v1 + v3, t3 = v1 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+#pragma unroll
+        for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+            const bool  hi = (lane & mask) != 0u;
+            const float b0 = __shfl_xor(v0, static_cast<int>(mask));
+            const float b1 = __shfl_xor(v1, static_cast<int>(mask));
+            const float b2 = __shfl_xor(v2, static_cast<int>(mask));
+            const float b3 = __shfl_xor(v3, static_cast<int>(mask));
+            v0 = hi ? (b0 - v0) : (v0 + b0);
+            v1 = hi ? (b1 - v1) : (v1 + b1);
+            v2 = hi ? (b2 - v2) : (v2 + b2);
+            v3 = hi ? (b3 - v3) : (v3 + b3);
+        }
+        v0 *= inv_s128;
+        v1 *= inv_s128;
+        v2 *= inv_s128;
+        v3 *= inv_s128;
+
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax       = fmaxf(amax, 1e-8f);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+
+        const float s_inv = 127.0f / amax;
+        const float sc    = amax / 127.0f;
+        int32_t     q0    = static_cast<int32_t>(rintf(v0 * s_inv));
+        int32_t     q1    = static_cast<int32_t>(rintf(v1 * s_inv));
+        int32_t     q2    = static_cast<int32_t>(rintf(v2 * s_inv));
+        int32_t     q3    = static_cast<int32_t>(rintf(v3 * s_inv));
+        if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+        if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+        if (q2 > 127) q2 = 127; else if (q2 < -127) q2 = -127;
+        if (q3 > 127) q3 = 127; else if (q3 < -127) q3 = -127;
+
+        const uint32_t packed = (static_cast<uint32_t>(q0 & 0xFF)) | (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                                (static_cast<uint32_t>(q2 & 0xFF) << 16) | (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        reinterpret_cast<uint32_t*>(a_i8 + uint64_t(t) * kP28RtK + c * 128u)[lane] = packed;
+
+        int32_t lsum = q0 + q1 + q2 + q3;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off);
+        if (lane == 0u) {
+            scale_blk[uint64_t(t) * 16u + c]  = sc;
+            part_wsuma[uint64_t(t) * 16u + c] = sc * static_cast<float>(lsum);
+        }
+    }
+}
+
+__device__ __forceinline__ void fitq2_q128_finalize(float* __restrict__ part_wsuma, float* __restrict__ wsuma_out,
+                                                    uint32_t m, uint32_t tid) {
+    if (tid < m) {
+        uint32_t* const pw    = reinterpret_cast<uint32_t*>(part_wsuma + uint64_t(tid) * 16u);
+        float           wsuma = 0.0f;
+#pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            wsuma += __uint_as_float(__hip_atomic_load(pw + c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+        }
+        wsuma_out[tid] = wsuma;
+    }
 }
 
 // Block stage of 256-column block p, rows t = wid and wid + 8 (< m; wave-uniform): k_fitq_rotate_quant_a8_fast2048<1u>'s wave-p body
@@ -20651,6 +20754,209 @@ __global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_quant_p30w2(
     if (s_q == 0u) return;  // WG-uniform
     p30w2_q_after_block(x_out, sign_in, a_i8, amax_out, suma_out, qws, m, b / kP30W2BlkWgs, tid, wid, lane, rot2048 != 0u, s_q,
                         s_qred_f, s_qred_i);
+}
+
+// FITQ 2.0 Attention/GDN fused up + mix + `rot_in == 128` block-128 dynamic A8 quantizer (0-bit-diff, zero extra LDS).
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_quant_fitq2(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ a_i8, float* __restrict__ scale_blk_out, float* __restrict__ wsuma_out,
+    uint8_t* __restrict__ qws, uint32_t m) {
+    __shared__ uint32_t s_q;
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wid  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t c    = b >> 3;  // 8 WGs x 16 cols = 128-col chunk `c` in 0..15
+
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_out, m, b, wid, lane);
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    q4_lds_barrier();
+    if (tid == 0u) {
+        uint32_t* const blk  = reinterpret_cast<uint32_t*>(qws + kQ4HcQuantP30W2BlkOff) + c;
+        const uint32_t  prev = __hip_atomic_fetch_add(blk, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool      last = (prev + 1u == 8u);
+        if (last) __hip_atomic_store(blk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_q = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_q == 0u) return;
+
+    float* const part_wsuma = reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff);
+    fitq2_q128_chunk(x_out, sign_in, a_i8, scale_blk_out, part_wsuma, m, c, wid, lane);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    q4_lds_barrier();
+    if (tid == 0u) {
+        uint32_t* const fin  = reinterpret_cast<uint32_t*>(qws + kQ4HcQuantP30W2FinOff);
+        const uint32_t  prev = __hip_atomic_fetch_add(fin, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool      last = (prev + 1u == 16u);
+        if (last) __hip_atomic_store(fin, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_q = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_q == 0u) return;
+    fitq2_q128_finalize(part_wsuma, wsuma_out, m, tid);
+}
+
+// FITQ 2.0 MoE fused up + mix + router + `rot_in == 128` block-128 dynamic A8 quantizer.
+// Reuses the router's OWN 16-chunk `j = b / 8` and `final_t` tickets -> ZERO extra atomics / fences / LDS!
+__global__ __launch_bounds__(kP28RtThreads) void k_hc_up_mix_router_quant_fitq2(
+    const float* __restrict__ hn, const float* __restrict__ dws, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, uint16_t* __restrict__ x_out, const uint16_t* __restrict__ w_router,
+    const uint16_t* __restrict__ gate_inp, float* __restrict__ lg, int32_t* __restrict__ ids, float* __restrict__ wts,
+    float* __restrict__ sg, uint8_t* __restrict__ ws, uint32_t m, uint32_t topk, uint32_t renorm,
+    uint32_t* __restrict__ d_counts, uint32_t* __restrict__ d_off, uint32_t* __restrict__ d_toff,
+    uint32_t* __restrict__ d_sorted, uint32_t E, uint32_t tile, const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a_i8,
+    float* __restrict__ scale_blk_out, float* __restrict__ wsuma_out, uint8_t* __restrict__ qws) {
+    __shared__ float    s_lg[kP28RtMaxT][kP28RtE];
+    __shared__ uint32_t s_flag;
+    __shared__ int32_t  s_tk[kP28RtMaxP];
+    __shared__ int32_t  s_id[kP28RtMaxP];
+    __shared__ uint32_t s_lead[kP28RtMaxP];
+
+    const uint32_t  b       = blockIdx.x;
+    const uint32_t  tid     = threadIdx.x;
+    const uint32_t  wid     = tid >> 5;
+    const uint32_t  lane    = tid & 31u;
+    uint32_t* const group_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28GroupOff);
+    uint32_t* const final_t = reinterpret_cast<uint32_t*>(ws + kQ4HcRouterP28FinalOff);
+    float* const    part    = reinterpret_cast<float*>(ws + kQ4HcRouterP28PartOff);
+    float* const    pwsuma  = reinterpret_cast<float*>(qws + kQ4HcQuantP30W2WhtOff);
+
+    p30w2_up_mix_phase1(hn, dws, w_up_i8, w_up_s, x_out, m, b, wid, lane);
+
+    const uint32_t j = b / kP28FuGroupWgs;  // 0..15 (128-col chunk)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    q4_lds_barrier();
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(group_t + j, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28FuGroupWgs);
+        if (last) __hip_atomic_store(group_t + j, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;
+
+    // Chunk j's 128-column FITQ 2.0 block-128 quantizer (uses x_out already visible in L2)
+    fitq2_q128_chunk(x_out, sign_in, a_i8, scale_blk_out, pwsuma, m, j, wid, lane);
+
+    // Phase 2: chunk j's P20 WMMA router partial (verbatim)
+    {
+        const uint32_t l_idx  = lane & 15u;
+        const uint32_t h_hlf  = lane >> 4;
+        const bool     tok_ok = l_idx < m;
+        const uint32_t k_off  = j * kP28RtChunkK + h_hlf * 32u;
+        const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+        uint4          xv[2][4];
+        {
+            uint64_t* const xp64 =
+                reinterpret_cast<uint64_t*>(x_out + uint64_t(tok_ok ? l_idx : 0u) * kP28RtK + k_off);
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    if (tok_ok) {
+                        uint64_t* const p  = xp64 + (g * 64u + q * 8u) / 4u;
+                        const uint64_t  lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        const uint64_t  hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        xv[g][q] = make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32),
+                                              static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32));
+                    } else {
+                        xv[g][q] = z4;
+                    }
+                }
+            }
+        }
+        uint4 wv[2][2][4];
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint16_t* wp = w_router + uint64_t((2u * wid + u) * 16u + l_idx) * kP28RtK + k_off;
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) wv[u][g][q] = *reinterpret_cast<const uint4*>(wp + g * 64u + q * 8u);
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            v8f32 acc = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t g = 0u; g < 2u; ++g) {
+#pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) acc = wmma_bf16(u4_to_v8bf16(wv[u][g][q]), u4_to_v8bf16(xv[g][q]), acc);
+            }
+            if (tok_ok) {
+                float* const dst = part + uint64_t(j) * kP28FuChunkPart + uint64_t(l_idx) * kP28RtE + (2u * wid + u) * 16u +
+                                   h_hlf * 8u;
+                *reinterpret_cast<float4*>(dst)      = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                *reinterpret_cast<float4*>(dst + 4u) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    q4_lds_barrier();
+    if (tid == 0u) {
+        const uint32_t prev = __hip_atomic_fetch_add(final_t, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool     last = (prev + 1u == kP28RtChunks);
+        if (last) __hip_atomic_store(final_t, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_flag = last ? 1u : 0u;
+    }
+    q4_lds_barrier();
+    if (s_flag == 0u) return;
+
+    // Finalize FITQ 2.0 wsuma[0..m-1] alongside Phase 3a
+    fitq2_q128_finalize(pwsuma, wsuma_out, m, tid);
+
+    {
+        uint64_t* const part64 = reinterpret_cast<uint64_t*>(part);
+#pragma unroll 1
+        for (uint32_t e = tid; e < m * (kP28RtE / 2u); e += kP28RtThreads) {
+            const uint32_t t    = e >> 7;
+            const uint32_t c2   = e & 127u;
+            const uint64_t base = uint64_t(t) * (kP28RtE / 2u) + c2;
+            uint64_t       pv[kP28RtChunks];
+#pragma unroll
+            for (uint32_t i = 0u; i < kP28RtChunks; ++i) {
+                pv[i] = __hip_atomic_load(part64 + uint64_t(i) * (kP28FuChunkPart / 2u) + base, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+            }
+            float plo[4], phi[4];
+#pragma unroll
+            for (uint32_t sp = 0u; sp < 4u; ++sp) {
+                float slo = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u]));
+                float shi = __uint_as_float(static_cast<uint32_t>(pv[sp * 4u] >> 32));
+#pragma unroll
+                for (uint32_t i = 1u; i < 4u; ++i) {
+                    slo += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i]));
+                    shi += __uint_as_float(static_cast<uint32_t>(pv[sp * 4u + i] >> 32));
+                }
+                plo[sp] = slo;
+                phi[sp] = shi;
+            }
+            float lo = plo[0];
+            float hi = phi[0];
+#pragma unroll
+            for (uint32_t sp = 1u; sp < 4u; ++sp) {
+                lo += plo[sp];
+                hi += phi[sp];
+            }
+            s_lg[t][2u * c2]                          = lo;
+            s_lg[t][2u * c2 + 1u]                     = hi;
+            lg[uint64_t(t) * kP28RtE + 2u * c2]      = lo;
+            lg[uint64_t(t) * kP28RtE + 2u * c2 + 1u] = hi;
+        }
+    }
+    q4_lds_barrier();
+
+#pragma unroll 1
+    for (uint32_t tt = wid; tt < m; tt += kP28RtWaves) {
+        p28_tk_row<false>(&s_lg[tt][0], ids, wts, tt, lane, topk, renorm, s_tk);
+        if (sg != nullptr) p28_sg_row<true>(x_out + uint64_t(tt) * kP28RtK, gate_inp, sg + tt, lane);
+    }
+    if (d_counts == nullptr) return;
+    q4_lds_barrier();
+    p28_dedup_tail(s_tk, s_id, s_lead, m, topk, E, tile, d_counts, d_off, d_toff, d_sorted);
 }
 
 // [P30W2] k_hc_up_mix_router_quant_p30w2: k_hc_up_mix_router_p28 (phases 1 / 2 / 3, verbatim: same grid / block / workspace / tickets)
@@ -21508,11 +21814,18 @@ bool hc_p28_up_router_try(hipStream_t st, const float* hn, const float* dws, con
     // quantizer launch): k_hc_up_mix_router_quant_p30w2 = k_hc_up_mix_router_p28 + the quantizer tail.
     const Q4FitqRotQuantP30* const rq30 = tl->quant_p30w2;
     const bool q30 = rq30 != nullptr && !p29w6 && !p29w3 && !p29w5 && p30w2_quant_ok(*rq30, a.x, T);
+    const bool q2f = q30 && rq30->is_fitq2;
     // [P31W1] MAGNETO_Q4_HC_QUANT_P31: the P31 twin replaces the P30W2 kernel exactly where it would run (0-bit-diff).
-    const uint32_t q31 = q30 ? p31_quant_mode(*rq30) : 0u;
+    const uint32_t q31 = (q30 && !q2f) ? p31_quant_mode(*rq30) : 0u;
     if (p29w6) {
         hipLaunchKernelGGL(k_hc_up_mix_router_p29w6, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
                            lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
+    } else if (q2f) {
+        hipLaunchKernelGGL(k_hc_up_mix_router_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out,
+                           wrt, gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile,
+                           static_cast<const uint32_t*>(rq30->sign_in.dev_ptr), static_cast<int8_t*>(rq30->a_i8.dev_ptr),
+                           static_cast<float*>(rq30->amax.dev_ptr), static_cast<float*>(rq30->suma.dev_ptr),
+                           static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr));
     } else if (q31 != 0u) {
         const bool      r2k = rq30->rot_in == 2048u;
         uint16_t* const xd  = p31_x_dst(*rq30, x_out, q31);
@@ -21581,6 +21894,16 @@ bool hc_p30w2_up_quant_try(hipStream_t st, const float* hn, const float* dws, co
     if (static_cast<void*>(x_out) != tl->x.dev_ptr || T != tl->num_tokens) return false;
     if (!hc_p28_fuse_slot_ok(w, hn, dws, T) || !p30w2_quant_ok(tl->rq, tl->x, T)) return false;
     const Q4FitqRotQuantP30& rq   = tl->rq;
+    if (rq.is_fitq2) {
+        hipLaunchKernelGGL(k_hc_up_mix_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
+                           static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr), x_out,
+                           static_cast<const uint32_t*>(rq.sign_in.dev_ptr), static_cast<int8_t*>(rq.a_i8.dev_ptr),
+                           static_cast<float*>(rq.amax.dev_ptr), static_cast<float*>(rq.suma.dev_ptr),
+                           static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T);
+        tl->fused = true;
+        g_hc_quant1_p30w2_read_launches.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
     const bool               r2k  = rq.rot_in == 2048u;
     const uint32_t           q31  = p31_quant_mode(rq);  // [P31W1] MAGNETO_Q4_HC_QUANT_P31 (0-bit-diff twin)
     if (q31 != 0u) {
@@ -21849,7 +22172,8 @@ Status fitq_rq_p30_check(const Q4FitqRotQuantP30* rq, const DeviceView& x, uint3
     }
     if (rq->rot_in > 1u && !rq->sign_in.valid()) return bad("fitq_hc_router_p30: rot_in > 1 needs sign_in");
     if (!fits(x, uint64_t(T) * H * 2u)) return bad("fitq_hc_router_p30: x too small for the quantizer");
-    if (!fits(rq->a_i8, uint64_t(T) * H) || !fits(rq->amax, uint64_t(T) * 4u) || !fits(rq->suma, uint64_t(T) * 4u)) {
+    if (!fits(rq->a_i8, uint64_t(T) * H) || !fits(rq->amax, uint64_t(T) * (rq->is_fitq2 ? 16u : 1u) * 4u) ||
+        !fits(rq->suma, uint64_t(T) * 4u)) {
         return bad("fitq_hc_router_p30: a_i8 / amax / suma too small");
     }
     return Status::Ok();
@@ -21857,6 +22181,12 @@ Status fitq_rq_p30_check(const Q4FitqRotQuantP30* rq, const DeviceView& x, uint3
 
 Status fitq_rq_p30_launch(HipStream& stream, const Q4FitqRotQuantP30* rq, const DeviceView& x, uint32_t T) {
     if (rq == nullptr || !rq->enabled) return Status::Ok();
+    if (rq->is_fitq2) {
+        kernels::launch_fitq2_rotate_quant_a8_b128(stream.native_handle(), x.dev_ptr,
+                                                   rq->rot_in > 1u ? rq->sign_in.dev_ptr : nullptr, rq->a_i8.dev_ptr,
+                                                   rq->amax.dev_ptr, rq->suma.dev_ptr, T, 2048u, rq->rot_in, 128u);
+        return hip_err(hipGetLastError(), "fitq_hc_router_p30(fitq2_rotate_quant_a8_b128)");
+    }
     kernels::launch_fitq_rotate_quant_a8(stream.native_handle(), x.dev_ptr, rq->rot_in > 1u ? rq->sign_in.dev_ptr : nullptr,
                                          rq->a_i8.dev_ptr, rq->amax.dev_ptr, rq->suma.dev_ptr, T, 2048u, rq->rot_in);
     return hip_err(hipGetLastError(), "fitq_hc_router_p30(rotate_quant_a8)");
