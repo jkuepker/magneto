@@ -2972,11 +2972,14 @@ bool launch_fitq2_moe_w2_comb_shared_dec(void* stream,
                                          const Fitq2MoeParams& p,
                                          void* scratch_ws,
                                          uint64_t scratch_ws_bytes,
-                                         const Fitq2SharedMlpArgs* shared) {
+                                         const Fitq2SharedMlpArgs* shared,
+                                         bool skip_p2_sum,
+                                         bool* out_skipped_p2) {
+    if (out_skipped_p2 != nullptr) *out_skipped_p2 = false;
     if (!fitq2_moe_w2_comb_shared_dec_eligible(p, shared)) return false;
     if (mid_a8 == nullptr || mid_scale_blk_f32 == nullptr || mid_wsuma_f32 == nullptr ||
         expert_ids_i32 == nullptr || w2_streams == nullptr || w2_desc == nullptr ||
-        w2_srow_f32 == nullptr || y_out == nullptr) {
+        w2_srow_f32 == nullptr || (!skip_p2_sum && y_out == nullptr)) {
         return false;
     }
     if (p.rot_out > 1u && w2_osigns_u32 == nullptr) return false;
@@ -3032,10 +3035,12 @@ bool launch_fitq2_moe_w2_comb_shared_dec(void* stream,
                                dim3(gx1), dim3(256), 0, s,
                                ma_p, msc_p, mws_p, eid_p, w2_p, w2_desc, sr_p, os_p,
                                y_pair, sh_dn, T, p.topk, H, p.rot_out, sh_dev);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq2_moe_w2_dec_p2_sum_fast<kSh>),
-                               dim3(gx2, T), dim3(256), 0, s,
-                               y_pair, sh_dn, sh_dev.sg_f32, y_out, out_is_f32 ? 1u : 0u,
-                               T, p.topk, H);
+            if (!skip_p2_sum) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq2_moe_w2_dec_p2_sum_fast<kSh>),
+                                   dim3(gx2, T), dim3(256), 0, s,
+                                   y_pair, sh_dn, sh_dev.sg_f32, y_out, out_is_f32 ? 1u : 0u,
+                                   T, p.topk, H);
+            }
         };
         if (has_sh) {
             if (hot_only) launch_p1p2.template operator()<true, true>();
@@ -3046,8 +3051,10 @@ bool launch_fitq2_moe_w2_comb_shared_dec(void* stream,
             else          launch_p1p2.template operator()<false, false>();
         }
         g_cnt_w2_p1p2_fast.fetch_add(1u, std::memory_order_relaxed);
+        if (skip_p2_sum && out_skipped_p2 != nullptr) *out_skipped_p2 = true;
         return true;
     }
+    if (y_out == nullptr) return false;
 
     // 1-Launch ZERO-Atomic Fused `w2 + combine + shared_down` (`NW=8 x KW=2`, 512T).
     const uint32_t gx = avoid_2048_wave_stall(nb_h, T, 512u);

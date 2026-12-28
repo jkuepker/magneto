@@ -28,8 +28,11 @@
 #include "fitq_p31_dense.hpp"
 #include "fitq_p31_moe.hpp"
 #include "fitq_wmma_p30.hpp"
+#include "fitq2_head_screen_v3.hpp"
+#include "fitq2_moe_fp8_wmma.hpp"
 #include "fitq2_p31_dense.hpp"
 #include "fitq2_p31_moe.hpp"
+#include "fitq2_p32_decode.hpp"
 #include "fitq2_prefill_wmma.hpp"
 #include "magneto/safetensors.hpp"
 #include "qwen4/constants.hpp"
@@ -558,6 +561,16 @@ DeviceView rows_of(const DeviceView& v, uint64_t n, uint64_t row_bytes) { return
 // forward (`run_body`) is enqueued synchronously on one thread and the state must not leak across graphs driven from
 // different threads (DP=2); `owner` additionally pins it to one graph. Declared here (not in Qwen4Graph) so the
 // frozen class layout in qwen4_graph.hpp is untouched.
+struct P32DenseP2PDeferred {
+    const void*               a_i8      = nullptr;
+    const void*               scale_blk = nullptr;
+    const void*               wsuma     = nullptr;
+    const void*               w_payload = nullptr;
+    const void*               s_row     = nullptr;
+    const void*               out_signs = nullptr;
+    kernels::Fitq2DenseParams params{};
+};
+
 struct HcDeferredWrite {
     const void* owner   = nullptr;  // graph whose rank-0 residual has a pending `h += inj * y` (nullptr: none)
     DeviceView  y;                  // [T, H] write operand (stays valid: nothing runs between defer and consume)
@@ -571,6 +584,11 @@ struct HcDeferredWrite {
     bool        wire_bf16  = false;  // p2p only: BF16 partials over the PCIe BAR
     DeviceView  p2p_in;              // p2p_pipe only: local F32 partial input (`y` holds y_out)
     const k_p2p::P2PAllReduceState* p2p_st = nullptr;
+    // [P32] FITQ 2.0 fused w2_p2_sum / dense decode -> P2P AllReduce + hc_write (+ RMSNorm).
+    bool                       p32_w2_p2p    = false;
+    kernels::Fitq2P32W2P2PInput w2_p32{};
+    bool                       p32_dense_p2p = false;
+    P32DenseP2PDeferred        dense_p32{};
 };
 // One slot per TP rank: TP=1 only ever uses slot 0; TP=2 defers on both ranks identically (a pure function of the
 // static config / step shape), so the two ranks' P2P launch sequences stay balanced.
@@ -583,18 +601,24 @@ struct HcSpState {
 };
 
 struct HcFuseTls {
-    std::array<HcDeferredWrite, 2> pend;
-    const void*                    permit_owner = nullptr;  // run_body: this graph's current layer may defer its MLP write
-    HcSpState                      sp;
-    const FitqFile*        fitq_file_view  = nullptr;  // populated in init_weights_fitq around resolve_views
-    const Fitq2Checkpoint* fitq2_ckpt_view = nullptr;  // populated in init_weights_fitq2 around resolve_views
+    std::array<HcDeferredWrite, 2>             pend;
+    const void*                                permit_owner = nullptr;  // run_body: this graph's current layer may defer its MLP write
+    HcSpState                                  sp;
+    const FitqFile*                            fitq_file_view  = nullptr;  // populated in init_weights_fitq around resolve_views
+    const Fitq2Checkpoint*                     fitq2_ckpt_view = nullptr;  // populated in init_weights_fitq2 around resolve_views
+    std::array<kernels::Fitq2P32W2P2PInput, 2> pending_w2_p32{};
+    std::array<bool, 2>                        has_pending_w2_p32{false, false};
+    std::array<P32DenseP2PDeferred, 2>         pending_dense_p32{};
+    std::array<bool, 2>                        has_pending_dense_p32{false, false};
 };
 thread_local HcFuseTls tl_hc_fuse;
 
 void hc_defer_write(const void* owner, uint32_t r, const DeviceView& y, Q4DType y_dtype, uint32_t T, bool p2p = false,
                     bool round_bf16 = false, bool wire_bf16 = false,
                     const k_p2p::P2PAllReduceState* p2p_st = nullptr, bool p2p_pipe = false,
-                    const DeviceView& p2p_in = DeviceView{}) noexcept {
+                    const DeviceView& p2p_in = DeviceView{}, bool p32_w2_p2p = false,
+                    const kernels::Fitq2P32W2P2PInput& w2_p32 = {}, bool p32_dense_p2p = false,
+                    const P32DenseP2PDeferred& dense_p32 = {}) noexcept {
     HcDeferredWrite p;
     p.owner                = owner;
     p.y                    = y;
@@ -606,6 +630,10 @@ void hc_defer_write(const void* owner, uint32_t r, const DeviceView& y, Q4DType 
     p.wire_bf16            = wire_bf16;
     p.p2p_in               = p2p_in;
     p.p2p_st               = p2p_st;
+    p.p32_w2_p2p           = p32_w2_p2p;
+    p.w2_p32               = w2_p32;
+    p.p32_dense_p2p        = p32_dense_p2p;
+    p.dense_p32            = dense_p32;
     tl_hc_fuse.pend[r & 1u] = p;
 }
 
@@ -868,6 +896,22 @@ Status hc_flush_deferred(const void* owner, uint32_t r, HipStream& s, const Devi
     const DeviceView inj_w = rows_of(inj_all, p.T, uint64_t(hc) * 4u);
     if (p.p2p) {
         if (p.p2p_st == nullptr) return bad("hc_flush_deferred: p2p write without a state");
+        if (p.p32_w2_p2p) {
+            const auto ha = ar_hc_args(p.y, h_w, inj_w, p.T, hidden, hc, p.round_bf16, p.wire_bf16);
+            if (!kernels::launch_fitq2_p32_w2_p2p_hc_write(s.native_handle(), *p.p2p_st, ha, p.w2_p32)) {
+                return bad("hc_flush_deferred: launch_fitq2_p32_w2_p2p_hc_write failed");
+            }
+            return Status::Ok();
+        }
+        if (p.p32_dense_p2p) {
+            if (!kernels::launch_fitq2_p31_dense_dec(s.native_handle(), p.dense_p32.a_i8, p.dense_p32.scale_blk,
+                                                     p.dense_p32.wsuma, p.dense_p32.w_payload, p.dense_p32.s_row,
+                                                     p.dense_p32.out_signs, p.y.dev_ptr, p.dense_p32.params)) {
+                kernels::launch_fitq2_dense_a8_simt(s.native_handle(), p.dense_p32.a_i8, p.dense_p32.scale_blk,
+                                                    p.dense_p32.wsuma, p.dense_p32.w_payload, p.dense_p32.s_row,
+                                                    p.dense_p32.out_signs, p.y.dev_ptr, p.dense_p32.params, nullptr);
+            }
+        }
         return k_p2p::launch_p2p_allreduce_hc_write(s, *p.p2p_st,
                                                     ar_hc_args(p.y, h_w, inj_w, p.T, hidden, hc, p.round_bf16, p.wire_bf16));
     }
@@ -4335,12 +4379,58 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
                 a.l2_warm0_bytes     = wd.size;
                 a.l2_warm1           = wu.dev_ptr;
                 a.l2_warm1_bytes     = wu.size;
-                Q4_TRY(k_p2p::launch_p2p_allreduce_hc_write_norm(s, p2p_state(r, uint64_t(T) * H_), a));
+                const auto& st_p2p   = p2p_state(r, uint64_t(T) * H_);
+                bool p32_done        = false;
+                if (pend.p32_dense_p2p) {
+                    p32_done = kernels::launch_fitq2_p32_dense_p2p_dec(
+                        s.native_handle(), pend.dense_p32.a_i8, pend.dense_p32.scale_blk, pend.dense_p32.wsuma,
+                        pend.dense_p32.w_payload, pend.dense_p32.s_row, pend.dense_p32.out_signs,
+                        pend.dense_p32.params, st_p2p, a, w.fitq_splitk.dev_ptr, w.fitq_splitk.size);
+                    if (!p32_done) {
+                        if (!kernels::launch_fitq2_p31_dense_dec(s.native_handle(), pend.dense_p32.a_i8,
+                                                                 pend.dense_p32.scale_blk, pend.dense_p32.wsuma,
+                                                                 pend.dense_p32.w_payload, pend.dense_p32.s_row,
+                                                                 pend.dense_p32.out_signs, pend.y.dev_ptr,
+                                                                 pend.dense_p32.params)) {
+                            kernels::launch_fitq2_dense_a8_simt(s.native_handle(), pend.dense_p32.a_i8,
+                                                                pend.dense_p32.scale_blk, pend.dense_p32.wsuma,
+                                                                pend.dense_p32.w_payload, pend.dense_p32.s_row,
+                                                                pend.dense_p32.out_signs, pend.y.dev_ptr,
+                                                                pend.dense_p32.params, nullptr);
+                        }
+                    }
+                } else if (pend.p32_w2_p2p) {
+                    p32_done = kernels::launch_fitq2_p32_w2_p2p_hc_write_norm(s.native_handle(), st_p2p, a, pend.w2_p32);
+                }
+                if (!p32_done) {
+                    Q4_TRY(k_p2p::launch_p2p_allreduce_hc_write_norm(s, st_p2p, a));
+                }
                 return launch_hc_read_from_hn(s, hw, x_out, *inj, w.hc_ws, T);
             }
-            Q4_TRY(k_p2p::launch_p2p_allreduce_hc_write(
-                s, p2p_state(r, uint64_t(pend.T) * H_),
-                ar_hc_args(pend.y, h_w, inj_w, pend.T, H_, hc_, pend.round_bf16, pend.wire_bf16)));
+            if (pend.p32_w2_p2p) {
+                const auto ha = ar_hc_args(pend.y, h_w, inj_w, pend.T, H_, hc_, pend.round_bf16, pend.wire_bf16);
+                if (!kernels::launch_fitq2_p32_w2_p2p_hc_write(s.native_handle(), p2p_state(r, uint64_t(pend.T) * H_),
+                                                               ha, pend.w2_p32)) {
+                    return bad("hc_collapse: launch_fitq2_p32_w2_p2p_hc_write fallback failed");
+                }
+            } else {
+                if (pend.p32_dense_p2p) {
+                    if (!kernels::launch_fitq2_p31_dense_dec(s.native_handle(), pend.dense_p32.a_i8,
+                                                             pend.dense_p32.scale_blk, pend.dense_p32.wsuma,
+                                                             pend.dense_p32.w_payload, pend.dense_p32.s_row,
+                                                             pend.dense_p32.out_signs, pend.y.dev_ptr,
+                                                             pend.dense_p32.params)) {
+                        kernels::launch_fitq2_dense_a8_simt(s.native_handle(), pend.dense_p32.a_i8,
+                                                            pend.dense_p32.scale_blk, pend.dense_p32.wsuma,
+                                                            pend.dense_p32.w_payload, pend.dense_p32.s_row,
+                                                            pend.dense_p32.out_signs, pend.y.dev_ptr,
+                                                            pend.dense_p32.params, nullptr);
+                    }
+                }
+                Q4_TRY(k_p2p::launch_p2p_allreduce_hc_write(
+                    s, p2p_state(r, uint64_t(pend.T) * H_),
+                    ar_hc_args(pend.y, h_w, inj_w, pend.T, H_, hc_, pend.round_bf16, pend.wire_bf16)));
+            }
         } else {
             if (pend.p2p_pipe) {
                 const k_p2p::P2PAllReduceState& pipe_st =
@@ -5093,6 +5183,33 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
             cfg_.fitq2_a8_block_size == 128u && (nv == 16u || nv == 32u)) {
             Q4_TRY(launch_q4_gdn_gated_rmsnorm_fitq2_quant(s, o, z, L.gdn_norm_w, L.f2_gdn_out.sign_in, w.fitq_a_i8,
                                                            w.fitq2_scale_blk, w.fitq2_wsuma, T, nv, eps));
+            if (opts_.tp == 2u && ex.recurrent && d_exact && T <= 8u && p2p_fuse_write_norm_enabled(T, H_, hc_) &&
+                kernels::fitq2_p32_dense_p2p_enabled() && w.fitq_splitk.size >= kernels::kFitqDenseSplitkScratchBytes) {
+                kernels::Fitq2DenseParams dp{};
+                dp.M             = T;
+                dp.N             = L.f2_gdn_out.rows;
+                dp.K             = L.f2_gdn_out.cols;
+                dp.rot_in        = L.f2_gdn_out.rot_in;
+                dp.rot_out       = L.f2_gdn_out.rot_out;
+                dp.a8_block_size = cfg_.fitq2_a8_block_size;
+                dp.unit          = L.f2_gdn_out.unit;
+                dp.kind          = L.f2_gdn_out.kind;
+                dp.code          = L.f2_gdn_out.code;
+                dp.out_is_f32    = true;
+                if (kernels::fitq2_p32_dense_p2p_dec_eligible(dp, p2p_state(r, uint64_t(T) * H_), hc_)) {
+                    P32DenseP2PDeferred dd{};
+                    dd.a_i8      = w.fitq_a_i8.dev_ptr;
+                    dd.scale_blk = w.fitq2_scale_blk.dev_ptr;
+                    dd.wsuma     = w.fitq2_wsuma.dev_ptr;
+                    dd.w_payload = L.f2_gdn_out.payload.dev_ptr;
+                    dd.s_row     = L.f2_gdn_out.s_row.dev_ptr;
+                    dd.out_signs = L.f2_gdn_out.rot_out > 1u ? L.f2_gdn_out.out_signs.dev_ptr : nullptr;
+                    dd.params    = dp;
+                    tl_hc_fuse.pending_dense_p32[r & 1u]     = dd;
+                    tl_hc_fuse.has_pending_dense_p32[r & 1u] = true;
+                    return Status::Ok();
+                }
+            }
             return linear_fitq2(r, on, L.f2_gdn_out, yp, T, /*out_is_f32=*/true, d_exact, /*reuse_quant=*/true);
         }
         if (cfg_.is_fitq && q4_gdn_rms_fitq_p17_enabled() && L.f_gdn_out.valid() &&
@@ -5386,7 +5503,41 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                                           rows_of(w.a_sel_cnt, T, 4u), kQ4QsaMaxSelected, out,
                                           w.a_attn_ws.slice(0, gqa_attn_workspace_bytes(T, d)), ex.recurrent));
     }
-    if (cfg_.is_fitq2) return linear_fitq2(r, out, L.f2_o, yp, T, /*out_is_f32=*/true, d_exact);
+    if (cfg_.is_fitq2) {
+        if (opts_.tp == 2u && ex.recurrent && d_exact && T <= 8u && p2p_fuse_write_norm_enabled(T, H_, hc_) &&
+            kernels::fitq2_p32_dense_p2p_enabled() && w.fitq_splitk.size >= kernels::kFitqDenseSplitkScratchBytes &&
+            L.f2_o.valid() && (L.f2_o.kind == FitqStorageKind::Plain8 || L.f2_o.kind == FitqStorageKind::Packed)) {
+            kernels::Fitq2DenseParams dp{};
+            dp.M             = T;
+            dp.N             = L.f2_o.rows;
+            dp.K             = L.f2_o.cols;
+            dp.rot_in        = L.f2_o.rot_in;
+            dp.rot_out       = L.f2_o.rot_out;
+            dp.a8_block_size = cfg_.fitq2_a8_block_size;
+            dp.unit          = L.f2_o.unit;
+            dp.kind          = L.f2_o.kind;
+            dp.code          = L.f2_o.code;
+            dp.out_is_f32    = true;
+            if (kernels::fitq2_p32_dense_p2p_dec_eligible(dp, p2p_state(r, uint64_t(T) * H_), hc_)) {
+                kernels::launch_fitq2_rotate_quant_a8_b128(
+                    s.native_handle(), out.dev_ptr, L.f2_o.rot_in > 1u ? L.f2_o.sign_in.dev_ptr : nullptr,
+                    w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, T, L.f2_o.cols,
+                    L.f2_o.rot_in, cfg_.fitq2_a8_block_size);
+                P32DenseP2PDeferred dd{};
+                dd.a_i8      = w.fitq_a_i8.dev_ptr;
+                dd.scale_blk = w.fitq2_scale_blk.dev_ptr;
+                dd.wsuma     = w.fitq2_wsuma.dev_ptr;
+                dd.w_payload = L.f2_o.payload.dev_ptr;
+                dd.s_row     = L.f2_o.s_row.dev_ptr;
+                dd.out_signs = L.f2_o.rot_out > 1u ? L.f2_o.out_signs.dev_ptr : nullptr;
+                dd.params    = dp;
+                tl_hc_fuse.pending_dense_p32[r & 1u]     = dd;
+                tl_hc_fuse.has_pending_dense_p32[r & 1u] = true;
+                return Status::Ok();
+            }
+        }
+        return linear_fitq2(r, out, L.f2_o, yp, T, /*out_is_f32=*/true, d_exact);
+    }
     if (cfg_.is_fitq) return linear_fitq(r, out, L.f_o, yp, T, /*out_is_f32=*/true, d_exact);
     if (cfg_.is_exl3) return linear_exl3(r, out, L.e_o, yp, T, /*out_is_f32=*/true, d_exact,
                                            (exl3_w4a8_qsa_mask(L.e_o.codebook == 3u) & 2u) != 0u);
@@ -5410,8 +5561,15 @@ Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
             // [P14b] Defer the whole fused AllReduce + hc_write into the MLP hc_collapse of phase_moe_compute, which
             // runs AllReduce + write + RMSNorm in one launch. Both ranks defer identically (static config / shape only).
             if (p2p_fuse_write_norm_enabled(T, H_, hc_)) {
+                const bool          has_dp32 = tl_hc_fuse.has_pending_dense_p32[r & 1u];
+                P32DenseP2PDeferred dp32{};
+                if (has_dp32) {
+                    dp32                                     = tl_hc_fuse.pending_dense_p32[r & 1u];
+                    tl_hc_fuse.has_pending_dense_p32[r & 1u] = false;
+                }
                 hc_defer_write(this, r, yp, Q4DType::F32, T, /*p2p=*/true, /*round_bf16=*/false, wire_bf16,
-                               &p2p_state(r, ne));
+                               &p2p_state(r, ne), /*p2p_pipe=*/false, DeviceView{}, /*p32_w2_p2p=*/false, {},
+                               has_dp32, dp32);
                 return Status::Ok();
             }
             const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
@@ -6352,10 +6510,17 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                 sp_ptr           = &sp;
             }
 
-            const bool p31_w13 = (sh_ptr == nullptr) && kernels::launch_fitq2_moe_w13_dec_unified(
+            bool p32_w13 = false;
+            if (sh_ptr == nullptr && ct <= kernels::fitq2_p32_w13_t1_max_t()) {
+                p32_w13 = kernels::launch_fitq2_p32_moe_w13_t1_1launch(
+                    st, a_sl, sc_sl, ws_sl, id_sl, wt_sl, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr, w13_osigns,
+                    w2_sign_in, dn.rot_in, nullptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
+                    w.fitq2_moe_mid_wsuma.dev_ptr, mp13, w.fitq_splitk.dev_ptr, w.fitq_splitk.size, sp_ptr);
+            }
+            const bool p31_w13 = p32_w13 || ((sh_ptr == nullptr) && kernels::launch_fitq2_moe_w13_dec_unified(
                 st, a_sl, sc_sl, ws_sl, id_sl, wt_sl, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr, w13_osigns,
                 w2_sign_in, dn.rot_in, nullptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
-                w.fitq2_moe_mid_wsuma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr);
+                w.fitq2_moe_mid_wsuma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr));
             if (!p31_w13) {
                 all_sh = false;
                 sp_ptr = nullptr;
@@ -6366,11 +6531,39 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                     w.fitq_moe_splitk.size, (t0 == 0u && ct == T) ? sh_ptr : nullptr);
             }
 
-            const bool p31_w2 = (sh_ptr == nullptr) && kernels::launch_fitq2_moe_w2_comb_shared_dec(
+            const bool can_w2_p2p = tp2 && (H_ & 3u) == 0u && ex.recurrent && d_exact && T <= 8u && t0 == 0u &&
+                                    ct == T && sh_ptr == nullptr && kernels::fitq2_p32_w2_p2p_enabled() &&
+                                    kernels::fitq2_p32_w2_p2p_hc_write_norm_eligible(p2p_state(r, uint64_t(T) * H_), T,
+                                                                                     H_, hc_, K);
+            auto record_w2_p2p = [&]() {
+                const auto lo = kernels::fitq2_p32_w2_scratch_layout(T, K, H_, sp_ptr != nullptr);
+                kernels::Fitq2P32W2P2PInput wi{};
+                wi.y_pair_bf16 = w.fitq_moe_splitk.dev_ptr;
+                if (sp_ptr != nullptr) {
+                    wi.sh_down_f32 = static_cast<const uint8_t*>(w.fitq_moe_splitk.dev_ptr) + lo.sh_down_offset;
+                    wi.sg_f32      = sg_sh.dev_ptr;
+                }
+                wi.topk                               = K;
+                tl_hc_fuse.pending_w2_p32[r & 1u]     = wi;
+                tl_hc_fuse.has_pending_w2_p32[r & 1u] = true;
+            };
+            bool p32_w2 = false;
+            if (sh_ptr == nullptr && ct >= kernels::fitq2_p32_w2_dedup_min_t()) {
+                p32_w2 = kernels::launch_fitq2_p32_moe_w2_dedup_dec(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
+                    id_sl, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    (sp_ptr != nullptr) ? sh_sl : rt_sl, (sp_ptr != nullptr) ? tp2 : true, mp2,
+                    w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr, /*skip_p2_sum=*/can_w2_p2p);
+                if (p32_w2 && can_w2_p2p) record_w2_p2p();
+            }
+            bool p31_skipped_p2 = false;
+            const bool p31_w2 = p32_w2 || ((sh_ptr == nullptr) && kernels::launch_fitq2_moe_w2_comb_shared_dec(
                 st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
                 id_sl, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
                 (sp_ptr != nullptr) ? sh_sl : rt_sl, (sp_ptr != nullptr) ? tp2 : true, mp2,
-                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr);
+                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr,
+                /*skip_p2_sum=*/can_w2_p2p, &p31_skipped_p2));
+            if (!p32_w2 && p31_w2 && p31_skipped_p2) record_w2_p2p();
             if (!p31_w2) {
                 all_sh = false;
                 kernels::launch_fitq2_moe_w2_het_a8_simt_combine(
@@ -6389,32 +6582,84 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
             kernels::launch_fitq_moe_group_prep(st, ids.dev_ptr, w.fitq_moe_exp_cnt.dev_ptr, w.fitq_moe_exp_off.dev_ptr,
                                                 w.fitq_moe_pair_pos.dev_ptr, w.fitq_moe_src_pair.dev_ptr, T, E, K);
         }
-        mp13.reuse_tiles = e256_tiles;
-        const bool pf_w13_ok = kernels::launch_fitq2_moe_w13_pf_fast(
-                st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
-                w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
-                w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
-                w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13);
-        if (!pf_w13_ok) {
-            kernels::launch_fitq2_moe_w13_het_a8_wmma_gather(
-                st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
-                w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
-                w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
-                w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13);
+        bool pf_v2_done = false;
+        if (T > 256u && kernels::fitq2_moe_i8_pf_v2_enabled() && kernels::fitq2_moe_i8_pf_v2_eligible(mp13, mp2)) {
+            const bool at    = kernels::fitq2_moe_i8_w2_atomic_enabled();
+            mp13.reuse_tiles = false;
+            mp2.reuse_tiles  = true;
+            if (kernels::launch_fitq2_moe_w13_i8_pf_v2(
+                    st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13,
+                    gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr,
+                    w.fitq_moe_mid_bf16.dev_ptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
+                    w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13) &&
+                kernels::launch_fitq2_moe_w2_i8_pf_v2(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, at, w.fitq_moe_src_pair.dev_ptr, rt.dev_ptr,
+                    /*dst_pre_seeded=*/false, P, T, mp2)) {
+                if (!at) {
+                    kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr,
+                                                                  w.fitq_moe_pair_pos.dev_ptr, rt.dev_ptr, T, K, H_,
+                                                                  /*out_is_f32=*/true, /*shared=*/nullptr);
+                }
+                pf_v2_done = true;
+            }
+        } else if (T >= 256u && kernels::fitq2_moe_fp8_pf_enabled() &&
+                   kernels::fitq2_moe_fp8_pf_eligible(mp13, mp2) &&
+                   kernels::launch_fitq2_rotate_quant_fp8_b128(st, x.dev_ptr,
+                                                               gu.rot_in > 1u ? gu.sign_in.dev_ptr : nullptr,
+                                                               w.fitq_moe_mid_bf16.dev_ptr,
+                                                               w.fitq2_moe_mid_wsuma.dev_ptr, T, H_, gu.rot_in)) {
+            const bool at    = kernels::fitq2_moe_fp8_w2_atomic_enabled();
+            mp13.reuse_tiles = false;
+            mp2.reuse_tiles  = true;
+            if (kernels::launch_fitq2_moe_w13_fp8_wmma(
+                    st, w.fitq_moe_mid_bf16.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, wt.dev_ptr,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13,
+                    gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr,
+                    w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, P, T, mp13) &&
+                kernels::launch_fitq2_moe_w2_fp8_wmma(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq_moe_exp_off.dev_ptr,
+                    dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns, w.fitq_moe_splitk.dev_ptr,
+                    w.fitq_moe_ypair.dev_ptr, at, w.fitq_moe_src_pair.dev_ptr, rt.dev_ptr, /*dst_pre_seeded=*/false,
+                    P, T, mp2)) {
+                if (!at) {
+                    kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr,
+                                                                  w.fitq_moe_pair_pos.dev_ptr, rt.dev_ptr, T, K, H_,
+                                                                  /*out_is_f32=*/true, /*shared=*/nullptr);
+                }
+                pf_v2_done = true;
+            }
         }
-        mp2.reuse_tiles = pf_w13_ok ? true : (T <= 64u);
-        if (!kernels::launch_fitq2_moe_w2_pf_fast(
-                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
-                w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
-                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2)) {
-            mp2.reuse_tiles = (T <= 64u) || (T > 256u);
-            kernels::launch_fitq2_moe_w2_het_a8_wmma(
-                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
-                w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
-                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+        if (!pf_v2_done) {
+            mp13.reuse_tiles = e256_tiles;
+            const bool pf_w13_ok = kernels::launch_fitq2_moe_w13_pf_fast(
+                    st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
+                    w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
+                    w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13);
+            if (!pf_w13_ok) {
+                kernels::launch_fitq2_moe_w13_het_a8_wmma_gather(
+                    st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
+                    w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
+                    w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_mid_bf16.dev_ptr,
+                    w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13);
+            }
+            mp2.reuse_tiles = pf_w13_ok ? true : (T <= 64u);
+            if (!kernels::launch_fitq2_moe_w2_pf_fast(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2)) {
+                mp2.reuse_tiles = (T <= 64u) || (T > 256u);
+                kernels::launch_fitq2_moe_w2_het_a8_wmma(
+                    st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
+                    w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
+                    w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
+            }
+            kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                          rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, /*shared=*/nullptr);
         }
-        kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
-                                                      rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, /*shared=*/nullptr);
     }
 
     // ---- shared expert (quantized FITQ 2.0 packed/plain8 or exact BF16) ----
@@ -6617,9 +6862,23 @@ Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
             // [P14b] run_body's permit (the next launch is the attn hc_collapse of layer l + 1) lets the whole fused
             // AllReduce + hc_write defer into it (AllReduce + write + RMSNorm in one launch). TP=2 reads the permit
             // WITHOUT clearing it: both ranks must see it (run_decoder_layer clears it after the rank loop).
+            const bool                  has_w2_p32 = tl_hc_fuse.has_pending_w2_p32[r & 1u];
+            kernels::Fitq2P32W2P2PInput w2_p32{};
+            if (has_w2_p32) {
+                w2_p32                                = tl_hc_fuse.pending_w2_p32[r & 1u];
+                tl_hc_fuse.has_pending_w2_p32[r & 1u] = false;
+            }
             if (tl_hc_fuse.permit_owner == this && p2p_fuse_write_norm_enabled(T, H_, hc_)) {
                 hc_defer_write(this, r, rt, Q4DType::F32, T, /*p2p=*/true, /*round_bf16=*/true, wire_bf16,
-                               &p2p_state(r, ne));
+                               &p2p_state(r, ne), /*p2p_pipe=*/false, DeviceView{}, has_w2_p32, w2_p32);
+                return Status::Ok();
+            }
+            if (has_w2_p32) {
+                const auto ha = ar_hc_args(rt, h, inj, T, H_, hc_, /*round_bf16=*/true, wire_bf16,
+                                           p2p_hc_write_recurrent_flag(ex.recurrent));
+                if (!kernels::launch_fitq2_p32_w2_p2p_hc_write(s.native_handle(), p2p_state(r, ne), ha, w2_p32)) {
+                    return bad("phase_moe_reduce: launch_fitq2_p32_w2_p2p_hc_write failed");
+                }
                 return Status::Ok();
             }
             const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
@@ -6748,13 +7007,23 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
                 kernels::launch_fitq2_rotate_quant_a8_b128(
                     s.native_handle(), xf.dev_ptr, lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                     w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, n, H_, lm.rot_in, cfg_.fitq2_a8_block_size);
-                kernels::launch_fitq2_hs_pipeline(
-                    s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
-                    lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
-                    w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
-                    w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
-                    w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_, vocab_local_,
-                    H_, n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr);
+                if (!kernels::launch_fitq2_hs_v3_pipeline(
+                        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                        lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                        w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
+                        w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
+                        w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_,
+                        vocab_local_, H_, n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr,
+                        p2p_seed_ptr)) {
+                    kernels::launch_fitq2_hs_pipeline(
+                        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                        lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                        w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
+                        w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
+                        w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_,
+                        vocab_local_, H_, n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr,
+                        p2p_seed_ptr);
+                }
                 return Status::Ok();
             }
             const auto&                   lm           = views_[r].f_lm_head;
@@ -7536,11 +7805,19 @@ Status Qwen4Graph::project_lm_head_argmax_fitq_rank(uint32_t r, const DeviceView
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        kernels::launch_fitq2_hs_pipeline(
-            s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr,
-            lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr,
-            w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr, k, vocab_local_, vocab_local_, H_,
-            k == 1u ? w.fhs_q2.dev_ptr : nullptr, k == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr);
+        if (!kernels::launch_fitq2_hs_v3_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, vocab_local_, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr)) {
+            kernels::launch_fitq2_hs_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, vocab_local_, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr);
+        }
         return Status::Ok();
     }
     const auto&                   lm           = views_[r].f_lm_head;
@@ -7769,11 +8046,19 @@ Status Qwen4Graph::project_lm_head_argmax_fitq_rank0_short(const DeviceView& hid
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        kernels::launch_fitq2_hs_pipeline(
-            s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr,
-            lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr,
-            w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr, k, v_limit, vocab_local_, H_,
-            k == 1u ? w.fhs_q2.dev_ptr : nullptr, k == 1u ? w.fhs_beta2.dev_ptr : nullptr, /*p2p_seed=*/nullptr);
+        if (!kernels::launch_fitq2_hs_v3_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, v_limit, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, /*p2p_seed=*/nullptr)) {
+            kernels::launch_fitq2_hs_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, v_limit, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, /*p2p_seed=*/nullptr);
+        }
         return Status::Ok();
     }
     const auto& lm = views_[0].f_lm_head;

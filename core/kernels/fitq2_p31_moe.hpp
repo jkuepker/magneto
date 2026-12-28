@@ -116,6 +116,8 @@ bool launch_fitq2_moe_w2_comb_shared_dec(void* stream,
                                          const Fitq2MoeParams& p,
                                          void* scratch_ws = nullptr,
                                          uint64_t scratch_ws_bytes = 0u,
-                                         const Fitq2SharedMlpArgs* shared = nullptr);
+                                         const Fitq2SharedMlpArgs* shared = nullptr,
+                                         bool skip_p2_sum = false,
+                                         bool* out_skipped_p2 = nullptr);
 
 } // namespace magneto::kernels

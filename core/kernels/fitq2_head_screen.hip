@@ -1349,9 +1349,9 @@ void k_fitq2_hs_screen_wmma(const Hs2ScreenArgs args) {
 
     constexpr uint32_t kM = 0x0F0F0F0Fu;
     auto run_half4 = [&](float (&acc)[8], uint32_t g_base, uint32_t gs_w0, uint32_t gs_w1) {
-        const uint32_t gpair[2] = {gs_w0, gs_w1};
-        #pragma unroll
+        #pragma unroll 1
         for (uint32_t gp = 0u; gp < 2u; ++gp) {
+            const uint32_t gpw    = (gp == 0u) ? gs_w0 : gs_w1;
             const uint32_t g0_idx = g_base + gp * 2u;
             const uint32_t g1_idx = g0_idx + 1u;
             const uint4    wA     = s_q[wave][l_idx][(gp * 2u) ^ qsw];
@@ -1370,7 +1370,7 @@ void k_fitq2_hs_screen_wmma(const Hs2ScreenArgs args) {
             sd1 = fitq_wmma_i32_iu8(make_uint2(a1.z, a1.w), make_uint2(wB1 & kM, (wB1 >> 4) & kM), sd1);
 
             {
-                const uint32_t gs0 = gpair[gp] & 0xFFFFu;
+                const uint32_t gs0 = gpw & 0xFFFFu;
                 const float    lo0 = static_cast<float>(gs0 & 0xFFu);
                 const float    sp0 = static_cast<float>(gs0 >> 8);
                 {
@@ -1391,7 +1391,7 @@ void k_fitq2_hs_screen_wmma(const Hs2ScreenArgs args) {
                 }
             }
             {
-                const uint32_t gs1 = gpair[gp] >> 16;
+                const uint32_t gs1 = gpw >> 16;
                 const float    lo1 = static_cast<float>(gs1 & 0xFFu);
                 const float    sp1 = static_cast<float>(gs1 >> 8);
                 {

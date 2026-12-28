@@ -30,7 +30,7 @@ namespace magneto::muse_glimmer {
 namespace {
 
 constexpr uint32_t kGemmRowThreshold  = 16u;    // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> WMMA prefill
-constexpr uint32_t kMgP2pBlocks       = 8u;     // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
+[[maybe_unused]] constexpr uint32_t kMgP2pBlocks = 8u; // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
 constexpr uint32_t kUploadRingDepth   = 16u;    // 16 x 512 B pinned slots -> race-free back-to-back async H2D
 constexpr uint64_t kUploadSlotBytes   = 512u;   // [0..3]=pos0, [16..79]=tokens, [80..143]=depth, [144..207]=anc, [208..279]=path
 constexpr uint64_t kUploadTokensOff   = 16u;

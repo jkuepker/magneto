@@ -809,7 +809,12 @@ public:
     bool head_screen_enabled() const noexcept { return runtime_hs_.load(std::memory_order_relaxed); }
     // True when the HeadScreen is built and `n` rows on the exact (SIMT-identical) head path can use it.
     bool greedy_hs_eligible(uint32_t n, bool head_exact) const noexcept {
-        return (hs_on_ || fitq_hs_on_ || exl3_hs_on_) && head_exact && n >= 1u && n <= 16u;
+        static const bool fitq2_hs_max64 = []() {
+            const char* v = std::getenv("MAGNETO_FITQ2_HS_MAX64");
+            return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+        }();
+        const uint32_t cap = (fitq_hs_on_ && cfg_.is_fitq2 && fitq2_hs_max64) ? 64u : 16u;
+        return (hs_on_ || fitq_hs_on_ || exl3_hs_on_) && head_exact && n >= 1u && n <= cap;
     }
     // y[m, n] = x[m, k] @ w[n, k]^T on rank r's compute stream. `rows_exact` (and k % 8 == 0) dispatches an
     // exact, per-row-independent-of-m kernel (decode / verify / MTP parity): the BF16 WMMA twin when k % 64 == 0
