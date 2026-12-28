@@ -905,6 +905,14 @@ private:
         // [P31W3] Optional hipBLASLt I8xI8->I32 prefill workspace + signed weight cache (startup-only, zero runtime alloc).
         DeviceBuffer                                  fitq_p31_ws;
         std::unordered_map<const void*, DeviceBuffer> fitq_p31_w_s8;
+        // Optional FITQ 2.0 startup-only un-rotated BF16 / FP8 weight cache for hipBLASLt prefill (`MAGNETO_FITQ2_PF_BLASLT_*`).
+        struct Fitq2PfFp8Weight {
+            DeviceBuffer w_fp8;   // [N, K] FP8 E4M3FN
+            DeviceBuffer w_scale; // [N] F32 per-row scale (`amax / 448.0f`)
+        };
+        std::unordered_map<const void*, DeviceBuffer>     fitq2_pf_w_bf16;
+        std::unordered_map<const void*, Fitq2PfFp8Weight> fitq2_pf_w_fp8;
+        DeviceBuffer                                      fitq2_pf_one_f32; // [1] F32 == 1.0f for FP8->F32 scalar scale
         // FITQ routed-MoE scratch (MoE union; carved when cfg.is_fitq or cfg.is_fitq2; P = max_tokens * topk pairs):
         //   mid_bf16 BF16 [P, I] | mid_i8 I8 [P, I] | mid_amax F32 [P] | mid_suma I32 [P]
         //   a_sorted I8 [P, H] | amax_sorted F32 [P] | suma_sorted I32 [P] | wts_sorted F32 [P]
@@ -976,6 +984,7 @@ private:
     Status init_weights_fitq();
     Status init_weights_fitq2();
     void   init_fitq_p31_blaslt();
+    void   init_fitq2_pf_blaslt();
     Status init_weights_exl3();
     Status resolve_views(uint32_t r);
     // BF16 view of an EXL3 `exacts` tensor (always BF16 on device; used in place).

@@ -211,6 +211,25 @@ void launch_fitq2_dense_a8_wmma(void* stream,
                                 void* splitk_ws = nullptr,
                                 uint64_t splitk_ws_bytes = 0u);
 
+// 4b. Fused 1-Launch Multi-Projection Dense A8 WMMA (`M <= 16`, up to 4 targets sharing `a_i8`, `K`, `rot_out`,
+//     `kind`, `code`, e.g. `gdn_qkv + gdn_z`, `q + k + v + idx_qk`, `shared_gate + shared_up`).
+//     Uses BM=16 fast-path + NT weight loads + optional fused Split-K when `total_nb` is small.
+//     Returns true iff launched fused; false => caller runs per-target `launch_fitq2_dense_a8_wmma`.
+bool launch_fitq2_dense_multi_a8_wmma(void* stream,
+                                      const void* a_i8,
+                                      const void* scale_blk_f32,
+                                      const void* weighted_suma_f32,
+                                      const Fitq2DenseMultiTarget* targets,
+                                      uint32_t num_targets,
+                                      uint32_t M,
+                                      uint32_t K,
+                                      uint32_t rot_out,
+                                      uint32_t a8_block_size,
+                                      FitqStorageKind kind,
+                                      Fitq2CodeType code,
+                                      void* splitk_ws = nullptr,
+                                      uint64_t splitk_ws_bytes = 0u);
+
 // 5. Heterogeneous MoE SIMT Decode / Verify (`R = 1..16`, all 15 `fq0p5..fq6` codes, FP32 `s_row`,
 //    block-128 A8, `input_major` `[K/16, N/16, W]` per-expert tiles, strict `rows_exact` 0-bit-diff):
 //    - `w13`: `[E, 2*I, H]` -> `R_out^{-1}` + activation (SiLU-SwiGLU) + `w2` `R_in` + block-128 A8 quant ->

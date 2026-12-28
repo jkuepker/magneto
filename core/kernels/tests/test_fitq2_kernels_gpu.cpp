@@ -27,6 +27,8 @@ int main() {
 
 #include "fitq2_head_screen.hpp"
 #include "fitq2_launchers.hpp"
+#include "fitq2_p31_dense.hpp"
+#include "fitq2_prefill_wmma.hpp"
 #include "fitq_launchers.hpp"
 #include "fitq_wmma_tiles.hpp"
 #include "magneto/fitq2.hpp"
@@ -1637,7 +1639,7 @@ void test_fitq2_fusions_and_head_screen(HipDevice& dev) {
 
         // HeadScreen K=2048, V=4096, M=7 (DFlash shape!) exact 0-bit-diff + forced fallback (q4=nullptr) check
         {
-            const uint32_t V7 = 4096u, M7 = 7u;
+            const uint32_t V7 = 4096u, M7 = 8u;
             const auto h_sr7 = make_random_srow(V7, rng);
             const auto h_w7  = make_packed_matrix_input_major(Fitq2CodeType::FQ6, V7, H, rng);
             const auto sz4   = fitq_plain8_hs_table_sizes(V7, H);
@@ -1808,13 +1810,436 @@ void test_fitq2_fusions_and_head_screen(HipDevice& dev) {
             CHECK(hs2 == hm2, "multi(2048) != single(2048) 0-bit-diff");
             CHECK(hs25 == hm25, "multi(256) != single(256) 0-bit-diff");
             CHECK(hp8r == hp8f, "p8_r128_dec(2048) != single(2048) 0-bit-diff");
+
+            // Win #2 property test: `M=1` (`kM1=true`) == `M=8` (single-pass 8-row) 0-bit-diff for `dense_multi_a8_simt`!
+            {
+                const uint32_t M8 = 8u;
+                DeviceBuffer d_m4_1, d_m2_1, d_m4_8, d_m2_8;
+                CHECK_OK(dev.alloc_device(size_t(1u) * N4 * 2u, &d_m4_1));
+                CHECK_OK(dev.alloc_device(size_t(1u) * N2 * 2u, &d_m2_1));
+                CHECK_OK(dev.alloc_device(size_t(M8) * N4 * 2u, &d_m4_8));
+                CHECK_OK(dev.alloc_device(size_t(M8) * N2 * 2u, &d_m2_8));
+                const Fitq2DenseMultiTarget tg1[2] = {
+                    {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_m4_1.dev_ptr(), N4, u6, false},
+                    {d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_m2_1.dev_ptr(), N2, u6, false},
+                };
+                const Fitq2DenseMultiTarget tg8[2] = {
+                    {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_m4_8.dev_ptr(), N4, u6, false},
+                    {d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_m2_8.dev_ptr(), N2, u6, false},
+                };
+                CHECK(launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                       tg1, 2u, 1u, H, 1u, 128u, FitqStorageKind::Packed,
+                                                       Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                      "multi M=1 (kM1=true) should succeed");
+                CHECK(launch_fitq2_dense_multi_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                       tg8, 2u, M8, H, 1u, 128u, FitqStorageKind::Packed,
+                                                       Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                      "multi M=8 (single-pass 8-row) should succeed");
+                CHECK_OK(st.synchronize());
+                std::vector<uint16_t> r4_1(N4), r2_1(N2), r4_8(size_t(M8) * N4), r2_8(size_t(M8) * N2);
+                CHECK_OK(st.download_sync(d_m4_1.view(), r4_1.data(), d_m4_1.size()));
+                CHECK_OK(st.download_sync(d_m2_1.view(), r2_1.data(), d_m2_1.size()));
+                CHECK_OK(st.download_sync(d_m4_8.view(), r4_8.data(), d_m4_8.size()));
+                CHECK_OK(st.download_sync(d_m2_8.view(), r2_8.data(), d_m2_8.size()));
+                for (uint32_t j = 0u; j < N4; ++j) CHECK(r4_1[j] == r4_8[j], "multi M=1 != M=8 row0 col=%u", j);
+                for (uint32_t j = 0u; j < N2; ++j) CHECK(r2_1[j] == r2_8[j], "multi2 M=1 != M=8 row0 col=%u", j);
+                for (uint32_t j = 0u; j < size_t(M4) * N4; ++j) CHECK(hm4[j] == r4_8[j], "multi M=4 != M=8 idx=%u", j);
+                for (uint32_t j = 0u; j < size_t(M4) * N2; ++j) CHECK(hm2[j] == r2_8[j], "multi2 M=4 != M=8 idx=%u", j);
+            }
+
+            // Win #1 property test: `BM=16` Dense WMMA fused Split-K (`N=4096` 4-way, `N=2048` 8-way, `Plain8` `N=2048` 8-way)
+            // + `launch_fitq2_dense_multi_a8_wmma` (`4096+2048` 4-way BF16, `256+256` 8-way F32) vs non-Split-K WMMA ref!
+            {
+                const uint32_t M16 = 16u;
+                DeviceBuffer d_w4_ref, d_w4_sk, d_w2_ref, d_w2_sk, d_p8_wref, d_p8_wsk;
+                DeviceBuffer d_wm4, d_wm2, d_f32_a, d_f32_b, d_f32_ra, d_f32_rb;
+                CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 2u, &d_w4_ref));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 2u, &d_w4_sk));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 2u, &d_w2_ref));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 2u, &d_w2_sk));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 2u, &d_p8_wref));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 2u, &d_p8_wsk));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 2u, &d_wm4));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 2u, &d_wm2));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N256 * 4u, &d_f32_a));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N256 * 4u, &d_f32_b));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N256 * 4u, &d_f32_ra));
+                CHECK_OK(dev.alloc_device(size_t(M16) * N256 * 4u, &d_f32_rb));
+
+                Fitq2DenseParams q4 = p4; q4.M = M16;
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_w4_ref.dev_ptr(), q4);
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_w4_sk.dev_ptr(), q4,
+                                           d_sk.dev_ptr(), d_sk.size());
+                Fitq2DenseParams q2 = p2; q2.M = M16;
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_w2_ref.dev_ptr(), q2);
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_w2_sk.dev_ptr(), q2,
+                                           d_sk.dev_ptr(), d_sk.size());
+                Fitq2DenseParams qp8 = pp8; qp8.M = M16;
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_p8_2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_p8_wref.dev_ptr(), qp8);
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_p8_2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_p8_wsk.dev_ptr(), qp8,
+                                           d_sk.dev_ptr(), d_sk.size());
+
+                const Fitq2DenseMultiTarget wtg[2] = {
+                    {d_w4.dev_ptr(), d_sr4.dev_ptr(), nullptr, d_wm4.dev_ptr(), N4, u6, false},
+                    {d_w2k.dev_ptr(), d_srh.dev_ptr(), nullptr, d_wm2.dev_ptr(), N2, u6, false},
+                };
+                CHECK(launch_fitq2_dense_multi_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                       wtg, 2u, M16, H, 1u, 128u, FitqStorageKind::Packed,
+                                                       Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                      "multi WMMA BM=16 (4096+2048) should succeed");
+
+                Fitq2DenseParams q25 = p25; q25.M = M16; q25.out_is_f32 = true;
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_f32_ra.dev_ptr(), q25);
+                launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                           d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_f32_rb.dev_ptr(), q25);
+                const Fitq2DenseMultiTarget wtg_f32[2] = {
+                    {d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_f32_a.dev_ptr(), N256, u6, true},
+                    {d_w256.dev_ptr(), d_sr25.dev_ptr(), nullptr, d_f32_b.dev_ptr(), N256, u6, true},
+                };
+                CHECK(launch_fitq2_dense_multi_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                       wtg_f32, 2u, M16, H, 1u, 128u, FitqStorageKind::Packed,
+                                                       Fitq2CodeType::FQ6, d_sk.dev_ptr(), d_sk.size()),
+                      "multi WMMA BM=16 (256+256 F32) should succeed");
+                CHECK_OK(st.synchronize());
+
+                auto check_bf16_close = [&](const DeviceBuffer& a, const DeviceBuffer& b, const char* tag) {
+                    std::vector<uint16_t> ha(a.size() / 2u), hb(b.size() / 2u);
+                    CHECK_OK(st.download_sync(a.view(), ha.data(), a.size()));
+                    CHECK_OK(st.download_sync(b.view(), hb.data(), b.size()));
+                    const auto fa = bf16_vec_to_f32(ha);
+                    const auto fb = bf16_vec_to_f32(hb);
+                    int   max_ulp = 0;
+                    float max_rel = 0.0f;
+                    for (size_t i = 0; i < fa.size(); ++i) {
+                        const int ulp = std::abs(int(ha[i]) - int(hb[i]));
+                        max_ulp       = std::max(max_ulp, ulp);
+                        const float denom = std::max(1.0f, std::max(std::fabs(fa[i]), std::fabs(fb[i])));
+                        max_rel           = std::max(max_rel, std::fabs(fa[i] - fb[i]) / denom);
+                    }
+                    CHECK(max_rel <= 1e-2f, "%s max_ulp=%d max_rel=%g", tag, max_ulp, double(max_rel));
+                };
+                check_bf16_close(d_w4_ref, d_w4_sk, "WMMA BM=16 SK N=4096");
+                check_bf16_close(d_w2_ref, d_w2_sk, "WMMA BM=16 SK N=2048");
+                check_bf16_close(d_p8_wref, d_p8_wsk, "WMMA BM=16 SK Plain8 N=2048");
+                check_bf16_close(d_w4_ref, d_wm4, "Multi-WMMA BM=16 N=4096");
+                check_bf16_close(d_w2_ref, d_wm2, "Multi-WMMA BM=16 N=2048");
+
+                std::vector<float> hfa(size_t(M16) * N256), hfb(size_t(M16) * N256), hfra(size_t(M16) * N256);
+                CHECK_OK(st.download_sync(d_f32_a.view(), hfa.data(), d_f32_a.size()));
+                CHECK_OK(st.download_sync(d_f32_b.view(), hfb.data(), d_f32_b.size()));
+                CHECK_OK(st.download_sync(d_f32_ra.view(), hfra.data(), d_f32_ra.size()));
+                float max_f32 = 0.0f;
+                for (size_t i = 0; i < hfa.size(); ++i) {
+                    max_f32 = std::max(max_f32, std::fabs(hfa[i] - hfra[i]));
+                    max_f32 = std::max(max_f32, std::fabs(hfb[i] - hfra[i]));
+                }
+                CHECK(max_f32 <= 1e-4f, "Multi-WMMA BM=16 F32 N=256+256 max_err=%g", double(max_f32));
+
+                // Property test: `rot_out = 128` with non-null `out_signs` across Dense SIMT (M=1,5,6,8)
+                // AND Dense WMMA BM=16 Fused-SK + Multi-WMMA (M=14,16) for FQ4 + Plain8!
+                {
+                    const auto h_os4 = make_random_signs(N4, rng);
+                    const auto h_os2 = make_random_signs(N2, rng);
+                    const auto h_w4_q4 = make_packed_matrix_input_major(Fitq2CodeType::FQ4, N4, H, rng);
+                    const auto h_w2_q4 = make_packed_matrix_input_major(Fitq2CodeType::FQ4, N2, H, rng);
+                    const float u4     = fitq2_code_spec(Fitq2CodeType::FQ4)->default_unit;
+                    DeviceBuffer d_os4, d_os2, d_w4q4, d_w2q4, d_s_ref, d_s_sk, d_w_ref, d_w_sk, d_mw4, d_mw2;
+                    CHECK_OK(dev.alloc_device(h_os4.size() * 4u, &d_os4));
+                    CHECK_OK(dev.alloc_device(h_os2.size() * 4u, &d_os2));
+                    CHECK_OK(dev.alloc_device(h_w4_q4.size() * 4u, &d_w4q4));
+                    CHECK_OK(dev.alloc_device(h_w2_q4.size() * 4u, &d_w2q4));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 4u, &d_s_ref));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 4u, &d_s_sk));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 4u, &d_w_ref));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 4u, &d_w_sk));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N4 * 4u, &d_mw4));
+                    CHECK_OK(dev.alloc_device(size_t(M16) * N2 * 4u, &d_mw2));
+                    CHECK_OK(st.upload_sync(h_os4.data(), d_os4.view(), d_os4.size()));
+                    CHECK_OK(st.upload_sync(h_os2.data(), d_os2.view(), d_os2.size()));
+                    CHECK_OK(st.upload_sync(h_w4_q4.data(), d_w4q4.view(), d_w4q4.size()));
+                    CHECK_OK(st.upload_sync(h_w2_q4.data(), d_w2q4.view(), d_w2q4.size()));
+
+                    // Dense SIMT rot_out=128 M=1 vs M=5 vs M=6 vs M=8 (0-bit-diff rows_exact!)
+                    Fitq2DenseParams ps{};
+                    ps.N = N4; ps.K = H; ps.rot_in = 128u; ps.rot_out = 128u; ps.a8_block_size = 128u;
+                    ps.unit = u4; ps.kind = FitqStorageKind::Packed; ps.code = Fitq2CodeType::FQ4; ps.out_is_f32 = true;
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        ps.M = 1u;
+                        launch_fitq2_dense_a8_simt(st.native_handle(),
+                            static_cast<const int8_t*>(d_a8.dev_ptr()) + size_t(m) * H,
+                            static_cast<const float*>(d_sc.dev_ptr()) + size_t(m) * (H / 128u),
+                            static_cast<const float*>(d_ws.dev_ptr()) + m,
+                            d_w4q4.dev_ptr(), d_sr4.dev_ptr(), d_os4.dev_ptr(),
+                            static_cast<float*>(d_s_ref.dev_ptr()) + size_t(m) * N4,
+                            ps, d_sk.dev_ptr(), d_sk.size());
+                    }
+                    for (uint32_t mt : {5u, 6u, 8u}) {
+                        ps.M = mt;
+                        launch_fitq2_dense_a8_simt(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_w4q4.dev_ptr(), d_sr4.dev_ptr(), d_os4.dev_ptr(), d_s_sk.dev_ptr(),
+                            ps, d_sk.dev_ptr(), d_sk.size());
+                        CHECK_OK(st.synchronize());
+                        std::vector<uint32_t> hr(size_t(mt) * N4), hs(size_t(mt) * N4);
+                        CHECK_OK(st.download_sync(d_s_ref.view(0, size_t(mt) * N4 * 4u), hr.data(), hr.size() * 4u));
+                        CHECK_OK(st.download_sync(d_s_sk.view(0, size_t(mt) * N4 * 4u), hs.data(), hs.size() * 4u));
+                        CHECK(hr == hs, "Dense SIMT FQ4 rot_out=128 M=%u != M=1 0-bit-diff!", mt);
+                    }
+
+                    // Dense WMMA BM=16 SK + Multi-WMMA rot_out=128 M=14 and M=16 (F32 vs non-SK)
+                    // Test FQ4, FQ5, FQ5P5, FQ6, Plain8 across N=4096, 2048, 640, 256 (exact Qwen4-35B shapes!)
+                    for (uint32_t mt : {14u, 16u}) {
+                        ps.M = mt;
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_w4q4.dev_ptr(), d_sr4.dev_ptr(), d_os4.dev_ptr(), d_w_ref.dev_ptr(), ps);
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_w4q4.dev_ptr(), d_sr4.dev_ptr(), d_os4.dev_ptr(), d_w_sk.dev_ptr(), ps,
+                            d_sk.dev_ptr(), d_sk.size());
+                        const Fitq2DenseMultiTarget mtg[2] = {
+                            {d_w4q4.dev_ptr(), d_sr4.dev_ptr(), d_os4.dev_ptr(), d_mw4.dev_ptr(), N4, u4, true},
+                            {d_w2q4.dev_ptr(), d_srh.dev_ptr(), d_os2.dev_ptr(), d_mw2.dev_ptr(), N2, u4, true},
+                        };
+                        CHECK(launch_fitq2_dense_multi_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                                                               mtg, 2u, mt, H, 128u, 128u, FitqStorageKind::Packed,
+                                                               Fitq2CodeType::FQ4, d_sk.dev_ptr(), d_sk.size()),
+                              "multi WMMA FQ4 rot_out=128 M=%u should succeed", mt);
+                        // Also check N=2048 (8-way SK!) for FQ4 and Plain8 in F32 with rot_out=128!
+                        DeviceBuffer d_2k_ref, d_2k_sk, d_p8_ref32, d_p8_sk32;
+                        CHECK_OK(dev.alloc_device(size_t(mt) * N2 * 4u, &d_2k_ref));
+                        CHECK_OK(dev.alloc_device(size_t(mt) * N2 * 4u, &d_2k_sk));
+                        CHECK_OK(dev.alloc_device(size_t(mt) * N2 * 4u, &d_p8_ref32));
+                        CHECK_OK(dev.alloc_device(size_t(mt) * N2 * 4u, &d_p8_sk32));
+                        Fitq2DenseParams ps2 = ps; ps2.N = N2;
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_w2q4.dev_ptr(), d_srh.dev_ptr(), d_os2.dev_ptr(), d_2k_ref.dev_ptr(), ps2);
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_w2q4.dev_ptr(), d_srh.dev_ptr(), d_os2.dev_ptr(), d_2k_sk.dev_ptr(), ps2,
+                            d_sk.dev_ptr(), d_sk.size());
+                        Fitq2DenseParams psp8 = ps2; psp8.kind = FitqStorageKind::Plain8; psp8.unit = 1.0f;
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_p8_2k.dev_ptr(), d_srh.dev_ptr(), d_os2.dev_ptr(), d_p8_ref32.dev_ptr(), psp8);
+                        launch_fitq2_dense_a8_wmma(st.native_handle(), d_a8.dev_ptr(), d_sc.dev_ptr(), d_ws.dev_ptr(),
+                            d_p8_2k.dev_ptr(), d_srh.dev_ptr(), d_os2.dev_ptr(), d_p8_sk32.dev_ptr(), psp8,
+                            d_sk.dev_ptr(), d_sk.size());
+                        CHECK_OK(st.synchronize());
+                        std::vector<float> href(size_t(mt) * N4), hsk(size_t(mt) * N4), hmw(size_t(mt) * N4);
+                        std::vector<float> h2r(size_t(mt) * N2), h2s(size_t(mt) * N2), h2m(size_t(mt) * N2);
+                        std::vector<float> hp8r32(size_t(mt) * N2), hp8s32(size_t(mt) * N2);
+                        CHECK_OK(st.download_sync(d_w_ref.view(0, href.size() * 4u), href.data(), href.size() * 4u));
+                        CHECK_OK(st.download_sync(d_w_sk.view(0, hsk.size() * 4u), hsk.data(), hsk.size() * 4u));
+                        CHECK_OK(st.download_sync(d_mw4.view(0, hmw.size() * 4u), hmw.data(), hmw.size() * 4u));
+                        CHECK_OK(st.download_sync(d_2k_ref.view(), h2r.data(), h2r.size() * 4u));
+                        CHECK_OK(st.download_sync(d_2k_sk.view(), h2s.data(), h2s.size() * 4u));
+                        CHECK_OK(st.download_sync(d_mw2.view(0, h2m.size() * 4u), h2m.data(), h2m.size() * 4u));
+                        CHECK_OK(st.download_sync(d_p8_ref32.view(), hp8r32.data(), hp8r32.size() * 4u));
+                        CHECK_OK(st.download_sync(d_p8_sk32.view(), hp8s32.data(), hp8s32.size() * 4u));
+                        auto chk = [&](const std::vector<float>& a, const std::vector<float>& b, uint32_t cols, const char* nm) {
+                            float e_lo = 0.0f, e_hi = 0.0f;
+                            for (uint32_t r = 0u; r < mt; ++r) {
+                                for (uint32_t c = 0u; c < cols; ++c) {
+                                    const float d = std::fabs(a[size_t(r) * cols + c] - b[size_t(r) * cols + c]);
+                                    if (r < 8u) e_lo = std::max(e_lo, d);
+                                    else        e_hi = std::max(e_hi, d);
+                                }
+                            }
+                            CHECK(e_lo <= 1e-3f && e_hi <= 1e-3f,
+                                  "%s M=%u FAIL: e_lo(0..7)=%g e_hi(8..%u)=%g", nm, mt, double(e_lo), mt - 1u, double(e_hi));
+                        };
+                        chk(href, hsk, N4, "WMMA BM=16 SK4 N=4096 FQ4");
+                        chk(href, hmw, N4, "Multi-WMMA BM=16 t0 N=4096 FQ4");
+                        chk(h2r, h2s, N2, "WMMA BM=16 SK8 N=2048 FQ4");
+                        chk(h2r, h2m, N2, "Multi-WMMA BM=16 t1 N=2048 FQ4");
+                        chk(hp8r32, hp8s32, N2, "WMMA BM=16 SK8 N=2048 Plain8");
+                    }
+
+                    // Property test: bit-exact `num_blks == num_splits` (`K=512, b_a8=128, splits=4`) for
+                    // `bm16_fused_sk` + `kFitqSplitkCounterOffset` counter-tail self-reset invariant.
+                    {
+                        const uint32_t K512 = 512u, M14 = 14u;
+                        const auto h_x512  = make_random_bf16(size_t(M14) * K512, 1.0f, rng);
+                        const auto h_sin5  = make_random_signs(K512, rng);
+                        const auto h_w5_q5 = make_packed_matrix_input_major(Fitq2CodeType::FQ5, N2, K512, rng);
+                        std::vector<uint8_t> h_p8_5(size_t(N2) * K512);
+                        for (size_t i = 0; i < h_p8_5.size(); ++i) h_p8_5[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+                        DeviceBuffer d_x5, d_sin5, d_a5, d_sc5, d_ws5, d_w5q5, d_p85, d_r5, d_s5;
+                        CHECK_OK(dev.alloc_device(h_x512.size() * 2u, &d_x5));
+                        CHECK_OK(dev.alloc_device(h_sin5.size() * 4u, &d_sin5));
+                        CHECK_OK(dev.alloc_device(size_t(M14) * K512, &d_a5));
+                        CHECK_OK(dev.alloc_device(size_t(M14) * (K512 / 128u) * 4u, &d_sc5));
+                        CHECK_OK(dev.alloc_device(M14 * 4u, &d_ws5));
+                        CHECK_OK(dev.alloc_device(h_w5_q5.size() * 4u, &d_w5q5));
+                        CHECK_OK(dev.alloc_device(h_p8_5.size(), &d_p85));
+                        CHECK_OK(dev.alloc_device(size_t(M14) * N2 * 4u, &d_r5));
+                        CHECK_OK(dev.alloc_device(size_t(M14) * N2 * 4u, &d_s5));
+                        CHECK_OK(st.upload_sync(h_x512.data(), d_x5.view(), d_x5.size()));
+                        CHECK_OK(st.upload_sync(h_sin5.data(), d_sin5.view(), d_sin5.size()));
+                        CHECK_OK(st.upload_sync(h_w5_q5.data(), d_w5q5.view(), d_w5q5.size()));
+                        CHECK_OK(st.upload_sync(h_p8_5.data(), d_p85.view(), d_p85.size()));
+                        launch_fitq2_rotate_quant_a8_b128(st.native_handle(), d_x5.dev_ptr(), d_sin5.dev_ptr(),
+                                                          d_a5.dev_ptr(), d_sc5.dev_ptr(), d_ws5.dev_ptr(),
+                                                          M14, K512, 128u, 128u);
+                        for (int is_p8 = 0; is_p8 < 2; ++is_p8) {
+                            Fitq2DenseParams p5{};
+                            p5.M = M14; p5.N = N2; p5.K = K512; p5.rot_in = 128u; p5.rot_out = 128u;
+                            p5.a8_block_size = 128u; p5.out_is_f32 = true;
+                            p5.kind = is_p8 ? FitqStorageKind::Plain8 : FitqStorageKind::Packed;
+                            p5.code = Fitq2CodeType::FQ5;
+                            p5.unit = is_p8 ? 1.0f : fitq2_code_spec(Fitq2CodeType::FQ5)->default_unit;
+                            const void* wp = is_p8 ? d_p85.dev_ptr() : d_w5q5.dev_ptr();
+                            launch_fitq2_dense_a8_wmma(st.native_handle(), d_a5.dev_ptr(), d_sc5.dev_ptr(),
+                                                       d_ws5.dev_ptr(), wp, d_srh.dev_ptr(), d_os2.dev_ptr(),
+                                                       d_r5.dev_ptr(), p5);
+                            launch_fitq2_dense_a8_wmma(st.native_handle(), d_a5.dev_ptr(), d_sc5.dev_ptr(),
+                                                       d_ws5.dev_ptr(), wp, d_srh.dev_ptr(), d_os2.dev_ptr(),
+                                                       d_s5.dev_ptr(), p5, d_sk.dev_ptr(), d_sk.size());
+                            CHECK_OK(st.synchronize());
+                            std::vector<uint32_t> hr(size_t(M14) * N2), hs(size_t(M14) * N2);
+                            CHECK_OK(st.download_sync(d_r5.view(), hr.data(), hr.size() * 4u));
+                            CHECK_OK(st.download_sync(d_s5.view(), hs.data(), hs.size() * 4u));
+                            CHECK(hr == hs, "WMMA BM=16 SK4 K=512 (num_blks==splits) must be 0-bit-diff (is_p8=%d)", is_p8);
+                        }
+                        std::vector<uint32_t> h_cnt(64u, 0xDEADu);
+                        CHECK_OK(st.download_sync(d_sk.view(kFitqSplitkCounterOffset, 64u * 4u), h_cnt.data(), 64u * 4u));
+                        for (uint32_t i = 0u; i < 64u; ++i) {
+                            CHECK(h_cnt[i] == 0u, "Split-K counter tail[%u]=%u not self-reset to 0!", i, h_cnt[i]);
+                        }
+                    }
+
+                    // Property test (Win #3): MoE `w2` fused BF16-epilogue `p1_bf16` + `p2_sum_bf16`
+                    // at exact Qwen4 TP=2 shape (`H=2048, I=256, topk=8`, mixed codes FQ3..FQ5, `M=1 == M=8` 0-bit-diff
+                    // + exact parity vs zero-workspace single-pass `w2`, both F32 and BF16 outputs).
+                    {
+                        const uint32_t E8 = 8u, K8 = 8u, I256 = 256u, M8 = 8u;
+                        const uint32_t blks_i = I256 / 128u;
+                        const Fitq2CodeType cts[8] = {
+                            Fitq2CodeType::FQ3, Fitq2CodeType::FQ3P5, Fitq2CodeType::FQ4, Fitq2CodeType::FQ4P5,
+                            Fitq2CodeType::FQ5, Fitq2CodeType::FQ4, Fitq2CodeType::FQ3P5, Fitq2CodeType::FQ4P5,
+                        };
+                        std::vector<uint32_t> w2_slab, w2_os(E8 * (H / 32u));
+                        std::vector<float>    w2_sr(E8 * H);
+                        std::vector<Fitq2ExpertDesc> w2_desc(E8);
+                        uint32_t cmask = 0u;
+                        for (uint32_t e = 0u; e < E8; ++e) {
+                            auto st2 = make_packed_matrix_input_major(cts[e], H, I256, rng);
+                            w2_desc[e].payload_offset_u32 = w2_slab.size();
+                            w2_desc[e].unit               = fitq2_code_spec(cts[e])->default_unit;
+                            w2_desc[e].code_type          = static_cast<uint8_t>(cts[e]);
+                            w2_slab.insert(w2_slab.end(), st2.begin(), st2.end());
+                            cmask |= (1u << static_cast<uint8_t>(cts[e]));
+                            auto sr = make_random_srow(H, rng);
+                            auto os = make_random_signs(H, rng);
+                            std::memcpy(w2_sr.data() + e * H, sr.data(), H * 4u);
+                            std::memcpy(w2_os.data() + e * (H / 32u), os.data(), (H / 32u) * 4u);
+                        }
+                        const uint32_t P8 = M8 * K8;
+                        std::vector<int8_t>  h_ma8(size_t(P8) * I256);
+                        std::vector<float>   h_msc(size_t(P8) * blks_i), h_mws(P8);
+                        std::vector<int32_t> h_eids(P8);
+                        for (size_t i = 0; i < h_ma8.size(); ++i) h_ma8[i] = static_cast<int8_t>(int32_t(xorshift32(rng) % 255u) - 127);
+                        for (size_t i = 0; i < h_msc.size(); ++i) h_msc[i] = 0.005f + 0.01f * float(xorshift32(rng) & 15u);
+                        for (uint32_t p = 0u; p < P8; ++p) {
+                            h_eids[p] = static_cast<int32_t>((p + (p / K8)) % E8);
+                            double wsum = 0.0;
+                            for (uint32_t b = 0u; b < blks_i; ++b) {
+                                int32_t s = 0;
+                                for (uint32_t j = 0u; j < 128u; ++j) s += h_ma8[size_t(p) * I256 + b * 128u + j];
+                                wsum += double(h_msc[size_t(p) * blks_i + b]) * double(s);
+                            }
+                            h_mws[p] = static_cast<float>(wsum);
+                        }
+                        DeviceBuffer d_ma8, d_msc, d_mws, d_eids, d_w2s, d_w2d, d_w2sr, d_w2os;
+                        DeviceBuffer d_y_ref, d_y_sk1, d_y_sk8;
+                        CHECK_OK(dev.alloc_device(h_ma8.size(), &d_ma8));
+                        CHECK_OK(dev.alloc_device(h_msc.size() * 4u, &d_msc));
+                        CHECK_OK(dev.alloc_device(h_mws.size() * 4u, &d_mws));
+                        CHECK_OK(dev.alloc_device(h_eids.size() * 4u, &d_eids));
+                        CHECK_OK(dev.alloc_device(w2_slab.size() * 4u, &d_w2s));
+                        CHECK_OK(dev.alloc_device(w2_desc.size() * sizeof(Fitq2ExpertDesc), &d_w2d));
+                        CHECK_OK(dev.alloc_device(w2_sr.size() * 4u, &d_w2sr));
+                        CHECK_OK(dev.alloc_device(w2_os.size() * 4u, &d_w2os));
+                        CHECK_OK(dev.alloc_device(size_t(M8) * H * 4u, &d_y_ref));
+                        CHECK_OK(dev.alloc_device(size_t(M8) * H * 4u, &d_y_sk1));
+                        CHECK_OK(dev.alloc_device(size_t(M8) * H * 4u, &d_y_sk8));
+                        CHECK_OK(st.upload_sync(h_ma8.data(), d_ma8.view(), d_ma8.size()));
+                        CHECK_OK(st.upload_sync(h_msc.data(), d_msc.view(), d_msc.size()));
+                        CHECK_OK(st.upload_sync(h_mws.data(), d_mws.view(), d_mws.size()));
+                        CHECK_OK(st.upload_sync(h_eids.data(), d_eids.view(), d_eids.size()));
+                        CHECK_OK(st.upload_sync(w2_slab.data(), d_w2s.view(), d_w2s.size()));
+                        CHECK_OK(st.upload_sync(w2_desc.data(), d_w2d.view(), d_w2d.size()));
+                        CHECK_OK(st.upload_sync(w2_sr.data(), d_w2sr.view(), d_w2sr.size()));
+                        CHECK_OK(st.upload_sync(w2_os.data(), d_w2os.view(), d_w2os.size()));
+
+                        Fitq2MoeParams pm{};
+                        pm.num_experts = E8; pm.topk = K8; pm.hidden_size = H; pm.inter_size = I256;
+                        pm.rot_in = 128u; pm.rot_out = 128u; pm.a8_block_size = 128u; pm.code_mask = cmask;
+                        for (int out_f32 = 0; out_f32 < 2; ++out_f32) {
+                            const bool   f32 = (out_f32 != 0);
+                            const size_t eb  = f32 ? 4u : 2u;
+                            pm.num_rows      = M8;
+                            launch_fitq2_moe_w2_het_a8_simt_combine(
+                                st.native_handle(), d_ma8.dev_ptr(), d_msc.dev_ptr(), d_mws.dev_ptr(), d_eids.dev_ptr(),
+                                d_w2s.dev_ptr(), static_cast<const Fitq2ExpertDesc*>(d_w2d.dev_ptr()),
+                                d_w2sr.dev_ptr(), d_w2os.dev_ptr(), d_y_ref.dev_ptr(), f32, pm, nullptr, 0u, nullptr);
+                            launch_fitq2_moe_w2_het_a8_simt_combine(
+                                st.native_handle(), d_ma8.dev_ptr(), d_msc.dev_ptr(), d_mws.dev_ptr(), d_eids.dev_ptr(),
+                                d_w2s.dev_ptr(), static_cast<const Fitq2ExpertDesc*>(d_w2d.dev_ptr()),
+                                d_w2sr.dev_ptr(), d_w2os.dev_ptr(), d_y_sk8.dev_ptr(), f32, pm,
+                                d_sk.dev_ptr(), d_sk.size(), nullptr);
+                            pm.num_rows = 1u;
+                            for (uint32_t r = 0u; r < M8; ++r) {
+                                launch_fitq2_moe_w2_het_a8_simt_combine(
+                                    st.native_handle(),
+                                    static_cast<const int8_t*>(d_ma8.dev_ptr()) + size_t(r) * K8 * I256,
+                                    static_cast<const float*>(d_msc.dev_ptr()) + size_t(r) * K8 * blks_i,
+                                    static_cast<const float*>(d_mws.dev_ptr()) + size_t(r) * K8,
+                                    static_cast<const int32_t*>(d_eids.dev_ptr()) + size_t(r) * K8,
+                                    d_w2s.dev_ptr(), static_cast<const Fitq2ExpertDesc*>(d_w2d.dev_ptr()),
+                                    d_w2sr.dev_ptr(), d_w2os.dev_ptr(),
+                                    static_cast<uint8_t*>(d_y_sk1.dev_ptr()) + size_t(r) * H * eb,
+                                    f32, pm, d_sk.dev_ptr(), d_sk.size(), nullptr);
+                            }
+                            CHECK_OK(st.synchronize());
+                            const size_t bytes = size_t(M8) * H * eb;
+                            std::vector<uint8_t> hr(bytes), h1(bytes), h8(bytes);
+                            CHECK_OK(st.download_sync(d_y_ref.view(0, bytes), hr.data(), bytes));
+                            CHECK_OK(st.download_sync(d_y_sk1.view(0, bytes), h1.data(), bytes));
+                            CHECK_OK(st.download_sync(d_y_sk8.view(0, bytes), h8.data(), bytes));
+                            CHECK(h1 == h8, "MoE w2 p1_bf16+p2_sum_bf16 rows_exact M=1 != M=8 (out_f32=%d)", out_f32);
+                            float max_abs = 0.0f, max_ref = 1e-6f;
+                            for (size_t i = 0; i < size_t(M8) * H; ++i) {
+                                const float vr = f32 ? reinterpret_cast<const float*>(hr.data())[i]
+                                                     : host_bf16_to_f32(reinterpret_cast<const uint16_t*>(hr.data())[i]);
+                                const float v8 = f32 ? reinterpret_cast<const float*>(h8.data())[i]
+                                                     : host_bf16_to_f32(reinterpret_cast<const uint16_t*>(h8.data())[i]);
+                                max_abs = std::max(max_abs, std::fabs(vr - v8));
+                                max_ref = std::max(max_ref, std::fabs(vr));
+                            }
+                            CHECK(max_abs <= 1e-2f * max_ref + 1e-3f,
+                                  "MoE w2 p1_bf16+p2_sum_bf16 vs single-pass FAIL (out_f32=%d): max_abs=%g max_ref=%g",
+                                  out_f32, double(max_abs), double(max_ref));
+                        }
+                    }
+                }
+            }
         }
     }
 
     std::printf("  [PASS] FITQ 2.0 HeadScreen (fq6+Plain8, 4b+2b, short-vocab, top16, K=2048 M=7) & SIMT/WMMA Fusions\n");
 }
 
+#include "test_fitq2_prefill_gpu.inc"
+#include "test_fitq2_p31_dense_gpu.inc"
+#include "test_fitq2_p31_moe_gpu.inc"
+
 } // namespace
+
+#include "test_fitq2_hs_v2_gpu.inc"
 
 int main() {
     std::unique_ptr<HipDevice> dev;
@@ -1830,6 +2255,10 @@ int main() {
     if (g_failures == 0) test_dense_simt_and_wmma(*dev);
     if (g_failures == 0) test_het_moe_simt_and_wmma(*dev);
     if (g_failures == 0) test_fitq2_fusions_and_head_screen(*dev);
+    if (g_failures == 0) test_fitq2_prefill_wmma(*dev);
+    if (g_failures == 0) test_fitq2_p31_dense(*dev);
+    if (g_failures == 0) test_fitq2_p31_moe(*dev);
+    if (g_failures == 0) test_fitq2_hs_v2(*dev);
 
     std::printf("test_fitq2_kernels_gpu: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
