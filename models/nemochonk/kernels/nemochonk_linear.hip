@@ -565,7 +565,9 @@ __global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4(const NcGemvDevParams
             float acc1[kRW][1];
 #pragma unroll
             for (uint32_t r = 0u; r < kRW; ++r) acc1[r][0] = 0.0f;
-            if (kFmt == kGvFmtFp8 || sg.fp8 != 0u) {
+            if constexpr (kFmt == kGvFmtFp8) {
+                nc_gemv_w4_body<1u, kRW, true, false>(sg, 1u, s_gv, row0, g, acc1);
+            } else if (sg.fp8 != 0u) {
                 nc_gemv_w4_body<1u, kRW, true, false>(sg, 1u, s_gv, row0, g, acc1);
             } else {
                 nc_gemv_w4_body<1u, kRW, false, false>(sg, 1u, s_gv, row0, g, acc1);
