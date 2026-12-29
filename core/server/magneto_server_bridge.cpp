@@ -26,6 +26,13 @@
 namespace magneto::server {
 namespace {
 
+// Armature template behind `tok.chat()` when the encoder is a pure pass-through over it (inkling2, muse_glimmer,
+// nemochonk); null for encoders with their own prompt semantics (qwen4) and for foreign / mock tokenizers.
+const armature::ChatTemplateRenderer* native_renderer(const ITokenizer& tok) noexcept {
+    const auto* backed = dynamic_cast<const magneto::detail::ArmatureBacked*>(&tok);
+    return backed != nullptr ? backed->armature_renderer() : nullptr;
+}
+
 std::string escape_label_value(std::string_view v) {
     std::string out;
     out.reserve(v.size());
@@ -269,7 +276,7 @@ struct OpenAiApiHandler::Impl {
     Impl(Engine& eng, const ITokenizer& tok, ServerLaunchMeta meta)
         : engine(eng),
           tok_view(tok),
-          renderer(magneto::detail::make_foreign_renderer(tok.chat())),
+          renderer(magneto::detail::make_foreign_renderer(tok.chat(), native_renderer(tok))),
           adapter(eng, meta),
           handler(adapter, tok_view.get(), *renderer,
                   [&tok](bool) -> std::unique_ptr<StreamDeltaParser> {

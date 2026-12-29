@@ -24,6 +24,13 @@
 // suffix is then prefilled); captured at the prompt boundary (after the first token is delivered) and at the end of a
 // generation (after the terminal event), both only under low load because capture blocks the worker.
 //
+// `MAGNETO_NC_TOKEN_RECYCLER=1` (research, default off, needs `--spec mtp`): when ContextCopy misses, the train-free
+// `armature::cache::HybridRecyclerDrafter` (copy + token-transition graph) may replace the MTP draft. Drafts are verified
+// like any other, so T = 0 output is unchanged.
+//
+// `thinking_budget` (`MAGNETO_NC_THINK_GUARD=0` disables): `[/THINK]` is biased along armature's soft-landing schedule;
+// no drafting while the bias is active (`NcThinkGuard`).
+//
 // Pure C++20 host TU (zero HIP headers).
 
 #include "nemochonk_graph.hpp"
@@ -39,6 +46,8 @@
 #include "magneto/hip_ctx.hpp"
 #include "magneto/model.hpp"
 #include "magneto/types.hpp"
+
+#include "armature/spec_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -111,6 +120,9 @@ Hash256 prefix_build_fp(const std::string& root, const NemoChonkGraph& g, const 
 
 using Clock = std::chrono::steady_clock;
 
+// Recycled transitions must be this many observations strong before they replace an MTP draft.
+constexpr uint32_t kRecyclerMinEdgeWeight = 3u;
+
 Status bad(const std::string& m) { return Status::Err(ErrorCode::InvalidArgument, "nemochonk_engine: " + m); }
 Status unsupported(const std::string& m) { return Status::Err(ErrorCode::Unsupported, "nemochonk_engine: " + m); }
 
@@ -120,7 +132,7 @@ double ms_since(Clock::time_point t0) {
 
 // EOS ids: MAGNETO_NC_EOS="id[,id...]" overrides; else the checkpoint's `tekken.json` (TekkenTokenizer::eos_token_ids)
 // when present and loadable; else the Tekken v15 `</s>` id (kTokEos = 2).
-std::vector<int32_t> default_eos_ids(const std::string& root) {
+std::vector<int32_t> default_eos_ids(const std::string& root, const TekkenTokenizer* tok) {
     std::vector<int32_t> ids;
     if (const char* e = std::getenv("MAGNETO_NC_EOS"); e != nullptr && e[0] != '\0') {
         std::string s(e);
@@ -133,22 +145,27 @@ std::vector<int32_t> default_eos_ids(const std::string& root) {
             p = q + 1;
         }
     }
-    if (ids.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(std::filesystem::path(root) / "tekken.json", ec)) {
-            std::unique_ptr<TekkenTokenizer> tok;
-            if (const Status s = TekkenTokenizer::load(root, &tok); s.ok() && tok) {
-                for (int32_t id : tok->eos_token_ids()) {
-                    if (id >= 0) ids.push_back(id);
-                }
-            } else {
-                std::fprintf(stderr, "nemochonk_engine: tekken.json not loadable (%s); EOS falls back to </s>=%d\n",
-                             s.message.c_str(), kTokEos);
-            }
+    if (ids.empty() && tok != nullptr) {
+        for (int32_t id : tok->eos_token_ids()) {
+            if (id >= 0) ids.push_back(id);
         }
     }
     if (ids.empty()) ids.push_back(kTokEos);
     return ids;
+}
+
+// The checkpoint's `tekken.json` tokenizer (EOS + think control ids); null when absent or not loadable.
+std::unique_ptr<TekkenTokenizer> load_tekken(const std::string& root) {
+    std::unique_ptr<TekkenTokenizer> tok;
+    std::error_code                  ec;
+    if (std::filesystem::is_regular_file(std::filesystem::path(root) / "tekken.json", ec)) {
+        if (const Status s = TekkenTokenizer::load(root, &tok); !s.ok()) {
+            std::fprintf(stderr, "nemochonk_engine: tekken.json not loadable (%s); EOS falls back to </s>=%d\n",
+                         s.message.c_str(), kTokEos);
+            tok.reset();
+        }
+    }
+    return tok;
 }
 
 // Boolean env knob: unset / empty -> `def`; "0" / "false" / "off" / "no" -> false; anything else -> true.
@@ -232,9 +249,12 @@ struct Seq {
     std::array<int32_t, 1u + kNcMtpMaxDepth> vin{};
     uint32_t          ndraft          = 0;
     bool              draft_from_copy = false;
+    bool              draft_from_recycler = false;
     bool              window_armed    = false;
     std::array<NcSparseDist, kNcMtpMaxDepth> draft_dists{};
     std::optional<NcContextCopy>             context_copy;
+    std::unique_ptr<armature::cache::HybridRecyclerDrafter> recycler;
+    NcThinkGuard                             think;
     std::optional<NcSampledWindow>           sampled_window;
     uint64_t          rng             = 0;
     uint64_t          draft_rng       = 0;
@@ -275,7 +295,15 @@ public:
         sampled_mtp_on_       = env_on("MAGNETO_NC_SAMPLED_MTP", true);
         system_checkpoint_on_ = env_on("MAGNETO_NC_SYSTEM_CHECKPOINT", true);
         min_cache_tokens_     = nc_min_cache_tokens_from_env();
-        eos_ = default_eos_ids(probe.root);
+        recycler_on_          = env_on("MAGNETO_NC_TOKEN_RECYCLER", false);
+        {
+            const std::unique_ptr<TekkenTokenizer> tok = load_tekken(probe.root);
+            eos_ = default_eos_ids(probe.root, tok.get());
+            if (tok && env_on("MAGNETO_NC_THINK_GUARD", true)) {
+                think_open_id_  = tok->special_id("[THINK]");
+                think_close_id_ = tok->special_id("[/THINK]");
+            }
+        }
         seqs_.resize(graph_->options().max_slots);
         slot_view_.resize(seqs_.size());
         logits_buf_.resize(graph_->vocab_size());
@@ -658,6 +686,16 @@ private:
                 s.req.sampling.logit_bias.empty()) {
                 s.sampled_window.emplace(spec_k_);
             }
+            if (recycler_on_ && spec_k_ > 0u) {
+                armature::cache::HybridRecyclerConfig rc;
+                rc.recycler.min_edge_weight = kRecyclerMinEdgeWeight;
+                s.recycler = std::make_unique<armature::cache::HybridRecyclerDrafter>(rc, eos_);
+                s.recycler->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+            }
+            if (s.req.sampling.has_thinking_budget) {
+                s.think.start(think_open_id_, think_close_id_, s.req.sampling.thinking_budget,
+                              s.req.sampling.max_tokens, s.req.prompt_tokens);
+            }
             if (system_checkpoint_on_) {
                 const uint32_t se = detect_tekken_system_end(s.req.prompt_tokens);
                 const uint32_t L  = uint32_t(s.req.prompt_tokens.size());
@@ -702,6 +740,41 @@ private:
         return true;
     }
 
+    // Opt-in train-free drafter; same contract as `try_context_copy`.
+    bool try_recycler(Seq& s) {
+        if (!s.recycler || !spec_active(s)) return false;
+        const uint32_t cur_len = graph_->state_pool().seq_len(s.slot);
+        if (cur_len + 1u >= cfg_.max_model_len) return false;
+        const uint32_t max_k = std::min<uint32_t>(spec_k_, cfg_.max_model_len - cur_len - 1u);
+        std::array<int32_t, kNcMtpMaxDepth> out{};
+        const uint32_t k = s.recycler->propose(out.data(), std::min<uint32_t>(max_k, kNcMtpMaxDepth));
+        if (k == 0u) return false;
+        for (uint32_t j = 0; j < k; ++j) {
+            s.vin[1u + j] = out[j];
+            if (spec_sampled(s)) s.draft_dists[j] = NcSparseDist::deterministic(out[j]);
+        }
+        s.ndraft              = k;
+        s.draft_from_recycler = true;
+        s.window_armed        = false;
+        return true;
+    }
+
+    // True when the next draft must come from MTP. No drafts at all while the think guard is biasing (such a step
+    // samples one biased token); otherwise ContextCopy, then the recycler, may supply them.
+    bool needs_mtp_draft(Seq& s) {
+        if (s.think.bias() > 0.0f) return false;
+        return !try_context_copy(s) && !try_recycler(s);
+    }
+
+    // `s.req.sampling`, plus the think-guard bias when active (built into `scratch`).
+    static const SamplingParams& row_sampling(const Seq& s, SamplingParams* scratch) {
+        const float bias = s.think.bias();
+        if (!(bias > 0.0f)) return s.req.sampling;
+        *scratch = s.req.sampling;
+        scratch->logit_bias.emplace_back(s.think.close_id, bias);
+        return *scratch;
+    }
+
     // One graph forward + bookkeeping. On success, greedy_only rows are in greedy_ids_; on failure every sequence of the
     // step is finished with the error.
     Status run_forward(const std::vector<NcSeqInput>& in, const std::vector<Seq*>& who, bool* greedy_only_out) {
@@ -711,7 +784,7 @@ private:
         for (uint32_t i = 0; i < in.size() && greedy_only; ++i) {
             if (!in[i].want_logits && !in[i].all_logits) continue;
             const SamplingParams& sp = who[i]->req.sampling;
-            greedy_only              = !(sp.temperature > 0.0f) && sp.logit_bias.empty();
+            greedy_only = !(sp.temperature > 0.0f) && sp.logit_bias.empty() && !(who[i]->think.bias() > 0.0f);
         }
         const auto       t0 = Clock::now();
         NcForwardRequest req;
@@ -747,7 +820,8 @@ private:
             *tok = greedy_ids_[row];
             return true;
         }
-        if (Status ss = graph_->sample_row(row, s.req.sampling, &s.rng, tok); !ss.ok()) {
+        SamplingParams biased;
+        if (Status ss = graph_->sample_row(row, row_sampling(s, &biased), &s.rng, tok); !ss.ok()) {
             finish_seq(s, FinishReason::Error, nullptr, 0u, ss.message);
             return false;
         }
@@ -987,6 +1061,10 @@ private:
                         const uint32_t K        = R - 1u;
                         uint32_t       accepted = 0u;
                         for (uint32_t j = 0; j < K; ++j) {
+                            if (s.think.cut(g.data(), j + 1u) <= j) { // row j needs the think bias: resample it next step
+                                a = j;
+                                break;
+                            }
                             if (Status ls = graph_->logits_row(row0 + j, logits_buf_); !ls.ok()) {
                                 finish_seq(s, FinishReason::Error, nullptr, 0u, ls.message);
                                 ok = false;
@@ -1004,7 +1082,9 @@ private:
                                 break;
                             }
                         }
-                        if (ok && accepted == K) {
+                        if (ok && accepted == K && s.think.cut(g.data(), K + 1u) <= K) {
+                            a = K;
+                        } else if (ok && accepted == K) {
                             if (Status ls = graph_->logits_row(row0 + K, logits_buf_); !ls.ok()) {
                                 finish_seq(s, FinishReason::Error, nullptr, 0u, ls.message);
                                 ok = false;
@@ -1027,6 +1107,8 @@ private:
                         s.m.spec_accepted += a - 1u;
                         if (s.draft_from_copy && s.context_copy) {
                             s.context_copy->observe(a - 1u);
+                        } else if (s.draft_from_recycler && s.recycler) {
+                            s.recycler->record_outcome(K, a - 1u);
                         } else if (s.window_armed && s.sampled_window) {
                             const double elapsed_s = std::chrono::duration<double>(t_verify_end - s.t_round_start).count();
                             s.sampled_window->observe(a - 1u, elapsed_s);
@@ -1036,6 +1118,7 @@ private:
                         if (!ok) continue;
                         if (in[i].verify) {
                             while (a < R && s.vin[a] == g[a - 1u]) ++a;
+                            a = s.think.cut(g.data(), a);
                             if (Status as = graph_->accept(s.slot, base[i] + a, a); !as.ok()) {
                                 finish_seq(s, FinishReason::Error, nullptr, 0u, as.message);
                                 continue;
@@ -1047,6 +1130,7 @@ private:
                             s.m.spec_proposed += R - 1u;
                             s.m.spec_accepted += a - 1u;
                             if (s.draft_from_copy && s.context_copy) s.context_copy->observe(a - 1u);
+                            if (s.draft_from_recycler && s.recycler) s.recycler->record_outcome(R - 1u, a - 1u);
                         } else if (s.window_armed && s.sampled_window) {
                             const double elapsed_s = std::chrono::duration<double>(t_verify_end - s.t_round_start).count();
                             s.sampled_window->observe(0u, elapsed_s);
@@ -1054,14 +1138,17 @@ private:
                     }
                     s.ndraft          = 0u;
                     s.draft_from_copy = false;
+                    s.draft_from_recycler = false;
                     s.window_armed    = false;
                     s.hist.insert(s.hist.end(), g.begin(), g.begin() + a);
                     if (s.context_copy) {
                         for (uint32_t j = 0; j < a; ++j) s.context_copy->push(g[j]);
                     }
+                    if (s.recycler) s.recycler->ingest(g.data(), a);
+                    for (uint32_t j = 0; j < a; ++j) s.think.observe(g[j]);
                     for (uint32_t j = 0; j < a && s.active; ++j) accept_token(s, g[j], base[i] + j + 1u);
                     if (s.active && spec_active(s)) {
-                        const bool want_mtp = !try_context_copy(s);
+                        const bool want_mtp = needs_mtp_draft(s);
                         MtpJob     job;
                         job.s       = &s;
                         job.pos0    = base[i];
@@ -1107,13 +1194,15 @@ private:
             if (!pick(*pf, 0u, greedy_only, &first)) return Status::Ok();
             pf->hist.push_back(first);
             if (pf->context_copy) pf->context_copy->push(first);
+            if (pf->recycler) pf->recycler->ingest(&first, 1u);
+            pf->think.observe(first);
             accept_token(*pf, first);
         }
         // MTP catch-up over the chunk: row j pairs the hidden state of position pos + j with token pos + j + 1 (the
         // first sampled token after the prompt's last position); the last chunk also drafts (unless ContextCopy hits).
         if (spec_active(*pf) && pf->active) {
             bool want_mtp = last;
-            if (last && try_context_copy(*pf)) want_mtp = false;
+            if (last) want_mtp = needs_mtp_draft(*pf);
             std::vector<MtpJob> jobs(1);
             jobs[0].s       = pf;
             jobs[0].pos0    = pos;
@@ -1219,6 +1308,9 @@ private:
     std::atomic<bool>               runtime_spec_{false};   // spec_k_ > 0 && not disabled by set_runtime_ab_flags
     bool                            mtp_chain_w4_         = true; // MAGNETO_NC_MTP_CHAIN_W4 (read once in init)
     bool                            context_copy_on_      = true; // MAGNETO_NC_CONTEXT_COPY (default 1)
+    bool                            recycler_on_          = false; // MAGNETO_NC_TOKEN_RECYCLER (default 0)
+    int32_t                         think_open_id_        = -1;    // [THINK]; -1 = think guard off
+    int32_t                         think_close_id_       = -1;    // [/THINK]
     bool                            sampled_mtp_on_       = true; // MAGNETO_NC_SAMPLED_MTP (default 1)
     bool                            system_checkpoint_on_ = true; // MAGNETO_NC_SYSTEM_CHECKPOINT (default 1)
     uint32_t                        min_cache_tokens_     = kNcDefaultMinCacheTokens; // MAGNETO_NC_MIN_CACHE_TOKENS (default 512)

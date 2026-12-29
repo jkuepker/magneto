@@ -45,7 +45,18 @@ private:
 // `armature::ChatTemplateRenderer` over a foreign `IChatEncoder` (server bridge). Forwards `ChatRenderOptions`
 // (including `opts.add_generation_prompt` parsed natively by `armature::server::OpenAiApiHandler`) directly to `enc`,
 // and stashes `enc.make_stream_parser_for(opts)` in a per-thread slot collected via `take_pending_stream_parser()`.
-std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(const IChatEncoder& enc);
+//
+// `native` (may be null) is the armature template behind `enc` when `enc` is a pure pass-through over it
+// (`ArmatureBacked::armature_renderer()`). Token encoding then goes through `armature::IncrementalChatCache`, which is
+// bit-identical to `native->encode_chat` and re-tokenizes only the new suffix of a multi-turn conversation.
+std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(
+    const IChatEncoder& enc, const armature::ChatTemplateRenderer* native = nullptr);
+// Incremental-cache counters of a `make_foreign_renderer` result (0 / 0 for any other renderer or without `native`).
+struct ChatCacheStats {
+    uint64_t hits   = 0;
+    uint64_t misses = 0;
+};
+ChatCacheStats chat_cache_stats(const armature::ChatTemplateRenderer& renderer) noexcept;
 std::unique_ptr<StreamDeltaParser>              take_pending_stream_parser() noexcept;
 
 // `IChatEncoder` over an `armature::ChatTemplateRenderer` bound to `tok` (which must outlive the encoder).

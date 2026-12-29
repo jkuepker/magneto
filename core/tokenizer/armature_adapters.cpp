@@ -68,7 +68,10 @@ std::unique_ptr<StreamDeltaParser>& pending_parser_slot() {
 
 class ForeignRenderer final : public armature::ChatTemplateRenderer {
 public:
-    explicit ForeignRenderer(const IChatEncoder& enc) : enc_(enc) {}
+    ForeignRenderer(const IChatEncoder& enc, const armature::ChatTemplateRenderer* native)
+        : enc_(enc), native_(native) {}
+
+    ChatCacheStats cache_stats() const noexcept { return {cache_.hits(), cache_.misses()}; }
 
     Status render(const std::vector<ChatMessage>& messages, const ChatRenderOptions& in_opts,
                   std::string* out_rendered) const override {
@@ -81,7 +84,10 @@ public:
                        std::vector<int32_t>* out_ids, bool* out_starts_in_reasoning) const override {
         ChatRenderOptions opts     = in_opts;
         opts.add_generation_prompt = in_opts.add_generation_prompt;
-        Status st = enc_.render(messages, opts, out_ids);
+        bool   native_starts = false;
+        Status st = native_ != nullptr
+                        ? cache_.encode_chat_incremental(*native_, messages, opts, out_ids, &native_starts)
+                        : enc_.render(messages, opts, out_ids);
         if (!st.ok()) return st;
         // `starts_in_reasoning` cannot carry per-request options; hand the exact options-aware parser over instead.
         if (out_starts_in_reasoning) *out_starts_in_reasoning = false;
@@ -90,7 +96,9 @@ public:
     }
 
 private:
-    const IChatEncoder& enc_;
+    const IChatEncoder&                   enc_;
+    const armature::ChatTemplateRenderer* native_;
+    mutable armature::IncrementalChatCache cache_{64}; // thread-safe
 };
 
 // ---- magneto::JsonSchemaGrammar over armature::JsonSchemaGrammar ------------------------------------------
@@ -190,8 +198,14 @@ ArmatureTokenizerView::ArmatureTokenizerView(const ITokenizer& tok) {
     }
 }
 
-std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(const IChatEncoder& enc) {
-    return std::make_unique<ForeignRenderer>(enc);
+std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(const IChatEncoder& enc,
+                                                                      const armature::ChatTemplateRenderer* native) {
+    return std::make_unique<ForeignRenderer>(enc, native);
+}
+
+ChatCacheStats chat_cache_stats(const armature::ChatTemplateRenderer& renderer) noexcept {
+    const auto* f = dynamic_cast<const ForeignRenderer*>(&renderer);
+    return f != nullptr ? f->cache_stats() : ChatCacheStats{};
 }
 
 std::unique_ptr<StreamDeltaParser> take_pending_stream_parser() noexcept {

@@ -120,7 +120,12 @@ static std::vector<uint8_t> i64_bytes(const std::vector<int64_t>& v) {
 static std::string tmp_dir() {
     static std::string d;
     if (d.empty()) {
-        d = (std::filesystem::temp_directory_path() / ("qwen4_cpu_test_" + std::to_string(::getpid()))).string();
+        std::filesystem::path base = std::filesystem::temp_directory_path();
+        // Path-identity tests need a resolvable directory; some sandboxes deny resolving $TMPDIR's parents.
+        std::error_code ec;
+        (void)std::filesystem::weakly_canonical(base, ec);
+        if (ec) base = std::filesystem::current_path();
+        d = (base / ("qwen4_cpu_test_" + std::to_string(::getpid()))).string();
         std::filesystem::create_directories(d);
     }
     return d;
@@ -1379,6 +1384,40 @@ static void test_hybrid_merge_drafts_policy() {
         const auto r_zero = qwen4_hybrid_merge_drafts(neural, 3u, suf_agree, 15u, 0u);
         CHECK(r_zero.count == 0u && !r_zero.from_suffix);
     }
+}
+
+// Short-chat guard (`min_unpinned_tokens`): unpinned snapshots below the floor are dropped from RAM and SSD, pinned
+// ones are always stored and stay writable under the same key.
+static void test_qwen4_prefix_cache_short_chat_guard() {
+    Q4PrefixCacheConfig cfg;
+    cfg.min_unpinned_tokens = 64u;
+    std::unique_ptr<Qwen4PrefixCache> pc;
+    CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+    if (!pc) return;
+    auto payload = [](uint32_t n) {
+        Q4PrefixPayload p;
+        p.token_count      = n;
+        p.rank_state_bytes = 128u;
+        p.data.assign(128u, uint8_t(n));
+        return p;
+    };
+    uint64_t skips = 0;
+    size_t   stored = 0;
+    for (uint32_t n = 1u; n <= 130u; ++n) {
+        const std::vector<int32_t> toks(n, int32_t(n));
+        const bool pinned = (n % 5u) == 0u;
+        CHECK_OK(pc->put_raw(toks, payload(n), pinned));
+        const bool want = pinned || n >= 64u;
+        skips += want ? 0u : 1u;
+        stored += want ? 1u : 0u;
+        CHECK(pc->contains(toks) == want);
+        if (pinned) {
+            CHECK_OK(pc->put_raw(toks, payload(n), /*pinned=*/false));
+            CHECK(pc->is_pinned(toks));
+        }
+    }
+    CHECK(pc->short_skips() == skips);
+    CHECK(pc->entry_count() == stored);
 }
 
 static void test_qwen4_prefix_cache_cpu() {
@@ -5357,6 +5396,7 @@ int main() {
     test_verify_commit_early_eos_property();
     test_state_spec_pool_monotonic();
     test_qwen4_prefix_cache_cpu();
+    test_qwen4_prefix_cache_short_chat_guard();
     test_fitq_config();
     test_ple_int8row();
     test_ple_cache_reuse();

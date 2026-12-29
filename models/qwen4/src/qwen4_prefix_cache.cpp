@@ -678,6 +678,12 @@ size_t Qwen4PrefixCache::entry_count() const noexcept {
     return entries_.size();
 }
 
+bool Qwen4PrefixCache::skip_short(std::span<const int32_t> tokens, bool pinned) {
+    if (!q4_skip_short_snapshot(tokens.size(), cfg_.min_unpinned_tokens, pinned) || is_pinned(tokens)) return false;
+    short_skips_.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
 Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload, bool pinned) {
     if (tokens.empty() || payload.token_count != tokens.size()) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: put_raw token count mismatch");
@@ -685,6 +691,7 @@ Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayloa
     if (payload.tp != cfg_.tp) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: put_raw tp mismatch");
     }
+    if (skip_short(tokens, pinned)) return Status::Ok();
     const Hash256 key = compute_key(cfg_.build_fp, tokens);
 
     bool want_pin = pinned;
@@ -803,6 +810,8 @@ Status Qwen4PrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens,
     if (tokens.empty() || tokens.size() != pool.seq_len(slot)) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: capture length != pool.seq_len(slot)");
     }
+    // Before any device -> host export: a skipped snapshot costs nothing.
+    if (skip_short(tokens, pinned)) return Status::Ok();
     const uint32_t N = uint32_t(tokens.size());
     const uint64_t rbytes = pool.prefix_rank_bytes(N);
 

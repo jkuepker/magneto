@@ -738,6 +738,9 @@ public:
             pcfg.stage_bytes      = 8ULL << 20;
             pcfg.build_fp         = bh.finalize();
             pcfg.tp               = tp;
+            // MAGNETO_Q4_MIN_CACHE_TOKENS (default 512, 0 = off): short chats re-prefill faster than they snapshot.
+            // `kMinPrefixCaptureTokens` remains the engine's floor below that.
+            pcfg.min_unpinned_tokens = q4_parse_min_cache_tokens(std::getenv("MAGNETO_Q4_MIN_CACHE_TOKENS"));
             std::vector<HipDevice*> pdevs;
             pdevs.reserve(tp);
             for (uint32_t r = 0; r < tp; ++r) pdevs.push_back(devices_[r].get());

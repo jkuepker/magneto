@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -2138,6 +2139,58 @@ void test_short_chat_min_unpinned_tokens_property(const fs::path& root) {
 
 } // namespace
 
+// Think guard: cutting speculative prefixes must reproduce one-token decoding with the bias applied per token.
+static void test_think_guard_speculation_parity() {
+    constexpr int32_t kOpen = 1, kClose = 2;
+    // Deterministic "model": the unbiased next token is a function of the history; any positive bias closes reasoning.
+    auto model = [](const std::vector<int32_t>& h, uint32_t salt) {
+        uint32_t x = salt;
+        for (int32_t t : h) x = (x ^ uint32_t(t)) * 16777619u;
+        const uint32_t r = x % 23u;
+        return r == 0u ? kOpen : r == 1u ? kClose : int32_t(3u + r);
+    };
+    std::mt19937 rng(0x7417u);
+    for (int trial = 0; trial < 600; ++trial) {
+        const uint32_t budget = rng() % 12u, max_new = 4u + rng() % 60u, salt = uint32_t(rng());
+        std::vector<int32_t> prompt{5, 6};
+        if (trial % 2 == 0) prompt.push_back(kOpen);
+        NcThinkGuard base;
+        base.start(kOpen, kClose, budget, max_new, prompt);
+        CHECK(base.in_think == (trial % 2 == 0));
+
+        std::vector<int32_t> plain = prompt;
+        NcThinkGuard         g1    = base;
+        for (uint32_t i = 0; i < max_new; ++i) {
+            const int32_t t = g1.bias() > 0.0f ? kClose : model(plain, salt);
+            plain.push_back(t);
+            g1.observe(t);
+        }
+
+        std::vector<int32_t> spec = prompt;
+        NcThinkGuard         g2   = base;
+        while (spec.size() < plain.size()) {
+            const uint32_t K = g2.bias() > 0.0f ? 0u : rng() % 4u;
+            std::array<int32_t, 4>   g{};
+            std::vector<int32_t>     h = spec;
+            for (uint32_t j = 0; j <= K; ++j) { // verify rows with all drafts correct: only row 0 sees the bias
+                g[j] = j == 0u && g2.bias() > 0.0f ? kClose : model(h, salt);
+                h.push_back(g[j]);
+            }
+            const uint32_t a = g2.cut(g.data(), K + 1u);
+            CHECK(a >= 1u && a <= K + 1u);
+            for (uint32_t j = 0; j < a && spec.size() < plain.size(); ++j) {
+                spec.push_back(g[j]);
+                g2.observe(g[j]);
+            }
+        }
+        CHECK(spec == plain);
+    }
+    NcThinkGuard off; // never started (no thinking_budget): inert
+    CHECK(off.bias() == 0.0f);
+    const int32_t two[2] = {kOpen, 7};
+    CHECK(off.cut(two, 2u) == 2u);
+}
+
 int main() {
     const fs::path root = fs::temp_directory_path() / ("nemochonk_cpu_" + std::to_string(::getpid()));
     fs::create_directories(root);
@@ -2155,6 +2208,7 @@ int main() {
     test_sparse_w2_ieee754_property();
     test_early_reject_lm_head_property();
     test_short_chat_min_unpinned_tokens_property(root);
+    test_think_guard_speculation_parity();
 
     std::error_code ec;
     fs::remove_all(root, ec);

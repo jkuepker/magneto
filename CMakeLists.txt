@@ -309,8 +309,13 @@ magneto_add_host_library(magneto_core_hip
 # core/kernels -> magneto_kernels_common_device (.hip) + magneto_kernels_common (.cpp host wrappers)
 # -----------------------------------------------------------------------------
 magneto_add_device_library(magneto_kernels_common_device core/kernels)
+# HIP-off (host C++20) builds only: abort-on-call stand-ins so CPU tests and apps still link.
+set(_stub_dirs "")
+if(NOT MAGNETO_ENABLE_HIP)
+    set(_stub_dirs core/kernels/host_stubs)
+endif()
 magneto_add_host_library(magneto_kernels_common
-    SOURCE_DIRS core/kernels
+    SOURCE_DIRS core/kernels ${_stub_dirs}
     DEVICE_LIB magneto_kernels_common_device
     PUBLIC_DEPS magneto_core_hip
     PRIVATE_INCLUDES "${_core}/kernels"
@@ -364,8 +369,12 @@ foreach(_arch IN LISTS MAGNETO_MODEL_ARCHS)
     magneto_add_device_library(magneto_model_${_arch}_device models/${_arch}/kernels
         PRIVATE_INCLUDES "${_core}/kernels" "${_mdir}/include" "${_mdir}/kernels"
     )
+    set(_stub_dirs "")
+    if(NOT MAGNETO_ENABLE_HIP AND IS_DIRECTORY "${_mdir}/host_stubs")
+        set(_stub_dirs models/${_arch}/host_stubs)
+    endif()
     magneto_add_host_library(magneto_model_${_arch}
-        SOURCE_DIRS models/${_arch}/src
+        SOURCE_DIRS models/${_arch}/src ${_stub_dirs}
         DEVICE_LIB magneto_model_${_arch}_device
         PUBLIC_DEPS magneto_core_runtime
         PUBLIC_INCLUDES ${_pub_inc}
@@ -437,6 +446,11 @@ function(_magneto_add_test SRC TARGET_NAME SCOPE_LABEL MODULE_LABEL)
             return()
         endif()
         magneto_configure_hip_sources("${SRC}")
+    endif()
+
+    # GPU tests need the device kernels; a HIP-off build does not produce them.
+    if(NOT MAGNETO_ENABLE_HIP AND _base MATCHES "${MAGNETO_GPU_TEST_REGEX}")
+        return()
     endif()
 
     add_executable(${TARGET_NAME} "${SRC}")

@@ -23,6 +23,7 @@
 
 #include "qwen4/ple_host.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -46,6 +47,27 @@ inline constexpr uint32_t kQ4PrefixFormatVer  = 1u;
 inline constexpr uint8_t  kQ4PrefixFlagQsa    = 1u << 0;
 inline constexpr uint8_t  kQ4PrefixFlagMtp    = 1u << 1;
 inline constexpr uint8_t  kQ4PrefixFlagDFlash = 1u << 2;
+inline constexpr uint32_t kQ4DefaultMinCacheTokens = 512u;
+
+// Parses a `MAGNETO_Q4_MIN_CACHE_TOKENS` value: null / empty / invalid -> 512; "0" disables the short-chat guard.
+inline uint32_t q4_parse_min_cache_tokens(const char* raw) noexcept {
+    if (raw == nullptr) return kQ4DefaultMinCacheTokens;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (*raw < '0' || *raw > '9') return kQ4DefaultMinCacheTokens;
+    uint64_t v = 0;
+    for (; *raw >= '0' && *raw <= '9'; ++raw) {
+        v = v * 10u + uint64_t(*raw - '0');
+        if (v > UINT32_MAX) return kQ4DefaultMinCacheTokens;
+    }
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    return *raw == '\0' ? uint32_t(v) : kQ4DefaultMinCacheTokens;
+}
+
+// True when an unpinned snapshot of `token_count` tokens is too short to be worth storing. Pinned snapshots (and keys
+// already pinned, which the caller folds into `pinned`) are never skipped.
+inline bool q4_skip_short_snapshot(size_t token_count, uint32_t min_unpinned_tokens, bool pinned) noexcept {
+    return !pinned && min_unpinned_tokens > 0u && token_count < min_unpinned_tokens;
+}
 
 #pragma pack(push, 1)
 // On-disk 16 KiB-aligned header for persistent L2 Qwen4 prefix checkpoints (`<ssd_dir>/<build_fp>/<hex>.q4pc`).
@@ -81,6 +103,7 @@ struct Q4PrefixCacheConfig {
     double      max_pinned_fraction = 0.50;         // max share of each tier's budget usable by pinned entries
     Hash256     build_fp{};
     uint32_t    tp                  = 1;
+    uint32_t    min_unpinned_tokens = 0;            // > 0: skip unpinned captures shorter than this (pinned unaffected)
 };
 
 struct Q4PrefixMatch {
@@ -130,6 +153,8 @@ public:
     bool contains(std::span<const int32_t> tokens) const;
     bool is_pinned(std::span<const int32_t> tokens) const;
     bool pin(std::span<const int32_t> tokens);
+    // Unpinned captures / puts skipped by the short-chat guard.
+    uint64_t short_skips() const noexcept { return short_skips_.load(std::memory_order_relaxed); }
 
     // Captures live GPU state of `slot` at exact sequence `tokens` (`tokens.size() == pool.seq_len(slot)`).
     Status capture(uint32_t slot, std::span<const int32_t> tokens, const Qwen4StatePool& pool,
@@ -180,6 +205,8 @@ private:
     uint64_t ram_pinned_cap() const noexcept;
     uint64_t ssd_pinned_cap() const noexcept;
 
+    // Applies the short-chat guard (and counts the skip).
+    bool   skip_short(std::span<const int32_t> tokens, bool pinned);
     Status init_ssd();
     void   scan_existing_ssd_dir();
     Status write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, bool pinned, uint64_t* out_file_bytes);
@@ -218,6 +245,7 @@ private:
     uint64_t                                                        ssd_pinned_bytes_   = 0;
     uint64_t                                                        ssd_direct_opens_   = 0;
     uint64_t                                                        ssd_buffered_opens_ = 0;
+    std::atomic<uint64_t>                                           short_skips_{0};
 };
 
 } // namespace magneto::qwen4

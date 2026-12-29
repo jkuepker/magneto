@@ -17,6 +17,8 @@
 #include "magneto/model.hpp"
 #include "magneto/types.hpp"
 
+#include "armature/tokenizer.hpp" // compute_think_guard_bias
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -713,5 +715,66 @@ inline uint32_t nc_combine_early_reject_active_rows(
     }
     return K_drafts + 1u;
 }
+
+// =========================================================================================================
+// 6. Think guard — soft-landing `[/THINK]` bias for requests with an explicit `thinking_budget`
+// =========================================================================================================
+// Tracks the reasoning tokens of one request. The bias depends only on the tokens accepted so far, so applying it on
+// one-token decoding and cutting a speculative prefix before the first row that needs it (`cut`) yields the same
+// greedy token stream with and without speculation.
+struct NcThinkGuard {
+    int32_t  open_id    = -1; // [THINK]
+    int32_t  close_id   = -1; // [/THINK]
+    uint32_t budget     = 0;
+    uint32_t max_tokens = 0;
+    uint32_t used       = 0;  // reasoning tokens so far (all blocks of this request)
+    bool     enabled    = false;
+    bool     in_think   = false;
+
+    // Enables the guard; a prompt whose last think control token is `[THINK]` starts inside reasoning.
+    void start(int32_t open, int32_t close, uint32_t thinking_budget, uint32_t max_new,
+               std::span<const int32_t> prompt) noexcept {
+        *this      = NcThinkGuard{};
+        open_id    = open;
+        close_id   = close;
+        budget     = thinking_budget;
+        max_tokens = max_new;
+        enabled    = open >= 0 && close >= 0;
+        for (size_t i = prompt.size(); enabled && i-- > 0u;) {
+            if (prompt[i] == close_id) break;
+            if (prompt[i] == open_id) {
+                in_think = true;
+                used     = uint32_t(prompt.size() - 1u - i);
+                break;
+            }
+        }
+    }
+
+    void observe(int32_t tok) noexcept {
+        if (!enabled) return;
+        if (in_think) {
+            if (tok == close_id) in_think = false;
+            else ++used;
+        } else if (tok == open_id) {
+            in_think = true;
+        }
+    }
+
+    // `[/THINK]` logit bias for the next sampled token (0 = leave sampling untouched).
+    float bias() const noexcept {
+        return enabled && in_think ? armature::compute_think_guard_bias(used, budget, max_tokens) : 0.0f;
+    }
+
+    // Longest prefix of `g[0 .. n)` whose rows 1.. were all picked correctly without bias (row 0 is sampled with it).
+    uint32_t cut(const int32_t* g, uint32_t n) const noexcept {
+        if (!enabled) return n;
+        NcThinkGuard next = *this;
+        for (uint32_t j = 1u; j < n; ++j) {
+            next.observe(g[j - 1u]);
+            if (next.bias() > 0.0f) return j;
+        }
+        return n;
+    }
+};
 
 } // namespace magneto::nemochonk
