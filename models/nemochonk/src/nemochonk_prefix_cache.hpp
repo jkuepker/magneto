@@ -36,8 +36,13 @@
 
 namespace magneto::nemochonk {
 
-inline constexpr char     kNcPrefixMagic[4]  = {'N', 'C', 'P', 'C'};
-inline constexpr uint32_t kNcPrefixFormatVer = 1u;
+inline constexpr char     kNcPrefixMagic[4]          = {'N', 'C', 'P', 'C'};
+inline constexpr uint32_t kNcPrefixFormatVer         = 1u;
+inline constexpr uint32_t kNcDefaultMinCacheTokens   = 512u;
+
+// Reads `MAGNETO_NC_MIN_CACHE_TOKENS` (or `env_override` when non-null). Default 512; "0" disables the short-chat
+// unpinned snapshot guard; invalid strings fall back to 512.
+uint32_t nc_min_cache_tokens_from_env(const char* env_override = nullptr) noexcept;
 
 #pragma pack(push, 1)
 // On-disk 16 KiB header of `<ssd_dir>/<build_fp hex>/<key hex>.ncpc`; the payload follows, padded to 16 KiB.
@@ -69,6 +74,7 @@ struct NcPrefixCacheConfig {
     uint32_t    tp                  = 1;
     bool        kv_fp8              = false;
     uint32_t    mtp_layer           = UINT32_MAX;  // DSA layer index of the MTP KV (UINT32_MAX = no MTP)
+    uint32_t    min_unpinned_tokens = 0;           // > 0: skip unpinned captures shorter than this (pinned unaffected)
 };
 
 struct NcPrefixMatch {
@@ -91,6 +97,7 @@ struct NcPrefixCacheStats {
     uint64_t ssd_writes       = 0;   // entry files written
     uint64_t ram_pinned_bytes = 0;
     uint64_t ssd_pinned_bytes = 0;
+    uint64_t short_skips      = 0;   // unpinned captures skipped because token_count < min_unpinned_tokens
 };
 
 class NemoChonkPrefixCache {
@@ -158,6 +165,7 @@ private:
 
     uint64_t    ram_pinned_cap() const noexcept;
     uint64_t    ssd_pinned_cap() const noexcept;
+    bool        should_skip_short(std::span<const int32_t> tokens, bool pinned) const noexcept;
     Status      init_ssd();
     void        scan_ssd_dir();
     std::string ssd_path(const Hash256& key) const;

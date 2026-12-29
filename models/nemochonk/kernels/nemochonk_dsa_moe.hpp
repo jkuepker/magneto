@@ -104,6 +104,9 @@ bool nc_moe_dedup_w5_enabled() noexcept;
 void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept;
 bool nc_dsa_cutoff_1pass_enabled() noexcept;
 void nc_set_dsa_cutoff_1pass_override_for_test(int mode) noexcept;
+//   MAGNETO_NC_SPARSE_W2        (default 1; "0" disables exact ReLU^2 activation-sparse Stage-2 W2)
+bool nc_sparse_w2_enabled() noexcept;
+void nc_set_sparse_w2_override_for_test(int mode) noexcept;
 
 // out[i] = bf16(pow(max(0.0f, clamp_scale * tanhf(f32(in[i]) / clamp_scale)), 2))   (clamp_scale > 0)
 Status launch_clamped_relu2_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out_bf16, uint64_t num_elems,

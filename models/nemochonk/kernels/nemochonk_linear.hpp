@@ -55,9 +55,10 @@ struct NcGemvSeg {
 };
 
 // Requires 1 <= M <= 16, K % 16 == 0, 1 <= nseg <= kNcGemvMaxSegs; x / w 16 B aligned, out 2 B (BF16) / 4 B (F32).
-// The launch x may be invalid when every segment brings its own.
+// The launch x may be invalid when every segment brings its own. When `active_rows_u32` is valid (4 B aligned U32 on
+// device), rows `m >= *active_rows_u32` are skipped uniformly on device (HipGraph-safe Early-Reject lm_head clamping).
 Status launch_nc_gemv(HipStream& stream, DeviceView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
-                      uint32_t nseg);
+                      uint32_t nseg, DeviceView active_rows_u32 = {});
 
 // ---- Residual adds (single-stream MTP layer) ------------------------------------------------------------------------
 // out[i] = bf16_rne(f32(a[i]) + (f32(b[i]) + f32(c[i])))   (c invalid: out[i] = bf16_rne(f32(a[i]) + f32(b[i])))
@@ -68,9 +69,36 @@ Status launch_nc_add_bf16(HipStream& stream, DeviceView a_bf16, DeviceView b_bf1
 // ---- Device greedy argmax ---------------------------------------------------------------------------------------
 // Per row r < rows of logits_f32 [rows, ld] (first `cols` entries): (id, value) of the maximum with NaN treated as -inf
 // and the LOWEST index winning ties (an all -inf / NaN row returns id 0, value -inf). out_ids I32 [rows],
-// out_vals F32 [rows]. One 512-thread block per row.
+// out_vals F32 [rows]. One 512-thread block per row. When `active_rows_u32` is valid (4 B aligned U32 on device),
+// blocks with `row >= *active_rows_u32` write `(id = 0, val = -inf)` and early-exit without reading `logits_f32`.
 Status launch_nc_argmax_f32(HipStream& stream, DeviceView logits_f32, uint32_t rows, uint32_t cols, uint32_t ld,
-                            DeviceView out_ids_i32, DeviceView out_vals_f32);
+                            DeviceView out_ids_i32, DeviceView out_vals_f32, DeviceView active_rows_u32 = {});
+
+// ---- [W6 Research] HipGraph-Safe 0-Bit-Exact Speculative Prefix Early-Rejection lm_head -------------------------
+// Zero extra weight VRAM, 0% overflow, 100.00000% 0-bit-diff greedy equivalence (`spec=off == spec=mtp`).
+// During greedy (`T == 0`) MTP verification of `R = 1 + K_drafts` rows (`1 <= R <= 4`), evaluates up to
+// `kNcEarlyRejectMaxSeeds` (64) seed vocab IDs plus `draft_ids[0 .. R - 2]` across rows `m = 0 .. R - 2` using the
+// exact `launch_nc_gemv` FP8 / BF16 FMA & butterfly order.
+//   * If `out_summary_u4` is valid (>= 64 B, 16 B aligned): writes `uint4[4]` per-rank summary
+//     `{best_seed_global_id, bits(best_seed_val), owned_draft_global_id, bits(draft_val)}` for `m = 0..3`.
+//   * If `out_active_rows_u32` is valid (>= 4 B, 4 B aligned): directly writes `*out_active_rows_u32 = m_first + 1`
+//     (`1 <= active_rows <= R`), where `m_first` is the first row `m < R - 1` whose draft token is beaten by a seed
+//     token (`val > draft_val || (val == draft_val && seed_gid < draft_gid)`) or out of `[vocab_begin, +V_local)`.
+// On TP = 2, pass `out_summary_u4` into `launch_nc_p2p_early_reject_2rank` to combine both shards over P2P.
+inline constexpr uint32_t kNcEarlyRejectMaxRows      = 4u;
+inline constexpr uint32_t kNcEarlyRejectMaxSeeds     = 64u;
+inline constexpr uint32_t kNcEarlyRejectMaxK         = 4096u;
+inline constexpr uint32_t kNcEarlyRejectSummaryBytes = 64u;
+
+// MAGNETO_NC_EARLY_REJECT_LM (default 1; "0" disables). Test override: -1 = env / default, 0 = off, other = on.
+bool nc_early_reject_lm_enabled() noexcept;
+void nc_set_early_reject_lm_override_for_test(int mode) noexcept;
+
+Status launch_nc_lmhead_early_reject_seed(HipStream& stream, DeviceView x_bf16, uint32_t R, uint32_t K,
+                                          DeviceView w_lm, DeviceView w_scale_f32, uint32_t vocab_begin,
+                                          uint32_t V_local, DeviceView draft_ids_i32, DeviceView seed_ids_i32,
+                                          uint32_t num_seeds, DeviceView out_summary_u4,
+                                          DeviceView out_active_rows_u32);
 
 // ---- [W5] Rigorous FP8 HeadScreen (greedy argmax over a per-row FP8 lm_head) -------------------------------------
 // Result contract: out_ids I32 [M] / out_vals F32 [M] are bit-identical to launch_nc_gemv(FP8 lm_head, out_f32) +

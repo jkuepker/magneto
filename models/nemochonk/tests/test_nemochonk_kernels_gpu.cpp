@@ -2410,6 +2410,7 @@ void test_mtp(Gpu& g0, Gpu* g1) {
 #include "test_nc_w5_trunk_fp8.inc"    // FILE scope: includes nemochonk_trunk_wmma.hpp, then reopens anonymous namespace
 #include "test_nc_w6_headscreen_4b.inc" // FILE scope: includes nemochonk_head_screen_4b.hpp, then reopens anonymous namespace
 #include "test_nc_w6_prefill_wmma.inc"  // FILE scope: includes nemochonk_trunk_w6_wmma.hpp, then reopens anonymous namespace
+#include "test_nc_w6_research.inc"      // FILE scope: Sparse-W2, Early-Reject lm_head, Short-Chat snapshot guard
 
 int main() {
     Gpu    g0;
@@ -2458,6 +2459,7 @@ int main() {
         {"nc_w6_headscreen_4b", [&] { test_nc_w6_headscreen_4b(g0); }},
         {"nc_w6_prefill_wmma", [&] { test_nc_w6_prefill_wmma(g0); }},
         {"nc_dsa_cutoff", [&] { test_nc_dsa_cutoff(g0); }},
+        {"nc_w6_research", [&] { test_nc_w6_research(g0, g1p); }},
     };
     for (const Case& c : cases) {
         (void)g0.dev->set_current();

@@ -576,4 +576,142 @@ inline Status nc_gather_host_embed_rows(std::span<const int32_t> ids, const uint
     return Status::Ok();
 }
 
+// =========================================================================================================
+// 6. Speculative Prefix Early-Rejection lm_head seed population & CPU sharded reference model
+// =========================================================================================================
+inline constexpr uint32_t kNcSpecEarlyRejectSeeds = 64u;
+
+// Populates `out_seeds` (typically 64 entries) with unique global vocab IDs in `[0, vocab_size)` prioritized by:
+//   1. Draft tokens `verify_tokens[1 .. R - 1]` and anchor `verify_tokens[0]`
+//   2. Recent prompt/output tokens (newest first)
+//   3. High-frequency Tekken v15 control, ASCII single-byte (`1000 + byte`), and top BPE merge tokens (`1256..`)
+//   4. Lowest valid token IDs `0, 1, 2, ...`
+// Unused trailing slots (when `vocab_size < out_seeds.size()`) are padded with `-1`. Returns unique seed count.
+inline uint32_t nc_populate_early_reject_seeds(std::span<const int32_t> verify_tokens,
+                                               std::span<const int32_t> recent_tokens, uint32_t vocab_size,
+                                               std::span<int32_t> out_seeds) noexcept {
+    if (out_seeds.empty()) return 0u;
+    if (vocab_size == 0u) {
+        std::fill(out_seeds.begin(), out_seeds.end(), -1);
+        return 0u;
+    }
+    const size_t cap   = out_seeds.size();
+    size_t       count = 0u;
+    auto push_unique   = [&](int32_t id) noexcept {
+        if (count >= cap || id < 0 || static_cast<uint32_t>(id) >= vocab_size) return;
+        for (size_t i = 0; i < count; ++i) {
+            if (out_seeds[i] == id) return;
+        }
+        out_seeds[count++] = id;
+    };
+
+    // 1. Draft tokens first, then anchor.
+    for (size_t i = 1; i < verify_tokens.size() && count < cap; ++i) push_unique(verify_tokens[i]);
+    if (!verify_tokens.empty() && count < cap) push_unique(verify_tokens[0]);
+
+    // 2. Recent prompt / output context tokens (most recent first).
+    for (size_t i = recent_tokens.size(); i > 0u && count < cap; --i) push_unique(recent_tokens[i - 1u]);
+
+    // 3. High-frequency Tekken v15 control + ASCII single-byte + common BPE merge tokens.
+    static constexpr std::array<int32_t, 52> kCommonTekkenIds = {
+        kTokEos,       kTokToolCalls, 32 /* [ARGS] */, 35 /* [THINK] */, 36 /* [/THINK] */, kTokInstEnd,
+        1010 /* \n */, 1032 /* ' ' */, 1009 /* \t */, 1046 /* . */, 1044 /* , */, 1058 /* : */,
+        1059 /* ; */,  1034 /* " */,   1039 /* ' */,  1040 /* ( */, 1041 /* ) */, 1091 /* [ */,
+        1093 /* ] */,  1123 /* { */,   1125 /* } */,  1045 /* - */, 1095 /* _ */, 1047 /* / */,
+        1061 /* = */,  1048 /* 0 */,   1049 /* 1 */,  1050 /* 2 */, 1051 /* 3 */, 1052 /* 4 */,
+        1053 /* 5 */,  1054 /* 6 */,   1055 /* 7 */,  1056 /* 8 */, 1057 /* 9 */, 1101 /* e */,
+        1116 /* t */,  1097 /* a */,   1111 /* o */,  1105 /* i */, 1110 /* n */, 1115 /* s */,
+        1114 /* r */,  1256,           1257,          1258,         1259,         1260,
+        1261,          1262,           1263,          1264,
+    };
+    for (int32_t id : kCommonTekkenIds) {
+        if (count >= cap) break;
+        push_unique(id);
+    }
+
+    // 4. Lowest valid vocabulary IDs.
+    for (uint32_t id = 0u; id < vocab_size && count < cap; ++id) push_unique(static_cast<int32_t>(id));
+
+    for (size_t i = count; i < cap; ++i) out_seeds[i] = -1;
+    return static_cast<uint32_t>(count);
+}
+
+// Per-rank 4-row Early-Reject summary matching the 64 B (`uint4[4]`) device wire layout of
+// `k_nc_lmhead_early_reject_seed` and `k_nc_p2p_early_reject`.
+struct NcEarlyRejectRowSummary {
+    uint32_t best_seed_gid = 0xFFFFFFFFu;
+    float    best_seed_val = -std::numeric_limits<float>::infinity();
+    uint32_t draft_gid     = 0xFFFFFFFFu;
+    float    draft_val     = -std::numeric_limits<float>::infinity();
+};
+
+inline bool nc_early_reject_better(float v, uint32_t gid, float bv, uint32_t bgid) noexcept {
+    if (gid == 0xFFFFFFFFu) return false;
+    if (bgid == 0xFFFFFFFFu) return true;
+    return v > bv || (v == bv && gid < bgid);
+}
+
+// Evaluates one TP shard `[vocab_begin, vocab_begin + V_local)` over `R = 1 + K_drafts` rows (`1 <= R <= 4`),
+// matching `k_nc_lmhead_early_reject_seed` bit-for-bit given exact row-logit accessor `logit_at(m, global_id)`.
+template <class LogitFn>
+inline std::array<NcEarlyRejectRowSummary, 4> nc_eval_early_reject_shard(
+    uint32_t R, uint32_t vocab_begin, uint32_t V_local, std::span<const int32_t> draft_ids,
+    std::span<const int32_t> seed_ids, LogitFn&& logit_at) {
+    std::array<NcEarlyRejectRowSummary, 4> out{};
+    if (R <= 1u) return out;
+    const uint32_t K_drafts = std::min<uint32_t>(R - 1u, 3u);
+    auto consider_seed      = [&](uint32_t m, uint32_t gid) {
+        const float v = nc_sane_logit(logit_at(m, gid));
+        if (nc_early_reject_better(v, gid, out[m].best_seed_val, out[m].best_seed_gid)) {
+            out[m].best_seed_val = v;
+            out[m].best_seed_gid = gid;
+        }
+    };
+    for (int32_t raw : seed_ids) {
+        if (raw < 0) continue;
+        const uint32_t gid = static_cast<uint32_t>(raw);
+        if (gid < vocab_begin || gid >= vocab_begin + V_local) continue;
+        for (uint32_t m = 0; m < K_drafts; ++m) consider_seed(m, gid);
+    }
+    for (uint32_t dm = 0; dm < K_drafts && dm < draft_ids.size(); ++dm) {
+        const int32_t raw = draft_ids[dm];
+        if (raw < 0) continue;
+        const uint32_t gid = static_cast<uint32_t>(raw);
+        if (gid < vocab_begin || gid >= vocab_begin + V_local) continue;
+        for (uint32_t m = 0; m < K_drafts; ++m) consider_seed(m, gid);
+        out[dm].draft_gid = gid;
+        out[dm].draft_val = nc_sane_logit(logit_at(dm, gid));
+    }
+    return out;
+}
+
+// Combines 1 or 2 shard summaries into `active_rows = m_first_reject + 1` (`1 <= active_rows <= R`),
+// matching `k_nc_lmhead_early_reject_seed` (TP=1) and `k_nc_p2p_early_reject` (TP=2) bit-for-bit.
+inline uint32_t nc_combine_early_reject_active_rows(
+    uint32_t R, std::span<const std::array<NcEarlyRejectRowSummary, 4>> shards) noexcept {
+    if (R <= 1u) return 1u;
+    const uint32_t K_drafts = std::min<uint32_t>(R - 1u, 3u);
+    for (uint32_t m = 0; m < K_drafts; ++m) {
+        uint32_t gbi = 0xFFFFFFFFu;
+        float    gbv = -std::numeric_limits<float>::infinity();
+        uint32_t gdi = 0xFFFFFFFFu;
+        float    gdv = -std::numeric_limits<float>::infinity();
+        for (const auto& sh : shards) {
+            const NcEarlyRejectRowSummary& r = sh[m];
+            const float                    sv = nc_sane_logit(r.best_seed_val);
+            if (r.best_seed_gid != 0xFFFFFFFFu && nc_early_reject_better(sv, r.best_seed_gid, gbv, gbi)) {
+                gbi = r.best_seed_gid;
+                gbv = sv;
+            }
+            if (gdi == 0xFFFFFFFFu && r.draft_gid != 0xFFFFFFFFu) {
+                gdi = r.draft_gid;
+                gdv = nc_sane_logit(r.draft_val);
+            }
+        }
+        const bool better = (gbi != 0xFFFFFFFFu && gbi != gdi) && nc_early_reject_better(gbv, gbi, gdv, gdi);
+        if (gdi == 0xFFFFFFFFu || better) return m + 1u;
+    }
+    return K_drafts + 1u;
+}
+
 } // namespace magneto::nemochonk

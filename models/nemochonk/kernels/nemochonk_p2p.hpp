@@ -105,4 +105,14 @@ Status launch_nc_p2p_argmax_2rank(HipStream& stream, k_p2p::P2PAllReduceState& a
                                   DeviceView local_vals_f32, DeviceView out_global_ids_i32, uint32_t num_rows,
                                   uint32_t vocab_local);
 
+// ---- (d) TP = 2 vocab-sharded Early-Reject lm_head summary exchange ---------------------------------------------------
+// Exchanges the 64 B (`uint4[4]`) per-rank seed/draft summary produced by `launch_nc_lmhead_early_reject_seed` over the
+// MAIN P2P channel (fixed grid = ar.num_blocks, lockstep parity with launch_p2p_allreduce / launch_nc_p2p_argmax_2rank;
+// zero hipEvent nodes, HipGraph-capturable). Combines rank 0 and rank 1 in fixed rank order on both GPUs and writes
+// `*out_active_rows_u32 = m_first_reject + 1` (`1 <= active_rows <= R`, identical on both ranks). On spin timeout sets
+// the state's error word and writes `*out_active_rows_u32 = R` (safe full-verify fallback).
+inline constexpr uint32_t kNcP2PEarlyRejectMaxRows = 4u;
+Status launch_nc_p2p_early_reject_2rank(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView local_summary_u4,
+                                        DeviceView out_active_rows_u32, uint32_t R);
+
 } // namespace magneto::nemochonk

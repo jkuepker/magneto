@@ -466,6 +466,8 @@ struct NemoChonkGraphMetrics {
     uint64_t mtp_rows               = 0;   // MTP layer rows (catch-up + drafts)
     uint64_t mtp_graph_steps        = 0;   // mtp_forward calls on a HipGraph-eligible (uniform) shape
     uint64_t rows_exact_steps       = 0;   // forwards on the rows-exact path (decode / verify)
+    bool     early_reject_lm_enabled = false;
+    uint64_t early_reject_steps     = 0;   // greedy MTP verify forwards using Early-Reject lm_head
     bool     trunk_fp8              = false;
     bool     lm_head_fp8            = false;
     uint64_t fp8_weight_bytes_per_rank   = 0;  // FP8 q + scales allocated (rank 0)

@@ -527,6 +527,104 @@ __global__ __launch_bounds__(kArgmaxMaxThr) void k_nc_p2p_argmax(NcArgmaxParams 
 }
 
 // =====================================================================================================================
+// (d) Main-channel 2-rank Early-Reject lm_head summary exchange (64 B = 4 x uint4).
+//     Grid = ar.num_blocks (every block handshakes -> seq[b] and parity stay in lockstep with all main-channel ops).
+//     Block 0 threads 0..3 push local_summary[0..3] (`{best_seed_gid, bits(best_seed_val), draft_gid, bits(draft_val)}`)
+//     to peer.recv[parity][0..3], wait for peer, combine rank-0 and rank-1 summaries in fixed rank order across all
+//     lanes of wave 0, and write `*out_active_rows = m_first_reject + 1` (`1 <= active_rows <= R`) identically on both
+//     GPUs. Zero hipEvent nodes -> 100% paired-HipGraph capturable.
+// =====================================================================================================================
+struct NcEarlyRejectP2PParams {
+    const uint4*   local_summary;
+    uint32_t*      out_active_rows;
+    uint8_t*       peer_recv;    // peer.recv (main channel base)
+    const uint8_t* local_recv;
+    uint64_t*      peer_flags;   // bank 0
+    uint64_t*      local_flags;
+    uint64_t*      seq;          // seq[kP2PMaxBlocks]
+    uint32_t*      err;
+    uint64_t       slot_bytes;
+    uint64_t       spin_limit;
+    uint32_t       spin_sleep;
+    uint32_t       rank;
+    uint32_t       rows;         // R in [1, 4]
+};
+
+__global__ __launch_bounds__(kArgmaxMaxThr) void k_nc_p2p_early_reject(NcEarlyRejectP2PParams p) {
+    const uint32_t b      = blockIdx.x;
+    const uint32_t tid    = threadIdx.x;
+    const uint64_t epoch  = p.seq[b] + 1u;  // uniform; read by every wave before the barrier
+    const uint64_t parity = epoch & 1u;
+    const bool     push   = b == 0u && tid < 4u;
+
+    // ---- 1. push 64 B summary (block 0, threads 0..3) ----
+    uint4 lv = make_uint4(0xFFFFFFFFu, 0xFF800000u, 0xFFFFFFFFu, 0xFF800000u);
+    if (push) {
+        lv = p.local_summary[tid];
+        reinterpret_cast<uint4*>(p.peer_recv + parity * p.slot_bytes)[tid] = lv;
+    }
+    // ---- 2. release + LDS-only barrier ----
+    nc_pin_epoch(epoch);
+    nc_release_system_then_lds_barrier();
+    // ---- 3. signal + advance seq[b] ----
+    if (tid == 0u) {
+        uint64_t* const flag = p.peer_flags + (parity * kP2PMaxBlocks + b) * kP2PFlagStrideU64;
+        __hip_atomic_store(flag, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[b] = epoch;
+    }
+    // ---- 4. wait (every wave acquires for itself); safe fallback to R on timeout ----
+    uint64_t* const lflag = p.local_flags + (parity * kP2PMaxBlocks + b) * kP2PFlagStrideU64;
+    if (!nc_wait_flag(lflag, epoch, p.spin_limit, p.spin_sleep, p.err)) {
+        if (b == 0u && tid == 0u) *p.out_active_rows = p.rows;
+        return;
+    }
+    if (b != 0u || (tid >> 5) != 0u) return;  // wave 0 of block 0 combines uniformly
+
+    const uint32_t K_drafts = p.rows > 1u ? (p.rows - 1u) : 0u;
+    if (K_drafts == 0u) {
+        if (tid == 0u) *p.out_active_rows = 1u;
+        return;
+    }
+
+    bool rej = false;
+    if (tid < K_drafts) {
+        const uint4 pv = reinterpret_cast<const uint4*>(p.local_recv + parity * p.slot_bytes)[tid];
+        const bool  r0 = p.rank == 0u;
+        const uint4 s0 = r0 ? lv : pv;  // rank 0 summary
+        const uint4 s1 = r0 ? pv : lv;  // rank 1 summary
+
+        uint32_t gbi = s0.x;
+        float    gbv = __uint_as_float(s0.y);
+        gbv          = (gbv != gbv) ? -__builtin_inff() : gbv;
+        const uint32_t bi1 = s1.x;
+        float          bv1 = __uint_as_float(s1.y);
+        bv1                = (bv1 != bv1) ? -__builtin_inff() : bv1;
+        if (bi1 != 0xFFFFFFFFu && (gbi == 0xFFFFFFFFu || bv1 > gbv || (bv1 == gbv && bi1 < gbi))) {
+            gbi = bi1;
+            gbv = bv1;
+        }
+
+        uint32_t gdi = 0xFFFFFFFFu;
+        float    gdv = -__builtin_inff();
+        if (s0.z != 0xFFFFFFFFu) {
+            gdi = s0.z;
+            gdv = __uint_as_float(s0.w);
+            gdv = (gdv != gdv) ? -__builtin_inff() : gdv;
+        } else if (s1.z != 0xFFFFFFFFu) {
+            gdi = s1.z;
+            gdv = __uint_as_float(s1.w);
+            gdv = (gdv != gdv) ? -__builtin_inff() : gdv;
+        }
+
+        const bool better = (gbi != 0xFFFFFFFFu && gbi != gdi) && (gbv > gdv || (gbv == gdv && gbi < gdi));
+        rej               = (gdi == 0xFFFFFFFFu) || better;
+    }
+    const uint32_t rmask   = static_cast<uint32_t>(__ballot(rej ? 1 : 0));
+    const uint32_t m_first = (rmask != 0u) ? static_cast<uint32_t>(__builtin_ctz(rmask)) : K_drafts;
+    if (tid == 0u) *p.out_active_rows = m_first + 1u;
+}
+
+// =====================================================================================================================
 // Host helpers
 // =====================================================================================================================
 Status nc_hip(hipError_t err, const char* op) {
@@ -878,6 +976,48 @@ Status launch_nc_p2p_argmax_2rank(HipStream& stream, k_p2p::P2PAllReduceState& a
     const uint32_t threads = ar.num_blocks == 1u ? kArgmaxMaxThr : 256u;
     NcScopedDevice guard(ar.device_id);  // core ScopedDevice pattern: launch with the state's device current
     hipLaunchKernelGGL(k_nc_p2p_argmax, dim3(ar.num_blocks), dim3(threads), 0, nc_native(stream), prm);
+    return nc_hip(hipGetLastError(), fn);
+}
+
+// =====================================================================================================================
+// (d) Early-Reject lm_head summary exchange
+// =====================================================================================================================
+Status launch_nc_p2p_early_reject_2rank(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView local_summary_u4,
+                                        DeviceView out_active_rows_u32, uint32_t R) {
+    constexpr const char* fn = "launch_nc_p2p_early_reject_2rank";
+    if (R == 0u) return Status::Ok();  // symmetric no-op
+    if (Status s = nc_check_state(fn, stream, ar); !s.ok()) return s;
+    if (ar.num_blocks == 0u || ar.num_blocks > kP2PMaxBlocks) return nc_bad(fn, "state num_blocks out of range");
+    if (R > kNcP2PEarlyRejectMaxRows) return nc_bad(fn, "R must be in [1, 4]");
+    if (ar.slot_bytes < 64u) return nc_bad(fn, "64 B summary exceeds the state's slot_bytes");
+    if (!nc_fits(local_summary_u4, 64u) || !nc_fits(out_active_rows_u32, 4u)) {
+        return nc_bad(fn, "views too small (need 64 B summary, 4 B out_active_rows)");
+    }
+    if (!nc_a16(local_summary_u4.dev_ptr) || !nc_a4(out_active_rows_u32.dev_ptr)) {
+        return nc_bad(fn, "alignment (local_summary 16 B, out_active_rows 4 B) required");
+    }
+    if (nc_overlap(local_summary_u4.dev_ptr, 64u, out_active_rows_u32.dev_ptr, 4u)) {
+        return nc_bad(fn, "out_active_rows must not overlap local_summary");
+    }
+
+    NcEarlyRejectP2PParams prm{};
+    prm.local_summary   = static_cast<const uint4*>(local_summary_u4.dev_ptr);
+    prm.out_active_rows = static_cast<uint32_t*>(out_active_rows_u32.dev_ptr);
+    prm.peer_recv       = static_cast<uint8_t*>(ar.peer_recv.dev_ptr);
+    prm.local_recv      = static_cast<const uint8_t*>(ar.recv.dev_ptr());
+    prm.peer_flags      = static_cast<uint64_t*>(ar.peer_flags.dev_ptr);
+    prm.local_flags     = static_cast<uint64_t*>(ar.flags.dev_ptr());
+    prm.seq             = static_cast<uint64_t*>(ar.ctrl.dev_ptr());
+    prm.err             = nc_err_word(ar);
+    prm.slot_bytes      = ar.slot_bytes;
+    prm.spin_limit      = ar.spin_limit;
+    prm.spin_sleep      = k_p2p::p2p_spin_sleep();
+    prm.rank            = static_cast<uint32_t>(ar.rank);
+    prm.rows            = R;
+
+    const uint32_t threads = ar.num_blocks == 1u ? kArgmaxMaxThr : 256u;
+    NcScopedDevice guard(ar.device_id);
+    hipLaunchKernelGGL(k_nc_p2p_early_reject, dim3(ar.num_blocks), dim3(threads), 0, nc_native(stream), prm);
     return nc_hip(hipGetLastError(), fn);
 }
 

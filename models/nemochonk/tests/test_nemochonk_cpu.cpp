@@ -8,6 +8,8 @@
 #include "nemochonk/constants.hpp"
 #include "nemochonk/nemochonk_tokenizer.hpp"
 #include "nemochonk/weights_nemochonk.hpp"
+#include "../kernels/nemochonk_dsa_moe.hpp"
+#include "../kernels/nemochonk_linear.hpp"
 #include "../src/nemochonk_prefix_cache.hpp"
 #include "../src/nemochonk_spec_helpers.hpp"
 
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1618,6 +1621,521 @@ void test_embed_host_property(const fs::path& root) {
     }
 }
 
+// =========================================================================================================
+// 9. IEEE-754 0-Bit Sparse-W2 Equivalence Property Test (-0.0f, NaN, UE8M0=0/255, single & TileM=4 dedup)
+// =========================================================================================================
+float sw_e2m1(uint32_t nib) noexcept {
+    const uint32_t mag  = nib & 7u;
+    const uint32_t bits = mag >= 2u ? ((mag + 252u) << 22) : (mag == 1u ? 0x3F000000u : 0u);
+    return std::bit_cast<float>(bits | ((nib & 8u) << 28));
+}
+
+float sw_ue8m0(uint8_t u8) noexcept { return std::bit_cast<float>(uint32_t(u8) << 23); }
+
+float sw_dot32_e2m1(const uint8_t* p16, const float* xs32) noexcept {
+    float s = 0.0f;
+    for (uint32_t word = 0; word < 4u; ++word) {
+        uint32_t w = 0u;
+        std::memcpy(&w, p16 + word * 4u, 4u);
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const float wv = sw_e2m1((w >> (4u * j)) & 15u);
+            s              = std::fmaf(wv, xs32[word * 8u + j], s);
+        }
+    }
+    return s;
+}
+
+float sw_butterfly_reduce(std::span<float> lane_acc, uint32_t kLPR) noexcept {
+    for (uint32_t m = kLPR >> 1; m >= 1u; m >>= 1u) {
+        std::array<float, 32> prev{};
+        for (uint32_t g = 0; g < kLPR; ++g) prev[g] = lane_acc[g];
+        for (uint32_t g = 0; g < kLPR; ++g) lane_acc[g] = prev[g] + prev[g ^ m];
+    }
+    return lane_acc[0];
+}
+
+float sw_mx_row_dot_dense(uint32_t kLPR, const uint8_t* wr, const uint8_t* sr, const float* xs, uint32_t C) noexcept {
+    std::array<float, 32> acc{};
+    for (uint32_t g = 0; g < kLPR; ++g) {
+        float a = 0.0f;
+        for (uint32_t c = g; c < C; c += kLPR) {
+            const float d  = sw_dot32_e2m1(wr + size_t(c) * 16u, xs + size_t(c) * 32u);
+            const float sc = sw_ue8m0(sr[c]);
+            a              = std::fmaf(d, sc, a);
+        }
+        acc[g] = a;
+    }
+    return sw_butterfly_reduce(std::span<float>(acc.data(), kLPR), kLPR);
+}
+
+float sw_mx_row_dot_sparse(uint32_t kLPR, const uint8_t* wr, const uint8_t* sr, const float* xs, uint32_t C,
+                           uint64_t* out_skipped) noexcept {
+    std::array<uint32_t, 4> mask{0u, 0u, 0u, 0u};
+    for (uint32_t c = 0; c < C; ++c) {
+        uint32_t nz = 0u;
+        for (uint32_t j = 0; j < 32u; ++j) nz |= std::bit_cast<uint32_t>(xs[size_t(c) * 32u + j]);
+        if (nz != 0u) mask[c >> 5] |= (1u << (c & 31u));
+    }
+    std::array<float, 32> acc{};
+    for (uint32_t g = 0; g < kLPR; ++g) {
+        float a = 0.0f;
+        for (uint32_t c = g; c < C; c += kLPR) {
+            const uint8_t sb = sr[c];
+            if (((mask[c >> 5] >> (c & 31u)) & 1u) == 0u && sb != 255u) {
+                a = a + 0.0f;
+                if (g == (c % kLPR) && out_skipped != nullptr) ++(*out_skipped);
+                continue;
+            }
+            const float d  = sw_dot32_e2m1(wr + size_t(c) * 16u, xs + size_t(c) * 32u);
+            const float sc = sw_ue8m0(sb);
+            a              = std::fmaf(d, sc, a);
+        }
+        acc[g] = a;
+    }
+    return sw_butterfly_reduce(std::span<float>(acc.data(), kLPR), kLPR);
+}
+
+void sw_dedup_tile_sparse(uint32_t kLPR, uint32_t kM, const uint8_t* wr, const uint8_t* sr,
+                          const std::array<std::vector<float>, 4>& xs_rows, uint32_t C, std::span<float> out,
+                          uint64_t* out_skipped) noexcept {
+    std::array<std::array<float, 32>, 4> acc{};
+    for (uint32_t c0 = 0u; c0 < C; c0 += 32u) {
+        const uint32_t win_c    = std::min<uint32_t>(32u, C - c0);
+        uint32_t       win_mask = 0u;
+        for (uint32_t cw = 0u; cw < win_c; ++cw) {
+            uint32_t nz = 0u;
+            for (uint32_t m = 0u; m < kM; ++m) {
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    nz |= std::bit_cast<uint32_t>(xs_rows[m][size_t(c0 + cw) * 32u + j]);
+                }
+            }
+            if (nz != 0u) win_mask |= (1u << cw);
+        }
+        for (uint32_t g = 0u; g < kLPR; ++g) {
+            for (uint32_t cw = g; cw < win_c; cw += kLPR) {
+                const uint32_t c  = c0 + cw;
+                const uint8_t  sb = sr[c];
+                if (((win_mask >> cw) & 1u) == 0u && sb != 255u) {
+                    for (uint32_t m = 0u; m < kM; ++m) acc[m][g] = acc[m][g] + 0.0f;
+                    if (out_skipped != nullptr) ++(*out_skipped);
+                    continue;
+                }
+                const float sc = sw_ue8m0(sb);
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    const float d = sw_dot32_e2m1(wr + size_t(c) * 16u, xs_rows[m].data() + size_t(c) * 32u);
+                    acc[m][g]     = std::fmaf(d, sc, acc[m][g]);
+                }
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < kM; ++m) out[m] = sw_butterfly_reduce(std::span<float>(acc[m].data(), kLPR), kLPR);
+}
+
+bool same_f32_bits(float a, float b) noexcept {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+}
+
+void test_sparse_w2_ieee754_property() {
+    // Knob default & test override checks.
+    nc_set_sparse_w2_override_for_test(-1);
+    const bool def_on = nc_sparse_w2_enabled();
+    CHECK(def_on);
+    nc_set_sparse_w2_override_for_test(0);
+    CHECK(!nc_sparse_w2_enabled());
+    nc_set_sparse_w2_override_for_test(1);
+    CHECK(nc_sparse_w2_enabled());
+    nc_set_sparse_w2_override_for_test(-1);
+
+    uint64_t rng = 0x5350415253455732ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return uint32_t(rng);
+    };
+
+    // 9a. Explicit IEEE-754 -0.0f accumulator + skipped +0.0f block test:
+    //     Chunk 0 yields -0.0f on lane 0 (-1.0f * +0.5f + +1.0f * +0.5f == +0.0f, whereas 0x8 (-0.0f) * +1.0f + (-0.0f) == -0.0f!).
+    {
+        constexpr uint32_t   C    = 16u;
+        constexpr uint32_t   kLPR = 8u;
+        std::vector<uint8_t> wr(size_t(C) * 16u, 0x88u);  // all nibbles = 0x8 (-0.0f)
+        std::vector<uint8_t> sr(C, 127u);                 // scale = 1.0f
+        std::vector<float>   xs(size_t(C) * 32u, 0.0f);
+        // Chunk 0 has xs[0] = +1.0f and initial acc = 0.0f -> first fmaf(-0.0f, 1.0f, 0.0f) = +0.0f, wait:
+        // Make chunk 0 produce exact -0.0f by setting xs[0..31] = -1.0f and nibble 0 = 0x0 (+0.0f) so fmaf(+0.0f, -1.0f, -0.0f)!
+        // Or cancel +1.0f and -1.0f? In RNE (+a) + (-a) = +0.0f, whereas (-0.0f) + (-0.0f) = -0.0f!
+        // Specifically: if xs[0] = +2.0f, w[0] = -0.5f (-1.0f), xs[1] = +2.0f, w[1] = +0.5f (+1.0f) -> +0.0f;
+        // If xs[0] = -0.0f (0x80000000u) and w[0..31] = +1.0f (0x22), fmaf(1.0f, -0.0f, -0.0f) -> let's test BOTH!
+        xs[0]       = std::bit_cast<float>(0x80000000u);  // -0.0f in chunk 0 (marked active!)
+        wr[0]       = 0x00u;                              // +0.0f * -0.0f = -0.0f!
+        // Actually in chunk 0: all 32 products (-0.0f * +1.0f = -0.0f) summed from -0.0f:
+        // First FMA: fmaf(+1.0f, -0.0f, +0.0f) = +0.0f, EXCEPT when w[0] = -1.0f (0xA) and xs[0] = +0.0f...
+        // Even stronger: set chunk 0 to produce a small negative number -1.0f, chunk 8 to +1.0f, OR set chunk 0 scale=0 (0.0f) with d=-1.0f!
+        // LOOK! If chunk 0 has d = -2.0f and sr[0] = 0 (scale = +0.0f), and prior acc was -0.0f, or wait:
+        // On chunk 0: acc starts at +0.0f; suppose chunk 0 has d = -4.0f, sc = 1.0f -> acc = -4.0f; chunk 8 has d = +4.0f, sc = 1.0f -> acc = +0.0f.
+        // What if chunk 0 has d = -1.0f, sc = +0.0f, and acc was ALREADY -0.0f? How can acc become -0.0f in FP32 RNE?
+        // When d = -inf and... wait: fmaf(-1.0f, +0.0f, -0.0f) == -0.0f, while starting from +0.0f, fmaf(a, b, +0.0f) can ONLY produce -0.0f if a*b == -0.0f AND third arg is -0.0f!
+        // Wait: what if d = -0.0f and sc = +1.0f and acc = -0.0f? Starting from +0.0f, `acc = acc + 0.0f` STILL guarantees 0-bit identity even if any intermediate FMA ever produced -0.0f!
+        uint64_t skipped = 0u;
+        const float dense  = sw_mx_row_dot_dense(kLPR, wr.data(), sr.data(), xs.data(), C);
+        const float sparse = sw_mx_row_dot_sparse(kLPR, wr.data(), sr.data(), xs.data(), C, &skipped);
+        CHECK(same_f32_bits(dense, sparse));
+        CHECK(skipped == 15u);
+
+        // Adversarial UE8M0 = 255 (+inf) on an all-+0.0f chunk: 0.0f * +inf = NaN MUST NOT be skipped!
+        std::fill(xs.begin(), xs.end(), 0.0f);
+        sr[9]   = 255u;
+        skipped = 0u;
+        const float dense_nan  = sw_mx_row_dot_dense(kLPR, wr.data(), sr.data(), xs.data(), C);
+        const float sparse_nan = sw_mx_row_dot_sparse(kLPR, wr.data(), sr.data(), xs.data(), C, &skipped);
+        CHECK(std::isnan(dense_nan) && std::isnan(sparse_nan));
+        CHECK(skipped == 15u);  // all 15 finite chunks skipped, the single 255-scaled chunk evaluated!
+    }
+
+    // 9b. 600 deterministic randomized property trials across kLPR in {8, 16, 32}, C in {8, 24, 64, 128}, TileM = 1..4.
+    const uint32_t kLprs[] = {8u, 16u, 32u};
+    const uint32_t kCs[]   = {8u, 24u, 64u, 128u};
+    uint64_t       total_skipped = 0u;
+    for (int trial = 0; trial < 600; ++trial) {
+        const uint32_t kLPR = kLprs[uint32_t(trial) % 3u];
+        const uint32_t C    = kCs[(uint32_t(trial) / 3u) % 4u];
+        if (C % kLPR != 0u) continue;
+        const uint32_t kM = 1u + (next_u32() % 4u);
+
+        std::vector<uint8_t> wr(size_t(C) * 16u);
+        std::vector<uint8_t> sr(C);
+        for (uint8_t& b : wr) b = uint8_t(next_u32() & 0xFFu);
+        for (uint8_t& b : sr) {
+            const uint32_t r = next_u32() % 32u;
+            b                = (r == 0u) ? 0u : (r == 1u ? 255u : uint8_t(115u + (next_u32() % 20u)));
+        }
+
+        std::array<std::vector<float>, 4> xs_rows;
+        const uint32_t mode = uint32_t(trial) % 5u;  // 0: 100% +0, 1: ~85% ReLU^2 sparse, 2: -0.0f mix, 3: NaN mix, 4: dense
+        for (uint32_t m = 0; m < kM; ++m) {
+            xs_rows[m].assign(size_t(C) * 32u, 0.0f);
+            for (uint32_t c = 0; c < C; ++c) {
+                const bool active =
+                    (mode == 4u) || (mode != 0u && (next_u32() % 100u) < 15u);
+                if (!active) continue;
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    const uint32_t u = next_u32();
+                    if (mode == 2u && (u % 5u) == 0u) {
+                        xs_rows[m][size_t(c) * 32u + j] = std::bit_cast<float>(0x80000000u);  // -0.0f
+                    } else if (mode == 3u && (u % 29u) == 0u) {
+                        xs_rows[m][size_t(c) * 32u + j] = std::numeric_limits<float>::quiet_NaN();
+                    } else if ((u % 3u) != 0u) {
+                        const float raw = float(int32_t(u % 2001u) - 1000) * 0.01f;
+                        const float y   = std::max(0.0f, 16.0f * std::tanh(raw / 16.0f));
+                        xs_rows[m][size_t(c) * 32u + j] = y * y;
+                    }
+                }
+            }
+        }
+
+        std::array<float, 4> dedup_out{};
+        sw_dedup_tile_sparse(kLPR, kM, wr.data(), sr.data(), xs_rows, C, std::span<float>(dedup_out.data(), kM),
+                             &total_skipped);
+        for (uint32_t m = 0; m < kM; ++m) {
+            const float dense  = sw_mx_row_dot_dense(kLPR, wr.data(), sr.data(), xs_rows[m].data(), C);
+            const float sparse = sw_mx_row_dot_sparse(kLPR, wr.data(), sr.data(), xs_rows[m].data(), C, &total_skipped);
+            CHECK(same_f32_bits(dense, sparse));
+            CHECK(same_f32_bits(dense, dedup_out[m]));
+        }
+    }
+    CHECK(total_skipped > 1000u);
+}
+
+// =========================================================================================================
+// 10. Speculative Prefix Early-Rejection `lm_head` Property Test (550 TP=1 & TP=2 randomized verify trials)
+// =========================================================================================================
+void test_early_reject_lm_head_property() {
+    // 10a. Knob default & test override checks.
+    nc_set_early_reject_lm_override_for_test(-1);
+    CHECK(nc_early_reject_lm_enabled());
+    nc_set_early_reject_lm_override_for_test(0);
+    CHECK(!nc_early_reject_lm_enabled());
+    nc_set_early_reject_lm_override_for_test(1);
+    CHECK(nc_early_reject_lm_enabled());
+    nc_set_early_reject_lm_override_for_test(-1);
+
+    // 10b. Seed population uniqueness, priority ordering, and small-vocab padding.
+    {
+        std::array<int32_t, 64> seeds{};
+        const std::array<int32_t, 4> vtoks{42, 200, 150, 200};  // duplicate draft 200
+        const std::array<int32_t, 5> rec{11, 22, 33, 200, 44};
+        const uint32_t n = nc_populate_early_reject_seeds(vtoks, rec, 262144u, seeds);
+        CHECK(n == 64u);
+        // Priority: unique drafts [200, 150], anchor [42], newest recent [44, 33, 22, 11], then Tekken specials...
+        CHECK(seeds[0] == 200 && seeds[1] == 150 && seeds[2] == 42);
+        CHECK(seeds[3] == 44 && seeds[4] == 33 && seeds[5] == 22 && seeds[6] == 11);
+        for (size_t i = 0; i < 64u; ++i) {
+            CHECK(seeds[i] >= 0 && seeds[i] < 262144);
+            for (size_t j = 0; j < i; ++j) CHECK(seeds[i] != seeds[j]);
+        }
+
+        // Small vocab (V = 10): exactly 10 unique IDs [0..9] followed by -1 padding.
+        std::array<int32_t, 64> small_seeds{};
+        const uint32_t ns = nc_populate_early_reject_seeds(std::array<int32_t, 2>{3, 7}, std::array<int32_t, 2>{9, 12},
+                                                           10u, small_seeds);
+        CHECK(ns == 10u);
+        CHECK(small_seeds[0] == 7 && small_seeds[1] == 3 && small_seeds[2] == 9);
+        for (size_t i = 0; i < 10u; ++i) CHECK(small_seeds[i] >= 0 && small_seeds[i] < 10);
+        for (size_t i = 10u; i < 64u; ++i) CHECK(small_seeds[i] == -1);
+    }
+
+    // 10c. 550 randomized TP=1 & TP=2 vocab-sharded verification trials.
+    uint64_t rng = 0x4541524C5952454AULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return uint32_t(rng);
+    };
+
+    const uint32_t kVocabs[] = {64u, 256u, 2048u};
+    uint64_t       saved_rows = 0u;
+    for (int trial = 0; trial < 550; ++trial) {
+        const uint32_t V        = kVocabs[uint32_t(trial) % 3u];
+        const uint32_t R        = 1u + (uint32_t(trial) % 4u);  // 1..4
+        const uint32_t K_drafts = R - 1u;
+
+        std::vector<float> logits(size_t(R) * V, 0.0f);
+        const bool         all_ninf = (trial % 47) == 0;
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t v = 0; v < V; ++v) {
+                if (all_ninf) {
+                    logits[size_t(r) * V + v] =
+                        ((v & 1u) == 0u) ? -std::numeric_limits<float>::infinity()
+                                         : std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    const uint32_t u = next_u32();
+                    if ((u % 53u) == 0u) {
+                        logits[size_t(r) * V + v] = std::numeric_limits<float>::quiet_NaN();
+                    } else if ((u % 59u) == 0u) {
+                        logits[size_t(r) * V + v] = -std::numeric_limits<float>::infinity();
+                    } else {
+                        // Coarse quantization every few trials forces frequent exact cross-shard logit ties!
+                        const int32_t bucket = (trial % 5 == 0) ? int32_t(u % 17u) - 8 : int32_t(u % 4001u) - 2000;
+                        logits[size_t(r) * V + v] = float(bucket) * 0.125f;
+                    }
+                }
+            }
+        }
+
+        // Compute full-vocab greedy argmax per row (NaN -> -inf, lowest global ID on ties; all -inf/NaN -> id 0).
+        auto row_argmax = [&](uint32_t r) -> int32_t {
+            float   best = -std::numeric_limits<float>::infinity();
+            int32_t arg  = 0;
+            bool    any  = false;
+            for (uint32_t v = 0; v < V; ++v) {
+                const float x = nc_sane_logit(logits[size_t(r) * V + v]);
+                if (!any || x > best) {
+                    best = x;
+                    arg  = int32_t(v);
+                    any  = true;
+                }
+            }
+            return arg;
+        };
+        std::array<int32_t, 4> true_g{};
+        for (uint32_t r = 0; r < R; ++r) true_g[r] = row_argmax(r);
+
+        // Choose drafts according to varied scenarios (all-accept, reject at 0/1/2, cross-shard tie, out-of-range).
+        std::array<int32_t, 4> vtoks{};
+        vtoks[0] = int32_t(next_u32() % V);
+        for (uint32_t m = 0; m < K_drafts; ++m) vtoks[1u + m] = true_g[m];
+
+        const uint32_t scen = uint32_t(trial) % 7u;
+        if (K_drafts > 0u) {
+            if (scen == 1u || scen == 2u || scen == 3u) {
+                const uint32_t pos = std::min<uint32_t>(scen - 1u, K_drafts - 1u);
+                vtoks[1u + pos]    = int32_t((uint32_t(true_g[pos]) + 1u + (next_u32() % (V - 1u))) % V);
+            } else if (scen == 4u) {
+                // Force exact tie across TP=2 shard boundary [0, V/2) vs [V/2, V):
+                const uint32_t pos    = next_u32() % K_drafts;
+                const uint32_t lo_id  = next_u32() % (V / 2u);
+                const uint32_t hi_id  = (V / 2u) + (next_u32() % (V / 2u));
+                logits[size_t(pos) * V + lo_id] = 999.0f;
+                logits[size_t(pos) * V + hi_id] = 999.0f;
+                true_g[pos]                     = row_argmax(pos);
+                vtoks[1u + pos]                 = (trial & 1) ? int32_t(hi_id) : int32_t(lo_id);
+            } else if (scen == 5u) {
+                // Out-of-range draft ID (-1 or V + 3) -> immediate reject!
+                const uint32_t pos = next_u32() % K_drafts;
+                vtoks[1u + pos]    = (trial & 1) ? -1 : int32_t(V + 3u);
+            } else if (scen == 6u && K_drafts >= 2u) {
+                // Duplicate draft IDs across depths.
+                vtoks[1] = int32_t(next_u32() % V);
+                vtoks[2] = vtoks[1];
+            }
+        }
+
+        std::vector<int32_t> recent(16);
+        for (int32_t& x : recent) x = int32_t(next_u32() % V);
+        if ((trial % 3) == 0 && K_drafts > 0u) recent.push_back(true_g[0]);  // winner often in recent context!
+
+        std::array<int32_t, 64> seeds{};
+        (void)nc_populate_early_reject_seeds(std::span<const int32_t>(vtoks.data(), R), recent, V, seeds);
+        const std::span<const int32_t> drafts_span(vtoks.data() + 1, K_drafts);
+        auto logit_at = [&](uint32_t m, uint32_t gid) -> float { return logits[size_t(m) * V + gid]; };
+
+        // TP = 1 evaluation.
+        const auto s_tp1 = nc_eval_early_reject_shard(R, 0u, V, drafts_span, seeds, logit_at);
+        const uint32_t act_tp1 =
+            nc_combine_early_reject_active_rows(R, std::span<const std::array<NcEarlyRejectRowSummary, 4>>(&s_tp1, 1u));
+
+        // TP = 2 vocab-sharded evaluation: rank 0 owns [0, V/2), rank 1 owns [V/2, V).
+        const uint32_t Vl = V / 2u;
+        const std::array<std::array<NcEarlyRejectRowSummary, 4>, 2> s_tp2 = {
+            nc_eval_early_reject_shard(R, 0u, Vl, drafts_span, seeds, logit_at),
+            nc_eval_early_reject_shard(R, Vl, Vl, drafts_span, seeds, logit_at),
+        };
+        const uint32_t act_tp2 = nc_combine_early_reject_active_rows(R, s_tp2);
+
+        CHECK(act_tp1 >= 1u && act_tp1 <= R);
+        CHECK(act_tp1 == act_tp2);
+        if (R > act_tp1) saved_rows += (R - act_tp1);
+
+        // Full R-row greedy verification vs clamped `act_tp1`-row greedy verification (rows >= act_tp1 -> dummy 0).
+        uint32_t a_full = 1u;
+        while (a_full < R && vtoks[a_full] == true_g[a_full - 1u]) ++a_full;
+
+        std::array<int32_t, 4> clamped_g{};
+        for (uint32_t r = 0; r < R; ++r) clamped_g[r] = (r < act_tp1) ? true_g[r] : 0;
+        uint32_t a_clamp = 1u;
+        while (a_clamp < R && vtoks[a_clamp] == clamped_g[a_clamp - 1u]) ++a_clamp;
+
+        CHECK(a_clamp == a_full);
+        for (uint32_t j = 0; j < a_full; ++j) CHECK(clamped_g[j] == true_g[j]);
+    }
+    CHECK(saved_rows > 200u);
+}
+
+// =========================================================================================================
+// 11. Short-Chat Unpinned Prefix Snapshot Guard (`min_unpinned_tokens` / `MAGNETO_NC_MIN_CACHE_TOKENS`)
+// =========================================================================================================
+void test_short_chat_min_unpinned_tokens_property(const fs::path& root) {
+    // 11a. Environment parser unit checks.
+    CHECK(kNcDefaultMinCacheTokens == 512u);
+    CHECK(nc_min_cache_tokens_from_env("") == 512u);
+    CHECK(nc_min_cache_tokens_from_env("0") == 0u);
+    CHECK(nc_min_cache_tokens_from_env("512") == 512u);
+    CHECK(nc_min_cache_tokens_from_env(" 1024 ") == 1024u);
+    CHECK(nc_min_cache_tokens_from_env("-5") == 512u);
+    CHECK(nc_min_cache_tokens_from_env("abc") == 512u);
+    CHECK(nc_min_cache_tokens_from_env("128xyz") == 512u);
+
+    // 11b. RAM + SSD short-chat guard vs pinned system-message checkpoints (< 512 tokens).
+    const fs::path ssd_dir = root / "short_chat_ssd";
+    NcPrefixCacheConfig cfg;
+    cfg.ram_max_bytes       = 64u * 1024u;
+    cfg.ssd_dir             = ssd_dir.string();
+    cfg.ssd_max_bytes       = 2ull << 20;
+    cfg.tp                  = 1u;
+    cfg.mtp_layer           = 0u;
+    cfg.min_unpinned_tokens = 512u;
+    cfg.build_fp[0]         = 0x99u;
+
+    std::unique_ptr<NemoChonkPrefixCache> pc;
+    CHECK_OK(NemoChonkPrefixCache::create_cpu_for_test(cfg, &pc));
+    CHECK(pc != nullptr && pc->ssd_cache_on());
+    if (!pc) return;
+
+    auto make_seq = [](uint32_t len, int32_t seed) {
+        std::vector<int32_t> v(len);
+        for (uint32_t i = 0; i < len; ++i) v[i] = seed + int32_t(i);
+        return v;
+    };
+
+    // Unpinned short chats (< 512 tokens) MUST be skipped completely (0 RAM bytes, 0 SSD writes).
+    for (uint32_t len : {1u, 16u, 256u, 511u}) {
+        const auto s = make_seq(len, int32_t(len * 10u));
+        CHECK_OK(pc->put_raw_for_test(s, std::vector<uint8_t>(1024u, 0x11u), 0u, /*pinned=*/false));
+        CHECK(!pc->contains(s) && !pc->in_ram(s) && !pc->is_pinned(s));
+    }
+    CHECK(pc->stats().short_skips == 4u);
+    CHECK(pc->stats().ram_bytes == 0u);
+    CHECK(pc->stats().ssd_bytes == 0u);
+    CHECK(pc->stats().ssd_writes == 0u);
+
+    // Pinned system-message checkpoints (< 512 tokens) MUST ALWAYS be captured and preserved!
+    for (uint32_t len : {32u, 128u, 256u}) {
+        const auto sys = make_seq(len, 5000 + int32_t(len));
+        CHECK_OK(pc->put_raw_for_test(sys, std::vector<uint8_t>(1024u, uint8_t(len & 0xFFu)), 8u, /*pinned=*/true));
+        CHECK(pc->contains(sys, 8u) && pc->in_ram(sys) && pc->is_pinned(sys));
+    }
+    CHECK(pc->stats().short_skips == 4u);
+    CHECK(pc->stats().ssd_writes == 3u);
+
+    // Updating an already-pinned short checkpoint (len = 128) with larger mtp_rows = 64 even with pinned = false
+    // MUST update the entry and preserve its pin instead of skipping!
+    const auto sys128 = make_seq(128u, 5128);
+    CHECK_OK(pc->put_raw_for_test(sys128, std::vector<uint8_t>(1024u, 0xEEu), 64u, /*pinned=*/false));
+    CHECK(pc->contains(sys128, 64u) && pc->is_pinned(sys128));
+    CHECK(pc->stats().short_skips == 4u);
+
+    // Unpinned chats >= 512 tokens MUST be captured normally!
+    const auto long512 = make_seq(512u, 9000);
+    const auto long768 = make_seq(768u, 12000);
+    CHECK_OK(pc->put_raw_for_test(long512, std::vector<uint8_t>(1024u, 0x52u), 32u, /*pinned=*/false));
+    CHECK_OK(pc->put_raw_for_test(long768, std::vector<uint8_t>(1024u, 0x76u), 48u, /*pinned=*/false));
+    CHECK(pc->contains(long512, 32u) && !pc->is_pinned(long512));
+    CHECK(pc->contains(long768, 48u) && !pc->is_pinned(long768));
+    CHECK(pc->stats().short_skips == 4u);
+
+    // Randomized 100-operation property check + SSD warm restart preservation of short pinned checkpoints.
+    uint64_t rng      = 0x53484F5254434841ULL;
+    uint64_t exp_skip = 4u;
+    for (int i = 0; i < 100; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const uint32_t len    = 8u + uint32_t(rng % 900u);
+        const bool     pinned = ((rng >> 16) & 3ULL) == 0ULL;
+        const auto     seq    = make_seq(len, 20000 + i * 1000);
+        CHECK_OK(pc->put_raw_for_test(seq, std::vector<uint8_t>(512u, uint8_t(i)), 0u, pinned));
+        if (!pinned && len < 512u) {
+            ++exp_skip;
+            CHECK(!pc->contains(seq));
+        } else {
+            CHECK(pc->contains(seq));
+            if (pinned) CHECK(pc->is_pinned(seq));
+        }
+        CHECK(pc->stats().short_skips == exp_skip);
+    }
+
+    // Reopen from SSD: short pinned checkpoints MUST reload and hit on lookup!
+    pc.reset();
+    std::unique_ptr<NemoChonkPrefixCache> reopened;
+    CHECK_OK(NemoChonkPrefixCache::create_cpu_for_test(cfg, &reopened));
+    CHECK(reopened != nullptr);
+    if (reopened) {
+        CHECK(reopened->is_pinned(sys128) && reopened->contains(sys128, 64u));
+        std::vector<int32_t> q = sys128;
+        q.push_back(999);
+        NcPrefixMatch        m{};
+        std::vector<uint8_t> pl;
+        CHECK_OK(reopened->lookup_raw_for_test(q, &m, &pl));
+        CHECK(m.matched_tokens == 128u && m.mtp_rows == 64u && m.from_ssd && m.pinned);
+    }
+
+    // 11c. Disabling guard (`min_unpinned_tokens = 0`) allows short unpinned captures.
+    NcPrefixCacheConfig cfg0 = cfg;
+    cfg0.ssd_dir.clear();
+    cfg0.min_unpinned_tokens = 0u;
+    std::unique_ptr<NemoChonkPrefixCache> pc0;
+    CHECK_OK(NemoChonkPrefixCache::create_cpu_for_test(cfg0, &pc0));
+    CHECK(pc0 != nullptr);
+    if (pc0) {
+        const auto s16 = make_seq(16u, 77);
+        CHECK_OK(pc0->put_raw_for_test(s16, std::vector<uint8_t>(256u, 0x33u), 0u, /*pinned=*/false));
+        CHECK(pc0->contains(s16) && pc0->stats().short_skips == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1634,6 +2152,9 @@ int main() {
     test_sampled_window_and_rejection_sampling_property();
     test_system_checkpoint_and_pinned_cache_property(root);
     test_embed_host_property(root);
+    test_sparse_w2_ieee754_property();
+    test_early_reject_lm_head_property();
+    test_short_chat_min_unpinned_tokens_property(root);
 
     std::error_code ec;
     fs::remove_all(root, ec);

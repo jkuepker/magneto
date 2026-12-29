@@ -968,6 +968,8 @@ constexpr uint64_t kNcGraphKeyMtp       = uint64_t(1) << 63;
 constexpr uint64_t kNcGraphKeyHs        = uint64_t(1) << 62;
 // Graph-key tag for MTP steps requesting full draft logits (never uses HeadScreen).
 constexpr uint64_t kNcGraphKeyMtpLogits = uint64_t(1) << 61;
+// [NC-W6 Research] Graph-key tag for trunk verify steps using Speculative Prefix Early-Rejection lm_head.
+constexpr uint64_t kNcGraphKeyEr        = uint64_t(1) << 60;
 
 } // namespace
 
@@ -999,6 +1001,8 @@ struct NemoChonkGraph::Workspace {
     DeviceBuffer hs_table;   // persistent 2-bit FP8 HeadScreen table (~98.5 MiB/rank when enabled)
     // [nc-w4-mtp-chain] device drafts I32 [kNcMtpMaxDepth * max_seqs] (column-major, one D2H per chain).
     DeviceView chain_out;
+    // [NC-W6 Research] Early-Reject lm_head scratch (256 B: 64 B summary [0..64) + U32 active_rows [64..68)).
+    DeviceView er_ws;
     PinnedBuffer chain_host;                                          // D2H chain drafts
     PinnedBuffer stage;                                               // H2D step blob
     PinnedBuffer embed_stage;                                         // H2D host-gathered embeddings (embed_host only)
@@ -1026,6 +1030,7 @@ struct NemoChonkGraph::Impl {
     uint32_t moe_rows  = 0;   // rows per MoE launch (moe_ws sized for it)
     uint64_t score_bytes = 0; // indexer scratch bytes (>= max_model_len * 4)
     uint32_t off_tok = 0, off_pos = 0, off_slot = 0, off_seq = 0, off_tso = 0, off_cu = 0, off_sslot = 0, off_sin = 0;
+    uint32_t off_seeds = 0;   // [NC-W6 Research] 64-entry Early-Reject seed vocab IDs inside step blob
     uint32_t blob_ints = 0;   // trunk / catch-up descriptor region (what forward / mtp_forward upload)
     // [nc-w4-mtp-chain] (mtp_on) regions after blob_ints: the S-row chained-step descriptor, the catch-up h-row gather
     // codes [mp] and the catch-up last-row codes [max_seqs]; blob_ints_all = the whole blob (one chain H2D).
@@ -1092,7 +1097,24 @@ struct NemoChonkGraph::Impl {
     bool hs4_stats         = false; // MAGNETO_NC_HEAD_SCREEN_4B_STATS=1: log rank-0 overflow/candidate counts
     uint64_t hs4_stat_steps = 0, hs4_stat_rows = 0, hs4_stat_ovf = 0, hs4_stat_cands = 0;
     bool hs_active_step    = false; // current forward() step uses HeadScreen inside run_body (writes am, skips logits)
-    bool hs_used_last      = false; // last forward() deferred full w.logits via HeadScreen (for on-demand logits_row)
+    bool hs_used_last      = false; // last forward() deferred full w.logits via HeadScreen / Early-Reject
+    bool er_active_step    = false; // current forward() step uses Speculative Prefix Early-Rejection lm_head
+    uint64_t er_steps      = 0;
+    std::vector<std::vector<int32_t>>                   slot_recent;
+    std::vector<std::array<int32_t, kNcExactMaxRows>>   slot_verify_toks;
+    std::vector<uint8_t>                                slot_verify_len;
+
+    void append_slot_recent(uint32_t slot, std::span<const int32_t> toks) {
+        if (slot >= slot_recent.size() || toks.empty()) return;
+        std::vector<int32_t>& r = slot_recent[slot];
+        if (toks.size() >= kNcEarlyRejectMaxSeeds) {
+            r.assign(toks.end() - std::ptrdiff_t(kNcEarlyRejectMaxSeeds), toks.end());
+            return;
+        }
+        const size_t keep = std::min<size_t>(r.size(), kNcEarlyRejectMaxSeeds - toks.size());
+        if (keep < r.size()) r.erase(r.begin(), r.end() - std::ptrdiff_t(keep));
+        r.insert(r.end(), toks.begin(), toks.end());
+    }
     uint32_t fp8_max_k = 0;     // x_fp8 row capacity (max K over FP8 overlays, multiple of 16; 0 = no W8A8 scratch)
     uint64_t trunk_fp8_gemms = 0;
     // Per-rank "x_fp8 / x_scale hold quantize(x[0 .. M), K)" key, only trusted by an mm() call that passes reuse_x
@@ -1566,9 +1588,10 @@ Status NemoChonkGraph::Impl::init_workspace() {
         *moe_rows_out    = uint32_t(mr);
         *score_bytes_out = sb;
         // blob layout: tok | pos | slot | seq | tok_state_out (M each) | cu (S + 1) | seq_slot | seq_state_in (S each)
-        // [+ MTP chain: chained-step descriptor (8 S + 1) | catch-up h-row codes (M) | catch-up last-row codes (S)]
+        // | er_seeds (64) [+ MTP chain: chained-step descriptor (8 S + 1) | catch-up h-row codes (M) | last-row codes (S)]
         const uint64_t ms   = max_seqs;
-        const uint64_t blob = (5u * M + 3u * ms + 1u + (mtp_on ? 8u * ms + 1u + M + ms : 0u)) * kI32;
+        const uint64_t blob =
+            (5u * M + 3u * ms + 1u + kNcEarlyRejectMaxSeeds + (mtp_on ? 8u * ms + 1u + M + ms : 0u)) * kI32;
         *items = {
             {&Workspace::blob, blob},
             {&Workspace::x_embed, M * dim * kBf16},        {&Workspace::streams, M * nres * dim * kBf16},
@@ -1616,6 +1639,7 @@ Status NemoChonkGraph::Impl::init_workspace() {
             {&Workspace::moe_dedup_ws, moe_dedup_b},
             {&Workspace::hs_scratch, (has_any_hs && !(has_moe && moe_bytes(mr) >= hs_scratch_b)) ? hs_scratch_b : 0u},
             {&Workspace::chain_out, mtp_on ? uint64_t(kNcMtpMaxDepth) * ms * kI32 : 0u},
+            {&Workspace::er_ws, 256u},
         };
         uint64_t total = 0;
         for (const Item& it : *items) total += align256(it.bytes);
@@ -1647,7 +1671,8 @@ Status NemoChonkGraph::Impl::init_workspace() {
     off_cu    = off_tso + mp;
     off_sslot = off_cu + max_seqs + 1u;
     off_sin   = off_sslot + max_seqs;
-    blob_ints = off_sin + max_seqs;
+    off_seeds = off_sin + max_seqs;
+    blob_ints = off_seeds + kNcEarlyRejectMaxSeeds;
     blob_ints_all = blob_ints;
     if (mtp_on) {
         NcBlobOffs& c = chain_off;
@@ -1666,6 +1691,9 @@ Status NemoChonkGraph::Impl::init_workspace() {
     blob_host.assign(blob_ints_all, 0);
     rows.reserve(rows_cap);
     row_tok.reserve(rows_cap);
+    slot_recent.assign(max_seqs, {});
+    slot_verify_toks.assign(max_seqs, {});
+    slot_verify_len.assign(max_seqs, 0u);
 
     ws.resize(t);
     for (uint32_t r = 0; r < t; ++r) {
@@ -2299,6 +2327,45 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
     if (num_rows == 0u) return Status::Ok();
     bool identity = num_rows <= T;
     for (uint32_t i = 0; i < num_rows && identity; ++i) identity = row_tok[i] == i;
+    if (er_active_step && identity) {
+        const uint32_t Vl = D.vocab_local(tp());
+        const uint64_t ab = uint64_t(rows_capp) * kI32;
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&                w        = ws[r];
+            const NemoChonkRankViews& rv       = g.views_[r];
+            const bool                fp8_head = rv.output_q.valid();
+            const DeviceView          w_lm     = fp8_head ? rv.output_q.q : rv.output;
+            const DeviceView          w_sc     = fp8_head ? rv.output_q.scale : DeviceView{};
+            const DeviceView          d_ids    = dsc[r].token_ids.slice(kI32, uint64_t(num_rows - 1u) * kI32);
+            const DeviceView          s_ids    = w.blob.slice(uint64_t(off_seeds) * kI32,
+                                                              uint64_t(kNcEarlyRejectMaxSeeds) * kI32);
+            const DeviceView          summ     = tp() == 2u ? w.er_ws.slice(0u, kNcEarlyRejectSummaryBytes)
+                                                            : DeviceView{};
+            const DeviceView          act_out  = tp() == 1u ? w.er_ws.slice(kNcEarlyRejectSummaryBytes, kI32)
+                                                            : DeviceView{};
+            return launch_nc_lmhead_early_reject_seed(stream(r), w.xr, num_rows, dim, w_lm, w_sc, rv.vocab_begin, Vl,
+                                                      d_ids, s_ids, kNcEarlyRejectMaxSeeds, summ, act_out);
+        }));
+        if (tp() == 2u) {
+            ++ar_calls;
+            NC_TRY(each([&](uint32_t r) {
+                Workspace& w = ws[r];
+                return launch_nc_p2p_early_reject_2rank(stream(r), w.ar,
+                                                        w.er_ws.slice(0u, kNcEarlyRejectSummaryBytes),
+                                                        w.er_ws.slice(kNcEarlyRejectSummaryBytes, kI32), num_rows);
+            }));
+        }
+        return each([&](uint32_t r) {
+            Workspace&                w   = ws[r];
+            HipStream&                s   = stream(r);
+            const NemoChonkRankViews& rv  = g.views_[r];
+            const DeviceView          act = w.er_ws.slice(kNcEarlyRejectSummaryBytes, kI32);
+            const NcLinW              l{rv.output, rv.output_q};
+            const NcGemvSeg           seg = nc_seg(l, w.logits, Vl, 0u, true);
+            NC_TRY(launch_nc_gemv(s, w.xr, num_rows, dim, &seg, 1u, act));
+            return launch_nc_argmax_f32(s, w.logits, num_rows, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab), act);
+        });
+    }
     return each([&](uint32_t r) {
         Workspace&                w  = ws[r];
         HipStream&                s  = stream(r);
@@ -2948,6 +3015,10 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     for (uint32_t i = 0; i < S; ++i) {
         const NcSeqInput& q    = req.seqs[i];
         const uint32_t    base = pool.seq_len(q.slot);
+        if (base == 0u && q.slot < slot_recent.size()) {
+            slot_recent[q.slot].clear();
+            slot_verify_len[q.slot] = 0u;
+        }
         const uint32_t    n    = uint32_t(q.tokens.size());
         const int32_t     rec  = pool.current_record(q.slot);
         for (uint32_t j = 0; j < n; ++j, ++tok) {
@@ -2998,10 +3069,28 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     const bool     eligible    = graphs_on && pure_decode;
     const bool     greedy_dev  = req.greedy_only && dev_argmax && num_rows > 0u;
     const bool     use_hs      = greedy_dev && head_screen_ok(0u, num_rows);
+    const bool     use_er      = !use_hs && greedy_dev && nc_early_reject_lm_enabled() && S == 1u &&
+                                 req.seqs[0].verify && req.seqs[0].all_logits && R >= 2u && R <= kNcExactMaxRows &&
+                                 num_rows == R && T == R && (g.views_[0].output_q.valid() || small(num_rows)) &&
+                                 (D.dim % 16u == 0u) && D.dim <= kNcEarlyRejectMaxK &&
+                                 (tp() == 1u ||
+                                  (ws[0].ar.connected() && ws[0].ar.slot_bytes >= kNcEarlyRejectSummaryBytes));
+    if (use_er) {
+        const uint32_t s0 = req.seqs[0].slot;
+        const std::span<const int32_t> rec = s0 < slot_recent.size()
+                                                 ? std::span<const int32_t>(slot_recent[s0])
+                                                 : std::span<const int32_t>{};
+        (void)nc_populate_early_reject_seeds(req.seqs[0].tokens, rec, D.vocab_size,
+                                             std::span<int32_t>(blob_host.data() + off_seeds, kNcEarlyRejectMaxSeeds));
+    } else {
+        std::fill_n(blob_host.data() + off_seeds, kNcEarlyRejectMaxSeeds, -1);
+    }
     hs_active_step             = use_hs;
+    er_active_step             = use_er;
     NcPairedGraph* pg          = nullptr;
     if (eligible) {
-        pg = &graphs[nc_graph_key(T, R, sparse, stride) | (use_hs ? kNcGraphKeyHs : 0u)];
+        const uint64_t key_tags = (use_hs ? kNcGraphKeyHs : 0u) | (use_er ? kNcGraphKeyEr : 0u);
+        pg                      = &graphs[nc_graph_key(T, R, sparse, stride) | key_tags];
         if (pg->g[0] && launcher) launcher->prewake();  // overlaps the worker's wake-up with the H2D staging
     }
 
@@ -3084,7 +3173,7 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
             HipStream& s = stream(r);
             if (greedy_dev) {
                 const uint64_t ab = uint64_t(rows_capp) * kI32;
-                if (!use_hs) {
+                if (!use_hs && !use_er) {
                     NC_TRY(launch_nc_argmax_f32(s, w.logits, num_rows, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab)));
                 }
                 return s.download_async(w.am.slice(0, 2u * ab), w.am_host.view(0, 2u * ab), 2u * ab);
@@ -3112,13 +3201,22 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     }
     logits_on_host = num_rows > 0u && !greedy_dev;
     am_on_host     = greedy_dev;
-    hs_used_last   = use_hs;
+    hs_used_last   = use_hs || use_er;
     hs_active_step = false;
+    er_active_step = false;
     if (greedy_dev) ++greedy_dev_steps;
+    if (use_er) ++er_steps;
 
     for (uint32_t i = 0; i < S; ++i) {
         const NcSeqInput& q = req.seqs[i];
-        if (!q.verify) pool.commit_tokens(q.slot, pool.seq_len(q.slot) + uint32_t(q.tokens.size()));
+        if (!q.verify) {
+            pool.commit_tokens(q.slot, pool.seq_len(q.slot) + uint32_t(q.tokens.size()));
+            append_slot_recent(q.slot, q.tokens);
+        } else if (q.slot < slot_verify_toks.size()) {
+            const uint32_t vn = std::min<uint32_t>(uint32_t(q.tokens.size()), kNcExactMaxRows);
+            for (uint32_t j = 0; j < vn; ++j) slot_verify_toks[q.slot][j] = q.tokens[j];
+            slot_verify_len[q.slot] = static_cast<uint8_t>(vn);
+        }
     }
     ++steps;
     tokens += T;
@@ -3536,6 +3634,11 @@ Status NemoChonkGraph::accept(uint32_t slot, uint32_t new_len, uint32_t rows) {
     if (rows == 0u || rows > pool_->config().spec_records_per_slot + 1u) return bad("accept: rows out of range");
     if (new_len < rows || new_len > opts_.max_model_len) return bad("accept: bad new_len");
     pool_->accept_spec(slot, new_len, rows);
+    if (slot < impl_->slot_verify_len.size() && impl_->slot_verify_len[slot] > 0u) {
+        const uint32_t n = std::min<uint32_t>(rows, impl_->slot_verify_len[slot]);
+        impl_->append_slot_recent(slot, std::span<const int32_t>(impl_->slot_verify_toks[slot].data(), n));
+        impl_->slot_verify_len[slot] = 0u;
+    }
     return Status::Ok();
 }
 
@@ -3730,6 +3833,8 @@ NemoChonkGraphMetrics NemoChonkGraph::metrics() const noexcept {
         m.mtp_rows                 = impl_->mtp_rows;
         m.mtp_graph_steps          = impl_->mtp_graph_steps;
         m.rows_exact_steps         = impl_->exact_steps;
+        m.early_reject_lm_enabled  = nc_early_reject_lm_enabled();
+        m.early_reject_steps       = impl_->er_steps;
     }
     m.trunk_fp8                        = trunk_fp8_;
     m.lm_head_fp8                      = head_fp8_;

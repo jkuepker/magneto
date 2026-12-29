@@ -387,6 +387,49 @@ __device__ __forceinline__ float nc_mx_row_dot(const uint4* __restrict__ wr, con
     return acc;
 }
 
+// Wave32 ballot over 32 chunks [c_base, c_base + 32): bit l is 1 iff chunk c_base + l (< C) has any element whose raw
+// IEEE-754 bit pattern != +0.0f (0x00000000u). Bit l == 0 guarantees all 32 floats in the chunk are literally +0.0f.
+__device__ __forceinline__ uint32_t nc_chunk_active_ballot(const float4* xs, uint32_t C, uint32_t c_base) {
+    const uint32_t c  = c_base + nc_lane();
+    uint32_t       nz = 0u;
+    if (c < C) {
+        const uint4* u = reinterpret_cast<const uint4*>(xs + kMoeXsChunk * c);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint4 v = u[j];
+            nz |= v.x | v.y | v.z | v.w;
+        }
+    }
+    return static_cast<uint32_t>(__ballot(nz != 0u ? 1 : 0));
+}
+
+// Activation-sparse Stage-2 row dot: 100.00000% 0-bit-diff vs nc_mx_row_dot<kLPR> across ALL IEEE-754 inputs
+// (including -0.0f, NaN, and UE8M0 == 255 -> +inf scale yielding NaN). Four scalar SGPR bitmasks m0..m3 cover C <= 128
+// chunks with zero local register arrays (PRIV = 0) and zero extra LDS.
+template <uint32_t kLPR>
+__device__ __forceinline__ float nc_mx_row_dot_sparse(const uint4* __restrict__ wr, const uint8_t* __restrict__ sr,
+                                                      const float4* xs, uint32_t C, uint32_t g, bool live, uint32_t m0,
+                                                      uint32_t m1, uint32_t m2, uint32_t m3) {
+    float acc = 0.0f;
+    if (live) {
+        for (uint32_t c = g; c < C; c += kLPR) {
+            const uint32_t w     = c >> 5;
+            const uint32_t mword = (w < 2u) ? (w == 0u ? m0 : m1) : (w == 2u ? m2 : m3);
+            const uint8_t  sb    = sr[c];
+            if (((mword >> (c & 31u)) & 1u) == 0u && __builtin_expect(sb != 255u, 1)) {
+                acc = acc + 0.0f;
+                continue;
+            }
+            const uint4 u  = wr[c];
+            const float sc = nc_ue8m0(sb);
+            acc            = fmaf(nc_dot32_e2m1(u, xs + kMoeXsChunk * c), sc, acc);
+        }
+    }
+#pragma unroll
+    for (uint32_t m = kLPR >> 1; m >= 1u; m >>= 1u) acc += nc_xor_f(acc, m);
+    return acc;
+}
+
 // Stage 1: block = (pair p, tile of 8 * (32 / kLPR) rows of W1[eid]); x[t] staged to LDS as F32.
 template <uint32_t kLPR>
 __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s1(const uint16_t* __restrict__ x,
@@ -426,7 +469,7 @@ __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s1(const uint16_t* __res
 }
 
 // Stage 2: block = (pair p, tile of 8 * (32 / kLPR) rows of W2[eid]); inter[p] staged to LDS once (ONE barrier).
-template <uint32_t kLPR>
+template <uint32_t kLPR, bool kSparseW2 = false>
 __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s2(const float* __restrict__ inter,
                                                            const uint4* __restrict__ w2,
                                                            const uint8_t* __restrict__ s2,
@@ -454,7 +497,16 @@ __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_s2(const float* __restri
     const uint32_t C     = n_inter / 32u;
     const bool     live  = row < k_in;
     const uint64_t rbase = uint64_t(static_cast<uint32_t>(eid)) * k_in + (live ? row : 0u);
-    const float    v     = nc_mx_row_dot<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live);
+    float          v     = 0.0f;
+    if constexpr (kSparseW2) {
+        const uint32_t m0 = nc_chunk_active_ballot(s_x, C, 0u);
+        const uint32_t m1 = C > 32u ? nc_chunk_active_ballot(s_x, C, 32u) : 0u;
+        const uint32_t m2 = C > 64u ? nc_chunk_active_ballot(s_x, C, 64u) : 0u;
+        const uint32_t m3 = C > 96u ? nc_chunk_active_ballot(s_x, C, 96u) : 0u;
+        v                 = nc_mx_row_dot_sparse<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live, m0, m1, m2, m3);
+    } else {
+        v = nc_mx_row_dot<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live);
+    }
     if (live && g == 0u) part[uint64_t(p) * k_in + row] = v;
 }
 
@@ -628,7 +680,7 @@ __global__ __launch_bounds__(kBkThreads) void k_nc_moe_small_dedup(const int32_t
 // Processes `kM` (1..4) pairs of expert `eid` against weight rows `wr / sr` in the exact chunk & FMA order of
 // `nc_mx_row_dot<kLPR>` -> 0-bit-diff vs k_nc_moe_s1 / k_nc_moe_s2. All register-array indices are compile-time
 // constants after full unrolling -> PRIV = 0.
-template <uint32_t kLPR, uint32_t kM, bool kIsStage1>
+template <uint32_t kLPR, uint32_t kM, bool kIsStage1, bool kSparseW2 = false>
 __device__ __forceinline__ void nc_dedup_run_tile(const void* __restrict__ act, const uint4* __restrict__ wr,
                                                   const uint8_t* __restrict__ sr,
                                                   const uint32_t* __restrict__ pair_list, float* __restrict__ out,
@@ -690,11 +742,39 @@ __device__ __forceinline__ void nc_dedup_run_tile(const void* __restrict__ act, 
         }
         nc_lds_barrier();
 
+        // Union active-chunk bitmask across all kM pairs in this window (win_c <= 32 == 1 wave32 ballot word).
+        [[maybe_unused]] uint32_t win_mask = 0xFFFFFFFFu;
+        if constexpr (!kIsStage1 && kSparseW2) {
+            const uint32_t cw_l = nc_lane();
+            uint32_t       nz   = 0u;
+            if (cw_l < win_c) {
+                const uint32_t xo_l = kMoeXsChunk * cw_l;
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    const uint4* u = reinterpret_cast<const uint4*>(&s_x[m][xo_l]);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const uint4 v = u[j];
+                        nz |= v.x | v.y | v.z | v.w;
+                    }
+                }
+            }
+            win_mask = static_cast<uint32_t>(__ballot(nz != 0u ? 1 : 0));
+        }
+
         if (live) {
             for (uint32_t cw = g; cw < win_c; cw += kLPR) {
                 const uint32_t c  = c0 + cw;
+                const uint8_t  sb = sr[c];
+                if constexpr (!kIsStage1 && kSparseW2) {
+                    if (((win_mask >> cw) & 1u) == 0u && __builtin_expect(sb != 255u, 1)) {
+#pragma unroll
+                        for (uint32_t m = 0u; m < kM; ++m) acc[m] = acc[m] + 0.0f;
+                        continue;
+                    }
+                }
                 const uint4    u  = wr[c];
-                const float    sc = nc_ue8m0(sr[c]);
+                const float    sc = nc_ue8m0(sb);
                 const uint32_t xo = kMoeXsChunk * cw;
 
                 float d[kM];
@@ -785,7 +865,7 @@ __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_dedup_s1(
     }
 }
 
-template <uint32_t kLPR>
+template <uint32_t kLPR, bool kSparseW2 = false>
 __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_dedup_s2(
     const float* __restrict__ inter, const uint4* __restrict__ w2, const uint8_t* __restrict__ s2,
     const uint32_t* __restrict__ unique_eid, const uint32_t* __restrict__ bucket_off,
@@ -816,17 +896,17 @@ __global__ __launch_bounds__(kMoeThreads) void k_nc_moe_dedup_s2(
         if (m0 > 0u) nc_lds_barrier();
         const uint32_t rem = cnt - m0;
         if (rem >= 4u) {
-            nc_dedup_run_tile<kLPR, 4u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 4u, false, kSparseW2>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter,
+                                                          k_in, row, g, live, 0.0f);
         } else if (rem == 3u) {
-            nc_dedup_run_tile<kLPR, 3u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 3u, false, kSparseW2>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter,
+                                                          k_in, row, g, live, 0.0f);
         } else if (rem == 2u) {
-            nc_dedup_run_tile<kLPR, 2u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 2u, false, kSparseW2>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter,
+                                                          k_in, row, g, live, 0.0f);
         } else {
-            nc_dedup_run_tile<kLPR, 1u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 1u, false, kSparseW2>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter,
+                                                          k_in, row, g, live, 0.0f);
         }
     }
 }
@@ -1995,6 +2075,7 @@ uint32_t nc_num_pages_fp8(const DeviceView& slab, const DeviceView& scale, uint3
 std::atomic<int> g_nc_mqa_splitk_w5_override{-1};
 std::atomic<int> g_nc_moe_dedup_w5_override{-1};
 std::atomic<int> g_nc_dsa_cutoff_1pass_override{-1};
+std::atomic<int> g_nc_sparse_w2_override{-1};
 
 bool nc_env_default_on(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -2013,6 +2094,11 @@ bool nc_moe_dedup_w5_env() noexcept {
 
 bool nc_dsa_cutoff_1pass_env() noexcept {
     static const bool on = nc_env_default_on("MAGNETO_NC_DSA_CUTOFF_1PASS");
+    return on;
+}
+
+bool nc_sparse_w2_env() noexcept {
+    static const bool on = nc_env_default_on("MAGNETO_NC_SPARSE_W2");
     return on;
 }
 
@@ -2177,6 +2263,16 @@ void nc_set_dsa_cutoff_1pass_override_for_test(int mode) noexcept {
     g_nc_dsa_cutoff_1pass_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
+bool nc_sparse_w2_enabled() noexcept {
+    const int ov = g_nc_sparse_w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_sparse_w2_env();
+}
+
+void nc_set_sparse_w2_override_for_test(int mode) noexcept {
+    g_nc_sparse_w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
 // =====================================================================================================================
 // Public launchers
 // =====================================================================================================================
@@ -2308,15 +2404,31 @@ Status launch_mxfp4_moe_forward(HipStream& stream, DeviceView x_bf16, DeviceView
                                    num_experts, topk, k_in, n_inter_local, tiles, clamp_scale);
             }
         } else {
+            const bool sp = nc_sparse_w2_enabled();
             if (lpr == 32u) {
-                hipLaunchKernelGGL((k_nc_moe_s2<32u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
-                                   num_experts, k_in, n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_s2<32u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_s2<32u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                }
             } else if (lpr == 16u) {
-                hipLaunchKernelGGL((k_nc_moe_s2<16u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
-                                   num_experts, k_in, n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_s2<16u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_s2<16u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                }
             } else {
-                hipLaunchKernelGGL((k_nc_moe_s2<8u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id, part, pp,
-                                   num_experts, k_in, n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_s2<8u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_s2<8u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2, id,
+                                       part, pp, num_experts, k_in, n_inter_local, tiles);
+                }
             }
         }
         const Status s = nc_hip(hipGetLastError(), stage == 1u ? "launch_mxfp4_moe_forward(stage1)"
@@ -2415,18 +2527,37 @@ Status launch_mxfp4_moe_small_dedup(HipStream& stream, DeviceView x_bf16, Device
                                    n_inter_local, tiles, clamp_scale);
             }
         } else {
+            const bool sp = nc_sparse_w2_enabled();
             if (lpr == 32u) {
-                hipLaunchKernelGGL((k_nc_moe_dedup_s2<32u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
-                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                                   n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<32u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2,
+                                       s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<32u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2,
+                                       s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                }
             } else if (lpr == 16u) {
-                hipLaunchKernelGGL((k_nc_moe_dedup_s2<16u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
-                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                                   n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<16u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2,
+                                       s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<16u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2,
+                                       s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                }
             } else {
-                hipLaunchKernelGGL((k_nc_moe_dedup_s2<8u>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
-                                   unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                                   n_inter_local, tiles);
+                if (sp) {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<8u, true>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2, s2,
+                                       unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                } else {
+                    hipLaunchKernelGGL((k_nc_moe_dedup_s2<8u, false>), dim3(gx), dim3(kMoeThreads), 0, st, inter, w2,
+                                       s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
+                                       n_inter_local, tiles);
+                }
             }
         }
         st_err = nc_hip(hipGetLastError(), stage == 1u ? "launch_mxfp4_moe_small_dedup(stage1)"

@@ -76,8 +76,6 @@ Status create_nemochonk_engine(const EngineConfig& cfg, std::unique_ptr<Engine>*
 
 namespace {
 
-constexpr uint32_t kMinPrefixCaptureTokens = 256;   // not worth a ~30 MiB checkpoint below this
-
 // Identity of everything that determines cached state: model files (name, size, mtime), geometry and state dtypes.
 Hash256 prefix_build_fp(const std::string& root, const NemoChonkGraph& g, const std::string& weight_tier) {
     namespace fs = std::filesystem;
@@ -276,6 +274,7 @@ public:
         context_copy_on_      = env_on("MAGNETO_NC_CONTEXT_COPY", true);
         sampled_mtp_on_       = env_on("MAGNETO_NC_SAMPLED_MTP", true);
         system_checkpoint_on_ = env_on("MAGNETO_NC_SYSTEM_CHECKPOINT", true);
+        min_cache_tokens_     = nc_min_cache_tokens_from_env();
         eos_ = default_eos_ids(probe.root);
         seqs_.resize(graph_->options().max_slots);
         slot_view_.resize(seqs_.size());
@@ -470,9 +469,10 @@ private:
         pc.ssd_dir       = cfg_.ssd_cache_dir;
         pc.ssd_max_bytes = cfg_.ssd_cache_max_bytes;
         pc.build_fp      = prefix_build_fp(probe_.root, *graph_, server_info_.weight_tier);
-        pc.tp            = graph_->tp();
-        pc.kv_fp8        = sc.kv_fp8;
-        pc.mtp_layer     = graph_->mtp_enabled() ? sc.num_dsa_layers - 1u : UINT32_MAX;
+        pc.tp                  = graph_->tp();
+        pc.kv_fp8              = sc.kv_fp8;
+        pc.mtp_layer           = graph_->mtp_enabled() ? sc.num_dsa_layers - 1u : UINT32_MAX;
+        pc.min_unpinned_tokens = min_cache_tokens_;
         std::vector<HipDevice*> devs;
         for (uint32_t r = 0; r < graph_->tp(); ++r) devs.push_back(&graph_->device(r));
         NCE_TRY(NemoChonkPrefixCache::create(pc, devs, &prefix_cache_));
@@ -504,8 +504,9 @@ private:
         }
     }
 
-    // Checkpoints the slot's current state. Unpinned captures skip under load (copy + SSD write block the worker);
-    // pinned system-message checkpoints capture once so concurrent chats sharing the system prompt immediately hit.
+    // Checkpoints the slot's current state. Unpinned captures skip under load (copy + SSD write block the worker) and
+    // below `min_cache_tokens_` (`MAGNETO_NC_MIN_CACHE_TOKENS`, default 512); pinned system-message checkpoints ALWAYS
+    // capture regardless of length so concurrent chats sharing the system prompt immediately hit.
     void capture_prefix(Seq& s, bool pinned = false) {
         if (!prefix_cache_) return;
         if (!pinned && active_.load(std::memory_order_relaxed) > 2u) return;
@@ -515,8 +516,12 @@ private:
         }
         NemoChonkStatePool& pool = graph_->state_pool();
         const uint32_t      n    = pool.seq_len(s.slot);
-        if (n < kMinPrefixCaptureTokens || n > s.hist.size()) return;
+        if (n == 0u || n > s.hist.size()) return;
         const std::span<const int32_t> toks(s.hist.data(), n);
+        if (!pinned && min_cache_tokens_ > 0u && n < min_cache_tokens_ && !prefix_cache_->is_pinned(toks)) {
+            (void)prefix_cache_->capture(s.slot, toks, pool, s.mtp_len, /*pinned=*/false);
+            return;
+        }
         if (prefix_cache_->contains(toks, std::min(s.mtp_len, n))) {
             if (pinned) prefix_cache_->pin(toks);
             return;
@@ -1216,6 +1221,7 @@ private:
     bool                            context_copy_on_      = true; // MAGNETO_NC_CONTEXT_COPY (default 1)
     bool                            sampled_mtp_on_       = true; // MAGNETO_NC_SAMPLED_MTP (default 1)
     bool                            system_checkpoint_on_ = true; // MAGNETO_NC_SYSTEM_CHECKPOINT (default 1)
+    uint32_t                        min_cache_tokens_     = kNcDefaultMinCacheTokens; // MAGNETO_NC_MIN_CACHE_TOKENS (default 512)
     bool                            mtp_chain_unsupported_logged_ = false;   // worker thread only
     std::atomic<uint64_t>           spec_draft_tokens_{0}, spec_accepted_{0}, spec_drafts_{0};
     ServerInfo                      server_info_;

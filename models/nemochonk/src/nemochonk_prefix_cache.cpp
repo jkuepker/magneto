@@ -80,6 +80,20 @@ bool write_all(int fd, const uint8_t* src, uint64_t bytes) noexcept {
 
 } // namespace
 
+uint32_t nc_min_cache_tokens_from_env(const char* env_override) noexcept {
+    const char* raw = env_override != nullptr ? env_override : std::getenv("MAGNETO_NC_MIN_CACHE_TOKENS");
+    if (raw == nullptr || raw[0] == '\0') return kNcDefaultMinCacheTokens;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (*raw == '\0' || *raw == '-') return kNcDefaultMinCacheTokens;
+    errno        = 0;
+    char*    end = nullptr;
+    unsigned long long v = std::strtoull(raw, &end, 10);
+    if (end == raw || errno == ERANGE) return kNcDefaultMinCacheTokens;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return kNcDefaultMinCacheTokens;
+    return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
+}
+
 Hash256 NemoChonkPrefixCache::compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept {
     cache::Blake3Hasher h;
     h.update(build_fp.data(), build_fp.size());
@@ -94,6 +108,13 @@ uint64_t NemoChonkPrefixCache::ram_pinned_cap() const noexcept {
 
 uint64_t NemoChonkPrefixCache::ssd_pinned_cap() const noexcept {
     return compute_pinned_cap(cfg_.ssd_max_bytes, cfg_.max_pinned_fraction);
+}
+
+bool NemoChonkPrefixCache::should_skip_short(std::span<const int32_t> tokens, bool pinned) const noexcept {
+    if (pinned || cfg_.min_unpinned_tokens == 0u || tokens.size() >= cfg_.min_unpinned_tokens) return false;
+    const auto prev = entries_.find(compute_key(cfg_.build_fp, tokens));
+    if (prev != entries_.end() && (prev->second.ram_pinned || prev->second.ssd_pinned)) return false;
+    return true;
 }
 
 Status NemoChonkPrefixCache::create(const NcPrefixCacheConfig& cfg, std::span<HipDevice* const> devices,
@@ -519,6 +540,10 @@ Status NemoChonkPrefixCache::insert_payload(std::span<const int32_t> tokens, Pay
     if (tokens.empty() || !data || data->empty()) {
         return err(ErrorCode::InvalidArgument, "insert_payload: empty tokens or payload");
     }
+    if (should_skip_short(tokens, pinned)) {
+        ++stats_.short_skips;
+        return Status::Ok();
+    }
     const uint32_t n      = uint32_t(tokens.size());
     const uint64_t bytes  = data->size();
     mtp_rows              = cfg_.mtp_layer == UINT32_MAX ? 0u : std::min(mtp_rows, n);
@@ -561,6 +586,10 @@ Status NemoChonkPrefixCache::capture(uint32_t slot, std::span<const int32_t> tok
                                      uint32_t mtp_rows, bool pinned) {
     if (tokens.empty() || tokens.size() != pool.seq_len(slot)) {
         return err(ErrorCode::InvalidArgument, "capture length != seq_len(slot)");
+    }
+    if (should_skip_short(tokens, pinned)) {
+        ++stats_.short_skips;
+        return Status::Ok();
     }
     const uint32_t n     = uint32_t(tokens.size());
     const uint64_t bytes = pool.prefix_payload_bytes(n);
