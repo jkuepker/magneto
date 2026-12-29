@@ -2238,11 +2238,14 @@ void test_fitq2_fusions_and_head_screen(HipDevice& dev) {
 #include "test_fitq2_p31_moe_gpu.inc"
 #include "test_fitq2_moe_fp8_pf_gpu.inc"
 #include "test_fitq2_p32_decode_gpu.inc"
+#include "test_fitq2_p33_moe_dec_gpu.inc"
+#include "test_fitq2_pf_p33_gpu.inc"
 
 } // namespace
 
 #include "test_fitq2_hs_v2_gpu.inc"
 #include "test_fitq2_hs_v3_gpu.inc"
+#include "test_fitq2_hs_v4_gpu.inc"
 
 int main() {
     std::unique_ptr<HipDevice> dev;
@@ -2262,9 +2265,12 @@ int main() {
     if (g_failures == 0) test_fitq2_p31_dense(*dev);
     if (g_failures == 0) test_fitq2_p31_moe(*dev);
     if (g_failures == 0) test_fitq2_p32_decode(*dev);
+    if (g_failures == 0) test_fitq2_p33_moe_dec(*dev);
     if (g_failures == 0) test_fitq2_hs_v2(*dev);
     if (g_failures == 0) test_fitq2_hs_v3(*dev);
+    if (g_failures == 0) test_fitq2_hs_v4(*dev);
     if (g_failures == 0) test_fitq2_moe_fp8_pf(*dev);
+    if (g_failures == 0) test_fitq2_pf_p33(*dev);
 
     std::printf("test_fitq2_kernels_gpu: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

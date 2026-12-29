@@ -29,10 +29,13 @@
 #include "fitq_p31_moe.hpp"
 #include "fitq_wmma_p30.hpp"
 #include "fitq2_head_screen_v3.hpp"
+#include "fitq2_hs_v4.hpp"
 #include "fitq2_moe_fp8_wmma.hpp"
 #include "fitq2_p31_dense.hpp"
 #include "fitq2_p31_moe.hpp"
 #include "fitq2_p32_decode.hpp"
+#include "fitq2_p33_moe_dec.hpp"
+#include "fitq2_pf_p33_wmma.hpp"
 #include "fitq2_prefill_wmma.hpp"
 #include "magneto/safetensors.hpp"
 #include "qwen4/constants.hpp"
@@ -4288,8 +4291,27 @@ Status Qwen4Graph::linear_fitq2(uint32_t r, const DeviceView& x, const Qwen4Fitq
         fp.split_n = split_n;
     }
 
+    if (simt && !split2 && out_is_f32 && w.rows > kernels::kFitq2P31DecMaxN && m <= kernels::kFitq2HsV4MaxRows) {
+        fp.M = m;
+        if (kernels::launch_fitq2_lm_head_f32_wmma(st, ws.fitq_a_i8.dev_ptr, ws.fitq2_scale_blk.dev_ptr,
+                                                   ws.fitq2_wsuma.dev_ptr, w.payload.dev_ptr, w.s_row.dev_ptr,
+                                                   y.dev_ptr, fp)) {
+            return Status::Ok();
+        }
+    }
+
     if (!simt) {
         fp.M = m;
+        static const bool c16_p31_dense = []() {
+            const char* v = std::getenv("MAGNETO_FITQ2_C16_P31_DENSE");
+            return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+        }();
+        if (c16_p31_dense && m <= kernels::fitq2_p31_dense_dec_max_m() &&
+            kernels::launch_fitq2_p31_dense_dec(st, ws.fitq_a_i8.dev_ptr, ws.fitq2_scale_blk.dev_ptr,
+                                                ws.fitq2_wsuma.dev_ptr, w.payload.dev_ptr, w.s_row.dev_ptr,
+                                                out_signs, y.dev_ptr, fp)) {
+            return Status::Ok();
+        }
         if (kernels::launch_fitq2_dense_pf_w2(
                 st, ws.fitq_a_i8.dev_ptr, ws.fitq2_scale_blk.dev_ptr, ws.fitq2_wsuma.dev_ptr, w.payload.dev_ptr,
                 w.s_row.dev_ptr, out_signs, y.dev_ptr, fp)) {
@@ -4879,10 +4901,22 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                      L.f2_gdn_z.rot_out > 1u ? L.f2_gdn_z.out_signs.dev_ptr : nullptr, z.dev_ptr,
                      L.f2_gdn_z.rows, L.f2_gdn_z.unit, false},
                 };
-                multi_done = kernels::launch_fitq2_dense_multi_a8_wmma(
-                    s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg, 2u, T,
-                    L.f2_gdn_qkv.cols, L.f2_gdn_qkv.rot_out, cfg_.fitq2_a8_block_size, L.f2_gdn_qkv.kind,
-                    L.f2_gdn_qkv.code, w.fitq_splitk.dev_ptr, w.fitq_splitk.size);
+                static const bool c16_p31_dense_gdn = []() {
+                    const char* v = std::getenv("MAGNETO_FITQ2_C16_P31_DENSE");
+                    return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+                }();
+                if (c16_p31_dense_gdn && T <= kernels::fitq2_p31_dense_dec_max_m()) {
+                    multi_done = kernels::launch_fitq2_p31_dense_multi_dec(
+                        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg,
+                        2u, T, L.f2_gdn_qkv.cols, L.f2_gdn_qkv.rot_out, cfg_.fitq2_a8_block_size, L.f2_gdn_qkv.kind,
+                        L.f2_gdn_qkv.code);
+                }
+                if (!multi_done) {
+                    multi_done = kernels::launch_fitq2_dense_multi_a8_wmma(
+                        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg,
+                        2u, T, L.f2_gdn_qkv.cols, L.f2_gdn_qkv.rot_out, cfg_.fitq2_a8_block_size, L.f2_gdn_qkv.kind,
+                        L.f2_gdn_qkv.code, w.fitq_splitk.dev_ptr, w.fitq_splitk.size);
+                }
             }
             if (!multi_done) {
                 Q4_TRY(fitq2_proj(L.f2_gdn_qkv, qkv, d_exact));
@@ -5364,10 +5398,21 @@ Status Qwen4Graph::phase_mixer_compute(uint32_t r, const Qwen4LayerViews& L, con
                          L.f2_idx_qk.rows, L.f2_idx_qk.unit, false};
                 nt = 4u;
             }
-            multi_done = kernels::launch_fitq2_dense_multi_a8_wmma(
-                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg, nt, T,
-                L.f2_q.cols, L.f2_q.rot_out, cfg_.fitq2_a8_block_size, L.f2_q.kind, L.f2_q.code, w.fitq_splitk.dev_ptr,
-                w.fitq_splitk.size);
+            static const bool c16_p31_dense_gqa = []() {
+                const char* v = std::getenv("MAGNETO_FITQ2_C16_P31_DENSE");
+                return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+            }();
+            if (c16_p31_dense_gqa && T <= kernels::fitq2_p31_dense_dec_max_m()) {
+                multi_done = kernels::launch_fitq2_p31_dense_multi_dec(
+                    s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg, nt, T,
+                    L.f2_q.cols, L.f2_q.rot_out, cfg_.fitq2_a8_block_size, L.f2_q.kind, L.f2_q.code);
+            }
+            if (!multi_done) {
+                multi_done = kernels::launch_fitq2_dense_multi_a8_wmma(
+                    s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, tg, nt, T,
+                    L.f2_q.cols, L.f2_q.rot_out, cfg_.fitq2_a8_block_size, L.f2_q.kind, L.f2_q.code,
+                    w.fitq_splitk.dev_ptr, w.fitq_splitk.size);
+            }
         }
         if (!multi_done) {
             Q4_TRY(fitq2_proj(L.f2_q, qg));
@@ -6446,6 +6491,32 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                                 L.f2_shared_down.kind != FitqStorageKind::Exact && L.f2_shared_down.rot_in == 128u &&
                                 L.f2_shared_down.sign_in.valid() && a8_b == 128u;
     bool f2_sh_fused_in_moe = false;
+    bool comb_pending       = false;
+    const bool can_defer    = !use_simt && !(ex.recurrent && d_exact) &&
+                              (L.f2_shared_gate.valid() || !ex.recurrent) &&
+                              kernels::fitq2_pf_comb_shared_p33_enabled() && (H_ & 7u) == 0u && K <= 16u;
+    auto pf_combine = [&]() {
+        if (can_defer) {
+            comb_pending = true;
+            return;
+        }
+        kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                      rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, /*shared=*/nullptr);
+    };
+    auto pf_finish = [&](const DeviceView& dnv, const DeviceView& sg) -> Status {
+        if (comb_pending) {
+            comb_pending = false;
+            if (kernels::launch_fitq_moe_scatter_combine_shared_scale_add_p33(
+                    st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr, dnv.dev_ptr, sg.dev_ptr,
+                    sh_out.dev_ptr, T, K, H_, sh_dt == Q4DType::F32)) {
+                return Status::Ok();
+            }
+            kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
+                                                          rt.dev_ptr, T, K, H_, /*out_is_f32=*/true,
+                                                          /*shared=*/nullptr);
+        }
+        return launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_);
+    };
 
     if (use_simt) {
         // Chunk `rows_exact` MoE SIMT at <= 8 rows so T=1, 4, 8, 16, 32, 64 all execute the exact
@@ -6517,7 +6588,13 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                     w2_sign_in, dn.rot_in, nullptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
                     w.fitq2_moe_mid_wsuma.dev_ptr, mp13, w.fitq_splitk.dev_ptr, w.fitq_splitk.size, sp_ptr);
             }
-            const bool p31_w13 = p32_w13 || ((sh_ptr == nullptr) && kernels::launch_fitq2_moe_w13_dec_unified(
+            const bool p33_w13 = !p32_w13 && sh_ptr == nullptr &&
+                                 kernels::launch_fitq2_p33_moe_w13_split2(
+                                     st, a_sl, sc_sl, ws_sl, id_sl, wt_sl, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr,
+                                     w13_osigns, w2_sign_in, dn.rot_in, nullptr, w.fitq_moe_mid_i8.dev_ptr,
+                                     w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, mp13,
+                                     w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr);
+            const bool p31_w13 = p32_w13 || p33_w13 || ((sh_ptr == nullptr) && kernels::launch_fitq2_moe_w13_dec_unified(
                 st, a_sl, sc_sl, ws_sl, id_sl, wt_sl, gu.streams.dev_ptr, d13, gu.s_row.dev_ptr, w13_osigns,
                 w2_sign_in, dn.rot_in, nullptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
                 w.fitq2_moe_mid_wsuma.dev_ptr, mp13, w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size, sp_ptr));
@@ -6574,6 +6651,18 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
         }
         f2_sh_fused_in_moe = all_sh;
     } else {
+        const bool p33_c16 =
+            kernels::fitq2_p33_moe_c16_eligible(mp13, mp2, dn.rot_in) &&
+            kernels::launch_fitq2_p33_moe_c16_w13(
+                st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, ids.dev_ptr, wt.dev_ptr,
+                gu.streams.dev_ptr, d13, gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, nullptr,
+                w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr, mp13,
+                w.fitq_moe_splitk.dev_ptr, w.fitq_moe_splitk.size) &&
+            kernels::launch_fitq2_p33_moe_c16_w2(
+                st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
+                ids.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns, rt.dev_ptr, /*out_is_f32=*/true,
+                mp2, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_ypair.size);
+        if (!p33_c16) {
         const bool e256_tiles = T <= 16u && E == 256u &&
                                 kernels::launch_fitq_moe_group_prep_and_tiles_e256(
                                     st, ids.dev_ptr, w.fitq_moe_exp_off.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
@@ -6587,22 +6676,21 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
             const bool at    = kernels::fitq2_moe_i8_w2_atomic_enabled();
             mp13.reuse_tiles = false;
             mp2.reuse_tiles  = true;
-            if (kernels::launch_fitq2_moe_w13_i8_pf_v2(
+            const bool v3    = kernels::fitq2_moe_i8_pf_v3_enabled();
+            auto* w13_fn     = v3 ? &kernels::launch_fitq2_moe_w13_i8_pf_v3 : &kernels::launch_fitq2_moe_w13_i8_pf_v2;
+            auto* w2_fn      = v3 ? &kernels::launch_fitq2_moe_w2_i8_pf_v3 : &kernels::launch_fitq2_moe_w2_i8_pf_v2;
+            if (w13_fn(
                     st, w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, wt.dev_ptr,
                     w.fitq_moe_src_pair.dev_ptr, w.fitq_moe_exp_off.dev_ptr, gu.streams.dev_ptr, d13,
                     gu.s_row.dev_ptr, w13_osigns, w2_sign_in, dn.rot_in, w.fitq_moe_splitk.dev_ptr,
                     w.fitq_moe_mid_bf16.dev_ptr, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr,
                     w.fitq2_moe_mid_wsuma.dev_ptr, P, T, mp13) &&
-                kernels::launch_fitq2_moe_w2_i8_pf_v2(
+                w2_fn(
                     st, w.fitq_moe_mid_i8.dev_ptr, w.fitq2_moe_mid_scale_blk.dev_ptr, w.fitq2_moe_mid_wsuma.dev_ptr,
                     w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
                     w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, at, w.fitq_moe_src_pair.dev_ptr, rt.dev_ptr,
                     /*dst_pre_seeded=*/false, P, T, mp2)) {
-                if (!at) {
-                    kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr,
-                                                                  w.fitq_moe_pair_pos.dev_ptr, rt.dev_ptr, T, K, H_,
-                                                                  /*out_is_f32=*/true, /*shared=*/nullptr);
-                }
+                if (!at) pf_combine();
                 pf_v2_done = true;
             }
         } else if (T >= 256u && kernels::fitq2_moe_fp8_pf_enabled() &&
@@ -6624,11 +6712,7 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                     dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns, w.fitq_moe_splitk.dev_ptr,
                     w.fitq_moe_ypair.dev_ptr, at, w.fitq_moe_src_pair.dev_ptr, rt.dev_ptr, /*dst_pre_seeded=*/false,
                     P, T, mp2)) {
-                if (!at) {
-                    kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr,
-                                                                  w.fitq_moe_pair_pos.dev_ptr, rt.dev_ptr, T, K, H_,
-                                                                  /*out_is_f32=*/true, /*shared=*/nullptr);
-                }
+                if (!at) pf_combine();
                 pf_v2_done = true;
             }
         }
@@ -6657,8 +6741,8 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
                     w.fitq_moe_exp_off.dev_ptr, dn.streams.dev_ptr, d2, dn.s_row.dev_ptr, w2_osigns,
                     w.fitq_moe_splitk.dev_ptr, w.fitq_moe_ypair.dev_ptr, P, T, mp2);
             }
-            kernels::launch_fitq_moe_scatter_combine_bf16(st, w.fitq_moe_ypair.dev_ptr, w.fitq_moe_pair_pos.dev_ptr,
-                                                          rt.dev_ptr, T, K, H_, /*out_is_f32=*/true, /*shared=*/nullptr);
+            pf_combine();
+        }
         }
     }
 
@@ -6768,7 +6852,7 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
             }
             Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
             Q4_TRY(linear_fitq2(r, mid, L.f2_shared_down, dnv, T, /*out_is_f32=*/true, d_exact));
-            Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
+            Q4_TRY(pf_finish(dnv, sg));
         }
     } else if (ex.recurrent) {
         if (!sh_fused) Q4_TRY(launch_moe_shared_combine(s, x, L.shared, rt, sh_out, sh_dt, sws, T, d_exact));
@@ -6783,7 +6867,7 @@ Status Qwen4Graph::fitq2_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
         Q4_TRY(linear_bf16(r, x, L.shared.up_w, up, T, Is, H_, true, false));
         Q4_TRY(launch_moe_shared_act(s, gate, up, x, L.shared.gate_inp, mid, sg, T, H_, Is));
         Q4_TRY(linear_bf16(r, mid, L.shared.down_w, dnv, T, H_, Is, true, false));
-        Q4_TRY(launch_moe_shared_scale_add(s, rt, dnv, sg, sh_out, sh_dt, T, H_));
+        Q4_TRY(pf_finish(dnv, sg));
     }
     return Status::Ok();
 }
@@ -7007,7 +7091,15 @@ Status Qwen4Graph::head_rank(uint32_t r, bool mtp, std::span<const uint32_t> sel
                 kernels::launch_fitq2_rotate_quant_a8_b128(
                     s.native_handle(), xf.dev_ptr, lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                     w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, n, H_, lm.rot_in, cfg_.fitq2_a8_block_size);
-                if (!kernels::launch_fitq2_hs_v3_pipeline(
+                if (!kernels::launch_fitq2_hs_v4_pipeline(
+                        s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                        lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                        w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
+                        w.am_ids.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr,
+                        w.am_vals.slice(uint64_t(row_offset) * 4u, uint64_t(n) * 4u).dev_ptr, n, vocab_local_,
+                        vocab_local_, H_, n == 1u ? w.fhs_q2.dev_ptr : nullptr, n == 1u ? w.fhs_beta2.dev_ptr : nullptr,
+                        p2p_seed_ptr) &&
+                    !kernels::launch_fitq2_hs_v3_pipeline(
                         s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
                         lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
                         w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr,
@@ -7720,11 +7812,17 @@ Status Qwen4Graph::project_lm_head_top16_fitq(const DeviceView& hidden_bf16_rank
                                                        lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                        w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                        cfg_.fitq2_a8_block_size);
-            kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
-                                                w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
-                                                lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
-                                                w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids[r].dev_ptr,
-                                                out_vals[r].dev_ptr, k, vocab_local_, vocab_local_, H_);
+            if (!kernels::launch_fitq2_hs_v4_top16_pipeline(
+                    s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                    lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                    w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids[r].dev_ptr,
+                    out_vals[r].dev_ptr, k, vocab_local_, vocab_local_, H_)) {
+                kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
+                                                    w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
+                                                    lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
+                                                    w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids[r].dev_ptr,
+                                                    out_vals[r].dev_ptr, k, vocab_local_, vocab_local_, H_);
+            }
         } else {
             const auto& lm = views_[r].f_lm_head;
             kernels::launch_fitq_rotate_quant_a8(s.native_handle(), hid.dev_ptr,
@@ -7762,11 +7860,17 @@ Status Qwen4Graph::project_lm_head_top16_fitq_rank(uint32_t r, const DeviceView&
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
-                                            w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
-                                            lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
-                                            w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr,
-                                            k, vocab_local_, vocab_local_, H_);
+        if (!kernels::launch_fitq2_hs_v4_top16_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, vocab_local_, vocab_local_, H_)) {
+            kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
+                                                w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
+                                                lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
+                                                w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr,
+                                                k, vocab_local_, vocab_local_, H_);
+        }
         return Status::Ok();
     }
     const auto& lm = views_[r].f_lm_head;
@@ -7805,7 +7909,13 @@ Status Qwen4Graph::project_lm_head_argmax_fitq_rank(uint32_t r, const DeviceView
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        if (!kernels::launch_fitq2_hs_v3_pipeline(
+        if (!kernels::launch_fitq2_hs_v4_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, vocab_local_, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, p2p_seed_ptr) &&
+            !kernels::launch_fitq2_hs_v3_pipeline(
                 s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
                 lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
                 w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
@@ -8007,11 +8117,17 @@ Status Qwen4Graph::project_lm_head_top16_fitq_rank0_short(const DeviceView& hidd
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
-                                            w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
-                                            lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
-                                            w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr,
-                                            k, v_limit, vocab_local_, H_);
+        if (!kernels::launch_fitq2_hs_v4_top16_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, v_limit, vocab_local_, H_)) {
+            kernels::launch_fitq2_hs_top16_wmma(s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr,
+                                                w.fitq2_wsuma.dev_ptr, lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind,
+                                                lm.code, lm.unit, cfg_.fitq2_a8_block_size, w.fhs_q4.dev_ptr,
+                                                w.fhs_gscale.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr, out_vals.dev_ptr,
+                                                k, v_limit, vocab_local_, H_);
+        }
         return Status::Ok();
     }
     const auto& lm = views_[0].f_lm_head;
@@ -8046,7 +8162,13 @@ Status Qwen4Graph::project_lm_head_argmax_fitq_rank0_short(const DeviceView& hid
                                                    lm.rot_in > 1u ? lm.sign_in.dev_ptr : nullptr, w.fitq_a_i8.dev_ptr,
                                                    w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr, k, H_, lm.rot_in,
                                                    cfg_.fitq2_a8_block_size);
-        if (!kernels::launch_fitq2_hs_v3_pipeline(
+        if (!kernels::launch_fitq2_hs_v4_pipeline(
+                s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
+                lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
+                w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,
+                out_vals.dev_ptr, k, v_limit, vocab_local_, H_, k == 1u ? w.fhs_q2.dev_ptr : nullptr,
+                k == 1u ? w.fhs_beta2.dev_ptr : nullptr, /*p2p_seed=*/nullptr) &&
+            !kernels::launch_fitq2_hs_v3_pipeline(
                 s.native_handle(), w.fitq_a_i8.dev_ptr, w.fitq2_scale_blk.dev_ptr, w.fitq2_wsuma.dev_ptr,
                 lm.payload.dev_ptr, lm.s_row.dev_ptr, lm.kind, lm.code, lm.unit, cfg_.fitq2_a8_block_size,
                 w.fhs_q4.dev_ptr, w.fhs_gscale.dev_ptr, w.fhs_beta.dev_ptr, w.fhs_ws.dev_ptr, out_ids.dev_ptr,

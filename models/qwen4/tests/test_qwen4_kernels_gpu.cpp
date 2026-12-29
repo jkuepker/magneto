@@ -10782,6 +10782,7 @@ void test_hc_int8_w32_12_8_property() {
 #include "test_p30w2_fitq_dense.inc"
 #include "test_p30w2_fitq_moe.inc"
 #include "test_p30w2_dflash_mhc.inc"
+#include "test_qwen4_mhc_fitq2_p33_gpu.inc"
 #include "test_p30w2_prefill_attn.inc"
 #include "test_p31w1_fitq_dense.inc"
 #include "test_p31w1_fitq_moe.inc"
@@ -10828,6 +10829,8 @@ int main() {
     magneto::kernels::fitq_p31_dense_set_dec_small_n_override_for_test(0);
     qwen4_set_mhc_dec_opt_p32_override_for_test(0);
     magneto::kernels::fitq_hs_set_2bit_wmma_p33_override_for_test(0);
+    qwen4_set_mhc_fitq2_up_p33_override_for_test(0);
+    qwen4_set_mhc_down_p33_override_for_test(0);
     qwen4_set_mhc_down_wmma_p33_override_for_test(0);
     qwen4_set_mhc_up_opt_p33_override_for_test(0);
     magneto::kernels::fitq_p33_moe_set_comb_override_for_test(0);
@@ -11197,6 +11200,8 @@ int main() {
         }
         std::printf("  ok   1-pass sampled QSA cutoff 0-bit-diff PASS across ng=512..32768 + exact-dense L<=2051\n");
     }
+
+    if (g_failures == 0) test_qwen4_mhc_fitq2_p33(*gpu.dev);
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

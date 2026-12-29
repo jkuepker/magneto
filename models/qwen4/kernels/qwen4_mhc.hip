@@ -86,6 +86,7 @@
 
 #include "qwen4_kernels.hpp"
 #include "qwen4_mhc.hpp"
+#include "qwen4_mhc_fitq2_p33.hpp"
 
 #include "common.cuh"
 #include "fitq2_launchers.hpp" // FITQ 2.0 block-128 A8 quantizer fallback
@@ -7316,7 +7317,7 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
                                     hipLaunchKernelGGL((k_hc_down_x_i8_wide_p32<kWideTokens>), dim3(nbp, 1u),
                                                        dim3(kThreads), 0, st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
                                     g_mhc_dec_opt_p32_launches.fetch_add(1u, std::memory_order_relaxed);
-                                } else {
+                                } else if (!launch_q4_hc_down_x_i8_p33(st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank)) {
                                     hipLaunchKernelGGL(k_hc_down_x_i8_wide_p18, dim3(nbp, 1u), dim3(kThreads), 0, st, hn,
                                                        wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
                                 }
@@ -7357,7 +7358,7 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
                             hipLaunchKernelGGL((k_hc_down_x_i8_wide_p32<2u * kWideTokens>), dim3(nbq, 1u), dim3(kThreads), 0,
                                                st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank);
                             g_mhc_dec_opt_p32_launches.fetch_add(1u, std::memory_order_relaxed);
-                        } else {
+                        } else if (!launch_q4_hc_down_x_i8_p33(st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank)) {
                             const uint32_t gxw = detail::moe_grid_avoid_stall(2u, (rows + 3u) / 4u, kWaves);
                             hipLaunchKernelGGL((k_hc_down_x_i8_wide_vec16<4u>), dim3(gxw, 2u), dim3(kThreads), 0, st, hn,
                                                wdi, wds, wi, dws, inj, T, w.hc, w.lowrank, rows);
@@ -7370,7 +7371,7 @@ void launch_down_x_i8(hipStream_t st, const float* hn, const HcWeights& w, const
                         hipLaunchKernelGGL(k_hc_down_x_i8_wide_p22, dim3(w.lowrank / 4u, 1u), dim3(kThreads), 0, st, hn, wdi,
                                            wds, wi, dws, inj, T, w.hc, w.lowrank);
                         g_mhc_dec_fast_p22_launches.fetch_add(1u, std::memory_order_relaxed);
-                    } else {
+                    } else if (!launch_q4_hc_down_x_i8_p33(st, hn, wdi, wds, wi, dws, inj, T, w.hc, w.lowrank)) {
                         // [P15-W2b] activation-stationary 2-token tiles, rpb rows / WG, grid grows with T (0-bit-diff vs
                         // k_hc_down_x_i8_mt8_vec16 / k_hc_down_x_i8_vec16_mt<4>).
                         const uint32_t gy  = (T + kHcOptTpb - 1u) / kHcOptTpb;
@@ -21821,11 +21822,17 @@ bool hc_p28_up_router_try(hipStream_t st, const float* hn, const float* dws, con
         hipLaunchKernelGGL(k_hc_up_mix_router_p29w6, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out, wrt, gip,
                            lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile);
     } else if (q2f) {
-        hipLaunchKernelGGL(k_hc_up_mix_router_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup, wus, x_out,
-                           wrt, gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff, dd.sorted, kP28RtE, dd.tile,
-                           static_cast<const uint32_t*>(rq30->sign_in.dev_ptr), static_cast<int8_t*>(rq30->a_i8.dev_ptr),
-                           static_cast<float*>(rq30->amax.dev_ptr), static_cast<float*>(rq30->suma.dev_ptr),
-                           static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr));
+        if (!launch_q4_hc_up_mix_router_quant_fitq2_p33(
+                st, hn, dws, wup, wus, x_out, wrt, gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off,
+                dd.toff, dd.sorted, kP28RtE, dd.tile, static_cast<const uint32_t*>(rq30->sign_in.dev_ptr),
+                static_cast<int8_t*>(rq30->a_i8.dev_ptr), static_cast<float*>(rq30->amax.dev_ptr),
+                static_cast<float*>(rq30->suma.dev_ptr), static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr))) {
+            hipLaunchKernelGGL(k_hc_up_mix_router_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws, wup,
+                               wus, x_out, wrt, gip, lgp, idp, wtp, sgp, ws8, T, a.topk, rn, dd.counts, dd.off, dd.toff,
+                               dd.sorted, kP28RtE, dd.tile, static_cast<const uint32_t*>(rq30->sign_in.dev_ptr),
+                               static_cast<int8_t*>(rq30->a_i8.dev_ptr), static_cast<float*>(rq30->amax.dev_ptr),
+                               static_cast<float*>(rq30->suma.dev_ptr), static_cast<uint8_t*>(rq30->ws_p30w2.dev_ptr));
+        }
     } else if (q31 != 0u) {
         const bool      r2k = rq30->rot_in == 2048u;
         uint16_t* const xd  = p31_x_dst(*rq30, x_out, q31);
@@ -21895,11 +21902,18 @@ bool hc_p30w2_up_quant_try(hipStream_t st, const float* hn, const float* dws, co
     if (!hc_p28_fuse_slot_ok(w, hn, dws, T) || !p30w2_quant_ok(tl->rq, tl->x, T)) return false;
     const Q4FitqRotQuantP30& rq   = tl->rq;
     if (rq.is_fitq2) {
-        hipLaunchKernelGGL(k_hc_up_mix_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
-                           static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr), x_out,
-                           static_cast<const uint32_t*>(rq.sign_in.dev_ptr), static_cast<int8_t*>(rq.a_i8.dev_ptr),
-                           static_cast<float*>(rq.amax.dev_ptr), static_cast<float*>(rq.suma.dev_ptr),
-                           static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T);
+        if (!launch_q4_hc_up_mix_quant_fitq2_p33(
+                st, hn, dws, static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr),
+                x_out, static_cast<const uint32_t*>(rq.sign_in.dev_ptr), static_cast<int8_t*>(rq.a_i8.dev_ptr),
+                static_cast<float*>(rq.amax.dev_ptr), static_cast<float*>(rq.suma.dev_ptr),
+                static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T)) {
+            hipLaunchKernelGGL(k_hc_up_mix_quant_fitq2, dim3(kP28FuWgs), dim3(kP28RtThreads), 0, st, hn, dws,
+                               static_cast<const int8_t*>(w.w_up_i8.dev_ptr),
+                               static_cast<const float*>(w.w_up_s.dev_ptr), x_out,
+                               static_cast<const uint32_t*>(rq.sign_in.dev_ptr), static_cast<int8_t*>(rq.a_i8.dev_ptr),
+                               static_cast<float*>(rq.amax.dev_ptr), static_cast<float*>(rq.suma.dev_ptr),
+                               static_cast<uint8_t*>(rq.ws_p30w2.dev_ptr), T);
+        }
         tl->fused = true;
         g_hc_quant1_p30w2_read_launches.fetch_add(1u, std::memory_order_relaxed);
         return true;

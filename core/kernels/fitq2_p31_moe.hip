@@ -2124,7 +2124,9 @@ void k_fitq2_moe_w13_dec_sk_p2_q128(const float* __restrict__ rt_partial_f32,
     }
 
     const uint32_t        pair   = bx;
-    const uint32_t        e      = static_cast<uint32_t>(expert_ids[pair]);
+    const int32_t         my_e   = expert_ids[pair];
+    if (my_e < 0) return;
+    const uint32_t        e      = static_cast<uint32_t>(my_e);
     const Fitq2ExpertDesc desc   = descs[e];
     const uint32_t        r      = (topk == 8u) ? (pair >> 3) : (pair / topk);
     const float           wt     = expert_wts[pair];
@@ -2286,14 +2288,17 @@ void k_fitq2_moe_w2_comb_shared_dec(const int8_t* __restrict__ mid_a8,
         // Stream all `rem` experts back-to-back with ZERO barriers inside the slot loop!
         const uint32_t loc = nw * 16u + l_idx;
         for (uint32_t j = 0u; j < rem; ++j) {
-            const uint32_t        e    = sl.eids[j];
-            const Fitq2ExpertDesc desc = descs[e];
-            const uint32_t        ct   = desc.code_type;
+            const int32_t my_e = static_cast<int32_t>(sl.eids[j]);
             float part = 0.0f;
-            if (ct < kFitq2NumCodeTypes) {
-                part = w2_dot_range_dispatch<kHotOnly, !kCachedSh>(ct, sl.a[j], sl.sc[j],
-                                                                   w2_slab + desc.payload_offset_u32,
-                                                                   ti, nt_n, kw, kw + 1u, 0u, lane, k_half);
+            if (my_e >= 0) {
+                const uint32_t        e    = static_cast<uint32_t>(my_e);
+                const Fitq2ExpertDesc desc = descs[e];
+                const uint32_t        ct   = desc.code_type;
+                if (ct < kFitq2NumCodeTypes) {
+                    part = w2_dot_range_dispatch<kHotOnly, !kCachedSh>(ct, sl.a[j], sl.sc[j],
+                                                                       w2_slab + desc.payload_offset_u32,
+                                                                       ti, nt_n, kw, kw + 1u, 0u, lane, k_half);
+                }
             }
             if (k_half == 0u) {
                 if (kw == 0u) sl.y0[j][loc] = part;
@@ -2304,34 +2309,40 @@ void k_fitq2_moe_w2_comb_shared_dec(const int8_t* __restrict__ mid_a8,
 
         // Parallel `R_out^{-1}` WHT-128 across waves `0..rem-1`.
         if (wave < rem) {
-            const uint32_t        j      = wave;
-            const uint32_t        e      = sl.eids[j];
-            const Fitq2ExpertDesc desc   = descs[e];
-            const float           centre = fq2_centre_for_ct(desc.code_type);
-            const float           ws     = sl.ws[j];
-            const float*          sr_e   = w2_srow_f32 + static_cast<uint64_t>(e) * H;
-            const uint32_t*       os_e   = (rot_out > 1u && w2_osigns_u32 != nullptr)
-                                         ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride)
-                                         : nullptr;
-            const uint32_t        col4   = lane * 4u;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t c = col4 + i;
-                if (desc.code_type < kFitq2NumCodeTypes) {
-                    const float sum = sl.y0[j][c] + sl.y1[j][c];
-                    sl.y0[j][c] = (sr_e[row0 + c] * desc.unit) * (sum - centre * ws);
-                } else {
-                    sl.y0[j][c] = 0.0f;
+            const uint32_t j    = wave;
+            const int32_t  my_e = static_cast<int32_t>(sl.eids[j]);
+            const uint32_t col4 = lane * 4u;
+            if (my_e < 0) {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) sl.y0[j][col4 + i] = 0.0f;
+            } else {
+                const uint32_t        e      = static_cast<uint32_t>(my_e);
+                const Fitq2ExpertDesc desc   = descs[e];
+                const float           centre = fq2_centre_for_ct(desc.code_type);
+                const float           ws     = sl.ws[j];
+                const float*          sr_e   = w2_srow_f32 + static_cast<uint64_t>(e) * H;
+                const uint32_t*       os_e   = (rot_out > 1u && w2_osigns_u32 != nullptr)
+                                             ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride)
+                                             : nullptr;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t c = col4 + i;
+                    if (desc.code_type < kFitq2NumCodeTypes) {
+                        const float sum = sl.y0[j][c] + sl.y1[j][c];
+                        sl.y0[j][c] = (sr_e[row0 + c] * desc.unit) * (sum - centre * ws);
+                    } else {
+                        sl.y0[j][c] = 0.0f;
+                    }
                 }
-            }
-            wave_lds_fence();
-            wave32_hadamard_lds_128_strict(sl.y0[j], lane, rot_out);
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t c = col4 + i;
-                float v = sl.y0[j][c];
-                if (os_e != nullptr) v *= fitq_sign_at(os_e, row0 + c);
-                sl.y0[j][c] = bf2f(f2bf_rne(v));
+                wave_lds_fence();
+                wave32_hadamard_lds_128_strict(sl.y0[j], lane, rot_out);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t c = col4 + i;
+                    float v = sl.y0[j][c];
+                    if (os_e != nullptr) v *= fitq_sign_at(os_e, row0 + c);
+                    sl.y0[j][c] = bf2f(f2bf_rne(v));
+                }
             }
         }
         lds_barrier();
