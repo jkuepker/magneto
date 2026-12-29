@@ -1753,14 +1753,14 @@ Status launch_nc_argmax_f32(HipStream& stream, DeviceView logits_f32, uint32_t r
 // =====================================================================================================================
 namespace {
 
-std::atomic<int> g_nc_early_reject_lm_override{-1};  // -1 = env / default (on), 0 = off, 1 = on
+std::atomic<int> g_nc_early_reject_lm_override{-1};  // -1 = env / default (off; opt-in after tatooine #21390 A/B), 0 = off, 1 = on
 
 bool nc_early_reject_lm_env() noexcept {
     static const bool on = []() {
         const char* e = std::getenv("MAGNETO_NC_EARLY_REJECT_LM");
-        return !(e != nullptr && (std::string_view(e) == "0" || std::string_view(e) == "false" ||
-                                  std::string_view(e) == "off" || std::string_view(e) == "FALSE" ||
-                                  std::string_view(e) == "OFF"));
+        return e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                std::string_view(e) == "on" || std::string_view(e) == "TRUE" ||
+                                std::string_view(e) == "ON");
     }();
     return on;
 }

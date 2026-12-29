@@ -77,8 +77,10 @@ void nc_set_dsa_cutoff_1pass_override_for_test(int m) noexcept { g_dsa_cutoff_1p
 uint32_t nc_sparse_w2_mode() noexcept {
     if (const int v = g_sparse_w2.load(std::memory_order_relaxed); v >= 0) return uint32_t(v);
     const char* e = std::getenv("MAGNETO_NC_SPARSE_W2");
-    if (e != nullptr && std::string_view(e) == "2") return 2u;
-    return e != nullptr && std::string_view(e) == "0" ? 0u : 1u;
+    if (e == nullptr) return 0u;
+    if (std::string_view(e) == "2") return 2u;
+    if (std::string_view(e) == "1" || std::string_view(e) == "true" || std::string_view(e) == "on") return 1u;
+    return 0u;
 }
 bool nc_sparse_w2_enabled() noexcept { return nc_sparse_w2_mode() != 0u; }
 void nc_set_sparse_w2_override_for_test(int m) noexcept {
@@ -171,7 +173,7 @@ Status launch_nc_fp8_head_screen_4b_argmax(HipStream&, DeviceView, uint32_t, uin
 // ---- nemochonk_linear.hpp -------------------------------------------------------------------------------------------
 bool nc_head_screen_w5_enabled() noexcept { return g_hs_w5.get("MAGNETO_NC_HEAD_SCREEN_W5", false); }
 void nc_set_head_screen_w5_override_for_test(int m) noexcept { g_hs_w5.set(m); }
-bool nc_early_reject_lm_enabled() noexcept { return g_early_reject_lm.get("MAGNETO_NC_EARLY_REJECT_LM", true); }
+bool nc_early_reject_lm_enabled() noexcept { return g_early_reject_lm.get("MAGNETO_NC_EARLY_REJECT_LM", false); }
 void nc_set_early_reject_lm_override_for_test(int m) noexcept { g_early_reject_lm.set(m); }
 
 Status launch_nc_fp8_quantize_rows(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t) {

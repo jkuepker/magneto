@@ -1738,10 +1738,9 @@ bool same_f32_bits(float a, float b) noexcept {
 }
 
 void test_sparse_w2_ieee754_property() {
-    // Knob default & test override checks.
+    // Knob default (opt-in off after tatooine #21390 A/B) & test override checks.
     nc_set_sparse_w2_override_for_test(-1);
-    const bool def_on = nc_sparse_w2_enabled();
-    CHECK(def_on);
+    if (std::getenv("MAGNETO_NC_SPARSE_W2") == nullptr) CHECK(!nc_sparse_w2_enabled());
     nc_set_sparse_w2_override_for_test(0);
     CHECK(!nc_sparse_w2_enabled());
     nc_set_sparse_w2_override_for_test(1);
@@ -1853,9 +1852,9 @@ void test_sparse_w2_ieee754_property() {
 // 10. Speculative Prefix Early-Rejection `lm_head` Property Test (550 TP=1 & TP=2 randomized verify trials)
 // =========================================================================================================
 void test_early_reject_lm_head_property() {
-    // 10a. Knob default & test override checks.
+    // 10a. Knob default (opt-in off after tatooine #21390 A/B) & test override checks.
     nc_set_early_reject_lm_override_for_test(-1);
-    CHECK(nc_early_reject_lm_enabled());
+    if (std::getenv("MAGNETO_NC_EARLY_REJECT_LM") == nullptr) CHECK(!nc_early_reject_lm_enabled());
     nc_set_early_reject_lm_override_for_test(0);
     CHECK(!nc_early_reject_lm_enabled());
     nc_set_early_reject_lm_override_for_test(1);

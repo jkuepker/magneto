@@ -514,7 +514,7 @@ float dot32(const std::array<uint32_t, 4>& w, const std::array<float, 32>& x, bo
 
 void test_sparse_w2_group4() {
     nc_set_sparse_w2_override_for_test(-1);
-    if (std::getenv("MAGNETO_NC_SPARSE_W2") == nullptr) CHECK(nc_sparse_w2_mode() == 1u);
+    if (std::getenv("MAGNETO_NC_SPARSE_W2") == nullptr) CHECK(nc_sparse_w2_mode() == 0u);
     for (int m : {0, 1, 2}) {
         nc_set_sparse_w2_override_for_test(m);
         CHECK(nc_sparse_w2_mode() == uint32_t(m) && nc_sparse_w2_enabled() == (m != 0));

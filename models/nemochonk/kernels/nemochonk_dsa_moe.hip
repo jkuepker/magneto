@@ -2166,8 +2166,10 @@ bool nc_dsa_cutoff_1pass_env() noexcept {
 uint32_t nc_sparse_w2_env() noexcept {
     static const uint32_t mode = []() -> uint32_t {
         const char* v = std::getenv("MAGNETO_NC_SPARSE_W2");
-        if (v != nullptr && std::strcmp(v, "2") == 0) return kSpGroup4;
-        return nc_env_default_on("MAGNETO_NC_SPARSE_W2") ? kSpChunk : kSpDense;
+        if (v == nullptr) return kSpDense;  // opt-in default 0 after tatooine #21390 A/B (214.1 vs 210.4/208.4)
+        if (std::strcmp(v, "2") == 0) return kSpGroup4;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) return kSpChunk;
+        return kSpDense;
     }();
     return mode;
 }
