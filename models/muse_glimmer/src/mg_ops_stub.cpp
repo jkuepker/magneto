@@ -108,6 +108,22 @@ Status launch_mg_gqa_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView
     return no_hip("launch_mg_gqa_prefill_wmma");
 }
 
+Status launch_mg_nvfp4_gemv_multi(HipStream&, DeviceView, std::span<const MgGemvTarget>, uint32_t, uint32_t) {
+    return no_hip("launch_mg_nvfp4_gemv_multi");
+}
+Status launch_mg_nvfp4_gate_up_swiglu(HipStream&, DeviceView, const MgGemvTarget&, const MgGemvTarget&, DeviceView, uint32_t, uint32_t) {
+    return no_hip("launch_mg_nvfp4_gate_up_swiglu");
+}
+Status launch_mg_ar_norm(HipStream&, const k_p2p::P2PAllReduceState*, const MgArNormArgs&) {
+    return no_hip("launch_mg_ar_norm");
+}
+Status launch_mg_fp8_quant_rows(HipStream&, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t) {
+    return no_hip("launch_mg_fp8_quant_rows");
+}
+Status launch_mg_nvfp4_prefill_fp8_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, float, DeviceView, uint32_t, uint32_t, uint32_t, bool) {
+    return no_hip("launch_mg_nvfp4_prefill_fp8_wmma");
+}
+
 } // namespace magneto::muse_glimmer
 
 #endif // !MAGNETO_ENABLE_HIP

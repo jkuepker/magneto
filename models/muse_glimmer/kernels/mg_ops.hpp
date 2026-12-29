@@ -6,7 +6,11 @@
 
 #include "magneto/hip_ctx.hpp"
 
+#include "mg_w7_plan.hpp"
+#include "p2p_allreduce.hpp"
+
 #include <cstdint>
+#include <span>
 
 namespace magneto::muse_glimmer {
 
@@ -128,5 +132,49 @@ Status launch_mg_argmax_f32(HipStream& stream, DeviceView logits_f32, DeviceView
 // Elementwise BF16 add: dst[i] = bf16(f32(dst[i]) + f32(src[i])).
 Status launch_mg_bf16_add_inplace(HipStream& stream, DeviceView dst_bf16, DeviceView src_bf16,
                                   uint32_t count);
+
+// ---- Wave 7 decode fusion ------------------------------------------------------------------------------------
+
+inline constexpr uint32_t kMgW7MaxGemvTargets = 4u;
+
+struct MgGemvTarget {
+    DeviceView weight_u8;
+    DeviceView block_scale_f8;
+    float      weight_scale_2 = 0.0f;
+    DeviceView out_bf16;       // [rows, out_n]; unused (may be empty) for the gate / up inputs of the SwiGLU kernel
+    uint32_t   out_n = 0u;
+};
+
+// Up to 4 NVFP4 GEMVs over one activation in one dispatch per tile variant (BF16 outputs). Each output is 0-bit
+// identical to `launch_mg_nvfp4_gemv` with the same weight.
+Status launch_mg_nvfp4_gemv_multi(HipStream& stream, DeviceView x_bf16, std::span<const MgGemvTarget> targets,
+                                  uint32_t rows_m, uint32_t in_k);
+
+// out = bf16(silu(bf16(gate @ x)) * bf16(up @ x)), 0-bit identical to two GEMVs + `launch_mg_swiglu`.
+// Only for shapes using the BN=64 tile (`!mg_w7_gemv_uses_splitk(out_n, in_k)`).
+Status launch_mg_nvfp4_gate_up_swiglu(HipStream& stream, DeviceView x_bf16, const MgGemvTarget& gate,
+                                      const MgGemvTarget& up, DeviceView out_bf16, uint32_t rows_m, uint32_t in_k);
+
+// Bytes per token row inside a parity slot of the fused AllReduce state.
+constexpr uint64_t mg_w7_ar_row_stride(uint32_t cols) noexcept {
+    return (static_cast<uint64_t>(cols) * sizeof(uint16_t) + 255ULL) & ~255ULL;
+}
+
+struct MgArNormArgs {
+    DeviceView proj;     // BF16 [rows, cols]: this rank's partial (with AR) or the full projection (without)
+    DeviceView sum_out;  // BF16 [rows, cols]: AllReduce result (with AR only)
+    DeviceView w_post;   // post-attention / post-FFN RMSNorm weight
+    DeviceView h;        // residual stream, updated in place
+    DeviceView w_next;   // next RMSNorm weight (empty: skip)
+    DeviceView next_out; // next RMSNorm output (empty: skip; may alias sum_out)
+    uint32_t   rows     = 0u;
+    uint32_t   cols     = 0u;
+    float      post_eps = 0.0f;
+    float      next_eps = 0.0f;
+};
+
+// [P2P AllReduce ->] h = bf16(h + centered_rmsnorm(sum, w_post)) [-> next_out = centered_rmsnorm(h, w_next)].
+// `ar` must be a state used ONLY by this kernel (nullptr = single rank); at most 16 rows.
+Status launch_mg_ar_norm(HipStream& stream, const k_p2p::P2PAllReduceState* ar, const MgArNormArgs& args);
 
 } // namespace magneto::muse_glimmer

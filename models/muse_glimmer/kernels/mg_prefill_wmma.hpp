@@ -32,4 +32,15 @@ Status launch_mg_gqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceVi
                                   uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
                                   uint32_t cache_cap, uint32_t sliding_window, bool is_full);
 
+// Per-row dynamic FP8 E4M3 quantization: q[r, i] = e4m3(x[r, i] * 448 / amax_r), scale[r] = amax_r / 448.
+Status launch_mg_fp8_quant_rows(HipStream& stream, DeviceView x_bf16, DeviceView out_fp8, DeviceView out_scale_f32,
+                                uint32_t rows, uint32_t cols);
+
+// NVFP4 prefill GEMM over FP8 activations (`v_wmma_f32_16x16x16_fp8_fp8`). E2M1 weights map exactly to E4M3;
+// the block-16 weight scale is applied per K=16 step in FP32. The activation quantization is lossy.
+Status launch_mg_nvfp4_prefill_fp8_wmma(HipStream& stream, DeviceView x_fp8, DeviceView x_scale_f32,
+                                        DeviceView weight_u8, DeviceView block_scale_f8, float weight_scale_2,
+                                        DeviceView out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+                                        bool out_is_f32);
+
 } // namespace magneto::muse_glimmer

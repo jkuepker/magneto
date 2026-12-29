@@ -360,14 +360,12 @@ __global__ __launch_bounds__(256) void mg_logit_softcap_kernel(
 // Variant A: BN = 64 (4 waves x 16 cols/block, 128 threads/block) for medium/large N (> 4096).
 // Zero workgroup barriers: each wave operates 100% independently with wave-private LDS (`s_w`, `s_s`)
 // and reads the small [<=16, K] BF16 activation rows straight from L0/L1/L2 cache!
-__global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_n64_kernel(
+__device__ __forceinline__ void mg_gemv_n64_tile(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ block_scale, float weight_scale_2,
     void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
-    bool out_is_f32, bool x_a16, bool w_a16, bool s_a8) {
-    constexpr uint32_t NWAVES = 4u;
-    const uint32_t col_blk = blockIdx.x * 64u;
-    const uint32_t m0      = blockIdx.y * 16u;
+    bool out_is_f32, bool x_a16, bool w_a16, bool s_a8,
+    uint32_t col_blk, uint32_t m0, uint4 (&s_w)[4][16][4], uint2 (&s_s)[4][16]) {
     if (col_blk >= out_n || m0 >= rows_m) return;
     const uint32_t m_valid = (rows_m - m0 < 16u) ? (rows_m - m0) : 16u;
 
@@ -385,9 +383,6 @@ __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_n64_kernel(
 
     const bool      mr_ok     = (l_idx < m_valid);
     const uint16_t* x_row_ptr = x + static_cast<size_t>(m0 + (mr_ok ? l_idx : 0u)) * in_k;
-
-    alignas(16) __shared__ uint4 s_w[NWAVES][16][4];
-    alignas(8)  __shared__ uint2 s_s[NWAVES][16];
 
     const uint32_t w_base = col_blk + wave * 16u;
     const uint32_t r0_cl  = (w_base + sub_r < out_n) ? (w_base + sub_r) : (out_n - 1u);
@@ -453,16 +448,35 @@ __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_n64_kernel(
     }
 }
 
-// Variant B: BN = 16 with K_WAVES = 4 Split-K (128 threads/block) for small N (<= 4096, e.g. q/k/v/gate).
-// Deterministic fixed 4-way tree reduction -> 0-ULP rows-exact across all M >= 1!
-__global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_sk4_kernel(
+__global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_n64_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ block_scale, float weight_scale_2,
     void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
     bool out_is_f32, bool x_a16, bool w_a16, bool s_a8) {
+    alignas(16) __shared__ uint4 s_w[4][16][4];
+    alignas(8)  __shared__ uint2 s_s[4][16];
+    mg_gemv_n64_tile(x, weight, block_scale, weight_scale_2, out_buf, rows_m, out_n, in_k,
+                        out_is_f32, x_a16, w_a16, s_a8,
+                     blockIdx.x * 64u, blockIdx.y * 16u, s_w, s_s);
+}
+
+// Variant B: BN = 16 with K_WAVES = 4 Split-K (128 threads/block) for small N (<= 4096, e.g. q/k/v/gate).
+// Deterministic fixed 4-way tree reduction -> 0-ULP rows-exact across all M >= 1!
+union MgSharedSk4 {
+    struct {
+        alignas(16) uint4 s_w[4][16][4];
+        alignas(8)  uint2 s_s[4][16];
+    } q;
+    alignas(16) float s_red[4][16][16];
+};
+
+__device__ __forceinline__ void mg_gemv_sk4_tile(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
+    const uint8_t* __restrict__ block_scale, float weight_scale_2,
+    void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+    bool out_is_f32, bool x_a16, bool w_a16, bool s_a8,
+    uint32_t col_blk, uint32_t m0, MgSharedSk4& sh) {
     constexpr uint32_t K_WAVES = 4u;
-    const uint32_t col_blk = blockIdx.x * 16u;
-    const uint32_t m0      = blockIdx.y * 16u;
     if (col_blk >= out_n || m0 >= rows_m) return;
     const uint32_t m_valid = (rows_m - m0 < 16u) ? (rows_m - m0) : 16u;
 
@@ -487,15 +501,6 @@ __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_sk4_kernel(
     const uint8_t* wr1   = weight + static_cast<uint64_t>(r1_cl) * row_w;
     const uint32_t sr_cl = (col_blk + l_idx < out_n) ? (col_blk + l_idx) : (out_n - 1u);
     const uint8_t* sr    = block_scale + static_cast<uint64_t>(sr_cl) * nb16;
-
-    union SharedSk4 {
-        struct {
-            alignas(16) uint4 s_w[K_WAVES][16][4];
-            alignas(8)  uint2 s_s[K_WAVES][16];
-        } q;
-        alignas(16) float s_red[K_WAVES][16][16];
-    };
-    __shared__ SharedSk4 sh;
 
     mg_v8f32 acc = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -561,6 +566,300 @@ __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_sk4_kernel(
         vals[j] = sum * weight_scale_2;
     }
     mg_wmma_store_row8(out_buf, m0 + l_idx, col_blk + h_hlf * 8u, out_n, out_is_f32, vals);
+}
+
+__global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_sk4_kernel(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
+    const uint8_t* __restrict__ block_scale, float weight_scale_2,
+    void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+    bool out_is_f32, bool x_a16, bool w_a16, bool s_a8) {
+    __shared__ MgSharedSk4 sh;
+    mg_gemv_sk4_tile(x, weight, block_scale, weight_scale_2, out_buf, rows_m, out_n, in_k,
+                        out_is_f32, x_a16, w_a16, s_a8,
+                     blockIdx.x * 16u, blockIdx.y * 16u, sh);
+}
+
+// ============================================================================
+// Wave 7 decode fusion kernels
+// ============================================================================
+// (a) One dispatch for several GEMVs that read the same activation (q + gate + k + v). Block ranges along
+//     blockIdx.x select the matrix; each block then runs the SAME tile function as the single-matrix kernel,
+//     so every output column has the identical instruction sequence (0-bit vs unfused).
+// (b) gate + up + SwiGLU in one BN=64 tile.
+// (c) P2P AllReduce (optional) + residual RMSNorm + next RMSNorm (optional), one workgroup per token row.
+
+struct MgGemvSeg {
+    const uint8_t* w;
+    const uint8_t* s;
+    void*          out;
+    float          ws2;
+    uint32_t       out_n;
+    uint32_t       gx_end;  // first blockIdx.x past this segment
+    bool           w_a16;
+    bool           s_a8;
+};
+
+// Segments are picked by constant member access only (a dynamically indexed kernarg array would spill to scratch).
+#define MG_W7_PICK_SEG(bx)                                                            \
+    MgGemvSeg seg = s0;                                                               \
+    uint32_t  gx_begin = 0u;                                                          \
+    if ((bx) >= s0.gx_end) { seg = s1; gx_begin = s0.gx_end; }                        \
+    if ((bx) >= s1.gx_end) { seg = s2; gx_begin = s1.gx_end; }                        \
+    if ((bx) >= s2.gx_end) { seg = s3; gx_begin = s2.gx_end; }                        \
+    if ((bx) >= s3.gx_end) return
+
+__global__ __launch_bounds__(128) void mg_nvfp4_gemv_multi_n64_kernel(
+    const uint16_t* __restrict__ x, MgGemvSeg s0, MgGemvSeg s1, MgGemvSeg s2, MgGemvSeg s3,
+    uint32_t rows_m, uint32_t in_k, bool x_a16) {
+    alignas(16) __shared__ uint4 s_w[4][16][4];
+    alignas(8)  __shared__ uint2 s_s[4][16];
+    MG_W7_PICK_SEG(blockIdx.x);
+    mg_gemv_n64_tile(x, seg.w, seg.s, seg.ws2, seg.out, rows_m, seg.out_n, in_k, false, x_a16, seg.w_a16, seg.s_a8,
+                     (blockIdx.x - gx_begin) * 64u, blockIdx.y * 16u, s_w, s_s);
+}
+
+__global__ __launch_bounds__(128) void mg_nvfp4_gemv_multi_sk4_kernel(
+    const uint16_t* __restrict__ x, MgGemvSeg s0, MgGemvSeg s1, MgGemvSeg s2, MgGemvSeg s3,
+    uint32_t rows_m, uint32_t in_k, bool x_a16) {
+    __shared__ MgSharedSk4 sh;
+    MG_W7_PICK_SEG(blockIdx.x);
+    mg_gemv_sk4_tile(x, seg.w, seg.s, seg.ws2, seg.out, rows_m, seg.out_n, in_k, false, x_a16, seg.w_a16, seg.s_a8,
+                     (blockIdx.x - gx_begin) * 16u, blockIdx.y * 16u, sh);
+}
+#undef MG_W7_PICK_SEG
+
+// Same staging, decode and WMMA order as `mg_gemv_n64_tile`, with two accumulators. The epilogue repeats the
+// unfused BF16 round trip: round gate and up to BF16, then SiLU(gate) * up, then round.
+__global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ gw, const uint8_t* __restrict__ gs,
+    const uint8_t* __restrict__ uw, const uint8_t* __restrict__ us, float gws2, float uws2,
+    uint16_t* __restrict__ out, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+    bool x_a16, bool gw_a16, bool uw_a16, bool gs_a8, bool us_a8) {
+    const uint32_t col_blk = blockIdx.x * 64u;
+    const uint32_t m0      = blockIdx.y * 16u;
+    if (col_blk >= out_n || m0 >= rows_m) return;
+    const uint32_t m_valid = (rows_m - m0 < 16u) ? (rows_m - m0) : 16u;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t h_hlf = lane >> 4;
+    const uint32_t l_idx = lane & 15u;
+    const uint32_t sub_r = lane >> 2;
+    const uint32_t sub_c = lane & 3u;
+    const uint32_t w_rsh = (l_idx >> 1) & 3u;
+
+    const uint32_t nb16  = in_k >> 4;
+    const uint64_t row_w = static_cast<uint64_t>(nb16) * 8ULL;
+
+    const bool      mr_ok     = (l_idx < m_valid);
+    const uint16_t* x_row_ptr = x + static_cast<size_t>(m0 + (mr_ok ? l_idx : 0u)) * in_k;
+
+    alignas(16) __shared__ uint4 s_w[2][4][16][4];
+    alignas(8)  __shared__ uint2 s_s[2][4][16];
+
+    const uint32_t w_base = col_blk + wave * 16u;
+    const uint32_t r0_cl  = (w_base + sub_r < out_n) ? (w_base + sub_r) : (out_n - 1u);
+    const uint32_t r1_cl  = (w_base + 8u + sub_r < out_n) ? (w_base + 8u + sub_r) : (out_n - 1u);
+    const uint32_t sr_cl  = (w_base + l_idx < out_n) ? (w_base + l_idx) : (out_n - 1u);
+
+    mg_v8f32 accg = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_v8f32 accu = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t k_blk = 0u; k_blk < in_k; k_blk += 128u) {
+        const uint32_t kwc = k_blk + sub_c * 32u;
+#pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            const uint8_t* wr0 = (g == 0u ? gw : uw) + static_cast<uint64_t>(r0_cl) * row_w;
+            const uint8_t* wr1 = (g == 0u ? gw : uw) + static_cast<uint64_t>(r1_cl) * row_w;
+            const bool     a16 = (g == 0u) ? gw_a16 : uw_a16;
+            uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
+            if (kwc + 32u <= in_k) {
+                v0 = mg_load_u4_bytes(wr0 + (kwc >> 1), a16);
+                v1 = mg_load_u4_bytes(wr1 + (kwc >> 1), a16);
+            } else if (kwc + 16u <= in_k) {
+                const uint2 lo0 = mg_load_u2_bytes(wr0 + (kwc >> 1), false);
+                const uint2 lo1 = mg_load_u2_bytes(wr1 + (kwc >> 1), false);
+                v0 = make_uint4(lo0.x, lo0.y, 0u, 0u);
+                v1 = make_uint4(lo1.x, lo1.y, 0u, 0u);
+            }
+            s_w[g][wave][sub_r][sub_c ^ ((sub_r >> 1) & 3u)]             = v0;
+            s_w[g][wave][8u + sub_r][sub_c ^ (((8u + sub_r) >> 1) & 3u)] = v1;
+            if (lane < 16u) {
+                const uint8_t* sr = (g == 0u ? gs : us) + static_cast<uint64_t>(sr_cl) * nb16;
+                s_s[g][wave][lane] = mg_load_s_k128_u2(sr, nb16, k_blk, g == 0u ? gs_a8 : us_a8);
+            }
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_wave_barrier();
+#endif
+
+        const uint2 sc8g = s_s[0][wave][l_idx];
+        const uint2 sc8u = s_s[1][wave][l_idx];
+        #pragma unroll
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            const uint32_t k0 = k_blk + sub * 64u;
+            if (k0 >= in_k) break;
+            const uint32_t swg = (sub == 0u) ? sc8g.x : sc8g.y;
+            const uint32_t swu = (sub == 0u) ? sc8u.x : sc8u.y;
+            const float2   g01 = mg_fp8x2_to_f32x2_hw(swg & 0xFFFFu);
+            const float2   g23 = mg_fp8x2_to_f32x2_hw(swg >> 16);
+            const float2   u01 = mg_fp8x2_to_f32x2_hw(swu & 0xFFFFu);
+            const float2   u23 = mg_fp8x2_to_f32x2_hw(swu >> 16);
+            const float    scg[4] = {g01.x, g01.y, g23.x, g23.y};
+            const float    scu[4] = {u01.x, u01.y, u23.x, u23.y};
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                const uint32_t  c_w = (sub * 2u + (ks >> 1)) ^ w_rsh;
+                const uint32_t* gp  = reinterpret_cast<const uint32_t*>(&s_w[0][wave][l_idx][c_w]);
+                const uint32_t* up  = reinterpret_cast<const uint32_t*>(&s_w[1][wave][l_idx][c_w]);
+                const mg_v8bf16 wfg = mg_u4_to_v8bf16(mg_wmma_nv_decode8_to_u4_bf16(gp[(ks & 1u) * 2u + h_hlf], scg[ks]));
+                const mg_v8bf16 wfu = mg_u4_to_v8bf16(mg_wmma_nv_decode8_to_u4_bf16(up[(ks & 1u) * 2u + h_hlf], scu[ks]));
+                const uint32_t  kc  = k0 + ks * 16u + h_hlf * 8u;
+                const mg_v8bf16 xf  = (mr_ok && kc + 8u <= in_k)
+                                          ? mg_u4_to_v8bf16(mg_load_bf8(x_row_ptr + kc, x_a16))
+                                          : mg_u4_to_v8bf16(make_uint4(0u, 0u, 0u, 0u));
+                accg = mg_wmma_bf16_16x16x16(wfg, xf, accg);
+                accu = mg_wmma_bf16_16x16x16(wfu, xf, accu);
+            }
+        }
+    }
+
+    if (mr_ok) {
+        float vals[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float g = bf2f(f2bf_rne(accg[j] * gws2));
+            const float u = bf2f(f2bf_rne(accu[j] * uws2));
+            vals[j] = (g / (1.0f + expf(-g))) * u;
+        }
+        mg_wmma_store_row8(out, m0 + l_idx, w_base + h_hlf * 8u, out_n, false, vals);
+    }
+}
+
+// One-shot 2-rank P2P protocol, same memory model as core/kernels/p2p_allreduce.hip, on a dedicated state:
+// block r owns recv row r, flag [parity][r] and seq[r], so the row count may differ between calls.
+struct MgArNormParams {
+    const uint16_t* in;          // local partial (AR) or the already-summed projection (no AR)
+    uint16_t*       sum_out;     // AR result; unused without AR
+    const uint16_t* w_post;
+    uint16_t*       h;           // residual stream, updated in place
+    const uint16_t* w_next;      // next RMSNorm weight (nullptr: none)
+    uint16_t*       next_out;    // next RMSNorm output (may equal sum_out)
+    uint8_t*        peer_recv;
+    const uint8_t*  local_recv;
+    uint64_t*       peer_flags;
+    uint64_t*       local_flags;
+    uint64_t*       seq;
+    uint32_t*       err;
+    uint64_t        slot_bytes;
+    uint64_t        row_stride;  // bytes per row inside a parity slot
+    uint64_t        spin_limit;
+    uint32_t        rows;
+    uint32_t        cols;
+    float           post_eps;
+    float           next_eps;
+};
+
+__device__ __forceinline__ void mg_system_release() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#endif
+}
+
+__device__ __forceinline__ void mg_system_acquire() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#endif
+}
+
+template <bool kAr>
+__global__ __launch_bounds__(256) void mg_ar_norm_kernel(MgArNormParams p) {
+    const uint32_t r = blockIdx.x;
+    if (r >= p.rows) return;
+    __shared__ float    lds_a[8];
+    __shared__ float    lds_b[8];
+    __shared__ uint32_t s_fail[8];
+
+    const uint32_t  tid = threadIdx.x;
+    const uint32_t  cols = p.cols;
+    const size_t    row = static_cast<size_t>(r) * cols;
+    const uint16_t* in_row = p.in + row;
+    const uint16_t* peer_row = nullptr;
+
+    if constexpr (kAr) {
+        const uint64_t epoch  = p.seq[r] + 1u;
+        const uint64_t parity = epoch & 1u;
+        const uint64_t off    = parity * p.slot_bytes + r * p.row_stride;
+        const uint4*   src    = reinterpret_cast<const uint4*>(in_row);
+        uint4*         dst    = reinterpret_cast<uint4*>(p.peer_recv + off);
+        for (uint32_t v = tid; v < cols / 8u; v += 256u) dst[v] = src[v];
+
+        mg_system_release();
+        mg_lds_barrier();  // every wave has read seq[r] and pushed
+
+        const uint64_t slot = (parity * k_p2p::kP2PMaxBlocks + r) * k_p2p::kP2PFlagStrideU64;
+        if (tid == 0u) {
+            __hip_atomic_store(p.peer_flags + slot, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            p.seq[r] = epoch;
+        }
+        uint64_t spins = 0u;
+        uint32_t fail  = 0u;
+        while (__hip_atomic_load(p.local_flags + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < epoch) {
+            ++spins;
+            if (p.spin_limit != 0u && spins >= p.spin_limit) {
+                fail = 1u;
+                break;
+            }
+        }
+        mg_system_acquire();
+        if ((tid & 31u) == 0u) {
+            s_fail[tid >> 5] = fail;
+            if (fail != 0u) {
+                __hip_atomic_fetch_or(p.err, k_p2p::kP2PErrSpinTimeout, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        mg_lds_barrier();
+        uint32_t any = 0u;  // block-uniform, so no wave can skip a later barrier alone
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) any |= s_fail[w];
+        if (any != 0u) return;
+        peer_row = reinterpret_cast<const uint16_t*>(p.local_recv + off);
+    }
+
+    // Projection row (AR: local + peer, rounded to BF16 exactly like the standalone AllReduce) and its sum of
+    // squares, in the element order of `mg_centered_rmsnorm_kernel`.
+    float sum_sq = 0.0f;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        uint16_t bits = in_row[c];
+        if constexpr (kAr) {
+            bits = f2bf_rne(bf2f(bits) + bf2f(peer_row[c]));
+            p.sum_out[row + c] = bits;
+        }
+        const float v = bf2f(bits);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    const float total   = mg_block_sum_256(sum_sq, lds_a);
+    const float inv_rms = 1.0f / sqrtf(total / static_cast<float>(cols) + p.post_eps);
+
+    const uint16_t* proj = kAr ? p.sum_out + row : in_row;
+    uint16_t*       h    = p.h + row;
+    float sum_h = 0.0f;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        const float    normed = (bf2f(proj[c]) * inv_rms) * (1.0f + bf2f(p.w_post[c]));
+        const uint16_t y      = f2bf_rne(bf2f(h[c]) + normed);
+        h[c] = y;
+        const float v = bf2f(y);
+        sum_h = fmaf(v, v, sum_h);
+    }
+    if (p.next_out == nullptr) return;
+
+    const float total_h = mg_block_sum_256(sum_h, lds_b);
+    const float inv_h   = 1.0f / sqrtf(total_h / static_cast<float>(cols) + p.next_eps);
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        p.next_out[row + c] = f2bf_rne((bf2f(h[c]) * inv_h) * (1.0f + bf2f(p.w_next[c])));
+    }
 }
 
 // ============================================================================
@@ -1501,6 +1800,167 @@ Status launch_mg_bf16_add_inplace(HipStream& stream, DeviceView dst_bf16, Device
                        static_cast<uint16_t*>(dst_bf16.dev_ptr),
                        static_cast<const uint16_t*>(src_bf16.dev_ptr), count);
     return hip_check_launch("mg_bf16_add_inplace_kernel");
+}
+
+#define MG_W7_TRY(expr)                                            \
+    do {                                                           \
+        if (::magneto::Status _st = (expr); !_st.ok()) return _st; \
+    } while (0)
+
+namespace {
+
+Status mg_w7_bad(const char* what) {
+    return Status::Err(ErrorCode::InvalidArgument, what);
+}
+
+Status check_gemv_weight(DeviceView w, DeviceView s, float ws2, uint32_t out_n, uint32_t in_k) {
+    if (out_n == 0u || !std::isfinite(ws2) || !(ws2 > 0.0f)) return mg_w7_bad("mg_w7 gemv: bad shape or scale");
+    if (!w.dev_ptr || !s.dev_ptr || w.size < static_cast<uint64_t>(out_n) * (in_k / 2u) ||
+        s.size < static_cast<uint64_t>(out_n) * (in_k / 16u)) {
+        return mg_w7_bad("mg_w7 gemv: weight buffer too small");
+    }
+    if ((reinterpret_cast<uintptr_t>(w.dev_ptr) & 7u) != 0u) return mg_w7_bad("mg_w7 gemv: weight must be 8-byte aligned");
+    return Status::Ok();
+}
+
+bool aligned_to(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
+
+} // namespace
+
+Status launch_mg_nvfp4_gemv_multi(HipStream& stream, DeviceView x_bf16, std::span<const MgGemvTarget> targets,
+                                  uint32_t rows_m, uint32_t in_k) {
+    if (rows_m == 0u || targets.empty()) return Status::Ok();
+    if (targets.size() > kMgW7MaxGemvTargets || in_k == 0u || (in_k % 16u) != 0u) {
+        return mg_w7_bad("launch_mg_nvfp4_gemv_multi: 1..4 targets and in_k % 16 == 0 required");
+    }
+    if (!x_bf16.dev_ptr || x_bf16.size < static_cast<uint64_t>(rows_m) * in_k * sizeof(uint16_t)) {
+        return mg_w7_bad("launch_mg_nvfp4_gemv_multi: x too small");
+    }
+    for (const auto& t : targets) {
+        MG_W7_TRY(check_gemv_weight(t.weight_u8, t.block_scale_f8, t.weight_scale_2, t.out_n, in_k));
+        if (!t.out_bf16.dev_ptr || t.out_bf16.size < static_cast<uint64_t>(rows_m) * t.out_n * sizeof(uint16_t)) {
+            return mg_w7_bad("launch_mg_nvfp4_gemv_multi: output too small");
+        }
+    }
+    const bool     x_a16 = aligned_to(x_bf16.dev_ptr, 16u) && ((in_k & 7u) == 0u);
+    const uint32_t gy    = (rows_m + 15u) / 16u;
+
+    for (bool splitk : {true, false}) {
+        MgGemvSeg seg[kMgW7MaxGemvTargets]{};
+        uint32_t  n = 0u, gx = 0u;
+        for (const auto& t : targets) {
+            if (mg_w7_gemv_uses_splitk(t.out_n, in_k) != splitk) continue;
+            const uint32_t bn = splitk ? 16u : 64u;
+            gx += (t.out_n + bn - 1u) / bn;
+            seg[n++] = MgGemvSeg{static_cast<const uint8_t*>(t.weight_u8.dev_ptr),
+                                 static_cast<const uint8_t*>(t.block_scale_f8.dev_ptr),
+                                 t.out_bf16.dev_ptr, t.weight_scale_2, t.out_n, gx,
+                                 aligned_to(t.weight_u8.dev_ptr, 16u) && ((in_k & 31u) == 0u),
+                                 aligned_to(t.block_scale_f8.dev_ptr, 8u) && (((in_k >> 4) & 7u) == 0u)};
+        }
+        if (n == 0u) continue;
+        for (uint32_t i = n; i < kMgW7MaxGemvTargets; ++i) seg[i].gx_end = gx;
+        const uint32_t gx_launch = kernels::avoid_2048_wave_stall(gx, gy, 128u);
+        const auto*    x         = static_cast<const uint16_t*>(x_bf16.dev_ptr);
+        if (splitk) {
+            hipLaunchKernelGGL(mg_nvfp4_gemv_multi_sk4_kernel, dim3(gx_launch, gy), dim3(128u), 0, raw_stream(stream),
+                               x, seg[0], seg[1], seg[2], seg[3], rows_m, in_k, x_a16);
+        } else {
+            hipLaunchKernelGGL(mg_nvfp4_gemv_multi_n64_kernel, dim3(gx_launch, gy), dim3(128u), 0, raw_stream(stream),
+                               x, seg[0], seg[1], seg[2], seg[3], rows_m, in_k, x_a16);
+        }
+        MG_W7_TRY(hip_check_launch("mg_nvfp4_gemv_multi"));
+    }
+    return Status::Ok();
+}
+
+Status launch_mg_nvfp4_gate_up_swiglu(HipStream& stream, DeviceView x_bf16, const MgGemvTarget& gate,
+                                      const MgGemvTarget& up, DeviceView out_bf16, uint32_t rows_m, uint32_t in_k) {
+    if (rows_m == 0u) return Status::Ok();
+    const uint32_t out_n = gate.out_n;
+    if (in_k == 0u || (in_k % 16u) != 0u || up.out_n != out_n || mg_w7_gemv_uses_splitk(out_n, in_k)) {
+        return mg_w7_bad("launch_mg_nvfp4_gate_up_swiglu: unsupported geometry");
+    }
+    MG_W7_TRY(check_gemv_weight(gate.weight_u8, gate.block_scale_f8, gate.weight_scale_2, out_n, in_k));
+    MG_W7_TRY(check_gemv_weight(up.weight_u8, up.block_scale_f8, up.weight_scale_2, out_n, in_k));
+    if (!x_bf16.dev_ptr || !out_bf16.dev_ptr ||
+        x_bf16.size < static_cast<uint64_t>(rows_m) * in_k * sizeof(uint16_t) ||
+        out_bf16.size < static_cast<uint64_t>(rows_m) * out_n * sizeof(uint16_t)) {
+        return mg_w7_bad("launch_mg_nvfp4_gate_up_swiglu: x / out too small");
+    }
+    const bool     k32 = (in_k & 31u) == 0u;
+    const bool     k8  = ((in_k >> 4) & 7u) == 0u;
+    const uint32_t gy  = (rows_m + 15u) / 16u;
+    const uint32_t gx  = kernels::avoid_2048_wave_stall((out_n + 63u) / 64u, gy, 128u);
+    hipLaunchKernelGGL(mg_nvfp4_gate_up_swiglu_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
+                       static_cast<const uint16_t*>(x_bf16.dev_ptr),
+                       static_cast<const uint8_t*>(gate.weight_u8.dev_ptr),
+                       static_cast<const uint8_t*>(gate.block_scale_f8.dev_ptr),
+                       static_cast<const uint8_t*>(up.weight_u8.dev_ptr),
+                       static_cast<const uint8_t*>(up.block_scale_f8.dev_ptr),
+                       gate.weight_scale_2, up.weight_scale_2, static_cast<uint16_t*>(out_bf16.dev_ptr),
+                       rows_m, out_n, in_k,
+                       aligned_to(x_bf16.dev_ptr, 16u) && ((in_k & 7u) == 0u),
+                       aligned_to(gate.weight_u8.dev_ptr, 16u) && k32, aligned_to(up.weight_u8.dev_ptr, 16u) && k32,
+                       aligned_to(gate.block_scale_f8.dev_ptr, 8u) && k8, aligned_to(up.block_scale_f8.dev_ptr, 8u) && k8);
+    return hip_check_launch("mg_nvfp4_gate_up_swiglu_kernel");
+}
+
+Status launch_mg_ar_norm(HipStream& stream, const k_p2p::P2PAllReduceState* ar, const MgArNormArgs& a) {
+    if (a.rows == 0u) return Status::Ok();
+    if (a.cols == 0u || (a.cols % 8u) != 0u || a.rows > kMgW7ExactMaxRows) {
+        return mg_w7_bad("launch_mg_ar_norm: rows <= 16 and cols % 8 == 0 required");
+    }
+    const uint64_t bytes   = static_cast<uint64_t>(a.rows) * a.cols * sizeof(uint16_t);
+    const uint64_t w_bytes = static_cast<uint64_t>(a.cols) * sizeof(uint16_t);
+    if (!a.proj.dev_ptr || a.proj.size < bytes || !a.h.dev_ptr || a.h.size < bytes ||
+        !a.w_post.dev_ptr || a.w_post.size < w_bytes) {
+        return mg_w7_bad("launch_mg_ar_norm: proj / h / w_post too small");
+    }
+    const bool has_next = a.next_out.dev_ptr != nullptr;
+    if (has_next && (a.next_out.size < bytes || !a.w_next.dev_ptr || a.w_next.size < w_bytes)) {
+        return mg_w7_bad("launch_mg_ar_norm: next_out / w_next too small");
+    }
+    MgArNormParams p{};
+    p.in       = static_cast<const uint16_t*>(a.proj.dev_ptr);
+    p.w_post   = static_cast<const uint16_t*>(a.w_post.dev_ptr);
+    p.h        = static_cast<uint16_t*>(a.h.dev_ptr);
+    p.w_next   = static_cast<const uint16_t*>(a.w_next.dev_ptr);
+    p.next_out = static_cast<uint16_t*>(a.next_out.dev_ptr);
+    p.rows     = a.rows;
+    p.cols     = a.cols;
+    p.post_eps = a.post_eps;
+    p.next_eps = a.next_eps;
+
+    if (ar != nullptr) {
+        const uint64_t stride = mg_w7_ar_row_stride(a.cols);
+        if (!ar->connected() || (stream.device_id() >= 0 && stream.device_id() != ar->device_id)) {
+            return mg_w7_bad("launch_mg_ar_norm: P2P state not connected on this device");
+        }
+        if (ar->slot_bytes < stride * a.rows) return mg_w7_bad("launch_mg_ar_norm: P2P slot too small");
+        if (!a.sum_out.dev_ptr || a.sum_out.size < bytes || !aligned_to(a.proj.dev_ptr, 16u)) {
+            return mg_w7_bad("launch_mg_ar_norm: sum_out too small or proj not 16-byte aligned");
+        }
+        p.sum_out     = static_cast<uint16_t*>(a.sum_out.dev_ptr);
+        p.peer_recv   = static_cast<uint8_t*>(ar->peer_recv.dev_ptr);
+        p.local_recv  = static_cast<const uint8_t*>(ar->recv.dev_ptr());
+        p.peer_flags  = static_cast<uint64_t*>(ar->peer_flags.dev_ptr);
+        p.local_flags = static_cast<uint64_t*>(ar->flags.dev_ptr());
+        p.seq         = static_cast<uint64_t*>(ar->ctrl.dev_ptr());
+        p.err         = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ar->ctrl.dev_ptr()) + k_p2p::kP2PCtrlSeqBytes);
+        p.slot_bytes  = ar->slot_bytes;
+        p.row_stride  = stride;
+        p.spin_limit  = ar->spin_limit;
+    }
+
+    const uint32_t gx = kernels::avoid_2048_wave_stall(a.rows, 1u, 256u);
+    if (ar != nullptr) {
+        // Extra blocks from the stall sweep exit on `r >= rows` before touching the protocol.
+        hipLaunchKernelGGL(mg_ar_norm_kernel<true>, dim3(gx), dim3(256u), 0, raw_stream(stream), p);
+    } else {
+        hipLaunchKernelGGL(mg_ar_norm_kernel<false>, dim3(gx), dim3(256u), 0, raw_stream(stream), p);
+    }
+    return hip_check_launch("mg_ar_norm_kernel");
 }
 
 } // namespace magneto::muse_glimmer

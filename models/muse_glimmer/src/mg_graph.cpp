@@ -67,7 +67,8 @@ MuseGlimmerGraph::MuseGlimmerGraph(uint32_t tp, std::array<HipDevice*, 2> devs,
       devs_(devs),
       df_w_(std::move(dflash_weights)),
       opts_(opts),
-      graphs_enabled_(!env_flag_disabled("MAGNETO_MG_NO_GRAPHS")) {
+      graphs_enabled_(!env_flag_disabled("MAGNETO_MG_NO_GRAPHS")),
+      w7_(mg_w7_flags_from_env()) {
     for (uint32_t r = 0; r < tp_; ++r) {
         ranks_[r].w = std::move(weights[r]);
     }
@@ -187,6 +188,10 @@ Status MuseGlimmerGraph::init_buffers() {
         MGG_TRY(alloc_on(r, P * mlp_scratch_i * sizeof(uint16_t), &rs.d_mlp_gate));
         MGG_TRY(alloc_on(r, P * mlp_scratch_i * sizeof(uint16_t), &rs.d_mlp_up));
         MGG_TRY(alloc_on(r, P * H * sizeof(uint16_t), &rs.d_mlp_down));
+        if (w7_.fp8_prefill) {
+            MGG_TRY(alloc_on(r, P * std::max<uint64_t>(H, I_local), &rs.d_fp8_x));
+            MGG_TRY(alloc_on(r, P * sizeof(float), &rs.d_fp8_scale));
+        }
 
         MGG_TRY(alloc_on(r, MVR * V_local * sizeof(float), &rs.d_logits_f32));
         MGG_TRY(alloc_on(r, MVR * sizeof(int32_t), &rs.d_argmax_ids));
@@ -263,6 +268,18 @@ Status MuseGlimmerGraph::init_buffers() {
         MGG_TRY(k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]));
         MGG_TRY(k_p2p::p2p_allreduce_reset(devs_[0]->compute_stream(), ar_[0],
                                            devs_[1]->compute_stream(), ar_[1]));
+        if (w7_.decode_fuse) {
+            const uint64_t w7_payload = kMgW7ExactMaxRows * mg_w7_ar_row_stride(static_cast<uint32_t>(H));
+            for (uint32_t r = 0; r < 2u; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), w7_payload,
+                                                    kMgP2pBlocks, &ar_w7_[r]));
+                total_vram_bytes_ += ar_w7_[r].recv.size() + ar_w7_[r].flags.size() + ar_w7_[r].ctrl.size();
+            }
+            MGG_TRY(k_p2p::p2p_allreduce_connect(ar_w7_[0], ar_w7_[1]));
+            MGG_TRY(k_p2p::p2p_allreduce_reset(devs_[0]->compute_stream(), ar_w7_[0],
+                                               devs_[1]->compute_stream(), ar_w7_[1]));
+        }
     }
 #endif
 
@@ -582,6 +599,64 @@ Status MuseGlimmerGraph::nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin
                                         out_buf, rows, eff_n, lin.cols, out_is_f32);
 }
 
+Status MuseGlimmerGraph::fused_ar_norm(uint32_t layer, bool mlp_side, uint32_t rows) {
+    const auto&    cfg = ranks_[0].w.cfg;
+    const uint32_t H   = cfg.hidden_size;
+    if (p2p_poisoned_) {
+        return Status::Err(ErrorCode::BackendError, "fused_ar_norm: graph poisoned by prior P2P launch error");
+    }
+    for (uint32_t r = 0; r < tp_; ++r) {
+        Status st = devs_[r]->set_current();
+        if (st.ok()) {
+            RankState&  rs = ranks_[r];
+            const auto& lw = rs.w.layers[layer];
+            MgArNormArgs a{};
+            a.proj     = mlp_side ? rs.d_mlp_down.view() : rs.d_o_out.view();
+            a.w_post   = mlp_side ? lw.post_ffn_ln.view() : lw.post_attn_ln.view();
+            a.h        = rs.d_h.view();
+            a.rows     = rows;
+            a.cols     = H;
+            a.post_eps = cfg.post_norm_eps;
+            if (tp_ == 2u) a.sum_out = rs.d_x.view();
+            if (!mlp_side) {
+                a.w_next   = lw.pre_ffn_ln.view();
+                a.next_out = rs.d_x.view();
+                a.next_eps = cfg.rms_norm_eps;
+            }
+            const k_p2p::P2PAllReduceState* ar = nullptr;
+#if defined(MAGNETO_ENABLE_HIP)
+            if (tp_ == 2u) ar = &ar_w7_[r];
+#endif
+            st = launch_mg_ar_norm(devs_[r]->compute_stream(), ar, a);
+        }
+        if (!st.ok()) {
+            if (r > 0u) p2p_poisoned_ = true; // the peer's kernel is already waiting on this rank
+            return st;
+        }
+    }
+    return Status::Ok();
+}
+
+Status MuseGlimmerGraph::mlp_prefill_fp8(uint32_t r, uint32_t layer, uint32_t rows) {
+    HipStream&     s       = devs_[r]->compute_stream();
+    RankState&     rs      = ranks_[r];
+    const auto&    lw      = rs.w.layers[layer];
+    const uint32_t H       = ranks_[0].w.cfg.hidden_size;
+    const uint32_t I_local = ranks_[0].w.cfg.intermediate_size / tp_;
+    auto gemm = [&](const MgDeviceNvfp4Linear& lin, DeviceView out) {
+        return launch_mg_nvfp4_prefill_fp8_wmma(s, rs.d_fp8_x.view(), rs.d_fp8_scale.view(), lin.weight.view(),
+                                                lin.block_scale.view(), lin.scale_2, out, rows, lin.rows, lin.cols,
+                                                /*out_is_f32=*/false);
+    };
+    MGG_TRY(launch_mg_fp8_quant_rows(s, rs.d_x.view(), rs.d_fp8_x.view(), rs.d_fp8_scale.view(), rows, H));
+    MGG_TRY(gemm(lw.mlp_gate_proj, rs.d_mlp_gate.view()));
+    MGG_TRY(gemm(lw.mlp_up_proj, rs.d_mlp_up.view()));
+    MGG_TRY(launch_mg_swiglu(s, rs.d_mlp_gate.view(), rs.d_mlp_up.view(), rs.d_mlp_gate.view(), rows * I_local));
+    MGG_TRY(launch_mg_fp8_quant_rows(s, rs.d_mlp_gate.view(), rs.d_fp8_x.view(), rs.d_fp8_scale.view(), rows,
+                                     I_local));
+    return gemm(lw.mlp_down_proj, rs.d_mlp_down.view());
+}
+
 Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t> tokens, uint32_t pos0,
                                       bool commit_kv, bool want_logits_all, bool want_logits_last,
                                       bool want_argmax_all, bool want_taps, MgStepOutput* out,
@@ -650,6 +725,9 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     }
 
     const bool force_exact = !commit_kv;
+    const bool fuse_gemv = mg_w7_fuse_rows(w7_, rows);
+    const bool fuse_norm = mg_w7_fuse_norm(w7_, rows, H);
+    const bool fp8_mlp   = mg_w7_fp8_mlp(w7_, commit_kv, rows);
     auto body = [&]() -> Status {
         // Embed lookup + weightless embed_norm(1e-5).
         if (tp_ == 1u) {
@@ -699,10 +777,20 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
 
                 DeviceView k_step = commit_kv ? rs.d_k_tmp.view() : rs.d_verify_k[l].view();
                 DeviceView v_step = commit_kv ? rs.d_v_tmp.view() : rs.d_verify_v[l].view();
-                MGG_TRY(nvfp4_linear(r, lw.q_proj, rs.d_x.view(), rs.d_q.view(), rows, false, force_exact));
-                MGG_TRY(nvfp4_linear(r, lw.gate_proj_attn, rs.d_x.view(), rs.d_gate_attn.view(), rows, false, force_exact));
-                MGG_TRY(nvfp4_linear(r, lw.k_proj, rs.d_x.view(), k_step, rows, false, force_exact));
-                MGG_TRY(nvfp4_linear(r, lw.v_proj, rs.d_x.view(), v_step, rows, false, force_exact));
+                if (fuse_gemv) {
+                    auto target = [&](const MgDeviceNvfp4Linear& lin, DeviceView out) {
+                        return MgGemvTarget{lin.weight.view(), lin.block_scale.view(), lin.scale_2, out, lin.rows};
+                    };
+                    const std::array<MgGemvTarget, 4> qkvg = {
+                        target(lw.q_proj, rs.d_q.view()), target(lw.gate_proj_attn, rs.d_gate_attn.view()),
+                        target(lw.k_proj, k_step), target(lw.v_proj, v_step)};
+                    MGG_TRY(launch_mg_nvfp4_gemv_multi(s, rs.d_x.view(), qkvg, rows, lw.q_proj.cols));
+                } else {
+                    MGG_TRY(nvfp4_linear(r, lw.q_proj, rs.d_x.view(), rs.d_q.view(), rows, false, force_exact));
+                    MGG_TRY(nvfp4_linear(r, lw.gate_proj_attn, rs.d_x.view(), rs.d_gate_attn.view(), rows, false, force_exact));
+                    MGG_TRY(nvfp4_linear(r, lw.k_proj, rs.d_x.view(), k_step, rows, false, force_exact));
+                    MGG_TRY(nvfp4_linear(r, lw.v_proj, rs.d_x.view(), v_step, rows, false, force_exact));
+                }
 
                 MGG_TRY(launch_mg_qk_norm_rope(s, rs.d_q.view(), rows, Hq_loc, cfg.head_dim, pos0,
                                                cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.rope_theta, !is_full,
@@ -738,10 +826,26 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                                      rows, false, force_exact));
             }
 
-            if (tp_ == 2u) {
-                MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_o_out.view(), ranks_[0].d_x.view(),
-                                           ranks_[1].d_o_out.view(), ranks_[1].d_x.view(),
-                                           static_cast<uint64_t>(rows) * H));
+            if (fuse_norm) {
+                MGG_TRY(fused_ar_norm(l, /*mlp_side=*/false, rows));
+            } else {
+                if (tp_ == 2u) {
+                    MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_o_out.view(), ranks_[0].d_x.view(),
+                                               ranks_[1].d_o_out.view(), ranks_[1].d_x.view(),
+                                               static_cast<uint64_t>(rows) * H));
+                }
+                for (uint32_t r = 0; r < tp_; ++r) {
+                    MGG_TRY(devs_[r]->set_current());
+                    HipStream&  s  = devs_[r]->compute_stream();
+                    RankState&  rs = ranks_[r];
+                    const auto& lw = rs.w.layers[l];
+
+                    DeviceView attn_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_o_out.view();
+                    MGG_TRY(launch_mg_residual_centered_rmsnorm(s, attn_proj_bf16, lw.post_attn_ln.view(),
+                                                                rs.d_h.view(), rows, H, cfg.post_norm_eps));
+                    MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.pre_ffn_ln.view(), rs.d_x.view(),
+                                                       rows, H, cfg.rms_norm_eps));
+                }
             }
 
             for (uint32_t r = 0; r < tp_; ++r) {
@@ -750,21 +854,30 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                 RankState&  rs = ranks_[r];
                 const auto& lw = rs.w.layers[l];
 
-                DeviceView attn_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_o_out.view();
-                MGG_TRY(launch_mg_residual_centered_rmsnorm(s, attn_proj_bf16, lw.post_attn_ln.view(),
-                                                            rs.d_h.view(), rows, H, cfg.post_norm_eps));
-
-                MGG_TRY(launch_mg_centered_rmsnorm(s, rs.d_h.view(), lw.pre_ffn_ln.view(), rs.d_x.view(),
-                                                   rows, H, cfg.rms_norm_eps));
-                MGG_TRY(nvfp4_linear(r, lw.mlp_gate_proj, rs.d_x.view(), rs.d_mlp_gate.view(), rows, false, force_exact));
-                MGG_TRY(nvfp4_linear(r, lw.mlp_up_proj, rs.d_x.view(), rs.d_mlp_up.view(), rows, false, force_exact));
-                MGG_TRY(launch_mg_swiglu(s, rs.d_mlp_gate.view(), rs.d_mlp_up.view(), rs.d_mlp_gate.view(),
-                                         rows * I_local));
+                if (fp8_mlp) {
+                    MGG_TRY(mlp_prefill_fp8(r, l, rows));
+                    continue;
+                }
+                if (mg_w7_fuse_gate_up(w7_, rows, lw.mlp_gate_proj.rows, lw.mlp_gate_proj.cols)) {
+                    const MgGemvTarget gate{lw.mlp_gate_proj.weight.view(), lw.mlp_gate_proj.block_scale.view(),
+                                            lw.mlp_gate_proj.scale_2, DeviceView{}, lw.mlp_gate_proj.rows};
+                    const MgGemvTarget up{lw.mlp_up_proj.weight.view(), lw.mlp_up_proj.block_scale.view(),
+                                          lw.mlp_up_proj.scale_2, DeviceView{}, lw.mlp_up_proj.rows};
+                    MGG_TRY(launch_mg_nvfp4_gate_up_swiglu(s, rs.d_x.view(), gate, up, rs.d_mlp_gate.view(),
+                                                           rows, lw.mlp_gate_proj.cols));
+                } else {
+                    MGG_TRY(nvfp4_linear(r, lw.mlp_gate_proj, rs.d_x.view(), rs.d_mlp_gate.view(), rows, false, force_exact));
+                    MGG_TRY(nvfp4_linear(r, lw.mlp_up_proj, rs.d_x.view(), rs.d_mlp_up.view(), rows, false, force_exact));
+                    MGG_TRY(launch_mg_swiglu(s, rs.d_mlp_gate.view(), rs.d_mlp_up.view(), rs.d_mlp_gate.view(),
+                                             rows * I_local));
+                }
                 MGG_TRY(nvfp4_linear(r, lw.mlp_down_proj, rs.d_mlp_gate.view(), rs.d_mlp_down.view(),
                                      rows, false, force_exact));
             }
 
-            if (tp_ == 2u) {
+            if (fuse_norm) {
+                MGG_TRY(fused_ar_norm(l, /*mlp_side=*/true, rows));
+            } else if (tp_ == 2u) {
                 MGG_TRY(p2p_allreduce_bf16(ranks_[0].d_mlp_down.view(), ranks_[0].d_x.view(),
                                            ranks_[1].d_mlp_down.view(), ranks_[1].d_x.view(),
                                            static_cast<uint64_t>(rows) * H));
@@ -776,9 +889,11 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                 RankState&  rs = ranks_[r];
                 const auto& lw = rs.w.layers[l];
 
-                DeviceView mlp_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_mlp_down.view();
-                MGG_TRY(launch_mg_residual_centered_rmsnorm(s, mlp_proj_bf16, lw.post_ffn_ln.view(),
-                                                            rs.d_h.view(), rows, H, cfg.post_norm_eps));
+                if (!fuse_norm) {
+                    DeviceView mlp_proj_bf16 = (tp_ == 2u) ? rs.d_x.view() : rs.d_mlp_down.view();
+                    MGG_TRY(launch_mg_residual_centered_rmsnorm(s, mlp_proj_bf16, lw.post_ffn_ln.view(),
+                                                                rs.d_h.view(), rows, H, cfg.post_norm_eps));
+                }
 
                 if (r == 0u && want_taps && df_w_ && tap_slot_for_layer_[l] >= 0) {
                     MGG_TRY(launch_mg_df_capture_tap(s, rs.d_h.view(), rs.d_taps.view(), rows, H,

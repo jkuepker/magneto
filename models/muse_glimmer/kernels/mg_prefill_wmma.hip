@@ -541,6 +541,209 @@ __global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
     }
 }
 
+// ============================================================================
+// 3. FP8-activation NVFP4 prefill: per-row E4M3 quantization + `fp8_fp8` WMMA GEMM
+// ============================================================================
+typedef int mgp_v2i32 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ mgp_v8f32 mgp_wmma_fp8_16x16x16(mgp_v2i32 a, mgp_v2i32 b, mgp_v8f32 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ uint32_t mgp_pack4_fp8(float a, float b, float c, float d) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    uint32_t pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(a, -448.0f), 448.0f),
+                                                  fminf(fmaxf(b, -448.0f), 448.0f), 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(c, -448.0f), 448.0f),
+                                           fminf(fmaxf(d, -448.0f), 448.0f), pk, true);
+#else
+    (void)a; (void)b; (void)c; (void)d;
+    return 0u;
+#endif
+}
+
+// 8 NVFP4 nibbles -> 8 E4M3 bytes, exact (every E2M1 value is representable).
+__device__ __forceinline__ mgp_v2i32 mgp_nv8_to_fp8(uint32_t w_u32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    const uint32_t fp8_e = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, w_u32 & 0x07070707u) |
+                           ((w_u32 & 0x08080808u) << 4);
+    const uint32_t w_odd = w_u32 >> 4;
+    const uint32_t fp8_o = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, w_odd & 0x07070707u) |
+                           ((w_odd & 0x08080808u) << 4);
+    return __builtin_bit_cast(mgp_v2i32, make_uint2(__builtin_amdgcn_perm(fp8_o, fp8_e, 0x05010400u),
+                                                    __builtin_amdgcn_perm(fp8_o, fp8_e, 0x07030602u)));
+#else
+    (void)w_u32;
+    return mgp_v2i32{0, 0};
+#endif
+}
+
+__global__ __launch_bounds__(256) void mg_fp8_quant_rows_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ out, float* __restrict__ scale,
+    uint32_t rows, uint32_t cols) {
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ float s_max[8];
+    const uint32_t  tid   = threadIdx.x;
+    const uint16_t* x_row = x + static_cast<size_t>(r) * cols;
+
+    float lmax = 0.0f;
+    for (uint32_t c = tid; c < cols; c += 256u) lmax = fmaxf(lmax, fabsf(bf2f(x_row[c])));
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+    if ((tid & 31u) == 0u) s_max[tid >> 5] = lmax;
+    mgp_lds_barrier();
+    float amax = 0.0f;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) amax = fmaxf(amax, s_max[w]);
+    const float inv_s = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+    if (tid == 0u) scale[r] = amax * (1.0f / 448.0f);
+
+    uint8_t* o_row = out + static_cast<size_t>(r) * cols;
+    for (uint32_t c = tid * 4u; c < cols; c += 1024u) {
+        *reinterpret_cast<uint32_t*>(o_row + c) =
+            mgp_pack4_fp8(bf2f(x_row[c]) * inv_s, bf2f(x_row[c + 1u]) * inv_s,
+                          bf2f(x_row[c + 2u]) * inv_s, bf2f(x_row[c + 3u]) * inv_s);
+    }
+}
+
+// Same tiling as `mg_nvfp4_prefill_wmma_kernel` (BM=128, BN=64, BK=64, 4 waves, 4 x 2 subtiles per wave), with the
+// WMMA operands swapped: a = activation, b = weight, so a lane holds ONE weight row n (= l_idx) over 8 activation
+// rows m, and the block-16 weight scale of each K=16 step is a single per-lane factor.
+__global__ __launch_bounds__(128) void mg_nvfp4_prefill_fp8_wmma_kernel(
+    const uint8_t* __restrict__ x, const float* __restrict__ x_scale, const uint8_t* __restrict__ weight,
+    const uint8_t* __restrict__ block_scale, float weight_scale_2,
+    void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+    bool out_is_f32, bool w_a16) {
+    const uint32_t n_blk = blockIdx.x * 64u;
+    const uint32_t m_blk = blockIdx.y * 128u;
+    if (n_blk >= out_n || m_blk >= rows_m) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t h_hlf = lane >> 4;
+    const uint32_t l_idx = lane & 15u;
+    const uint32_t wm    = wave >> 1;
+    const uint32_t wn    = wave & 1u;
+
+    const uint32_t nb16  = in_k >> 4;
+    const uint64_t row_w = static_cast<uint64_t>(nb16) * 8ULL;
+
+    alignas(16) __shared__ uint2    s_x[128][8]; // XOR-swizzled [128 M][64 K as 8 x 8 FP8] = 8 KiB
+    alignas(16) __shared__ uint4    s_w[64][2];  // [64 N][64 K packed NVFP4]
+    alignas(4)  __shared__ uint32_t s_s[64];     // [64 N][4 x E4M3 scales]
+
+    mgp_v8f32 acc[4][2];
+    #pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        acc[q][0] = mgp_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        acc[q][1] = mgp_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    const mgp_v8f32 zero = mgp_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint32_t x_r0  = tid >> 3;
+    const uint32_t x_c   = tid & 7u;
+    const uint32_t w_n   = tid >> 1;
+    const uint32_t w_c   = tid & 1u;
+    const uint32_t n_gl  = (n_blk + w_n < out_n) ? (n_blk + w_n) : (out_n - 1u);
+    const uint8_t* w_row = weight + static_cast<uint64_t>(n_gl) * row_w;
+    const uint32_t s_n   = (n_blk + tid < out_n) ? (n_blk + tid) : (out_n - 1u);
+    const uint8_t* s_row = block_scale + static_cast<uint64_t>(s_n) * nb16;
+
+    for (uint32_t k0 = 0u; k0 < in_k; k0 += 64u) {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t rl = x_r0 + i * 16u;
+            const uint32_t mg = m_blk + rl;
+            const uint32_t kc = k0 + x_c * 8u;
+            uint2 xv = make_uint2(0u, 0u);
+            if (mg < rows_m && kc + 8u <= in_k) {
+                xv = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(mg) * in_k + kc);
+            }
+            s_x[rl][x_c ^ (rl & 7u)] = xv;
+        }
+
+        const uint32_t kwc = k0 + w_c * 32u;
+        uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+        if (kwc + 32u <= in_k) {
+            wv = mgp_load_u4_bytes(w_row + (kwc >> 1), w_a16);
+        } else if (kwc + 16u <= in_k) {
+            const uint8_t* p = w_row + (kwc >> 1);
+            wv.x = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+            wv.y = static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 8) |
+                   (static_cast<uint32_t>(p[6]) << 16) | (static_cast<uint32_t>(p[7]) << 24);
+        }
+        s_w[w_n][w_c] = wv;
+
+        if (tid < 64u) {
+            const uint32_t sb = k0 >> 4;
+            uint32_t sw = 0u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (sb + j < nb16) sw |= static_cast<uint32_t>(s_row[sb + j]) << (j * 8u);
+            }
+            s_s[tid] = sw;
+        }
+        mgp_lds_barrier();
+
+        const uint32_t n0 = wn * 32u + l_idx;
+        #pragma unroll
+        for (uint32_t ns = 0u; ns < 2u; ++ns) {
+            const uint32_t n    = n0 + ns * 16u;
+            const uint32_t sw   = s_s[n];
+            const float2   s01  = mgp_fp8x2_to_f32x2_hw(sw & 0xFFFFu);
+            const float2   s23  = mgp_fp8x2_to_f32x2_hw(sw >> 16);
+            const float    sc[4] = {s01.x, s01.y, s23.x, s23.y};
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(&s_w[n][ks >> 1]);
+                const mgp_v2i32 wf = mgp_nv8_to_fp8(wp[(ks & 1u) * 2u + h_hlf]);
+                const uint32_t  xc = ks * 2u + h_hlf;
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t  m  = wm * 64u + q * 16u + l_idx;
+                    const mgp_v2i32 xf = __builtin_bit_cast(mgp_v2i32, s_x[m][xc ^ (m & 7u)]);
+                    const mgp_v8f32 t  = mgp_wmma_fp8_16x16x16(xf, wf, zero);
+                    acc[q][ns] += t * sc[ks];
+                }
+            }
+        }
+        mgp_lds_barrier();
+    }
+
+    // Lane l holds column n (consecutive across the half-wave) of 8 consecutive rows m: coalesced scalar stores.
+    #pragma unroll
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        const uint32_t m0 = m_blk + wm * 64u + q * 16u + h_hlf * 8u;
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t m = m0 + e;
+            if (m >= rows_m) continue;
+            const float sx = x_scale[m] * weight_scale_2;
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < 2u; ++ns) {
+                const uint32_t n = n_blk + wn * 32u + ns * 16u + l_idx;
+                if (n >= out_n) continue;
+                const float  v  = acc[q][ns][e] * sx;
+                const size_t at = static_cast<size_t>(m) * out_n + n;
+                if (out_is_f32) {
+                    static_cast<float*>(out_buf)[at] = v;
+                } else {
+                    static_cast<uint16_t*>(out_buf)[at] = mgp_f32_to_bf16_finite(v);
+                }
+            }
+        }
+    }
+}
+
 Status hip_check_launch(const char* name) {
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -638,6 +841,51 @@ Status launch_mg_gqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceVi
                        static_cast<uint16_t*>(out_bf16.dev_ptr),
                        rows, num_heads, num_kv_heads, pos0, cache_cap, sliding_window, is_full);
     return hip_check_launch("mg_gqa_prefill_wmma_dh128_kernel");
+}
+
+Status launch_mg_fp8_quant_rows(HipStream& stream, DeviceView x_bf16, DeviceView out_fp8, DeviceView out_scale_f32,
+                                uint32_t rows, uint32_t cols) {
+    if (rows == 0u) return Status::Ok();
+    const uint64_t n = static_cast<uint64_t>(rows) * cols;
+    if (cols == 0u || (cols % 4u) != 0u || !x_bf16.dev_ptr || !out_fp8.dev_ptr || !out_scale_f32.dev_ptr ||
+        x_bf16.size < n * sizeof(uint16_t) || out_fp8.size < n || out_scale_f32.size < rows * sizeof(float) ||
+        (reinterpret_cast<uintptr_t>(out_fp8.dev_ptr) & 3u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_fp8_quant_rows: bad shape or buffer");
+    }
+    const uint32_t gx = kernels::avoid_2048_wave_stall(rows, 1u, 256u);
+    hipLaunchKernelGGL(mg_fp8_quant_rows_kernel, dim3(gx), dim3(256u), 0, raw_stream(stream),
+                       static_cast<const uint16_t*>(x_bf16.dev_ptr), static_cast<uint8_t*>(out_fp8.dev_ptr),
+                       static_cast<float*>(out_scale_f32.dev_ptr), rows, cols);
+    return hip_check_launch("mg_fp8_quant_rows_kernel");
+}
+
+Status launch_mg_nvfp4_prefill_fp8_wmma(HipStream& stream, DeviceView x_fp8, DeviceView x_scale_f32,
+                                        DeviceView weight_u8, DeviceView block_scale_f8, float weight_scale_2,
+                                        DeviceView out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
+                                        bool out_is_f32) {
+    if (rows_m == 0u || out_n == 0u) return Status::Ok();
+    uint32_t sc_bits = 0u;
+    std::memcpy(&sc_bits, &weight_scale_2, sizeof(sc_bits));
+    if (in_k == 0u || (in_k % 16u) != 0u || (sc_bits & 0x7F800000u) == 0x7F800000u || !(weight_scale_2 > 0.0f)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_nvfp4_prefill_fp8_wmma: bad shape or scale");
+    }
+    const uint64_t o_bytes = static_cast<uint64_t>(rows_m) * out_n * (out_is_f32 ? sizeof(float) : sizeof(uint16_t));
+    if (!x_fp8.dev_ptr || !x_scale_f32.dev_ptr || !weight_u8.dev_ptr || !block_scale_f8.dev_ptr || !out_buf.dev_ptr ||
+        x_fp8.size < static_cast<uint64_t>(rows_m) * in_k || x_scale_f32.size < rows_m * sizeof(float) ||
+        weight_u8.size < static_cast<uint64_t>(out_n) * (in_k / 2u) ||
+        block_scale_f8.size < static_cast<uint64_t>(out_n) * (in_k / 16u) || out_buf.size < o_bytes ||
+        (reinterpret_cast<uintptr_t>(x_fp8.dev_ptr) & 7u) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_nvfp4_prefill_fp8_wmma: buffer too small");
+    }
+    const bool     w_a16 = ((reinterpret_cast<uintptr_t>(weight_u8.dev_ptr) & 15u) == 0u) && ((in_k & 31u) == 0u);
+    const uint32_t gy    = (rows_m + 127u) / 128u;
+    const uint32_t gx    = kernels::avoid_2048_wave_stall((out_n + 63u) / 64u, gy, 128u);
+    hipLaunchKernelGGL(mg_nvfp4_prefill_fp8_wmma_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
+                       static_cast<const uint8_t*>(x_fp8.dev_ptr), static_cast<const float*>(x_scale_f32.dev_ptr),
+                       static_cast<const uint8_t*>(weight_u8.dev_ptr),
+                       static_cast<const uint8_t*>(block_scale_f8.dev_ptr),
+                       weight_scale_2, out_buf.dev_ptr, rows_m, out_n, in_k, out_is_f32, w_a16);
+    return hip_check_launch("mg_nvfp4_prefill_fp8_wmma_kernel");
 }
 
 } // namespace magneto::muse_glimmer

@@ -8,6 +8,7 @@
 #include "mg_graph.hpp"
 #include "mg_ops.hpp"
 #include "mg_prefill_wmma.hpp"
+#include "p2p_allreduce.hpp"
 
 #include "magneto/engine.hpp"
 #include "magneto/hip_ctx.hpp"
@@ -750,6 +751,221 @@ void test_phase3_kernels(HipDevice& dev) {
 }
 
 // ============================================================================
+// 4. Wave 7: fused decode kernels (0-bit vs unfused) and FP8-activation prefill accuracy
+// ============================================================================
+struct W7Linear {
+    DeviceBuffer         w, sc;
+    std::vector<uint8_t> hw, hs;
+    float                scale_2 = 0.03125f;
+};
+
+void w7_make_linear(HipDevice& dev, std::mt19937& rng, uint32_t n, uint32_t k, W7Linear* out) {
+    out->hw.resize(static_cast<size_t>(n) * (k / 2u));
+    out->hs.resize(static_cast<size_t>(n) * (k / 16u));
+    for (auto& b : out->hw) b = static_cast<uint8_t>(rng() & 0xFFu);
+    for (auto& b : out->hs) b = static_cast<uint8_t>(0x30u + (rng() % 16u)); // E4M3 scales in [0.5, 2)
+    upload_vec(dev, out->hw.data(), out->hw.size(), &out->w);
+    upload_vec(dev, out->hs.data(), out->hs.size(), &out->sc);
+}
+
+void test_w7_fused_gemv(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0x5747u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const uint32_t max_M = 16;
+
+    // Split-K shapes (K >= 512, N <= 4096; unaligned N) and BN=64 shapes, mixed in one call.
+    struct Geo { uint32_t k; std::array<uint32_t, 4> n; };
+    for (const Geo& g : {Geo{640, {256, 200, 128, 19}}, Geo{128, {200, 64, 19, 130}}, Geo{512, {4160, 64, 4096, 128}}}) {
+        const uint32_t K = g.k;
+        std::vector<uint16_t> bx(max_M * K);
+        for (auto& v : bx) v = f32_to_bf16(dist(rng));
+        DeviceBuffer dx;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        std::array<W7Linear, 4>     lin;
+        std::array<DeviceBuffer, 4> fused, ref;
+        for (size_t i = 0; i < 4; ++i) {
+            w7_make_linear(dev, rng, g.n[i], K, &lin[i]);
+            CHECK_OK(dev.alloc_device(max_M * g.n[i] * 2u, &fused[i]));
+            CHECK_OK(dev.alloc_device(max_M * g.n[i] * 2u, &ref[i]));
+        }
+        for (uint32_t M : {1u, 2u, 7u, 16u}) {
+            std::array<MgGemvTarget, 4> t;
+            for (size_t i = 0; i < 4; ++i) {
+                t[i] = MgGemvTarget{lin[i].w.view(), lin[i].sc.view(), lin[i].scale_2, fused[i].view(), g.n[i]};
+            }
+            CHECK_OK(launch_mg_nvfp4_gemv_multi(s, dx.view(), t, M, K));
+            for (size_t i = 0; i < 4; ++i) {
+                CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), lin[i].w.view(), lin[i].sc.view(), lin[i].scale_2,
+                                              ref[i].view(), M, g.n[i], K, false));
+                CHECK(download_vec<uint16_t>(dev, fused[i], M * g.n[i]) ==
+                      download_vec<uint16_t>(dev, ref[i], M * g.n[i]));
+            }
+        }
+    }
+
+    // gate + up + SwiGLU, including R=1 decode == row r of the R=16 verify tile.
+    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{4160, 640}, {200, 128}}) {
+        std::vector<uint16_t> bx(max_M * K);
+        for (auto& v : bx) v = f32_to_bf16(dist(rng));
+        DeviceBuffer dx, dfused, dg, du;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        W7Linear gate, up;
+        w7_make_linear(dev, rng, N, K, &gate);
+        w7_make_linear(dev, rng, N, K, &up);
+        CHECK_OK(dev.alloc_device(max_M * N * 2u, &dfused));
+        CHECK_OK(dev.alloc_device(max_M * N * 2u, &dg));
+        CHECK_OK(dev.alloc_device(max_M * N * 2u, &du));
+        const MgGemvTarget tg{gate.w.view(), gate.sc.view(), gate.scale_2, DeviceView{}, N};
+        const MgGemvTarget tu{up.w.view(), up.sc.view(), up.scale_2, DeviceView{}, N};
+
+        std::vector<uint16_t> all16;
+        for (uint32_t M : {16u, 1u, 2u, 7u}) {
+            CHECK_OK(launch_mg_nvfp4_gate_up_swiglu(s, dx.view(), tg, tu, dfused.view(), M, K));
+            auto got = download_vec<uint16_t>(dev, dfused, M * N);
+            CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), gate.w.view(), gate.sc.view(), gate.scale_2,
+                                          dg.view(), M, N, K, false));
+            CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), up.w.view(), up.sc.view(), up.scale_2,
+                                          du.view(), M, N, K, false));
+            CHECK_OK(launch_mg_swiglu(s, dg.view(), du.view(), dg.view(), M * N));
+            CHECK(got == download_vec<uint16_t>(dev, dg, M * N));
+            if (M == 16u) all16 = got;
+        }
+        for (uint32_t r = 0; r < max_M; ++r) {
+            CHECK_OK(launch_mg_nvfp4_gate_up_swiglu(s, dx.view(static_cast<uint64_t>(r) * K * 2u, K * 2u), tg, tu,
+                                                    dfused.view(), 1u, K));
+            auto one = download_vec<uint16_t>(dev, dfused, N);
+            CHECK(std::equal(one.begin(), one.end(), all16.begin() + static_cast<size_t>(r) * N));
+        }
+    }
+    std::printf("[mg_gpu] W7 fused q/gate/k/v GEMV + gate/up/SwiGLU (0-bit vs unfused) PASS\n");
+}
+
+// Loopback states: the "peer" payload is this rank's own, so the AllReduce result is 2x the input. The fused kernel
+// and the unfused AllReduce + RMSNorm chain each own a state, as in the graph.
+void test_w7_ar_norm(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xA77u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const uint32_t C = 6656, max_R = 16;
+
+    k_p2p::P2PAllReduceState ar_fused, ar_ref;
+    for (k_p2p::P2PAllReduceState* st : {&ar_fused, &ar_ref}) {
+        CHECK_OK(k_p2p::p2p_allreduce_create(dev, 0, max_R * mg_w7_ar_row_stride(C), 8u, st));
+        CHECK_OK(k_p2p::p2p_allreduce_connect_loopback(*st));
+        st->spin_limit = 1ULL << 26; // a protocol bug must fail the test, not hang the GPU
+        CHECK_OK(k_p2p::p2p_allreduce_reset(s, *st, s, *st));
+    }
+
+    auto rnd = [&](size_t n, float mul) {
+        std::vector<uint16_t> v(n);
+        for (auto& e : v) e = f32_to_bf16(dist(rng) * mul);
+        return v;
+    };
+    auto w_post = rnd(C, 0.2f), w_next = rnd(C, 0.2f);
+    DeviceBuffer dwp, dwn, dproj, dh0, dh1, dsum0, dsum1, dnext;
+    upload_vec(dev, w_post.data(), C * 2u, &dwp);
+    upload_vec(dev, w_next.data(), C * 2u, &dwn);
+    CHECK_OK(dev.alloc_device(max_R * C * 2u, &dsum0));
+    CHECK_OK(dev.alloc_device(max_R * C * 2u, &dsum1));
+    CHECK_OK(dev.alloc_device(max_R * C * 2u, &dnext));
+
+    // Varying row counts exercise the per-row epoch / parity protocol.
+    for (uint32_t R : {16u, 1u, 16u, 3u, 1u, 1u, 16u}) {
+        for (bool use_ar : {true, false}) {
+            for (bool with_next : {true, false}) {
+                auto proj = rnd(static_cast<size_t>(R) * C, 0.5f), h = rnd(static_cast<size_t>(R) * C, 1.0f);
+                upload_vec(dev, proj.data(), proj.size() * 2, &dproj);
+                upload_vec(dev, h.data(), h.size() * 2, &dh0);
+                upload_vec(dev, h.data(), h.size() * 2, &dh1);
+
+                MgArNormArgs a{};
+                a.proj = dproj.view();  a.sum_out = dsum0.view();  a.w_post = dwp.view();  a.h = dh0.view();
+                a.rows = R;             a.cols = C;                a.post_eps = kPostNormEps;
+                if (with_next) {
+                    a.w_next   = dwn.view();
+                    a.next_out = use_ar ? dsum0.view() : dnext.view(); // the graph aliases sum_out
+                    a.next_eps = kRmsNormEps;
+                }
+                CHECK_OK(launch_mg_ar_norm(s, use_ar ? &ar_fused : nullptr, a));
+
+                DeviceView ref_proj = dproj.view();
+                if (use_ar) {
+                    k_p2p::P2PAllReduceArgs p{};
+                    p.input = dproj.view();  p.output = dsum1.view();  p.num_elems = static_cast<uint64_t>(R) * C;
+                    p.in_dtype = k_p2p::P2PDType::BF16;  p.out_dtype = k_p2p::P2PDType::BF16;
+                    CHECK_OK(k_p2p::launch_p2p_allreduce(s, ar_ref, p));
+                    ref_proj = dsum1.view();
+                }
+                CHECK_OK(launch_mg_residual_centered_rmsnorm(s, ref_proj, dwp.view(), dh1.view(), R, C, kPostNormEps));
+                CHECK(download_vec<uint16_t>(dev, dh0, static_cast<size_t>(R) * C) ==
+                      download_vec<uint16_t>(dev, dh1, static_cast<size_t>(R) * C));
+                if (with_next) {
+                    auto got = download_vec<uint16_t>(dev, use_ar ? dsum0 : dnext, static_cast<size_t>(R) * C);
+                    CHECK_OK(launch_mg_centered_rmsnorm(s, dh1.view(), dwn.view(), dsum1.view(), R, C, kRmsNormEps));
+                    CHECK(got == download_vec<uint16_t>(dev, dsum1, static_cast<size_t>(R) * C));
+                } else if (use_ar) {
+                    CHECK(download_vec<uint16_t>(dev, dsum0, static_cast<size_t>(R) * C) ==
+                          download_vec<uint16_t>(dev, dsum1, static_cast<size_t>(R) * C));
+                }
+            }
+        }
+    }
+    std::printf("[mg_gpu] W7 fused P2P AllReduce + Residual-RMSNorm (0-bit vs unfused, loopback) PASS\n");
+}
+
+// Two activation sets: (a) every value is FP8-exact after per-row scaling, which checks the kernel arithmetic and
+// lane layout (rel_l2 < 5e-3); (b) random values, where E4M3's 3-bit mantissa bounds accuracy to a few percent.
+void test_w7_fp8_prefill(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xF8u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    for (auto [M, N, K] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{{73, 195, 144}, {128, 256, 256}, {200, 64, 512}}) {
+        W7Linear lin;
+        w7_make_linear(dev, rng, N, K, &lin);
+        std::vector<float> hw_f32(static_cast<size_t>(N) * K);
+        CHECK_OK(decode_nvfp4(lin.hw, lin.hs, lin.scale_2, N, K, hw_f32));
+        DeviceBuffer dq, dscale, dout;
+        CHECK_OK(dev.alloc_device(static_cast<uint64_t>(M) * K, &dq));
+        CHECK_OK(dev.alloc_device(static_cast<uint64_t>(M) * sizeof(float), &dscale));
+        CHECK_OK(dev.alloc_device(static_cast<uint64_t>(M) * N * sizeof(float), &dout));
+        for (bool exact : {true, false}) {
+            std::vector<float> hx(static_cast<size_t>(M) * K);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    float v = bf16_to_f32(f32_to_bf16(dist(rng)));
+                    if (exact) v = 0.25f * static_cast<float>(static_cast<int>(rng() % 13u) - 6); // {0, +-.25 .. +-1.5}
+                    hx[static_cast<size_t>(m) * K + k] = v;
+                }
+                if (exact) hx[static_cast<size_t>(m) * K + (m % K)] = 1.75f; // amax = 448 / 256
+            }
+            auto bx = to_bf16(hx);
+            DeviceBuffer dx;
+            upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+            CHECK_OK(launch_mg_fp8_quant_rows(s, dx.view(), dq.view(), dscale.view(), M, K));
+            CHECK_OK(launch_mg_nvfp4_prefill_fp8_wmma(s, dq.view(), dscale.view(), lin.w.view(), lin.sc.view(),
+                                                      lin.scale_2, dout.view(), M, N, K, true));
+            auto   got = download_vec<float>(dev, dout, static_cast<size_t>(M) * N);
+            double num = 0.0, den = 0.0;
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> ref(N);
+                mg_matvec_f32(hw_f32, std::span<const float>(hx.data() + static_cast<size_t>(m) * K, K), N, K, ref);
+                for (uint32_t n = 0; n < N; ++n) {
+                    const float y = got[static_cast<size_t>(m) * N + n];
+                    CHECK(std::isfinite(y));
+                    num += (static_cast<double>(y) - ref[n]) * (static_cast<double>(y) - ref[n]);
+                    den += static_cast<double>(ref[n]) * ref[n];
+                }
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-30));
+            std::printf("[mg_gpu] W7 FP8 prefill %ux%ux%u %s: rel_l2=%.3e\n", M, N, K,
+                        exact ? "fp8-exact" : "random", rel);
+            CHECK(rel < (exact ? 5e-3 : 5e-2));
+        }
+    }
+}
+
+// ============================================================================
 // 3. Optional Real 30B Checkpoint + DFlash-2 End-to-End Parity on tatooine
 // ============================================================================
 void test_real_checkpoint_if_configured() {
@@ -993,6 +1209,9 @@ int main() {
     test_target_kernels(*dev);
     test_dflash_kernels(*dev);
     test_phase3_kernels(*dev);
+    test_w7_fused_gemv(*dev);
+    test_w7_ar_norm(*dev);
+    test_w7_fp8_prefill(*dev);
     test_real_checkpoint_if_configured();
 
     return finish("test_muse_glimmer_kernels_gpu");

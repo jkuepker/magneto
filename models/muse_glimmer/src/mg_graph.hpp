@@ -5,6 +5,7 @@
 // Split-KV decode/verify attention, BF16 WMMA FlashAttention + fused NVFP4 prefill, and paired HipGraph capture.
 // Pure C++20 header (zero HIP runtime headers).
 
+#include "mg_w7_plan.hpp"
 #include "mg_device_weights.hpp"
 #include "mg_draft_tree.hpp"
 
@@ -128,6 +129,11 @@ private:
     Status nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin, DeviceView x_bf16, DeviceView out_buf,
                         uint32_t rows, bool out_is_f32, bool force_exact = false,
                         uint32_t out_n_override = 0u);
+    // Wave 7: fused (P2P AllReduce +) residual RMSNorm (+ next RMSNorm) on every rank. `proj0/1` are the per-rank
+    // o_proj / down_proj outputs; `w_next(r)` may be empty.
+    Status fused_ar_norm(uint32_t layer, bool mlp_side, uint32_t rows);
+    // Wave 7: MLP (gate, up, SwiGLU, down) over FP8-quantized activations for prefill chunks.
+    Status mlp_prefill_fp8(uint32_t r, uint32_t layer, uint32_t rows);
     Status p2p_allreduce_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
     Status p2p_allreduce_f32(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1, uint64_t num_elems);
     Status p2p_allreduce_f32_to_bf16(DeviceView in0, DeviceView out0, DeviceView in1, DeviceView out1,
@@ -180,6 +186,8 @@ private:
         DeviceBuffer              d_mlp_gate;      // [prefill_chunk, I_local] bf16
         DeviceBuffer              d_mlp_up;        // [prefill_chunk, I_local] bf16
         DeviceBuffer              d_mlp_down;      // [prefill_chunk, H] bf16
+        DeviceBuffer              d_fp8_x;         // [prefill_chunk, max(H, I_local)] e4m3 (FP8 prefill only)
+        DeviceBuffer              d_fp8_scale;     // [prefill_chunk] f32 (FP8 prefill only)
         DeviceBuffer              d_logits_f32;    // [max_verify_rows, vocab_local] f32
         DeviceBuffer              d_argmax_ids;    // [max_verify_rows] i32
         DeviceBuffer              d_argmax_vals;   // [max_verify_rows] f32
@@ -224,6 +232,7 @@ private:
     uint32_t                               upload_ring_seq_  = 0;
     bool                                   p2p_poisoned_     = false;
     bool                                   graphs_enabled_   = true;
+    MgW7Flags                              w7_{};            // latched at construction
     uint64_t                               graph_hits_       = 0;
     uint64_t                               graph_misses_     = 0;
     std::vector<int32_t>                   tap_slot_for_layer_; // [num_layers] -> -1 or [0..num_taps-1]
@@ -231,6 +240,7 @@ private:
 
 #if defined(MAGNETO_ENABLE_HIP)
     std::array<k_p2p::P2PAllReduceState, 2> ar_{};
+    std::array<k_p2p::P2PAllReduceState, 2> ar_w7_{}; // used only by `mg_ar_norm_kernel`
 #endif
 };
 
