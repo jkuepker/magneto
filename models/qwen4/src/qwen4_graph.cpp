@@ -1300,6 +1300,10 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
         o.kv_q8  = true;
         o.kv_fp8 = false;
     }
+    if (e.kv_dtype == KVDtype::WHT_KQ8B16_VQ8B32 || e.kv_dtype == KVDtype::WHT_KQ8B16_VQ4B32) {
+        std::fprintf(stderr, "qwen4: WHT KV (--kv-dtype wht-q8 / wht-q4) is not implemented for qwen4; using %s KV\n",
+                     o.kv_q8 ? "q8" : (o.kv_fp8 ? "fp8" : "bf16"));
+    }
     // The exact NVFP4 HeadScreen overflows its 64-candidate cap on Qwen4's BF16 lm_head and costs 1.2-2.3 ms vs
     // ~0.8 ms dense GEMV + ~15 us device argmax: OFF by default. `MAGNETO_QWEN4_HEAD_SCREEN=1` builds it again
     // (still subject to `--no-head-screen` == !spec.enable_head_screen).
@@ -3600,6 +3604,7 @@ Status Qwen4Graph::init_state_pool() {
     sc.enable_snapshots   = opts_.enable_snapshots;
     sc.kv_fp8             = opts_.kv_fp8;
     sc.kv_q8              = opts_.kv_q8;
+    sc.dev_snapshots      = qwen4_dev_snapshots_from_env(std::getenv("MAGNETO_Q4_DEV_SNAP_LRU"), sc.dev_snapshots);
     if (Status s = Qwen4StateConfig::from_model(cfg_, opts_.tp, &sc); !s.ok()) return s;
     return Qwen4StatePool::create(sc, std::span<HipDevice* const>(devices_.data(), devices_.size()), &pool_);
 }

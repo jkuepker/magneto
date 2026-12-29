@@ -10,8 +10,8 @@
 // Per rank r (TP=1: one rank; TP=2: two ranks with identical layouts and identical page ids):
 //
 //   Recurrent "records" (one record = the state of ONE sequence version across ALL layers of a kind):
-//     record ids are contiguous 0 .. total_records-1: [0,S) committed (slot s starts on s), [S,2S) snapshots
-//     (if enabled; slot s -> S+s), then a flat shared pool of `actual_spec_scratch_records()` scratch records
+//     record ids are contiguous 0 .. total_records-1: [0,S) committed (slot s starts on s), then `snap_dev_entries()` snapshot
+//     records (an LRU over slots, default 4; MAGNETO_Q4_DEV_SNAP_LRU), then a flat shared pool of `actual_spec_scratch_records()` scratch records
 //     (auto-sized when spec_rows > 0: up to 16 on TP=1, 24 on TP=2, enough for 1x15-draft verify or multi-slot verify).
 //     gdn_state : [records][num_linear_layers][nv_local][128 k][128 v] F32   (30 MiB / record on TP=2)
 //     gdn_conv  : [records][num_linear_layers][3][conv_channels_local] BF16   (0.70 MiB / record on TP=2)
@@ -71,6 +71,7 @@ inline constexpr uint32_t kQ4MaxVerifyRows   = 16;  // verify window <= 16 rows 
 inline constexpr uint32_t kQ4MaxSpecRows     = kQ4MaxVerifyRows - 1; // K <= 15 extra recurrent versions
 // QSA pending ring entries per (slot, kv layer), indexed pos & 15. MUST equal `kRing` in qwen4_gqa_qsa.hip.
 inline constexpr uint32_t kQ4QsaPendingSlots = 4u * kQ4QsaCompress;
+inline constexpr uint32_t kQ4DefaultDevSnapshots = 4u;   // device recurrent snapshot records (LRU)
 static_assert(kQ4QsaPendingSlots >= kQ4MaxVerifyRows && (kQ4QsaPendingSlots & (kQ4QsaPendingSlots - 1u)) == 0u &&
                   kQ4QsaPendingSlots % kQ4QsaCompress == 0u,
               "pending ring must cover a verify window, be a power of two and hold whole compress groups");
@@ -107,6 +108,8 @@ struct Qwen4StateConfig {
     // ---- KV storage format (appended last: existing positional initializers stay valid) ----
     bool     kv_fp8             = false;          // OCP E4M3 K / V (1 B) + per-(page, row, kvh) F32 scales; false => BF16
     bool     kv_q8              = false;          // symmetric INT8 K / V (1 B, same layout + F32 scales as kv_fp8); excl. kv_fp8
+    // Device snapshot records (LRU over slots; MAGNETO_Q4_DEV_SNAP_LRU). 0 = none, >= num_slots = one per slot.
+    uint32_t dev_snapshots = kQ4DefaultDevSnapshots;
 
     // True for both 1 B / element KV formats (kv_fp8 / kv_q8): they share the data + F32 scale slab layout.
     bool kv_is_1byte() const noexcept { return kv_fp8 || kv_q8; }
@@ -136,10 +139,13 @@ struct Qwen4StateConfig {
     }
     // Record id layout (contiguous 0 .. total_records - 1):
     //   [0, S)                      committed records (slot s starts on record s; ids are permuted by verify commits)
-    //   [S, 2S)                     snapshot records (only when enable_snapshots), snapshot of slot s = S + s (fixed)
+    //   [S, scratch_base)           `snap_dev_entries()` snapshot records, an LRU over slots (Qwen4SnapshotLru)
     //   [scratch_base, total)       flat shared scratch records
-    uint32_t snapshot_record(uint32_t slot) const noexcept { return num_slots + slot; }
-    uint32_t scratch_base() const noexcept { return num_slots * (enable_snapshots ? 2u : 1u); }
+    uint32_t snap_dev_entries() const noexcept {
+        return enable_snapshots ? std::min<uint32_t>(dev_snapshots, num_slots) : 0u;
+    }
+    uint32_t snapshot_entry_record(uint32_t entry) const noexcept { return num_slots + entry; }
+    uint32_t scratch_base() const noexcept { return num_slots + snap_dev_entries(); }
     uint32_t total_records() const noexcept { return scratch_base() + actual_spec_scratch_records(); }
     uint32_t gdn_conv_channels() const noexcept { return (2u * gdn_nk_local + gdn_nv_local) * gdn_head_dim; }
 
@@ -205,6 +211,42 @@ struct Qwen4StateMetrics {
     uint32_t free_pages             = 0;
     uint64_t kv_capacity_tokens     = 0;
     uint32_t slots_active           = 0;
+    uint32_t snap_dev_entries       = 0;   // device snapshot records
+    uint64_t snap_evictions         = 0;   // snapshots dropped to make room for another slot's
+};
+
+// MAGNETO_Q4_DEV_SNAP_LRU: a plain decimal entry count; unset / anything else keeps `fallback`.
+uint32_t qwen4_dev_snapshots_from_env(const char* value, uint32_t fallback) noexcept;
+
+// Host bookkeeping of the device snapshot records: which slot owns which of the `entries` records, in LRU order.
+// Holds no payload. A pinned owner is never evicted.
+class Qwen4SnapshotLru {
+public:
+    void init(uint32_t num_slots, uint32_t entries);
+
+    // The slot's entry (-1 = it holds none).
+    int32_t entry_of(uint32_t slot) const noexcept { return entry_of_[slot]; }
+    // The entry `slot` writes its snapshot into: its own, else a free one, else the least recently used unpinned
+    // one (whose owner is returned in `*evicted`, -1 = nobody lost a snapshot). Marks it most recently used.
+    // -1 when there is no entry or every entry is pinned by another slot.
+    int32_t acquire(uint32_t slot, int32_t* evicted) noexcept;
+    void    touch(uint32_t slot) noexcept;    // marks the slot's entry most recently used
+    void    release(uint32_t slot) noexcept;  // frees the slot's entry and its pin
+    bool    pin(uint32_t slot) noexcept;      // false when the slot holds no entry
+    void    unpin(uint32_t slot) noexcept;
+    bool    pinned(uint32_t slot) const noexcept;
+    uint64_t evictions() const noexcept { return evictions_; }
+
+private:
+    struct Entry {
+        int32_t  owner  = -1;
+        uint64_t used   = 0;
+        bool     pinned = false;
+    };
+    std::vector<Entry>   entries_;
+    std::vector<int32_t> entry_of_;
+    uint64_t             clock_     = 0;
+    uint64_t             evictions_ = 0;
 };
 
 class Qwen4StatePool {
@@ -272,13 +314,17 @@ public:
     Status backup_qsa_pending(uint32_t slot);
     Status repair_qsa_pending(uint32_t slot, uint32_t old_len, uint32_t new_len);
 
-    // ---------------- snapshots (one per slot) ----------------
+    // ---------------- snapshots (one per slot, `snap_dev_entries()` of them resident) ----------------
     // Copies the current record (GDN S + GDN conv + PLE conv), the QSA pending ring, the PLE context and
     // seq_len into the slot's snapshot. Restore copies them back (KV pages beyond the snapshot length are kept
-    // as capacity and overwritten later). Unsupported when `enable_snapshots == false`.
+    // as capacity and overwritten later). Unsupported when there is no device snapshot record. The records are a
+    // bounded LRU: a snapshot may evict another slot's (its has_snapshot() turns false); it is never approximated.
+    // `pin_snapshot` protects a slot's snapshot until unpin / reset / free; Busy when every record is pinned.
     Status snapshot_recurrent(uint32_t slot);
     Status restore_recurrent(uint32_t slot);
     bool   has_snapshot(uint32_t slot) const noexcept { return slots_[slot].snap_valid; }
+    Status pin_snapshot(uint32_t slot);
+    void   unpin_snapshot(uint32_t slot) noexcept;
     uint32_t snapshot_len(uint32_t slot) const noexcept { return slots_[slot].snap_len; }
 
     // ---------------- prefix cache export / import (per-rank, pinned staging) ----------------
@@ -353,11 +399,13 @@ private:
                             uint32_t first_entry, uint32_t num_entries);
     void   release_pages(SlotHost& s) noexcept;
     void   clear_slot(SlotHost& s) noexcept;
+    void   drop_snapshot(uint32_t slot) noexcept;
 
     Qwen4StateConfig        cfg_;
     std::vector<HipDevice*> devices_;
     std::vector<RankBuffers> ranks_;
     std::vector<SlotHost>   slots_;
+    Qwen4SnapshotLru        snap_lru_;
     std::vector<int32_t>    free_pages_;   // LIFO stack of free physical page ids
     std::vector<int32_t>    pt_host_;      // host mirror of the page table [num_slots][max_pages]
     std::vector<int32_t>    free_scratch_; // LIFO stack of free shared verify scratch record ids

@@ -85,6 +85,74 @@ Status Qwen4StateConfig::validate() const {
 }
 
 // ============================================================================
+// Device snapshot records
+// ============================================================================
+uint32_t qwen4_dev_snapshots_from_env(const char* value, uint32_t fallback) noexcept {
+    if (value == nullptr || *value == '\0') return fallback;
+    uint32_t v = 0;
+    for (const char* c = value; *c != '\0'; ++c) {
+        if (*c < '0' || *c > '9') return fallback;
+        v = v * 10u + uint32_t(*c - '0');
+        if (v > 65535u) return fallback;
+    }
+    return v;
+}
+
+void Qwen4SnapshotLru::init(uint32_t num_slots, uint32_t entries) {
+    entries_.assign(entries, Entry{});
+    entry_of_.assign(num_slots, -1);
+    clock_     = 0;
+    evictions_ = 0;
+}
+
+int32_t Qwen4SnapshotLru::acquire(uint32_t slot, int32_t* evicted) noexcept {
+    *evicted  = -1;
+    int32_t e = entry_of_[slot];
+    for (uint32_t i = 0; e < 0 && i < entries_.size(); ++i) {
+        if (entries_[i].owner < 0) e = int32_t(i);
+    }
+    if (e < 0) {
+        for (uint32_t i = 0; i < entries_.size(); ++i) {
+            if (!entries_[i].pinned && (e < 0 || entries_[i].used < entries_[uint32_t(e)].used)) e = int32_t(i);
+        }
+        if (e < 0) return -1;
+        *evicted                  = entries_[uint32_t(e)].owner;
+        entry_of_[uint32_t(*evicted)] = -1;
+        ++evictions_;
+    }
+    Entry& en       = entries_[uint32_t(e)];
+    en.owner        = int32_t(slot);
+    en.used         = ++clock_;
+    entry_of_[slot] = e;
+    return e;
+}
+
+void Qwen4SnapshotLru::touch(uint32_t slot) noexcept {
+    if (const int32_t e = entry_of_[slot]; e >= 0) entries_[uint32_t(e)].used = ++clock_;
+}
+
+void Qwen4SnapshotLru::release(uint32_t slot) noexcept {
+    if (const int32_t e = entry_of_[slot]; e >= 0) entries_[uint32_t(e)] = Entry{};
+    entry_of_[slot] = -1;
+}
+
+bool Qwen4SnapshotLru::pin(uint32_t slot) noexcept {
+    const int32_t e = entry_of_[slot];
+    if (e < 0) return false;
+    entries_[uint32_t(e)].pinned = true;
+    return true;
+}
+
+void Qwen4SnapshotLru::unpin(uint32_t slot) noexcept {
+    if (const int32_t e = entry_of_[slot]; e >= 0) entries_[uint32_t(e)].pinned = false;
+}
+
+bool Qwen4SnapshotLru::pinned(uint32_t slot) const noexcept {
+    const int32_t e = entry_of_[slot];
+    return e >= 0 && entries_[uint32_t(e)].pinned;
+}
+
+// ============================================================================
 // Qwen4StatePool: creation
 // ============================================================================
 Qwen4StatePool::~Qwen4StatePool() = default;
@@ -114,7 +182,7 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
     const uint64_t pt_bytes        = q4_align256(S * max_pages * 4u);
     const uint64_t qsa_g_bytes     = cfg.qsa_enabled ? S * L * cfg.qsa_groups_layer_bytes() : 0u;
     const uint64_t qsa_p_bytes     = cfg.qsa_enabled ? S * L * cfg.qsa_pending_layer_bytes() : 0u;
-    const uint64_t qsa_p_total     = qsa_p_bytes * (2u + (cfg.enable_snapshots ? 1u : 0u));
+    const uint64_t qsa_p_total     = qsa_p_bytes * (2u + (cfg.snap_dev_entries() > 0u ? 1u : 0u));
     const uint64_t non_kv_bytes    = gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + pt_bytes + qsa_g_bytes + qsa_p_total;
 
     // ---- KV page count ----
@@ -167,7 +235,7 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
         if (s = alloc_zeroed(dev, qsa_g_bytes, &rb.qsa_groups); !s.ok()) return s;
         if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending); !s.ok()) return s;
         if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending_backup); !s.ok()) return s;
-        if (cfg.enable_snapshots) {
+        if (cfg.snap_dev_entries() > 0u) {
             if (s = alloc_zeroed(dev, qsa_p_bytes, &rb.qsa_pending_snap); !s.ok()) return s;
         }
         if (s = dev.compute_stream().synchronize(); !s.ok()) return s;
@@ -175,6 +243,7 @@ Status Qwen4StatePool::create(const Qwen4StateConfig& cfg, std::span<HipDevice* 
 
     // ---- host bookkeeping (all capacity reserved here) ----
     p->slots_.resize(cfg.num_slots);
+    p->snap_lru_.init(cfg.num_slots, cfg.snap_dev_entries());
     uint32_t slot_i = 0;
     for (SlotHost& sh : p->slots_) {
         sh.pages.reserve(max_pages);
@@ -221,10 +290,27 @@ void Qwen4StatePool::clear_slot(SlotHost& s) noexcept {
     s.verify_open      = false;
     s.verify_rows      = 0;
     s.verify_base      = 0;
+    drop_snapshot(uint32_t(&s - slots_.data()));
+}
+
+void Qwen4StatePool::drop_snapshot(uint32_t slot) noexcept {
+    SlotHost& s = slots_[slot];
+    snap_lru_.release(slot);
     s.snap_valid       = false;
     s.snap_state_valid = false;
     s.snap_len         = 0;
     s.snap_ple         = PleContext::initial(cfg_.ple_eos);
+}
+
+Status Qwen4StatePool::pin_snapshot(uint32_t slot) {
+    if (Status st = check_slot(slot, "pin_snapshot"); !st.ok()) return st;
+    if (!slots_[slot].snap_valid) return bad("pin_snapshot: no snapshot");
+    (void)snap_lru_.pin(slot);  // false only for a state-less snapshot, which holds no record to evict
+    return Status::Ok();
+}
+
+void Qwen4StatePool::unpin_snapshot(uint32_t slot) noexcept {
+    if (slot < cfg_.num_slots) snap_lru_.unpin(slot);
 }
 
 Status Qwen4StatePool::allocate_slot(uint32_t slot) {
@@ -470,15 +556,26 @@ Status Qwen4StatePool::commit_verify(uint32_t slot, uint32_t rows_kept) {
 // ============================================================================
 Status Qwen4StatePool::snapshot_recurrent(uint32_t slot) {
     if (Status st = check_slot(slot, "snapshot_recurrent"); !st.ok()) return st;
-    if (!cfg_.enable_snapshots) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
+    if (cfg_.snap_dev_entries() == 0u) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
     SlotHost& s = slots_[slot];
     if (s.verify_open) return bad("snapshot_recurrent: verify window open");
     if (s.state_valid) {
-        if (Status st = copy_record(s.cur, cfg_.snapshot_record(slot)); !st.ok()) return st;
+        int32_t       evicted = -1;
+        const int32_t entry   = snap_lru_.acquire(slot, &evicted);
+        if (entry < 0) return Status::Err(ErrorCode::Busy, "qwen4_state: every snapshot record is pinned");
+        if (evicted >= 0) drop_snapshot(uint32_t(evicted));  // before the copy overwrites its record
+        s.snap_valid = false;                                // until every copy below is enqueued
+        if (Status st = copy_record(s.cur, cfg_.snapshot_entry_record(uint32_t(entry))); !st.ok()) {
+            drop_snapshot(slot);
+            return st;
+        }
+    } else {
+        snap_lru_.release(slot);  // a zero-state snapshot holds no record
     }
     if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending, &RankBuffers::qsa_pending_snap, 0u,
                                      kQ4QsaPendingSlots);
         !st.ok()) {
+        drop_snapshot(slot);
         return st;
     }
     s.snap_valid       = true;
@@ -490,11 +587,14 @@ Status Qwen4StatePool::snapshot_recurrent(uint32_t slot) {
 
 Status Qwen4StatePool::restore_recurrent(uint32_t slot) {
     if (Status st = check_slot(slot, "restore_recurrent"); !st.ok()) return st;
-    if (!cfg_.enable_snapshots) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
+    if (cfg_.snap_dev_entries() == 0u) return Status::Err(ErrorCode::Unsupported, "qwen4_state: snapshots disabled");
     SlotHost& s = slots_[slot];
     if (!s.snap_valid) return bad("restore_recurrent: no snapshot");
     if (s.snap_state_valid) {
-        if (Status st = copy_record(cfg_.snapshot_record(slot), s.cur); !st.ok()) return st;
+        const int32_t entry = snap_lru_.entry_of(slot);
+        if (entry < 0) return bad("restore_recurrent: no snapshot record");
+        if (Status st = copy_record(cfg_.snapshot_entry_record(uint32_t(entry)), s.cur); !st.ok()) return st;
+        snap_lru_.touch(slot);
     }
     if (Status st = copy_qsa_pending(slot, &RankBuffers::qsa_pending_snap, &RankBuffers::qsa_pending, 0u,
                                      kQ4QsaPendingSlots);
@@ -595,13 +695,15 @@ Qwen4StateMetrics Qwen4StatePool::metrics() const noexcept {
     m.page_table_bytes  = q4_align256(S * cfg_.max_pages_per_slot() * 4u);
     m.qsa_groups_bytes  = cfg_.qsa_enabled ? S * L * cfg_.qsa_groups_layer_bytes() : 0u;
     m.qsa_pending_bytes = cfg_.qsa_enabled
-                              ? S * L * cfg_.qsa_pending_layer_bytes() * (2u + (cfg_.enable_snapshots ? 1u : 0u))
+                              ? S * L * cfg_.qsa_pending_layer_bytes() * (2u + (cfg_.snap_dev_entries() > 0u ? 1u : 0u))
                               : 0u;
     m.total_bytes_per_rank = bytes_per_rank_;
     m.recurrent_bytes_per_slot =
         (R * (cfg_.gdn_state_record_bytes() + cfg_.gdn_conv_record_bytes() + cfg_.ple_conv_record_bytes())) / S;
     m.kv_bytes_per_token  = cfg_.kv_token_layer_bytes() * L;
     m.qsa_bytes_per_token = cfg_.qsa_enabled ? (uint64_t(cfg_.qsa_head_dim) * 2u * L) / cfg_.qsa_compress : 0u;
+    m.snap_dev_entries    = cfg_.snap_dev_entries();
+    m.snap_evictions      = snap_lru_.evictions();
     m.page_tokens         = cfg_.page_tokens;
     m.num_pages           = cfg_.num_pages;
     m.free_pages          = uint32_t(free_pages_.size());
