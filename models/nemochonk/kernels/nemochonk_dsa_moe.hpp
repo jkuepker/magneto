@@ -104,7 +104,11 @@ bool nc_moe_dedup_w5_enabled() noexcept;
 void nc_set_moe_dedup_w5_override_for_test(int mode) noexcept;
 bool nc_dsa_cutoff_1pass_enabled() noexcept;
 void nc_set_dsa_cutoff_1pass_override_for_test(int mode) noexcept;
-//   MAGNETO_NC_SPARSE_W2        (default 1; "0" disables exact ReLU^2 activation-sparse Stage-2 W2)
+//   MAGNETO_NC_SPARSE_W2        exact (0-bit-diff) ReLU^2 activation-sparse Stage-2 W2: 0 = dense, 1 = skip all-zero 32-wide
+//                               chunks (default), 2 = 1 + skip all-zero 4-wide groups. 2 is opt-in until an A/B on the
+//                               real checkpoint: a wave only saves the ALU work that all 32 lanes skip together, and no
+//                               weight reads. Test override: -1 = env / default, else the mode.
+uint32_t nc_sparse_w2_mode() noexcept;
 bool nc_sparse_w2_enabled() noexcept;
 void nc_set_sparse_w2_override_for_test(int mode) noexcept;
 

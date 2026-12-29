@@ -251,6 +251,7 @@ struct Seq {
     bool              draft_from_copy = false;
     bool              draft_from_recycler = false;
     bool              window_armed    = false;
+    armature::cache::MtpAcceptanceEma        mtp_ema;   // drafts proposed / accepted of this request (any drafter)
     std::array<NcSparseDist, kNcMtpMaxDepth> draft_dists{};
     std::optional<NcContextCopy>             context_copy;
     std::unique_ptr<armature::cache::HybridRecyclerDrafter> recycler;
@@ -295,6 +296,7 @@ public:
         sampled_mtp_on_       = env_on("MAGNETO_NC_SAMPLED_MTP", true);
         system_checkpoint_on_ = env_on("MAGNETO_NC_SYSTEM_CHECKPOINT", true);
         min_cache_tokens_     = nc_min_cache_tokens_from_env();
+        depth_planner_        = NcMtpDepthPlanner(nc_adaptive_mtp_enabled());
         recycler_on_          = env_on("MAGNETO_NC_TOKEN_RECYCLER", false);
         {
             const std::unique_ptr<TekkenTokenizer> tok = load_tekken(probe.root);
@@ -721,11 +723,11 @@ private:
 
     // Attempts ContextCopy proposals for `s`. On hit, populates s.vin[1..k] (and deterministic q(d)=1.0 when T > 0),
     // sets s.draft_from_copy = true, and returns true so run_mtp runs KV catch-up only (`want = false`).
-    bool try_context_copy(Seq& s) {
+    bool try_context_copy(Seq& s, uint32_t depth) {
         if (!context_copy_on_ || !s.context_copy || !spec_active(s)) return false;
         const uint32_t cur_len = graph_->state_pool().seq_len(s.slot);
         if (cur_len + 1u >= cfg_.max_model_len) return false;
-        const uint32_t max_k = std::min<uint32_t>(spec_k_, cfg_.max_model_len - cur_len - 1u);
+        const uint32_t max_k = std::min<uint32_t>(depth, cfg_.max_model_len - cur_len - 1u);
         if (max_k == 0u) return false;
         const std::vector<int32_t> copied = s.context_copy->propose(max_k);
         if (copied.empty()) return false;
@@ -741,11 +743,11 @@ private:
     }
 
     // Opt-in train-free drafter; same contract as `try_context_copy`.
-    bool try_recycler(Seq& s) {
+    bool try_recycler(Seq& s, uint32_t depth) {
         if (!s.recycler || !spec_active(s)) return false;
         const uint32_t cur_len = graph_->state_pool().seq_len(s.slot);
         if (cur_len + 1u >= cfg_.max_model_len) return false;
-        const uint32_t max_k = std::min<uint32_t>(spec_k_, cfg_.max_model_len - cur_len - 1u);
+        const uint32_t max_k = std::min<uint32_t>(depth, cfg_.max_model_len - cur_len - 1u);
         std::array<int32_t, kNcMtpMaxDepth> out{};
         const uint32_t k = s.recycler->propose(out.data(), std::min<uint32_t>(max_k, kNcMtpMaxDepth));
         if (k == 0u) return false;
@@ -760,10 +762,37 @@ private:
     }
 
     // True when the next draft must come from MTP. No drafts at all while the think guard is biasing (such a step
-    // samples one biased token); otherwise ContextCopy, then the recycler, may supply them.
-    bool needs_mtp_draft(Seq& s) {
-        if (s.think.bias() > 0.0f) return false;
-        return !try_context_copy(s) && !try_recycler(s);
+    // samples one biased token) or when no speculative records are free; otherwise ContextCopy, then the recycler, may
+    // supply them. The records are leased BEFORE drafting, so a draft that exists can always be verified.
+    bool needs_mtp_draft(Seq& s, uint32_t depth) {
+        if (depth == 0u || s.think.bias() > 0.0f) return false;
+        if (!graph_->state_pool().acquire_spec(s.slot)) return false;
+        return !try_context_copy(s, depth) && !try_recycler(s, depth);
+    }
+
+    uint32_t decoding_seqs() const noexcept {
+        uint32_t n = 0;
+        for (const Seq& s : seqs_) n += s.active && !s.prefilling ? 1u : 0u;
+        return n;
+    }
+
+    // Draft depth of the next step, one value for the whole batch: mixed row counts would leave the HipGraph path.
+    uint32_t plan_depth() {
+        std::array<float, kNcMaxBatchSeqs>   ema{};
+        std::array<uint8_t, kNcMaxBatchSeqs> on{};
+        const size_t                         n = std::min<size_t>(seqs_.size(), ema.size());
+        for (size_t i = 0; i < n; ++i) {
+            ema[i] = seqs_[i].mtp_ema.value();
+            on[i]  = seqs_[i].active && !seqs_[i].prefilling ? 1u : 0u;
+        }
+        return depth_planner_.plan(std::span<const float>(ema.data(), n), std::span<const uint8_t>(on.data(), n), spec_k_);
+    }
+
+    static void clear_drafts(Seq& s) noexcept {
+        s.ndraft              = 0u;
+        s.draft_from_copy     = false;
+        s.draft_from_recycler = false;
+        s.window_armed        = false;
     }
 
     // `s.req.sampling`, plus the think-guard bias when active (built into `scratch`).
@@ -842,20 +871,28 @@ private:
     // [nc-w4-mtp-chain] The whole catch-up + K - 1 chained drafts can run as ONE graph_->mtp_forward_chain call when
     // every job drafts greedily and stays inside max_model_len. Sampled (T > 0) jobs need per-depth draft logits for
     // NcSampledWindow::draw(p) + sharpened nucleus sampling and use the per-depth loop.
-    bool chain_eligible(const std::vector<MtpJob>& jobs) const {
-        if (!mtp_chain_w4_ || spec_k_ <= 1u || jobs.empty()) return false;
+    bool chain_eligible(const std::vector<MtpJob>& jobs, uint32_t depth_k) const {
+        if (!mtp_chain_w4_ || depth_k <= 1u || jobs.empty()) return false;
         for (const MtpJob& j : jobs) {
             if (!j.want || j.sampled || j.toks.empty() || j.h_row < 0) return false;
             const uint64_t last_pos = uint64_t(j.pos0) + j.toks.size() - 1u;
-            if (last_pos + spec_k_ + 1u >= cfg_.max_model_len) return false;
+            if (last_pos + depth_k + 1u >= cfg_.max_model_len) return false;
         }
         return true;
     }
 
     // Runs the catch-up forward and, for want-draft jobs, K - 1 chained one-row draft steps; stores the drafts in
     // s.vin[1 ..] / s.ndraft (and s.draft_dists for T > 0). Must directly follow the trunk forward the jobs' h rows
-    // come from.
-    Status run_mtp(std::vector<MtpJob>& jobs) {
+    // come from. `depth_k` (<= spec_k_) = drafts per want-draft job. Leases of sequences left without a draft are returned.
+    Status run_mtp(std::vector<MtpJob>& jobs, uint32_t depth_k) {
+        const Status st = run_mtp_jobs(jobs, depth_k);
+        for (const MtpJob& j : jobs) {
+            if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
+        }
+        return st;
+    }
+
+    Status run_mtp_jobs(std::vector<MtpJob>& jobs, uint32_t depth_k) {
         if (jobs.empty()) return Status::Ok();
         const auto            t_mtp_start = Clock::now();
         bool                  any_sampled_want = false;
@@ -872,15 +909,15 @@ private:
         req.seqs        = std::span<const NcMtpSeq>(q.data(), q.size());
         req.want_logits = any_sampled_want;
         // MAGNETO_NC_MTP_CHAIN_W4 (default 1): one device-chained call instead of K host round trips (greedy only).
-        if (!any_sampled_want && chain_eligible(jobs)) {
+        if (!any_sampled_want && chain_eligible(jobs, depth_k)) {
             const size_t         S = jobs.size();
-            std::vector<int32_t> out(size_t(spec_k_) * S, 0);
-            const Status         cs = graph_->mtp_forward_chain(req, spec_k_, out);
+            std::vector<int32_t> out(size_t(depth_k) * S, 0);
+            const Status         cs = graph_->mtp_forward_chain(req, depth_k, out);
             if (cs.ok()) {
                 for (size_t i = 0; i < S; ++i) {
                     Seq& s = *jobs[i].s;
-                    for (uint32_t depth = 0; depth < spec_k_; ++depth) s.vin[1u + depth] = out[size_t(depth) * S + i];
-                    s.ndraft = spec_k_;
+                    for (uint32_t depth = 0; depth < depth_k; ++depth) s.vin[1u + depth] = out[size_t(depth) * S + i];
+                    s.ndraft = depth_k;
                 }
                 return Status::Ok();
             }
@@ -935,7 +972,7 @@ private:
             }
         }
         std::vector<int32_t> one(live.size());
-        for (uint32_t depth = 1; depth < spec_k_ && !live.empty(); ++depth) {
+        for (uint32_t depth = 1; depth < depth_k && !live.empty(); ++depth) {
             std::vector<NcMtpSeq> c;
             std::vector<Seq*>     next_live;
             std::vector<uint32_t> next_pos;
@@ -1019,8 +1056,14 @@ private:
             in.reserve(seqs_.size());
             who.reserve(seqs_.size());
             uint32_t used = 0, rows = 0;
+            // A sequence that finished its prefill after the others drafted can push the batch over the limit.
+            const bool drop_drafts = !depth_planner_.batch_allows_spec(decoding_seqs());
             for (Seq& s : seqs_) {
                 if (!s.active || s.prefilling) continue;
+                if (drop_drafts) {
+                    clear_drafts(s);
+                    graph_->state_pool().release_spec(s.slot);
+                }
                 const uint32_t len = graph_->state_pool().seq_len(s.slot);
                 uint32_t       R   = 1u + (spec_active(s) ? s.ndraft : 0u);
                 R                  = std::min<uint32_t>(R, cfg_.max_model_len > len ? cfg_.max_model_len - len : 1u);
@@ -1105,6 +1148,7 @@ private:
                         s.m.spec_steps += 1u;
                         s.m.spec_proposed += K;
                         s.m.spec_accepted += a - 1u;
+                        s.mtp_ema.observe(K, a - 1u);
                         if (s.draft_from_copy && s.context_copy) {
                             s.context_copy->observe(a - 1u);
                         } else if (s.draft_from_recycler && s.recycler) {
@@ -1129,6 +1173,7 @@ private:
                             s.m.spec_steps += 1u;
                             s.m.spec_proposed += R - 1u;
                             s.m.spec_accepted += a - 1u;
+                            s.mtp_ema.observe(R - 1u, a - 1u);
                             if (s.draft_from_copy && s.context_copy) s.context_copy->observe(a - 1u);
                             if (s.draft_from_recycler && s.recycler) s.recycler->record_outcome(R - 1u, a - 1u);
                         } else if (s.window_armed && s.sampled_window) {
@@ -1136,10 +1181,7 @@ private:
                             s.sampled_window->observe(0u, elapsed_s);
                         }
                     }
-                    s.ndraft          = 0u;
-                    s.draft_from_copy = false;
-                    s.draft_from_recycler = false;
-                    s.window_armed    = false;
+                    clear_drafts(s);
                     s.hist.insert(s.hist.end(), g.begin(), g.begin() + a);
                     if (s.context_copy) {
                         for (uint32_t j = 0; j < a; ++j) s.context_copy->push(g[j]);
@@ -1148,19 +1190,24 @@ private:
                     for (uint32_t j = 0; j < a; ++j) s.think.observe(g[j]);
                     for (uint32_t j = 0; j < a && s.active; ++j) accept_token(s, g[j], base[i] + j + 1u);
                     if (s.active && spec_active(s)) {
-                        const bool want_mtp = needs_mtp_draft(s);
-                        MtpJob     job;
+                        MtpJob job;
                         job.s       = &s;
                         job.pos0    = base[i];
                         job.toks.assign(g.begin(), g.begin() + a);
                         job.h_row   = hr;
-                        job.want    = want_mtp;
                         job.sampled = spec_sampled(s);
                         jobs.push_back(std::move(job));
                     }
                 }
-                NCE_TRY(run_mtp(jobs));
-                for (const MtpJob& j : jobs) note_mtp_rows(j);
+                // Batch too large for speculation: no MTP forward at all (the KV rows it skips only cost later drafts some
+                // accuracy, never output tokens). Depth 0 because of poor acceptance keeps the KV catch-up, otherwise the
+                // planner's probes would draft from a cache with holes and never see acceptance recover.
+                const uint32_t depth_k = plan_depth();
+                if (depth_planner_.batch_allows_spec(decoding_seqs())) {
+                    for (MtpJob& j : jobs) j.want = needs_mtp_draft(*j.s, depth_k);
+                    NCE_TRY(run_mtp(jobs, depth_k));
+                    for (const MtpJob& j : jobs) note_mtp_rows(j);
+                }
             }
         }
 
@@ -1201,8 +1248,8 @@ private:
         // MTP catch-up over the chunk: row j pairs the hidden state of position pos + j with token pos + j + 1 (the
         // first sampled token after the prompt's last position); the last chunk also drafts (unless ContextCopy hits).
         if (spec_active(*pf) && pf->active) {
-            bool want_mtp = last;
-            if (last) want_mtp = needs_mtp_draft(*pf);
+            const uint32_t depth_k  = last ? plan_depth() : 0u;
+            const bool     want_mtp = last && needs_mtp_draft(*pf, depth_k);
             std::vector<MtpJob> jobs(1);
             jobs[0].s       = pf;
             jobs[0].pos0    = pos;
@@ -1211,7 +1258,7 @@ private:
             jobs[0].sampled = spec_sampled(*pf);
             jobs[0].toks.resize(n);
             for (uint32_t j = 0; j < n; ++j) jobs[0].toks[j] = pos + j + 1u < L ? pf->req.prompt_tokens[pos + j + 1u] : first;
-            NCE_TRY(run_mtp(jobs));
+            NCE_TRY(run_mtp(jobs, depth_k));
             note_mtp_rows(jobs[0]);
         }
         // Pinned system-message checkpoint or prompt-boundary checkpoint (the first token is already delivered).
@@ -1304,6 +1351,7 @@ private:
     std::vector<float>              logits_buf_;
     std::vector<int32_t>            greedy_ids_;
     std::atomic<uint64_t>           graph_hits_{0}, graph_misses_{0};
+    NcMtpDepthPlanner               depth_planner_;   // MAGNETO_NO_NC_ADAPTIVE_MTP=1 = always spec_k_
     uint32_t                        spec_k_ = 0;   // MTP drafts per verify (0 = --spec off)
     std::atomic<bool>               runtime_spec_{false};   // spec_k_ > 0 && not disabled by set_runtime_ab_flags
     bool                            mtp_chain_w4_         = true; // MAGNETO_NC_MTP_CHAIN_W4 (read once in init)

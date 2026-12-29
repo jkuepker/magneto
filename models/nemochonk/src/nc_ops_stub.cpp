@@ -54,7 +54,7 @@ struct Knob {
 Knob g_mqa_splitk_w5;
 Knob g_moe_dedup_w5;
 Knob g_dsa_cutoff_1pass;
-Knob g_sparse_w2;
+std::atomic<int> g_sparse_w2{-1};
 Knob g_gdp_wmma_w5;
 Knob g_hs4_w6;
 Knob g_hs_w5;
@@ -74,8 +74,16 @@ bool nc_moe_dedup_w5_enabled() noexcept { return g_moe_dedup_w5.get("MAGNETO_NC_
 void nc_set_moe_dedup_w5_override_for_test(int m) noexcept { g_moe_dedup_w5.set(m); }
 bool nc_dsa_cutoff_1pass_enabled() noexcept { return g_dsa_cutoff_1pass.get("MAGNETO_NC_DSA_CUTOFF_1PASS", true); }
 void nc_set_dsa_cutoff_1pass_override_for_test(int m) noexcept { g_dsa_cutoff_1pass.set(m); }
-bool nc_sparse_w2_enabled() noexcept { return g_sparse_w2.get("MAGNETO_NC_SPARSE_W2", true); }
-void nc_set_sparse_w2_override_for_test(int m) noexcept { g_sparse_w2.set(m); }
+uint32_t nc_sparse_w2_mode() noexcept {
+    if (const int v = g_sparse_w2.load(std::memory_order_relaxed); v >= 0) return uint32_t(v);
+    const char* e = std::getenv("MAGNETO_NC_SPARSE_W2");
+    if (e != nullptr && std::string_view(e) == "2") return 2u;
+    return e != nullptr && std::string_view(e) == "0" ? 0u : 1u;
+}
+bool nc_sparse_w2_enabled() noexcept { return nc_sparse_w2_mode() != 0u; }
+void nc_set_sparse_w2_override_for_test(int m) noexcept {
+    g_sparse_w2.store(m < 0 ? -1 : (m > 2 ? 2 : m), std::memory_order_relaxed);
+}
 
 Status launch_clamped_relu2_bf16(HipStream&, DeviceView, DeviceView, uint64_t, float) {
     return no_hip("launch_clamped_relu2_bf16");
