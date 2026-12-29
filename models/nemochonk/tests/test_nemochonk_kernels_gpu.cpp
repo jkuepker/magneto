@@ -1826,6 +1826,7 @@ void run_graph_case(std::vector<Gpu*> gpus, const HostModel& M, const NemoChonkD
         ST(bind_uploaded(*gpus[r], tp == 1u ? M : shard(M, D, r), D, tp, fused, &views[r]));
     }
     NemoChonkGraphOptions o;
+    o.dev_snapshots = 1;   // one device snapshot: the second one pushes the first to pinned host RAM
     o.tp = tp, o.max_slots = 6, o.max_model_len = 64, o.max_tokens = 32, o.logits_rows = 32, o.page_tokens = 16;
     o.num_kv_pages = 24, o.scratch_records = 2, o.p2p_blocks = 4, o.p2p_spin_limit = tp == 2u ? (1ull << 28) : 0u;
     // Small context- / expert-sized scratches so the 20-token prefill runs the indexer (8 rows) and the MoE
@@ -1984,8 +1985,10 @@ void run_graph_case(std::vector<Gpu*> gpus, const HostModel& M, const NemoChonkD
     ST(graph->logits_row(0, second));
     CHECK(diff(second.data(), first.data(), V).max_abs == 0.0, "tp=%u %s rollback replay is not bit-identical", tp, path);
 
-    // (e) snapshot -> advance -> restore -> the same token reproduces bit-identical logits.
+    // (e) snapshot -> evicted to the host tier -> advance -> restore -> the same token reproduces bit-identical logits.
     ST(pool.snapshot_recurrent(s2));
+    ST(pool.snapshot_recurrent(s1));
+    CHECK(pool.snapshot_on_host(s2) && !pool.snapshot_on_host(s1), "tp=%u %s snapshot LRU placement", tp, path);
     NcSeqInput sx;
     sx.slot   = s2;
     sx.tokens = std::span<const int32_t>(&extra, 1u);
@@ -2208,6 +2211,7 @@ void run_mtp_batched_case(std::vector<Gpu*> gpus, const HostModel& M, const Nemo
     o.moe_workspace_bytes  = mxfp4_moe_workspace_bytes(16u, D.moe_topk, D.expert_hidden_dim);
     o.kv_fp8               = kv_fp8;
     o.mtp_depth            = 3;
+    o.max_spec_seqs        = 2;   // 4 slots share the records of 2 speculating sequences
     std::unique_ptr<NemoChonkGraph> graph;
     ST(NemoChonkGraph::create(o, D, std::span<HipDevice* const>(devs.data(), devs.size()), std::move(views), {}, &graph));
     if (!graph || !graph->mtp_enabled()) {

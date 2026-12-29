@@ -505,7 +505,38 @@ __device__ __forceinline__ void nc_gemv_w4_body(const NcGemvDevSeg& sg, uint32_t
 constexpr uint32_t kGvFmtMixed  = 0u;  // runtime FP8 / BF16 per segment (both bodies compiled)
 constexpr uint32_t kGvFmtFp8    = 1u;  // every segment FP8 (FP8 body only)
 
-template <uint32_t kM, uint32_t kRW, bool kLds, uint32_t kFmt>
+// Epilogue: the legacy butterfly + store verbatim.
+template <uint32_t kM, uint32_t kRW>
+__device__ __forceinline__ void nc_gemv_w4_store(const NcGemvDevSeg& sg, uint32_t act_m, uint32_t row0, uint32_t g,
+                                                 float (&acc)[kRW][kM]) {
+    const uint32_t L   = sg.lpr;
+    const uint32_t ldc = sg.ldc;
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = row0 + r;
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            if (m < act_m) {
+                float v = acc[r][m];
+                for (uint32_t msk = L >> 1; msk >= 1u; msk >>= 1u) v += nc_xor_f(v, msk);  // wave-uniform L
+                if (g == ((r * kM + m) & (L - 1u)) && row < sg.n) {
+                    const float    y = sg.fp8 != 0u ? v * sg.scale[row] : v;
+                    const uint64_t o = uint64_t(m) * ldc + row;
+                    if (sg.out_f32 != 0u) {
+                        static_cast<float*>(sg.out)[o] = y;
+                    } else {
+                        static_cast<uint16_t*>(sg.out)[o] = static_cast<uint16_t>(nc_f2bf16(y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// kM1Fast (only launched with a device row count, see launch_nc_gemv): when that count is 1, run the M = 1 body, i.e. no
+// LDS staging, no barriers and no per-row tests. Same chunk -> lane map and fmaf order, so the row is bit-identical. A
+// separate instantiation keeps the kernels of every other launch unchanged.
+template <uint32_t kM, uint32_t kRW, bool kLds, uint32_t kFmt, bool kM1Fast = false>
 __global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4(const NcGemvDevParams prm) {
     extern __shared__ uint4 s_gv[];
     const uint32_t b = blockIdx.x;
@@ -529,6 +560,21 @@ __global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4(const NcGemvDevParams
     const uint32_t rpw  = (kWave / L) * kRW;
     const uint32_t row0 = (b - sg.blk_begin) * sg.rpb + wid * rpw + q * kRW;
 
+    if constexpr (kM1Fast) {
+        if (act_m == 1u) {   // block-uniform
+            float acc1[kRW][1];
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) acc1[r][0] = 0.0f;
+            if (kFmt == kGvFmtFp8 || sg.fp8 != 0u) {
+                nc_gemv_w4_body<1u, kRW, true, false>(sg, 1u, s_gv, row0, g, acc1);
+            } else {
+                nc_gemv_w4_body<1u, kRW, false, false>(sg, 1u, s_gv, row0, g, acc1);
+            }
+            nc_gemv_w4_store<1u, kRW>(sg, 1u, row0, g, acc1);
+            return;
+        }
+    }
+
     float acc[kRW][kM];
 #pragma unroll
     for (uint32_t r = 0u; r < kRW; ++r) {
@@ -545,28 +591,7 @@ __global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4(const NcGemvDevParams
         }
     }
 
-    // Epilogue: the legacy butterfly + store verbatim.
-    const uint32_t ldc = sg.ldc;
-#pragma unroll
-    for (uint32_t r = 0u; r < kRW; ++r) {
-        const uint32_t row = row0 + r;
-#pragma unroll
-        for (uint32_t m = 0u; m < kM; ++m) {
-            if (m < act_m) {
-                float v = acc[r][m];
-                for (uint32_t msk = L >> 1; msk >= 1u; msk >>= 1u) v += nc_xor_f(v, msk);  // wave-uniform L
-                if (g == ((r * kM + m) & (L - 1u)) && row < sg.n) {
-                    const float    y = sg.fp8 != 0u ? v * sg.scale[row] : v;
-                    const uint64_t o = uint64_t(m) * ldc + row;
-                    if (sg.out_f32 != 0u) {
-                        static_cast<float*>(sg.out)[o] = y;
-                    } else {
-                        static_cast<uint16_t*>(sg.out)[o] = static_cast<uint16_t>(nc_f2bf16(y));
-                    }
-                }
-            }
-        }
-    }
+    nc_gemv_w4_store<kM, kRW>(sg, act_m, row0, g, acc);
 }
 
 // =====================================================================================================================
@@ -1480,6 +1505,12 @@ template <uint32_t kM, uint32_t kRW, uint32_t kFmt>
 Status nc_launch_gemv_w4_t(hipStream_t st, uint32_t gx, uint32_t max_k, const NcGemvDevParams& prm) {
     constexpr bool kLds = kM >= 4u;
     const size_t   lds  = kLds ? size_t(kM) * std::min<uint32_t>(max_k, kGvLdsElems / kM) * 2u : 0u;
+    if constexpr (kM == 2u || kM == 4u) {   // MTP verify widths
+        if (prm.d_active_m != nullptr) {
+            hipLaunchKernelGGL((k_nc_gemv_w4<kM, kRW, kLds, kFmt, true>), dim3(gx), dim3(kGvThreads), lds, st, prm);
+            return nc_hip(hipGetLastError(), "launch_nc_gemv(w4, active rows)");
+        }
+    }
     hipLaunchKernelGGL((k_nc_gemv_w4<kM, kRW, kLds, kFmt>), dim3(gx), dim3(kGvThreads), lds, st, prm);
     return nc_hip(hipGetLastError(), "launch_nc_gemv(w4)");
 }

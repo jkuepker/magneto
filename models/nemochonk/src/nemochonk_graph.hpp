@@ -353,6 +353,12 @@ struct NemoChonkGraphOptions {
     uint64_t kv_budget_bytes    = 0;
     uint32_t scratch_records    = 0;      // rollback scratch records (the engine never rolls back)
     bool     enable_snapshots   = true;
+    // Wave 7 VRAM layout; each has an env override read at create():
+    uint32_t dev_snapshots      = 4;      // snapshots kept on the device, the rest in pinned host RAM as exact F32
+                                          // (MAGNETO_NC_DEV_SNAP_LRU; 0 = snapshots off, >= max_slots = all on device)
+    uint32_t max_spec_seqs      = 4;      // sequences that can hold MTP verify records at once (MAGNETO_NC_MAX_SPEC_SEQS;
+                                          // 0 = every slot, also the default under MAGNETO_NO_NC_ADAPTIVE_MTP=1)
+    uint64_t vram_reserve_bytes = 384ULL << 20;   // left free by the KV auto-sizing (MAGNETO_NC_VRAM_RESERVE_MB)
     uint32_t p2p_blocks         = 8;
     uint64_t p2p_spin_limit     = 0;      // 0 = spin forever (production); tests set a bound
     bool     prepin_blaslt      = true;
@@ -380,7 +386,7 @@ struct NemoChonkGraphOptions {
     bool     trunk_fp8            = false;  // from_engine: true unless MAGNETO_NC_TRUNK_BF16=1
     bool     lm_head_fp8          = true;   // with trunk_fp8: also the lm_head shard (MAGNETO_NC_LM_HEAD_FP8=0 keeps BF16)
     // Phase 2 Wave 3: built-in MTP speculative decoding with `mtp_depth` (1..3) chained drafts (0 = off). Loads the
-    // MTP weights (sharded), adds one DSA KV layer for the MTP layer and `mtp_depth` private GDP records per slot.
+    // MTP weights (sharded), adds one DSA KV layer for the MTP layer and `mtp_depth` GDP records per `max_spec_seqs`.
     uint32_t mtp_depth            = 0;
     // Opt-in host-RAM tok_embeddings (`MAGNETO_NC_EMBED_HOST=1`, default 0): keeps [V, dim] BF16 in host RAM and
     // gathers active step rows asynchronously via PinnedPool (frees ~805 MiB/card at TP = 2, 1.61 GiB at TP = 1).
@@ -388,6 +394,9 @@ struct NemoChonkGraphOptions {
 
     static NemoChonkGraphOptions from_engine(const EngineConfig& e);
 };
+
+// False when MAGNETO_NO_NC_ADAPTIVE_MTP=1: always draft the full depth, whatever the batch (pre-Wave-7 behaviour).
+bool nc_adaptive_mtp_enabled() noexcept;
 
 // Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are

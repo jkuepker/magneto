@@ -753,6 +753,8 @@ Status bind_rank_views_from_weights(const NemoChonkDims& dims, const NemoChonkDe
     return Status::Ok();
 }
 
+bool nc_adaptive_mtp_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_ADAPTIVE_MTP", false); }
+
 NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) {
     NemoChonkGraphOptions o;
     o.tp               = e.tp_size == 2u ? 2u : 1u;
@@ -2972,6 +2974,7 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     const NemoChonkDims& D    = d();
     const uint32_t       S    = uint32_t(req.seqs.size());
     if (S == 0u || S > max_seqs) return bad("forward: seqs must be in [1, max_slots]");
+    std::array<uint32_t, kNcMaxBatchSeqs> new_leases{};
 
     rows.clear();
     row_tok.clear();
@@ -3001,6 +3004,17 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
         const uint32_t nrow = q.all_logits ? uint32_t(q.tokens.size()) : (q.want_logits ? 1u : 0u);
         if (num_rows + nrow > rows_cap) return bad("forward: logits rows exceed logits_rows capacity");
         num_rows += nrow;
+    }
+    // Every verify sequence needs its records before anything is queued. The engine leases them when it drafts; direct
+    // callers get them here. All or nothing: leases taken by a refused step go back.
+    for (uint32_t i = 0, first_new = 0; i < S; ++i) {
+        if (!req.seqs[i].verify || pool.holds_spec(req.seqs[i].slot)) continue;
+        if (pool.acquire_spec(req.seqs[i].slot)) {
+            new_leases[first_new++] = req.seqs[i].slot;
+            continue;
+        }
+        while (first_new > 0u) pool.release_spec(new_leases[--first_new]);
+        return Status::Err(ErrorCode::Busy, "nemochonk_graph: no free speculative records (MAGNETO_NC_MAX_SPEC_SEQS)");
     }
     for (uint32_t i = 0; i < S; ++i) {
         const NcSeqInput& q = req.seqs[i];
@@ -3277,6 +3291,12 @@ Status NemoChonkGraph::init() {
     if (env_set("MAGNETO_NC_DEVICE_ARGMAX")) opts_.device_argmax = env_flag("MAGNETO_NC_DEVICE_ARGMAX", true);
     if (env_set("MAGNETO_NC_FUSE_AR")) opts_.fuse_mix_moe_ar = env_flag("MAGNETO_NC_FUSE_AR", true);
     if (env_set("MAGNETO_NC_KV_FP8")) opts_.kv_fp8 = env_flag("MAGNETO_NC_KV_FP8", false);
+    if (!nc_adaptive_mtp_enabled()) opts_.max_spec_seqs = 0u;
+    opts_.max_spec_seqs = env_u32("MAGNETO_NC_MAX_SPEC_SEQS", opts_.max_spec_seqs);
+    opts_.dev_snapshots = env_u32("MAGNETO_NC_DEV_SNAP_LRU", opts_.dev_snapshots);
+    if (env_set("MAGNETO_NC_VRAM_RESERVE_MB")) {
+        opts_.vram_reserve_bytes = uint64_t(env_u32("MAGNETO_NC_VRAM_RESERVE_MB", 384u)) << 20;
+    }
     if (env_set("MAGNETO_NC_EMBED_HOST")) opts_.embed_host = env_flag("MAGNETO_NC_EMBED_HOST", false);
 
     const bool has_host_embed = !views_.empty() && static_cast<bool>(views_[0].host_embed);
@@ -3361,6 +3381,9 @@ Status NemoChonkGraph::init() {
     sc.kv_budget_bytes   = opts_.kv_budget_bytes;
     sc.scratch_records   = opts_.scratch_records;
     sc.enable_snapshots  = opts_.enable_snapshots;
+    sc.dev_snapshots     = opts_.dev_snapshots;
+    sc.max_spec_seqs     = opts_.max_spec_seqs;
+    sc.vram_reserve_bytes = opts_.vram_reserve_bytes;
     sc.num_gdp_layers    = dims_.num_gdp_layers();
     sc.gdp_heads_local   = dims_.num_gdp_layers() ? dims_.gdp_heads_local(opts_.tp) : 0u;
     sc.gdp_conv_channels = dims_.num_gdp_layers() ? dims_.gdp_conv_channels_local(opts_.tp) : 0u;
@@ -3633,6 +3656,7 @@ Status NemoChonkGraph::accept(uint32_t slot, uint32_t new_len, uint32_t rows) {
     if (!pool_->slot_active(slot)) return bad("accept: slot not allocated");
     if (rows == 0u || rows > pool_->config().spec_records_per_slot + 1u) return bad("accept: rows out of range");
     if (new_len < rows || new_len > opts_.max_model_len) return bad("accept: bad new_len");
+    if (rows >= 2u && !pool_->holds_spec(slot)) return bad("accept: no verify step in flight for this slot");
     pool_->accept_spec(slot, new_len, rows);
     if (slot < impl_->slot_verify_len.size() && impl_->slot_verify_len[slot] > 0u) {
         const uint32_t n = std::min<uint32_t>(rows, impl_->slot_verify_len[slot]);

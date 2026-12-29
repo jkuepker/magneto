@@ -10,8 +10,9 @@
 // Per rank r (TP=1: one rank; TP=2: two ranks with identical layouts and identical page ids):
 //
 //   GDP recurrent "records" (one record = the state of ONE sequence version across ALL 32 GDP layers):
-//     record ids 0 .. total_records-1: [0,S) committed (slot s starts on record s), [S,2S) snapshots (slot s ->
-//     S+s, if enabled), then a flat pool of `scratch_records` rollback / verify scratch records.
+//     record ids 0 .. total_records-1: [0,S) committed (slot s starts on record s), then the device snapshot entries
+//     (`snap_dev_entries()`, an LRU over slots), `scratch_records` rollback scratch records, and the speculative-verify
+//     records shared by at most `spec_leases()` sequences at a time.
 //       gdp_state : [records][num_gdp_layers][n_heads_local][64 dv][128 dk] F32
 //       gdp_conv  : [records][num_gdp_layers][conv_kernel-1 = 3][conv_channels_local] BF16
 //                   conv_channels_local = q_dim + k_dim + v_dim (TP-local, packed q | k | v order)
@@ -27,15 +28,20 @@
 // Record lifecycle used by the graph / engine:
 //   - prefill on a fresh slot reads record -1 (= zero state) and writes `current_record(slot)`;
 //   - decode reads and writes `current_record(slot)` in place;
-//   - `snapshot_recurrent` / `restore_recurrent`: prefix-cache / prompt-boundary snapshot (one per slot);
+//   - `snapshot_recurrent` / `restore_recurrent`: prompt-boundary snapshot (one per slot). The most recently used ones
+//     stay on the device, the others live byte-exact (F32 state, never re-quantized) in a pinned host slab;
+//   - `acquire_spec` / `accept_spec`: a verify step borrows `spec_records_per_slot` records until it is accepted;
 //   - `checkpoint` / `rollback` / `release_checkpoint`: verify-style rollback through a scratch record
 //     (copy current -> scratch before a speculative step, copy back on reject).
 //
 // Thread-safety: none (driven by the single engine / graph thread).
 
+#include "nemochonk_vram_pools.hpp"
+
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -59,9 +65,10 @@ struct NemoChonkStateConfig {
     uint32_t page_tokens        = 256;
     uint32_t num_pages          = 0;          // > 0: explicit physical KV pages per rank
     uint64_t kv_budget_bytes    = 0;          // > 0 (and num_pages == 0): KV slab budget per rank
-    uint64_t vram_reserve_bytes = 1ULL << 30; // auto-size margin left free on every rank
+    uint64_t vram_reserve_bytes = 384ULL << 20; // auto-size margin left free on every rank
     uint32_t scratch_records    = 0;          // rollback / verify scratch records (flat shared pool)
-    bool     enable_snapshots   = true;       // one snapshot record per slot (prefix cache / prompt boundary)
+    bool     enable_snapshots   = true;       // one snapshot per slot (prompt boundary)
+    uint32_t dev_snapshots      = 4;          // snapshots kept on the device (LRU; 0 = snapshots off, >= num_slots = all)
 
     // ---- geometry (TP-local) ----
     uint32_t num_gdp_layers      = 0;
@@ -78,14 +85,22 @@ struct NemoChonkStateConfig {
     uint32_t max_pages_per_slot() const noexcept { return (max_model_len + page_tokens - 1u) / page_tokens; }
     uint32_t conv_history() const noexcept { return gdp_conv_kernel > 0u ? gdp_conv_kernel - 1u : 0u; }
 
-    uint32_t snapshot_record(uint32_t slot) const noexcept { return num_slots + slot; }
-    uint32_t scratch_base() const noexcept { return num_slots * (enable_snapshots ? 2u : 1u); }
-    // Speculative-verify records: `spec_records_per_slot` private records per slot after the scratch pool. A verify of
-    // R <= spec_records_per_slot + 1 rows writes row 0's state in place (the anchor is always accepted) and row j >= 1's
-    // into spec record j - 1; accepting `a` rows swaps the slot's current record with spec record a - 2 (O(1), no copy).
+    uint32_t snap_dev_entries() const noexcept { return enable_snapshots ? std::min(dev_snapshots, num_slots) : 0u; }
+    uint32_t snap_host_entries() const noexcept { return snap_dev_entries() > 0u ? num_slots - snap_dev_entries() : 0u; }
+    uint32_t snap_base() const noexcept { return num_slots; }
+    uint32_t scratch_base() const noexcept { return snap_base() + snap_dev_entries(); }
+    // Speculative-verify records: a sequence leases `spec_records_per_slot` records from a pool shared by all slots. A
+    // verify of R <= spec_records_per_slot + 1 rows writes row 0's state in place (the anchor is always accepted) and row
+    // j >= 1's into leased record j - 1; accepting `a` rows swaps the slot's current record with leased record a - 2
+    // (O(1), no copy) and returns the lease.
     uint32_t spec_records_per_slot = 0;
+    uint32_t max_spec_seqs         = 0;   // sequences that can speculate at the same time (0 = every slot)
+    uint32_t spec_leases() const noexcept {
+        if (spec_records_per_slot == 0u) return 0u;
+        return max_spec_seqs == 0u ? num_slots : std::min(max_spec_seqs, num_slots);
+    }
     uint32_t spec_base() const noexcept { return scratch_base() + scratch_records; }
-    uint32_t total_records() const noexcept { return spec_base() + num_slots * spec_records_per_slot; }
+    uint32_t total_records() const noexcept { return spec_base() + spec_leases() * spec_records_per_slot; }
 
     uint64_t gdp_state_layer_bytes() const noexcept {
         return nc_align256(uint64_t(gdp_heads_local) * kNcGdpDv * kNcGdpDk * 4u);
@@ -95,6 +110,15 @@ struct NemoChonkStateConfig {
     }
     uint64_t gdp_state_record_bytes() const noexcept { return gdp_state_layer_bytes() * num_gdp_layers; }
     uint64_t gdp_conv_record_bytes() const noexcept { return gdp_conv_layer_bytes() * num_gdp_layers; }
+    // Pinned host slab of the snapshots that do not fit on the device, per rank.
+    uint64_t snap_host_bytes() const noexcept {
+        return uint64_t(snap_host_entries()) * (gdp_state_record_bytes() + gdp_conv_record_bytes());
+    }
+    // Device bytes of one rank besides the KV slab: recurrent records + page table.
+    uint64_t non_kv_bytes() const noexcept {
+        return uint64_t(total_records()) * (gdp_state_record_bytes() + gdp_conv_record_bytes()) +
+               nc_align256(uint64_t(num_slots) * max_pages_per_slot() * 4u);
+    }
 
     // FP8 E4M3FN KV + indexer-K storage (1 B / element + one F32 scale per cached row and kind); attention math stays
     // BF16 / FP32 (the kernels dequantize on load). false = exact BF16 KV.
@@ -141,6 +165,13 @@ struct NemoChonkStateMetrics {
     uint32_t total_records        = 0;
     uint32_t scratch_records      = 0;
     uint32_t scratch_free         = 0;
+    uint32_t spec_leases          = 0;   // sequences that can speculate at the same time
+    uint32_t spec_leases_free     = 0;
+    uint32_t snap_dev_entries     = 0;
+    uint32_t snap_host_entries    = 0;
+    uint64_t snap_host_bytes      = 0;   // pinned host RAM per rank
+    uint64_t snap_evictions       = 0;   // device -> host
+    uint64_t snap_host_restores   = 0;
     uint64_t gdp_state_bytes      = 0;
     uint64_t gdp_conv_bytes       = 0;
     uint64_t kv_bytes             = 0;
@@ -159,8 +190,10 @@ public:
     NemoChonkStatePool& operator=(const NemoChonkStatePool&) = delete;
 
     // `devices.size()` must equal `cfg.tp`; device r hosts rank r. Allocates and zero-fills everything.
+    // `host_snap` (tests only): one caller-allocated buffer of >= cfg.snap_host_bytes() per rank, moved from; by default
+    // every rank allocates its slab from a dedicated PinnedPool capped at exactly that size.
     static Status create(const NemoChonkStateConfig& cfg, std::span<HipDevice* const> devices,
-                         std::unique_ptr<NemoChonkStatePool>* out);
+                         std::unique_ptr<NemoChonkStatePool>* out, std::span<PinnedBuffer> host_snap = {});
 
     const NemoChonkStateConfig& config() const noexcept { return cfg_; }
     uint32_t                    tp() const noexcept { return cfg_.tp; }
@@ -191,7 +224,13 @@ public:
     void    commit_tokens(uint32_t slot, uint32_t new_len) noexcept;
     // KV-only truncation (DSA pages are length-addressed; recurrent state must be rolled back separately).
     void    truncate(uint32_t slot, uint32_t new_len) noexcept;
-    // Speculative verify (see NemoChonkStateConfig::spec_records_per_slot): record written after verify row j >= 1.
+    // Speculative verify (see NemoChonkStateConfig::spec_records_per_slot). `acquire_spec` leases the slot's records
+    // (idempotent; false = every lease is in use, decode without drafts). The lease ends with accept_spec, commit_tokens,
+    // release_spec or when the slot is reset / freed.
+    bool    acquire_spec(uint32_t slot) noexcept;
+    void    release_spec(uint32_t slot) noexcept { spec_pool_.release(slot); }
+    bool    holds_spec(uint32_t slot) const noexcept { return spec_pool_.held(slot); }
+    // Record written after verify row j + 1 (-1 without a lease).
     int32_t spec_record(uint32_t slot, uint32_t j) const noexcept;
     // A verify step accepted `rows` (>= 1) rows: commits `new_len` and makes the state after row `rows - 1` current.
     void    accept_spec(uint32_t slot, uint32_t new_len, uint32_t rows) noexcept;
@@ -212,6 +251,7 @@ public:
     Status   snapshot_recurrent(uint32_t slot);
     Status   restore_recurrent(uint32_t slot);
     bool     has_snapshot(uint32_t slot) const noexcept;
+    bool     snapshot_on_host(uint32_t slot) const noexcept { return snap_tier_.on_host(slot); }
     uint32_t snapshot_len(uint32_t slot) const noexcept;
 
     // ---------------- prefix export / import (host RAM / SSD prefix cache) ----------------
@@ -244,13 +284,14 @@ private:
         DeviceBuffer gdp_conv;
         DeviceBuffer kv;           // K slabs | V slabs | IK slabs (each [dsa_layer][num_pages][page])
         DeviceBuffer page_table;
+        std::unique_ptr<PinnedPool> snap_pool;   // declared before (= destroyed after) the buffer it accounts for
+        PinnedBuffer                snap_host;   // [snap_host_entries][gdp_state record | gdp_conv record]
     };
     struct SlotHost {
         bool                 active      = false;
         bool                 state_valid = false;
         uint32_t             seq_len     = 0;
         uint32_t             cur         = 0;   // committed record id (init = slot)
-        std::vector<int32_t> spec;              // private speculative-verify record ids (spec_records_per_slot)
         std::vector<int32_t> pages;             // physical page ids (capacity reserved at create)
 
         int32_t              ckpt_rec    = -1;  // scratch record holding the checkpoint (-1 = none)
@@ -266,9 +307,10 @@ private:
 
     Status check_slot(uint32_t slot, const char* what) const;
     Status copy_record(uint32_t src_rec, uint32_t dst_rec);
+    Status copy_snapshot(NcSnapCopy kind, uint32_t src, uint32_t dst);
     void   release_pages(SlotHost& s) noexcept;
     void   release_ckpt(SlotHost& s) noexcept;
-    void   clear_slot(SlotHost& s) noexcept;
+    void   clear_slot(uint32_t slot) noexcept;
 
     uint64_t k_slab_offset(uint32_t dsa_layer) const noexcept;
     uint64_t v_slab_offset(uint32_t dsa_layer) const noexcept;
@@ -282,6 +324,8 @@ private:
     std::vector<int32_t>     free_pages_;    // LIFO stack of free physical page ids
     std::vector<int32_t>     pt_host_;       // host mirror [num_slots][max_pages]
     std::vector<int32_t>     free_scratch_;  // LIFO stack of free scratch record ids
+    NcSpecLeasePool          spec_pool_;
+    NcSnapshotTier           snap_tier_;
     uint64_t                 bytes_per_rank_ = 0;
 };
 

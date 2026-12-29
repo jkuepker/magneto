@@ -49,7 +49,7 @@ Status NemoChonkStateConfig::validate() const {
 NemoChonkStatePool::~NemoChonkStatePool() = default;
 
 Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<HipDevice* const> devices,
-                                  std::unique_ptr<NemoChonkStatePool>* out) {
+                                  std::unique_ptr<NemoChonkStatePool>* out, std::span<PinnedBuffer> host_snap) {
     if (out == nullptr) return bad("create: null out");
     out->reset();
     if (Status s = cfg.validate(); !s.ok()) return s;
@@ -57,6 +57,7 @@ Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<Hip
     for (HipDevice* d : devices) {
         if (d == nullptr) return bad("null device");
     }
+    if (!host_snap.empty() && host_snap.size() != cfg.tp) return bad("host_snap needs one buffer per rank");
 
     std::unique_ptr<NemoChonkStatePool> p(new NemoChonkStatePool());
     p->cfg_ = cfg;
@@ -69,7 +70,7 @@ Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<Hip
     const uint64_t st_bytes   = R * cfg.gdp_state_record_bytes();
     const uint64_t cv_bytes   = R * cfg.gdp_conv_record_bytes();
     const uint64_t pt_bytes   = nc_align256(S * max_pages * 4u);
-    const uint64_t non_kv     = st_bytes + cv_bytes + pt_bytes;
+    const uint64_t non_kv     = cfg.non_kv_bytes();
     const uint64_t page_all   = cfg.page_bytes_all_layers();
     const uint64_t full_need  = S * max_pages;
 
@@ -84,9 +85,7 @@ Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<Hip
             for (HipDevice* d : devices) {
                 HipMemInfo mi;
                 if (Status s = d->mem_info(&mi); !s.ok()) return s;
-                const uint64_t need  = non_kv + cfg.vram_reserve_bytes;
-                const uint64_t avail = mi.free_bytes > need ? mi.free_bytes - need : 0u;
-                best = std::min<uint64_t>(best, avail / page_all);
+                best = nc_auto_kv_pages(mi.free_bytes, non_kv, cfg.vram_reserve_bytes, page_all, best);
             }
             num_pages = best;
         }
@@ -107,18 +106,26 @@ Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<Hip
         if (Status s = alloc_zeroed(dev, cv_bytes, &rb.gdp_conv); !s.ok()) return s;
         if (Status s = alloc_zeroed(dev, kv_bytes, &rb.kv); !s.ok()) return s;
         if (Status s = alloc_zeroed(dev, pt_bytes, &rb.page_table); !s.ok()) return s;
+        if (const uint64_t hb = cfg.snap_host_bytes(); hb > 0u) {
+            if (!host_snap.empty()) {
+                if (host_snap[r].size() < hb) return bad("host_snap buffer too small");
+                rb.snap_host = std::move(host_snap[r]);
+            } else {
+                // Not the device's staging pool: a long-lived slab there would starve the loaders / prefix cache.
+                if (Status s = PinnedPool::create(hb, &rb.snap_pool); !s.ok()) return s;
+                if (Status s = rb.snap_pool->alloc(hb, &rb.snap_host); !s.ok()) return s;
+            }
+        }
         if (Status s = dev.compute_stream().synchronize(); !s.ok()) return s;
     }
 
+    p->spec_pool_.init(cfg.num_slots, cfg.spec_leases(), cfg.spec_records_per_slot, cfg.spec_base());
+    p->snap_tier_.init(cfg.num_slots, cfg.snap_dev_entries(), cfg.snap_host_entries());
     p->slots_.resize(cfg.num_slots);
-    uint32_t idx = 0;
-    for (SlotHost& sh : p->slots_) {
-        sh.pages.reserve(max_pages);
-        for (uint32_t j = 0; j < cfg.spec_records_per_slot; ++j) {
-            sh.spec.push_back(int32_t(cfg.spec_base() + idx * cfg.spec_records_per_slot + j));
-        }
-        sh.cur = idx++;
-        p->clear_slot(sh);
+    for (uint32_t i = 0; i < cfg.num_slots; ++i) {
+        p->slots_[i].pages.reserve(max_pages);
+        p->slots_[i].cur = i;
+        p->clear_slot(i);
     }
     p->free_scratch_.reserve(cfg.scratch_records);
     for (uint32_t i = cfg.scratch_records; i-- > 0;) p->free_scratch_.push_back(int32_t(cfg.scratch_base() + i));
@@ -151,8 +158,11 @@ void NemoChonkStatePool::release_ckpt(SlotHost& s) noexcept {
     s.ckpt_valid = false;
 }
 
-void NemoChonkStatePool::clear_slot(SlotHost& s) noexcept {
+void NemoChonkStatePool::clear_slot(uint32_t slot) noexcept {
+    SlotHost& s = slots_[slot];
     release_ckpt(s);
+    spec_pool_.release(slot);
+    snap_tier_.drop(slot);
     s.state_valid      = false;
     s.seq_len          = 0;
     s.snap_valid       = false;
@@ -165,7 +175,7 @@ Status NemoChonkStatePool::allocate_slot(uint32_t slot) {
     SlotHost& s = slots_[slot];
     if (s.active) return Status::Err(ErrorCode::Busy, "nemochonk_state: slot already allocated");
     release_pages(s);
-    clear_slot(s);
+    clear_slot(slot);
     s.active = true;
     return Status::Ok();
 }
@@ -185,7 +195,7 @@ void NemoChonkStatePool::free_slot(uint32_t slot) noexcept {
     if (slot >= cfg_.num_slots) return;
     SlotHost& s = slots_[slot];
     release_pages(s);
-    clear_slot(s);
+    clear_slot(slot);
     s.active = false;
 }
 
@@ -193,7 +203,7 @@ Status NemoChonkStatePool::reset_slot(uint32_t slot) {
     if (Status st = check_slot(slot, "reset_slot"); !st.ok()) return st;
     SlotHost& s = slots_[slot];
     release_pages(s);
-    clear_slot(s);
+    clear_slot(slot);
     return Status::Ok();
 }
 
@@ -260,23 +270,25 @@ void NemoChonkStatePool::commit_tokens(uint32_t slot, uint32_t new_len) noexcept
     SlotHost& s   = slots_[slot];
     s.seq_len     = new_len;
     s.state_valid = s.state_valid || new_len > 0u;
+    spec_pool_.release(slot);
+}
+
+bool NemoChonkStatePool::acquire_spec(uint32_t slot) noexcept {
+    return slot_active(slot) && spec_pool_.acquire(slot);
 }
 
 int32_t NemoChonkStatePool::spec_record(uint32_t slot, uint32_t j) const noexcept {
-    if (slot >= cfg_.num_slots || j >= slots_[slot].spec.size()) return -1;
-    return slots_[slot].spec[j];
+    return spec_pool_.record(slot, j);
 }
 
 void NemoChonkStatePool::accept_spec(uint32_t slot, uint32_t new_len, uint32_t rows) noexcept {
     if (slot >= cfg_.num_slots || rows == 0u) return;
     SlotHost& s = slots_[slot];
-    if (rows >= 2u && rows - 2u < s.spec.size()) {
-        const int32_t r = s.spec[rows - 2u];
-        s.spec[rows - 2u] = int32_t(s.cur);
-        s.cur             = uint32_t(r);
-    }
+    if (rows >= 2u) (void)spec_pool_.swap_committed(slot, rows - 2u, &s.cur);
     s.seq_len     = new_len;
     s.state_valid = true;
+    // Later forwards are queued behind the verify on the same stream: the records can be reused right away.
+    spec_pool_.release(slot);
 }
 
 void NemoChonkStatePool::truncate(uint32_t slot, uint32_t new_len) noexcept {
@@ -303,6 +315,30 @@ Status NemoChonkStatePool::copy_record(uint32_t src_rec, uint32_t dst_rec) {
             const DeviceView    dst = b.view(uint64_t(dst_rec) * k.rec_bytes, k.rec_bytes);
             if (Status s = st.copy_d2d_async(src, dst, k.rec_bytes); !s.ok()) return s;
         }
+    }
+    return Status::Ok();
+}
+
+// Host entry layout: gdp_state record, then gdp_conv record. Everything runs on the compute stream, so a copy sees the
+// result of every forward before it and an evicted device entry is overwritten only after its download.
+Status NemoChonkStatePool::copy_snapshot(NcSnapCopy kind, uint32_t src, uint32_t dst) {
+    if (kind == NcSnapCopy::CommittedToDevice) return copy_record(src, cfg_.snap_base() + dst);
+    if (kind == NcSnapCopy::DeviceToCommitted) return copy_record(cfg_.snap_base() + src, dst);
+    const uint64_t st_b    = cfg_.gdp_state_record_bytes(), cv_b = cfg_.gdp_conv_record_bytes();
+    const bool     to_host = kind == NcSnapCopy::DeviceToHost;
+    const uint64_t rec     = to_host ? uint64_t(cfg_.snap_base()) + src : dst;
+    const uint64_t host    = uint64_t(to_host ? dst : src) * (st_b + cv_b);
+    for (uint32_t r = 0; r < cfg_.tp; ++r) {
+        if (Status s = devices_[r]->set_current(); !s.ok()) return s;
+        HipStream& st = devices_[r]->compute_stream();
+        auto       xfer = [&](const DeviceBuffer& b, uint64_t bytes, uint64_t host_off) {
+            if (bytes == 0u) return Status::Ok();
+            const DeviceView d = b.view(rec * bytes, bytes);
+            const PinnedView h = ranks_[r].snap_host.view(host_off, bytes);
+            return to_host ? st.download_async(d, h, bytes) : st.upload_async(h, d, bytes);
+        };
+        if (Status s = xfer(ranks_[r].gdp_state, st_b, host); !s.ok()) return s;
+        if (Status s = xfer(ranks_[r].gdp_conv, cv_b, host + st_b); !s.ok()) return s;
     }
     return Status::Ok();
 }
@@ -353,10 +389,14 @@ bool NemoChonkStatePool::has_checkpoint(uint32_t slot) const noexcept {
 // ============================================================================
 Status NemoChonkStatePool::snapshot_recurrent(uint32_t slot) {
     if (Status st = check_slot(slot, "snapshot_recurrent"); !st.ok()) return st;
-    if (!cfg_.enable_snapshots) return Status::Err(ErrorCode::Unsupported, "nemochonk_state: snapshots disabled");
-    SlotHost& s = slots_[slot];
+    if (cfg_.snap_dev_entries() == 0u) return Status::Err(ErrorCode::Unsupported, "nemochonk_state: snapshots disabled");
+    SlotHost& s  = slots_[slot];
+    s.snap_valid = false;
     if (s.state_valid) {
-        if (Status st = copy_record(s.cur, cfg_.snapshot_record(slot)); !st.ok()) return st;
+        const auto copy = [this](NcSnapCopy k, uint32_t a, uint32_t b) { return copy_snapshot(k, a, b); };
+        if (Status st = snap_tier_.snapshot(slot, s.cur, copy); !st.ok()) return st;
+    } else {
+        snap_tier_.drop(slot);
     }
     s.snap_valid       = true;
     s.snap_state_valid = s.state_valid;
@@ -369,7 +409,8 @@ Status NemoChonkStatePool::restore_recurrent(uint32_t slot) {
     SlotHost& s = slots_[slot];
     if (!s.snap_valid) return bad("restore_recurrent: no snapshot");
     if (s.snap_state_valid) {
-        if (Status st = copy_record(cfg_.snapshot_record(slot), s.cur); !st.ok()) return st;
+        const auto copy = [this](NcSnapCopy k, uint32_t a, uint32_t b) { return copy_snapshot(k, a, b); };
+        if (Status st = snap_tier_.restore(slot, s.cur, copy); !st.ok()) return st;
     }
     s.state_valid = s.snap_state_valid;
     s.seq_len     = s.snap_len;   // KV beyond snap_len is kept as capacity and overwritten later
@@ -652,6 +693,13 @@ NemoChonkStateMetrics NemoChonkStatePool::metrics() const noexcept {
     m.total_records        = cfg_.total_records();
     m.scratch_records      = cfg_.scratch_records;
     m.scratch_free         = uint32_t(free_scratch_.size());
+    m.spec_leases          = spec_pool_.leases();
+    m.spec_leases_free     = spec_pool_.free_leases();
+    m.snap_dev_entries     = cfg_.snap_dev_entries();
+    m.snap_host_entries    = cfg_.snap_host_entries();
+    m.snap_host_bytes      = cfg_.snap_host_bytes();
+    m.snap_evictions       = snap_tier_.evictions();
+    m.snap_host_restores   = snap_tier_.host_restores();
     m.gdp_state_bytes      = uint64_t(cfg_.total_records()) * cfg_.gdp_state_record_bytes();
     m.gdp_conv_bytes       = uint64_t(cfg_.total_records()) * cfg_.gdp_conv_record_bytes();
     m.kv_bytes             = uint64_t(cfg_.num_pages) * cfg_.page_bytes_all_layers();

@@ -40,7 +40,8 @@ struct NcTGemvW4Guard {
 // =====================================================================================================================
 // Part A: Exact ReLU^2 Activation-Sparse Stage-2 W2 (`MAGNETO_NC_SPARSE_W2=1` vs `0`, 0-bit-diff)
 // =====================================================================================================================
-void test_nc_w6_sparse_w2(Gpu& g) {
+// `sp_mode`: 1 = 32-wide chunk skip, 2 = [NC-W7] chunk + 4-wide group skip; both must match dense bit for bit.
+void test_nc_w6_sparse_w2(Gpu& g, int sp_mode) {
     Rng rng(0x53505732303236ull);
 
     struct Shape {
@@ -120,7 +121,7 @@ void test_nc_w6_sparse_w2(Gpu& g) {
                                             sh.topk, sh.k_in, sh.n_inter, 16.0f));
             }
             {
-                const NcTSparseW2Guard g_on(1);
+                const NcTSparseW2Guard g_on(sp_mode);
                 ST(g.st().memset_async(dws1, 0x3Cu, ws_b));
                 ST(g.st().memset_async(dout1, 0xC3u, out_b));
                 ST(launch_mxfp4_moe_forward(g.st(), dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws1, dout1, T, sh.E,
@@ -142,7 +143,7 @@ void test_nc_w6_sparse_w2(Gpu& g) {
                 const DeviceView ddd   = galloc(g, dd_b);
                 const DeviceView dws2  = galloc(g, ws_b);
                 const DeviceView dout2 = galloc(g, out_b);
-                const NcTSparseW2Guard g_on(1);
+                const NcTSparseW2Guard g_on(sp_mode);
                 ST(g.st().memset_async(dws2, 0x77u, ws_b));
                 ST(g.st().memset_async(dout2, 0x88u, out_b));
                 ST(launch_mxfp4_moe_small_dedup(g.st(), dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws2, ddd, dout2, T,
@@ -224,6 +225,29 @@ void test_nc_w6_early_reject_kernels(Gpu& g0, Gpu* g1) {
                     loser[m] < ref_ids[m]) {
                     loser[m] = ref_ids[m] + 1;
                 }
+            }
+
+            // [NC-W7] One active row: the M = 1 branch of the M = 2 / 4 kernels is bit-identical and leaves rows >= 1 alone.
+            {
+                const NcTGemvW4Guard gw4(1);
+                const DeviceView     done = up_i32(g0, std::vector<int32_t>{1});
+                for (uint32_t M : {2u, 3u, 4u}) {
+                    for (int rw : {1, 2, 4}) {
+                        nc_set_gemv_w4_rw_override_for_test(rw);
+                        const uint64_t   row_b = uint64_t(V) * 4u;
+                        const DeviceView dlg   = galloc(g0, M * row_b);
+                        ST(g0.st().memset_async(dlg, 0x5Au, M * row_b));
+                        NcGemvSeg s1 = seg;
+                        s1.out       = dlg;
+                        ST(launch_nc_gemv(g0.st(), dx, M, K, &s1, 1u, done));
+                        CHECK(nc_t_bytes_diff(dn_u8(g0, dlg_ref, row_b), dn_u8(g0, dlg, row_b)) == 0u,
+                              "GEMV act_m=1 row 0 K=%u fp8=%d M=%u rw=%d", K, int(fp8), M, rw);
+                        const auto rest = dn_u8(g0, dlg.slice(row_b, (M - 1u) * row_b), (M - 1u) * row_b);
+                        CHECK(std::all_of(rest.begin(), rest.end(), [](uint8_t b) { return b == 0x5Au; }),
+                              "GEMV act_m=1 wrote a skipped row K=%u fp8=%d M=%u rw=%d", K, int(fp8), M, rw);
+                    }
+                }
+                nc_set_gemv_w4_rw_override_for_test(-1);
             }
 
             // Scenarios: 0 = all-accept, 1 = reject at 0 (winner in seeds), 2 = reject at 1, 3 = reject at 2,
@@ -551,7 +575,7 @@ void test_nc_w6_short_chat_guard(Gpu& g0) {
 }
 
 void test_nc_w6_research(Gpu& g0, Gpu* g1) {
-    test_nc_w6_sparse_w2(g0);
+    for (int sp_mode : {1, 2}) test_nc_w6_sparse_w2(g0, sp_mode);
     g0.keep.clear();
     test_nc_w6_early_reject_kernels(g0, g1);
     g0.keep.clear();
