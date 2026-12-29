@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 namespace armature::bpe {
-// Defined in third_party/armature/src/tokenizer/pretok_qwen4.cpp.
+// Defined in armature_tokenizer (Qwen4 pretokenizer boundary helper).
 size_t qwen4_next_pretoken_end(std::string_view text, size_t pos) noexcept;
 } // namespace armature::bpe
 

@@ -1517,6 +1517,59 @@ static void test_qwen4_prefix_cache_cpu() {
             CHECK(got.data == pl.data);
         }
     }
+
+    // Bounded max_pinned_fraction (0.50) anti-starvation + persisted SSD pin across restart & L2->L1 promotion.
+    {
+        Q4PrefixCacheConfig cfg;
+        cfg.ram_max_bytes       = 4096u;           // 4 x 1024 B entries; pinned cap = 2048 B (2 entries)
+        cfg.ssd_dir             = (ssd_dir / "pin_cap").string();
+        cfg.ssd_max_bytes       = 128ULL << 10;    // 4 x 32 KiB files; pinned cap = 64 KiB (2 files)
+        cfg.max_pinned_fraction = 0.50;
+        cfg.build_fp            = fp;
+        cfg.tp                  = 1u;
+
+        std::vector<int32_t> u1(40, 701), u2(44, 702);
+        std::vector<int32_t> p1(50, 801), p2(54, 802), p3(58, 803);
+        {
+            std::unique_ptr<Qwen4PrefixCache> pc;
+            CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &pc));
+            // Two unpinned user prompts followed by three pinned system prompts:
+            // Pinned share is capped at 50% (2 entries), so P1 must yield to P3 WITHOUT starving U1 or U2!
+            CHECK_OK(pc->put_raw(u1, make_payload(40u, 1u, 1024u), /*pinned=*/false));
+            CHECK_OK(pc->put_raw(u2, make_payload(44u, 2u, 1024u), /*pinned=*/false));
+            CHECK_OK(pc->put_raw(p1, make_payload(50u, 3u, 1024u), /*pinned=*/true));
+            CHECK_OK(pc->put_raw(p2, make_payload(54u, 4u, 1024u), /*pinned=*/true));
+            CHECK_OK(pc->put_raw(p3, make_payload(58u, 5u, 1024u), /*pinned=*/true));
+
+            CHECK(pc->ram_pinned_bytes() <= 2048u);
+            CHECK(pc->ssd_pinned_bytes() <= (64ULL << 10));
+            CHECK(!pc->contains(p1)); // oldest pinned evicted when 50% pinned cap exceeded
+            CHECK(pc->is_pinned(p2) && pc->is_pinned(p3));
+            CHECK(pc->contains(u1) && pc->contains(u2)); // unpinned 50% share NOT starved!
+
+            // Late pin() on u2 persists to SSD header and evicts p2 from pinned share.
+            CHECK(pc->pin(u2));
+            CHECK(pc->is_pinned(u2) && pc->is_pinned(p3));
+            CHECK(pc->ram_pinned_bytes() <= 2048u);
+            CHECK(pc->ssd_pinned_bytes() <= (64ULL << 10));
+        }
+
+        // Reopen with cold RAM -> persisted pins on u2 and p3 must survive restart AND L2->L1 promotion!
+        {
+            std::unique_ptr<Qwen4PrefixCache> reopened;
+            CHECK_OK(Qwen4PrefixCache::create(cfg, {}, &reopened));
+            CHECK(reopened->is_pinned(u2) && reopened->is_pinned(p3));
+            CHECK(reopened->ssd_pinned_bytes() <= (64ULL << 10));
+
+            std::vector<int32_t> q_p3 = p3;
+            q_p3.push_back(999);
+            Q4PrefixPayload got{};
+            Q4PrefixMatch   m{};
+            CHECK_OK(reopened->lookup_raw(q_p3, &got, &m));
+            CHECK(m.matched_tokens == 58u && m.from_ssd && m.pinned);
+            CHECK(reopened->ram_pinned_bytes() == 1024u); // pin preserved on L2->L1 promotion!
+        }
+    }
     fs::remove_all(ssd_dir, ec);
 }
 
@@ -5189,6 +5242,21 @@ static void test_enigma_q4_cpu_property() {
         CHECK(!win.draw(0.01f)); // low confidence stops early
         win.record_outcome(2u, 12.5);
         CHECK(win.bin_seen(9u) >= 2.0f && win.bin_hits(9u) >= 2.0f);
+
+        // Zero-probability target token regression (u == 0.0 must NEVER admit p_d == 0.0!):
+        // SplitMix64 state `-0x9E3779B97F4A7C15ULL` produces z == 0 => sw_uniform01() == exact 0.0.
+        uint64_t zero_u_rng = 0ULL - 0x9E3779B97F4A7C15ULL;
+        Qwen4SparseDist16 q_bad{};
+        q_bad.count    = 1u;
+        q_bad.ids[0]   = 5;    // token 5 is absent from target distribution {0} (p(5) == 0.0)!
+        q_bad.probs[0] = 1.0f; // q(5) == 1.0
+        const std::array<int32_t, 1> only_tok0_id   = {0};
+        const std::array<double, 1>  only_tok0_prob = {1.0};
+        bool    acc_zero = true;
+        int32_t out_zero = -1;
+        qwen4_rejection_verify_step(5, q_bad, only_tok0_id, only_tok0_prob, &zero_u_rng, &acc_zero, &out_zero);
+        CHECK(!acc_zero);
+        CHECK(out_zero == 0);
     }
 
     // 2. Qwen4RareTokenEma state machine (COMMON_IDS = 98304, alpha = 0.03, threshold = 0.03).

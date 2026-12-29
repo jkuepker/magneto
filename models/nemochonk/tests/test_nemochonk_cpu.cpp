@@ -1513,11 +1513,46 @@ void test_system_checkpoint_and_pinned_cache_property(const fs::path& root) {
             CHECK(pc->stats().ram_bytes <= cfg.ram_max_bytes);
         }
 
-        // Budget overflow with ONLY pinned entries: oldest pinned entry yields so ram_bytes <= ram_max_bytes holds.
+        // Pinned share cap (max_pinned_fraction = 0.50 => 2048 B RAM / 64 KiB SSD):
+        // Inserting 6 more pinned entries evicts older pinned entries WITHOUT starving the 2 unpinned entries!
+        std::vector<int32_t> keep_u1{20018, 20019}, keep_u2{20019, 20020};
+        CHECK(pc->in_ram(keep_u1) && pc->in_ram(keep_u2));
+        std::vector<int32_t> last_pin1, last_pin2;
         for (int i = 0; i < 6; ++i) {
-            std::vector<int32_t> p_extra{30000 + i, 30001 + i};
-            CHECK_OK(pc->put_raw_for_test(p_extra, std::vector<uint8_t>(1024u, 0xCCu), 0u, /*pinned=*/true));
+            std::vector<int32_t> p_extra{30000 + i, 30001 + i, 30002 + i};
+            CHECK_OK(pc->put_raw_for_test(p_extra, std::vector<uint8_t>(1024u, uint8_t(0xC0u + i)), 0u, /*pinned=*/true));
             CHECK(pc->stats().ram_bytes <= cfg.ram_max_bytes);
+            CHECK(pc->stats().ram_pinned_bytes <= 2048u);
+            CHECK(pc->stats().ssd_pinned_bytes <= 64u * 1024u);
+            last_pin1 = last_pin2;
+            last_pin2 = p_extra;
+        }
+        CHECK(pc->in_ram(keep_u1) && pc->in_ram(keep_u2)); // unpinned 50% share NOT starved!
+        CHECK(pc->is_pinned(last_pin1) && pc->is_pinned(last_pin2));
+
+        // Late pin() on keep_u2 persists to SSD header and rotates out last_pin1 from pinned share.
+        pc->pin(keep_u2);
+        CHECK(pc->is_pinned(keep_u2) && pc->is_pinned(last_pin2));
+        CHECK(pc->stats().ram_pinned_bytes <= 2048u);
+        CHECK(pc->stats().ssd_pinned_bytes <= 64u * 1024u);
+
+        // Warm restart with cold RAM: persisted SSD header pins on keep_u2 & last_pin2 MUST survive
+        // both restart discovery AND L2 -> L1 promotion!
+        pc.reset();
+        std::unique_ptr<NemoChonkPrefixCache> reopened;
+        CHECK_OK(NemoChonkPrefixCache::create_cpu_for_test(cfg, &reopened));
+        CHECK(reopened != nullptr);
+        if (reopened) {
+            CHECK(reopened->is_pinned(keep_u2) && reopened->is_pinned(last_pin2));
+            CHECK(!reopened->in_ram(last_pin2));
+            std::vector<int32_t> q = last_pin2;
+            q.push_back(777);
+            NcPrefixMatch m{};
+            std::vector<uint8_t> pl;
+            CHECK_OK(reopened->lookup_raw_for_test(q, &m, &pl));
+            CHECK(m.matched_tokens == last_pin2.size() && m.from_ssd && m.pinned);
+            CHECK(reopened->in_ram(last_pin2) && reopened->is_pinned(last_pin2));
+            CHECK(reopened->stats().ram_pinned_bytes == 1024u);
         }
     }
 }

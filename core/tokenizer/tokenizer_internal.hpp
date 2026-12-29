@@ -1,20 +1,19 @@
 #pragma once
 
-// core/tokenizer/tokenizer_internal.hpp — magneto-side view of the shared `armature` tokenizer internals.
+// core/tokenizer/tokenizer_internal.hpp — magneto-side view of the shared public `armature/tokenizer.hpp` API.
 //
 // The Tiktoken/HF BPE cores, chat-template renderers, stream parsers, JSON grammar and the JSON/UTF-8 helpers
-// are implemented once in `third_party/armature/src/tokenizer/`. This header re-exports the helpers magneto code
+// are implemented once in `third_party/armature`. This header re-exports the helpers magneto code
 // and tests use under `magneto::detail` and declares the thin magneto<->armature adapter seams
 // (`ArmatureBacked`, `ArmatureTokenizerView`, `ArmatureChatEncoder`, ...) implemented in `armature_adapters.cpp`.
 
 #include "magneto/tokenizer.hpp"
 #include "armature_backed.hpp"
 
-#include "../../third_party/armature/src/tokenizer/tokenizer_internal.hpp"
+#include "armature/tokenizer.hpp"
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,15 +42,10 @@ private:
     const armature::Tokenizer*           ptr_ = nullptr;
 };
 
-// `armature::ChatTemplateRenderer` over a foreign `IChatEncoder` (server bridge). `encode_chat()` also stashes
-// `enc.make_stream_parser_for(opts)` in a per-thread slot; the server's parser factory (same request thread,
-// called right after `encode_chat`) collects it with `take_pending_stream_parser()`.
+// `armature::ChatTemplateRenderer` over a foreign `IChatEncoder` (server bridge). Forwards `ChatRenderOptions`
+// (including `opts.add_generation_prompt` parsed natively by `armature::server::OpenAiApiHandler`) directly to `enc`,
+// and stashes `enc.make_stream_parser_for(opts)` in a per-thread slot collected via `take_pending_stream_parser()`.
 std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(const IChatEncoder& enc);
-
-// Per-request `add_generation_prompt` override for the foreign renderer: armature's server does not parse that
-// request field, so the magneto bridge extracts it (top level, then `chat_template_kwargs`) and stores it here
-// on the request thread for the duration of `handle()`.
-std::optional<bool>& request_add_generation_prompt() noexcept;
 std::unique_ptr<StreamDeltaParser>              take_pending_stream_parser() noexcept;
 
 // `IChatEncoder` over an `armature::ChatTemplateRenderer` bound to `tok` (which must outlive the encoder).

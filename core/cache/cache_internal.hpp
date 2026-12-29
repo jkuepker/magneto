@@ -681,4 +681,7 @@ void flush_kv_cache_async_writes(KVCacheManager& mgr);
 // Wire optional GPU ring unroll/reroll kernel hooks into KVCacheManager (engine integration).
 void set_kv_cache_ring_transfer_hooks(KVCacheManager& mgr, RingTransferHooks hooks);
 
+// Audit all internal KVCacheManager page-accounting & radix-ownership invariants (for unit/property tests).
+bool check_kv_cache_invariants(const KVCacheManager& mgr, std::string* out_reason = nullptr);
+
 } // namespace magneto::cache

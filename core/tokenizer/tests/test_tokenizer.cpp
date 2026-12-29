@@ -463,10 +463,42 @@ void test_chat_template(const magneto::Tokenizer& tok) {
         opts.reasoning_effort_num = c.num;
         std::string out;
         CHECK(tok.render_chat_template({{"user", "Hi", "", "", "", {}}}, opts, &out).ok());
-        // Verify NO generation prompt (ends with <|end_message|>, never <|message_model|>)
+        // When thinking is disabled (effort "0" / "none" / 0.0 with empty tools and add_generation_prompt=true),
+        // inkling2 appends "<|message_model|><|content_text|>" empty-thought prefill; otherwise no gen prompt.
         std::string want = "<|message_system|><|content_text|>Thinking effort level: " +
                            c.expected + "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>";
+        if (c.expected == "0") {
+            want += "<|message_model|><|content_text|>";
+        }
         CHECK_EQ(out, want);
+    }
+
+    // enable_thinking=false takes top precedence (sets effort "0" + prefills <|message_model|><|content_text|>
+    // when add_generation_prompt=true and tools are empty); enable_thinking=true suppresses prefill even on "none".
+    {
+        magneto::ChatRenderOptions opts;
+        opts.enable_thinking      = false;
+        opts.reasoning_effort_str = "high";
+        std::string out;
+        CHECK(tok.render_chat_template({{"user", "Hi", "", "", "", {}}}, opts, &out).ok());
+        CHECK_EQ(out,
+                 "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                 "<|message_user|><|content_text|>Hi<|end_message|>"
+                 "<|message_model|><|content_text|>");
+
+        opts.add_generation_prompt = false;
+        CHECK(tok.render_chat_template({{"user", "Hi", "", "", "", {}}}, opts, &out).ok());
+        CHECK_EQ(out,
+                 "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                 "<|message_user|><|content_text|>Hi<|end_message|>");
+
+        magneto::ChatRenderOptions opts_true;
+        opts_true.enable_thinking      = true;
+        opts_true.reasoning_effort_str = "none";
+        CHECK(tok.render_chat_template({{"user", "Hi", "", "", "", {}}}, opts_true, &out).ok());
+        CHECK_EQ(out,
+                 "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                 "<|message_user|><|content_text|>Hi<|end_message|>");
     }
 
     // Invalid efforts rejected cleanly

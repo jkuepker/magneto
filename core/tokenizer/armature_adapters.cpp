@@ -1,7 +1,7 @@
 // core/tokenizer/armature_adapters.cpp — thin magneto <-> armature tokenizer seams.
 //
 // All tokenizer logic (Tiktoken / HF BPE, chat templates, reasoning + tool stream parsers, JSON-Schema grammar,
-// JSON / UTF-8 helpers) lives in `third_party/armature/src/tokenizer/`. This TU only provides:
+// JSON / UTF-8 helpers) lives in `third_party/armature`. This TU only provides:
 //   - `magneto::Tokenizer::load()` (inkling2 tiktoken / HF JSON) as an `armature::Tokenizer` + inkling2 template,
 //   - `ArmatureChatEncoder` (`IChatEncoder` over an `armature::ChatTemplateRenderer`),
 //   - `ReasoningStreamParser::create()` / `JsonSchemaGrammar::compile()` over any `ITokenizer`,
@@ -70,20 +70,17 @@ class ForeignRenderer final : public armature::ChatTemplateRenderer {
 public:
     explicit ForeignRenderer(const IChatEncoder& enc) : enc_(enc) {}
 
-    static ChatRenderOptions with_overrides(const ChatRenderOptions& in) {
-        ChatRenderOptions o = in;
-        if (const auto& agp = request_add_generation_prompt(); agp.has_value()) o.add_generation_prompt = *agp;
-        return o;
-    }
-
     Status render(const std::vector<ChatMessage>& messages, const ChatRenderOptions& in_opts,
                   std::string* out_rendered) const override {
-        return enc_.render_text(messages, with_overrides(in_opts), out_rendered);
+        ChatRenderOptions opts     = in_opts;
+        opts.add_generation_prompt = in_opts.add_generation_prompt;
+        return enc_.render_text(messages, opts, out_rendered);
     }
 
     Status encode_chat(const std::vector<ChatMessage>& messages, const ChatRenderOptions& in_opts,
                        std::vector<int32_t>* out_ids, bool* out_starts_in_reasoning) const override {
-        const ChatRenderOptions opts = with_overrides(in_opts);
+        ChatRenderOptions opts     = in_opts;
+        opts.add_generation_prompt = in_opts.add_generation_prompt;
         Status st = enc_.render(messages, opts, out_ids);
         if (!st.ok()) return st;
         // `starts_in_reasoning` cannot carry per-request options; hand the exact options-aware parser over instead.
@@ -191,11 +188,6 @@ ArmatureTokenizerView::ArmatureTokenizerView(const ITokenizer& tok) {
         owned_ = std::make_unique<ForeignTokenizer>(tok);
         ptr_   = owned_.get();
     }
-}
-
-std::optional<bool>& request_add_generation_prompt() noexcept {
-    thread_local std::optional<bool> v;
-    return v;
 }
 
 std::unique_ptr<armature::ChatTemplateRenderer> make_foreign_renderer(const IChatEncoder& enc) {

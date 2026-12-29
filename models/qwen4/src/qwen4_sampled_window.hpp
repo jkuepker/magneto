@@ -12,6 +12,7 @@
 //
 // Knob: `MAGNETO_Q4_SAMPLED_WINDOW` (default 1, "0" disables).
 
+#include "armature/spec_sampling.hpp"
 #include <magneto/types.hpp>
 
 #include <algorithm>
@@ -465,7 +466,7 @@ inline void qwen4_rejection_verify_step(int32_t draft_tok, const Qwen4SparseDist
     }
     const double q_d = static_cast<double>(q.prob_of(draft_tok));
     const double u   = detail::sw_uniform01(rng_state);
-    if (q_d > 0.0 && u * q_d <= p_d) {
+    if (armature::cache::spec_accepts(p_d, q_d, u)) {
         *accepted_out = true;
         *out_tok      = draft_tok;
         return;

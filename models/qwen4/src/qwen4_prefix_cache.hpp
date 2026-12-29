@@ -57,7 +57,7 @@ struct Q4PrefixSsdHeader {
     uint8_t  flags;
     uint8_t  mtp_pending_valid;
     uint8_t  mtp_consumed;
-    uint8_t  reserved_u8;
+    uint8_t  pinned;
     uint32_t mtp_pending_pos;
     uint32_t dflash_rows;
     int64_t  ple_prev[2];
@@ -74,18 +74,20 @@ struct Q4PrefixSsdHeader {
 static_assert(sizeof(Q4PrefixSsdHeader) == kSsdFileAlign, "Q4PrefixSsdHeader must be exactly 16384 B");
 
 struct Q4PrefixCacheConfig {
-    uint64_t    ram_max_bytes = 8ULL << 30;
+    uint64_t    ram_max_bytes       = 8ULL << 30;
     std::string ssd_dir;
-    uint64_t    ssd_max_bytes = 64ULL << 30;
-    uint64_t    stage_bytes   = 8ULL << 20;   // per-rank PinnedBuffer staging (allocated once in create())
+    uint64_t    ssd_max_bytes       = 64ULL << 30;
+    uint64_t    stage_bytes         = 8ULL << 20;   // per-rank PinnedBuffer staging (allocated once in create())
+    double      max_pinned_fraction = 0.50;         // max share of each tier's budget usable by pinned entries
     Hash256     build_fp{};
-    uint32_t    tp            = 1;
+    uint32_t    tp                  = 1;
 };
 
 struct Q4PrefixMatch {
     uint32_t matched_tokens   = 0;
     bool     from_ram         = false;
     bool     from_ssd         = false;
+    bool     pinned           = false;
     bool     has_mtp_state    = false;
     bool     has_dflash_state = false;
     uint64_t ssd_bytes        = 0;
@@ -126,21 +128,25 @@ public:
 
     // Fast membership check (true iff exact token sequence `tokens` is indexed in RAM or SSD).
     bool contains(std::span<const int32_t> tokens) const;
+    bool is_pinned(std::span<const int32_t> tokens) const;
+    bool pin(std::span<const int32_t> tokens);
 
     // Captures live GPU state of `slot` at exact sequence `tokens` (`tokens.size() == pool.seq_len(slot)`).
     Status capture(uint32_t slot, std::span<const int32_t> tokens, const Qwen4StatePool& pool,
-                   const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash);
+                   const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash, bool pinned = false);
 
     // Finds the longest strict cached prefix `0 < N < prompt_tokens.size()` and restores it into `slot`.
     Status lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens, Qwen4StatePool& pool,
                               Qwen4MtpDrafter* mtp, Qwen4DFlashDrafter* dflash, Q4PrefixMatch* out);
 
     // Raw CPU-testable tier API (shared index / LRU / O_DIRECT SSD backend).
-    Status put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload);
+    Status put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload, bool pinned = false);
     Status lookup_raw(std::span<const int32_t> prompt_tokens, Q4PrefixPayload* out, Q4PrefixMatch* match);
 
     uint64_t ram_used_bytes() const noexcept;
+    uint64_t ram_pinned_bytes() const noexcept;
     uint64_t ssd_used_bytes() const noexcept;
+    uint64_t ssd_pinned_bytes() const noexcept;
     size_t   entry_count() const noexcept;
     uint64_t ssd_direct_opens() const noexcept { return ssd_direct_opens_; }
     uint64_t ssd_buffered_opens() const noexcept { return ssd_buffered_opens_; }
@@ -151,8 +157,10 @@ private:
         uint32_t                        token_count = 0;
         uint64_t                        payload_bytes = 0;
         bool                            in_ram = false;
+        bool                            ram_pinned = false;
         std::list<Hash256>::iterator    ram_lru_it{};
         bool                            in_ssd = false;
+        bool                            ssd_pinned = false;
         std::list<Hash256>::iterator    ssd_lru_it{};
         uint64_t                        ssd_file_bytes = 0;
         Q4PrefixPayload                 mem_payload{};
@@ -169,18 +177,26 @@ private:
 
     explicit Qwen4PrefixCache(const Q4PrefixCacheConfig& cfg) : cfg_(cfg) {}
 
+    uint64_t ram_pinned_cap() const noexcept;
+    uint64_t ssd_pinned_cap() const noexcept;
+
     Status init_ssd();
     void   scan_existing_ssd_dir();
-    Status write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, uint64_t* out_file_bytes);
-    Status read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, uint64_t* out_file_bytes, double* out_secs);
+    Status write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, bool pinned, uint64_t* out_file_bytes);
+    Status read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, bool* out_pinned, uint64_t* out_file_bytes,
+                          double* out_secs);
+    bool   persist_ssd_pin(const Hash256& key) noexcept;
     void   unlink_ssd_file(const Hash256& key) noexcept;
     std::string ssd_file_path(const Hash256& key) const;
 
-    void   insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes, bool stored_ssd);
+    void   insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes, bool stored_ssd,
+                               bool pinned);
+    void   drop_ram_locked(Entry& e);
+    void   drop_ssd_locked(Entry& e, bool unlink);
     void   touch_ram_locked(Entry& e);
     void   touch_ssd_locked(Entry& e);
-    void   evict_ram_for_locked(uint64_t need_bytes);
-    void   evict_ssd_for_locked(uint64_t need_bytes);
+    void   evict_ram_for_locked(uint64_t need_bytes, bool pin_ram);
+    void   evict_ssd_for_locked(uint64_t need_bytes, bool pin_ssd);
     void   erase_if_orphaned_locked(std::unordered_map<Hash256, Entry, Hash256Hash>::iterator it);
 
     int    open_direct_or_fallback(const char* path, int base_flags, uint32_t mode, bool* used_direct) noexcept;
@@ -196,9 +212,11 @@ private:
     std::list<Hash256>                                              ram_lru_;
     std::list<Hash256>                                              ssd_lru_;
     std::map<uint32_t, uint32_t, std::greater<uint32_t>>            len_counts_;
-    uint64_t                                                        ram_used_bytes_ = 0;
-    uint64_t                                                        ssd_used_bytes_ = 0;
-    uint64_t                                                        ssd_direct_opens_ = 0;
+    uint64_t                                                        ram_used_bytes_     = 0;
+    uint64_t                                                        ram_pinned_bytes_   = 0;
+    uint64_t                                                        ssd_used_bytes_     = 0;
+    uint64_t                                                        ssd_pinned_bytes_   = 0;
+    uint64_t                                                        ssd_direct_opens_   = 0;
     uint64_t                                                        ssd_buffered_opens_ = 0;
 };
 

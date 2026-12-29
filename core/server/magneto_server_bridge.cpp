@@ -298,37 +298,14 @@ void OpenAiApiHandler::handle(const HttpRequest& req,
                               SseWriter* writer,
                               HttpResponse* out_resp,
                               bool* handled_via_writer) {
-    // armature's router does not read `add_generation_prompt`; extract it here (top level, then
-    // `chat_template_kwargs` overriding) and let the foreign renderer apply it to `ChatRenderOptions`.
     struct AgpGuard {
-        // Also drop any parser stashed by `encode_chat` that an early return (HTTP 400) never collected, so it
+        // Drop any parser stashed by `encode_chat` that an early return (HTTP 400) never collected, so it
         // cannot outlive the request on this worker thread while holding a reference to the tokenizer.
         ~AgpGuard() {
-            magneto::detail::request_add_generation_prompt().reset();
             (void)magneto::detail::take_pending_stream_parser();
         }
     } agp_guard;
     (void)magneto::detail::take_pending_stream_parser();
-    if (req.method == "POST" && req.body.find("add_generation_prompt") != std::string::npos) {
-        simdjson::dom::parser  parser;
-        simdjson::dom::element root;
-        const std::string      padded(req.body);
-        if (parser.parse(padded).get(root) == simdjson::SUCCESS && root.type() == simdjson::dom::element_type::OBJECT) {
-            simdjson::dom::element el;
-            std::optional<bool>&   slot = magneto::detail::request_add_generation_prompt();
-            if (root["add_generation_prompt"].get(el) == simdjson::SUCCESS &&
-                el.type() == simdjson::dom::element_type::BOOL) {
-                slot = el.get_bool().value();
-            }
-            simdjson::dom::element kwargs;
-            if (root["chat_template_kwargs"].get(kwargs) == simdjson::SUCCESS &&
-                kwargs.type() == simdjson::dom::element_type::OBJECT &&
-                kwargs["add_generation_prompt"].get(el) == simdjson::SUCCESS &&
-                el.type() == simdjson::dom::element_type::BOOL) {
-                slot = el.get_bool().value();
-            }
-        }
-    }
     impl_->handler.handle(req, writer, out_resp, handled_via_writer);
     if (*handled_via_writer || req.method != "GET" || out_resp->status != 200) return;
 

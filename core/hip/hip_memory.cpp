@@ -68,8 +68,10 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
 void DeviceBuffer::reset() noexcept {
     if (dev_ptr_ != nullptr) {
 #ifdef MAGNETO_ENABLE_HIP
-        hip_detail::ScopedHipDevice dev_guard(device_id_);
-        (void)hipFree(dev_ptr_);
+        if (device_id_ >= 0) {
+            hip_detail::ScopedHipDevice dev_guard(device_id_);
+            (void)hipFree(dev_ptr_);
+        }
 #endif
         hip_detail::release_device_accounting(device_id_, size_);
         dev_ptr_ = nullptr;
@@ -114,7 +116,9 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
 void PinnedBuffer::reset() noexcept {
     if (host_ptr_ != nullptr) {
 #ifdef MAGNETO_ENABLE_HIP
-        (void)hipHostFree(host_ptr_);
+        if (pool_ != nullptr) {
+            (void)hipHostFree(host_ptr_);
+        }
 #endif
         if (pool_ != nullptr) {
             pool_->release_accounting(size_);

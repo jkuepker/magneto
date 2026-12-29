@@ -47,7 +47,8 @@ struct NcPrefixSsdHeader {
     uint32_t token_count;
     uint32_t tp;
     uint8_t  kv_fp8;
-    uint8_t  reserved[3];
+    uint8_t  pinned;
+    uint8_t  reserved[2];
     uint32_t mtp_rows;
     uint64_t payload_bytes;
     uint8_t  build_fp[32];
@@ -59,14 +60,15 @@ struct NcPrefixSsdHeader {
 static_assert(sizeof(NcPrefixSsdHeader) == kSsdFileAlign, "NcPrefixSsdHeader must be exactly 16384 B");
 
 struct NcPrefixCacheConfig {
-    uint64_t    ram_max_bytes = 8ULL << 30;
+    uint64_t    ram_max_bytes       = 8ULL << 30;
     std::string ssd_dir;                           // empty = RAM only
-    uint64_t    ssd_max_bytes = 64ULL << 30;
-    uint64_t    stage_bytes   = 8ULL << 20;        // per-rank PinnedBuffer, allocated once in create()
+    uint64_t    ssd_max_bytes       = 64ULL << 30;
+    uint64_t    stage_bytes         = 8ULL << 20;  // per-rank PinnedBuffer, allocated once in create()
+    double      max_pinned_fraction = 0.50;        // max share of each tier's budget usable by pinned entries
     Hash256     build_fp{};
-    uint32_t    tp            = 1;
-    bool        kv_fp8        = false;
-    uint32_t    mtp_layer     = UINT32_MAX;        // DSA layer index of the MTP KV (UINT32_MAX = no MTP)
+    uint32_t    tp                  = 1;
+    bool        kv_fp8              = false;
+    uint32_t    mtp_layer           = UINT32_MAX;  // DSA layer index of the MTP KV (UINT32_MAX = no MTP)
 };
 
 struct NcPrefixMatch {
@@ -74,18 +76,21 @@ struct NcPrefixMatch {
     uint32_t mtp_rows       = 0;
     bool     from_ram       = false;
     bool     from_ssd       = false;
+    bool     pinned         = false;
     uint64_t ssd_bytes      = 0;
     double   ssd_secs       = 0.0;
 };
 
 struct NcPrefixCacheStats {
-    uint64_t ram_hits   = 0;
-    uint64_t ssd_hits   = 0;
-    uint64_t misses     = 0;
-    uint64_t ram_bytes  = 0;
-    uint64_t ssd_bytes  = 0;
-    uint64_t ssd_reads  = 0;   // entry reads attempted (including rejected ones)
-    uint64_t ssd_writes = 0;   // entry files written
+    uint64_t ram_hits         = 0;
+    uint64_t ssd_hits         = 0;
+    uint64_t misses           = 0;
+    uint64_t ram_bytes        = 0;
+    uint64_t ssd_bytes        = 0;
+    uint64_t ssd_reads        = 0;   // entry reads attempted (including rejected ones)
+    uint64_t ssd_writes       = 0;   // entry files written
+    uint64_t ram_pinned_bytes = 0;
+    uint64_t ssd_pinned_bytes = 0;
 };
 
 class NemoChonkPrefixCache {
@@ -115,9 +120,11 @@ public:
     Status capture(uint32_t slot, std::span<const int32_t> tokens, NemoChonkStatePool& pool, uint32_t mtp_rows = 0,
                    bool pinned = false);
 
-    // CPU-only insert helper (shares exact RAM/SSD insertion and eviction logic with `capture`).
+    // CPU-only insert/lookup helpers (share exact RAM/SSD insertion, L2->L1 promotion, and eviction logic).
     Status put_raw_for_test(std::span<const int32_t> tokens, std::vector<uint8_t> payload, uint32_t mtp_rows = 0,
                             bool pinned = false);
+    Status lookup_raw_for_test(std::span<const int32_t> prompt_tokens, NcPrefixMatch* out,
+                               std::vector<uint8_t>* out_payload = nullptr);
 
     // Restores the longest cached strict prefix of `prompt_tokens` into the (empty) slot. A miss is Ok() with
     // matched_tokens == 0; an error leaves the slot empty.
@@ -131,7 +138,8 @@ private:
     struct Entry {
         uint32_t                     token_count = 0;
         uint32_t                     mtp_rows    = 0;
-        bool                         pinned      = false;
+        bool                         ram_pinned  = false;
+        bool                         ssd_pinned  = false;
         Payload                      ram;               // null = not in L1
         std::list<Hash256>::iterator ram_it{};
         uint64_t                     ssd_file_bytes = 0;  // 0 = not in L2
@@ -148,24 +156,27 @@ private:
 
     explicit NemoChonkPrefixCache(const NcPrefixCacheConfig& cfg) : cfg_(cfg) {}
 
+    uint64_t    ram_pinned_cap() const noexcept;
+    uint64_t    ssd_pinned_cap() const noexcept;
     Status      init_ssd();
     void        scan_ssd_dir();
     std::string ssd_path(const Hash256& key) const;
     int         open_file(const char* path, int flags, uint32_t mode) noexcept;
     bool        header_ok(const NcPrefixSsdHeader& h) const noexcept;
     Status      write_ssd(const Hash256& key, const std::vector<uint8_t>& data, uint32_t n, uint32_t mtp_rows,
-                          uint64_t* file_bytes);
-    Status      read_ssd(const Hash256& key, uint32_t n, Payload* out, uint64_t* file_bytes);
+                          bool pinned, uint64_t* file_bytes);
+    Status      read_ssd(const Hash256& key, uint32_t n, Payload* out, bool* out_pinned, uint64_t* file_bytes);
+    bool        persist_ssd_pin(const Hash256& key) noexcept;
 
     Status      insert_payload(std::span<const int32_t> tokens, Payload data, uint32_t mtp_rows, bool pinned);
     Entry&      entry(const Hash256& key, uint32_t n);
-    void   put_ram(const Hash256& key, Entry& e, Payload data);
-    void   put_ssd(const Hash256& key, Entry& e, uint64_t file_bytes);
+    void   put_ram(const Hash256& key, Entry& e, Payload data, bool pin_ram);
+    void   put_ssd(const Hash256& key, Entry& e, uint64_t file_bytes, bool pin_ssd);
     void   drop_ram(Entry& e);
     void   drop_ssd(const Hash256& key, Entry& e, bool unlink);
     void   erase_if_orphaned(Map::iterator it);
-    void   evict_ram(uint64_t need);
-    void   evict_ssd(uint64_t need);
+    void   evict_ram(uint64_t need, bool pin_ram);
+    void   evict_ssd(uint64_t need, bool pin_ssd);
 
     NcPrefixCacheConfig       cfg_;
     std::vector<PinnedBuffer> stage_;

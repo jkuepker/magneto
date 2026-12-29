@@ -26,6 +26,12 @@ namespace {
 
 constexpr uint64_t align_up_16k(uint64_t n) noexcept { return (n + kSsdFileAlign - 1ULL) & ~(kSsdFileAlign - 1ULL); }
 
+uint64_t compute_pinned_cap(uint64_t budget, double frac) noexcept {
+    if (!(frac > 0.0)) return 0u;
+    if (frac >= 1.0) return budget;
+    return std::min<uint64_t>(budget, static_cast<uint64_t>(static_cast<double>(budget) * frac));
+}
+
 struct AlignedBuf {
     void*    ptr  = nullptr;
     uint64_t size = 0;
@@ -96,6 +102,14 @@ Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t off) noexcep
 } // namespace
 
 Qwen4PrefixCache::~Qwen4PrefixCache() = default;
+
+uint64_t Qwen4PrefixCache::ram_pinned_cap() const noexcept {
+    return compute_pinned_cap(cfg_.ram_max_bytes, cfg_.max_pinned_fraction);
+}
+
+uint64_t Qwen4PrefixCache::ssd_pinned_cap() const noexcept {
+    return compute_pinned_cap(cfg_.ssd_max_bytes, cfg_.max_pinned_fraction);
+}
 
 Hash256 Qwen4PrefixCache::compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept {
     cache::Blake3Hasher h;
@@ -187,6 +201,7 @@ void Qwen4PrefixCache::scan_existing_ssd_dir() {
         uint32_t                  token_count = 0;
         uint64_t                  payload_bytes = 0;
         uint64_t                  file_bytes = 0;
+        bool                      pinned = false;
         fs::file_time_type        mtime{};
     };
     std::vector<DiskItem> found;
@@ -229,26 +244,34 @@ void Qwen4PrefixCache::scan_existing_ssd_dir() {
         Hash256 key{};
         std::memcpy(key.data(), hdr.prefix_hash, 32);
         const fs::file_time_type mt = fs::last_write_time(p, ec);
-        found.push_back(DiskItem{key, hdr.token_count, hdr.payload_bytes, fsz, mt});
+        found.push_back(DiskItem{key, hdr.token_count, hdr.payload_bytes, fsz, hdr.pinned != 0u, mt});
     }
 
     std::sort(found.begin(), found.end(), [](const DiskItem& a, const DiskItem& b) { return a.mtime < b.mtime; });
     std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t scap = ssd_pinned_cap();
     for (const DiskItem& d : found) {
         if (entries_.count(d.key) != 0u) continue;
+        if (d.file_bytes > cfg_.ssd_max_bytes) {
+            unlink_ssd_file(d.key);
+            continue;
+        }
+        const bool pin_ssd = d.pinned && (d.file_bytes <= scap);
+        evict_ssd_for_locked(d.file_bytes, pin_ssd);
         Entry e;
         e.key            = d.key;
         e.token_count    = d.token_count;
         e.payload_bytes  = d.payload_bytes;
         e.in_ssd         = true;
+        e.ssd_pinned     = pin_ssd;
         e.ssd_file_bytes = d.file_bytes;
         ssd_lru_.push_front(d.key);
         e.ssd_lru_it     = ssd_lru_.begin();
         ssd_used_bytes_ += d.file_bytes;
+        if (pin_ssd) ssd_pinned_bytes_ += d.file_bytes;
         entries_.emplace(d.key, std::move(e));
         ++len_counts_[d.token_count];
     }
-    evict_ssd_for_locked(0u);
 }
 
 void Qwen4PrefixCache::unlink_ssd_file(const Hash256& key) noexcept {
@@ -257,7 +280,32 @@ void Qwen4PrefixCache::unlink_ssd_file(const Hash256& key) noexcept {
     std::filesystem::remove(ssd_file_path(key), ec);
 }
 
-Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, uint64_t* out_file_bytes) {
+bool Qwen4PrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
+    if (!ssd_enabled_) return false;
+    const std::string path = ssd_file_path(key);
+    bool direct = false;
+    AlignedBuf hbuf;
+    if (!hbuf.alloc(kSsdFileAlign).ok()) return false;
+    {
+        FdCloser rf{open_direct_or_fallback(path.c_str(), O_RDONLY, 0u, &direct)};
+        if (rf.fd < 0 || !pread_all(rf.fd, hbuf.ptr, kSsdFileAlign, 0u).ok()) return false;
+    }
+    Q4PrefixSsdHeader hdr{};
+    std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
+        hdr.tp != cfg_.tp || std::memcmp(hdr.build_fp, cfg_.build_fp.data(), 32) != 0 ||
+        std::memcmp(hdr.prefix_hash, key.data(), 32) != 0) {
+        return false;
+    }
+    if (hdr.pinned != 0u) return true;
+    hdr.pinned = 1u;
+    std::memcpy(hbuf.ptr, &hdr, sizeof(hdr));
+    FdCloser wf{::open(path.c_str(), O_WRONLY | O_CLOEXEC)};
+    return wf.fd >= 0 && pwrite_all(wf.fd, hbuf.ptr, kSsdFileAlign, 0u).ok();
+}
+
+Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, bool pinned,
+                                         uint64_t* out_file_bytes) {
     const uint64_t total_bytes = align_up_16k(kSsdFileAlign + p.data.size());
     AlignedBuf buf;
     if (Status st = buf.alloc(total_bytes); !st.ok()) return st;
@@ -271,6 +319,7 @@ Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPaylo
     hdr.flags             = p.flags;
     hdr.mtp_pending_valid = p.mtp_pending_valid ? 1u : 0u;
     hdr.mtp_consumed      = p.mtp_consumed ? 1u : 0u;
+    hdr.pinned            = pinned ? 1u : 0u;
     hdr.mtp_pending_pos   = p.mtp_pending_pos;
     hdr.dflash_rows       = p.dflash_rows;
     hdr.ple_prev[0]       = p.ple.prev1;
@@ -312,8 +361,8 @@ Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPaylo
     return Status::Ok();
 }
 
-Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, uint64_t* out_file_bytes,
-                                        double* out_secs) {
+Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out, bool* out_pinned,
+                                        uint64_t* out_file_bytes, double* out_secs) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string path = ssd_file_path(key);
     bool direct = false;
@@ -359,9 +408,37 @@ Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out
     out->data.resize(hdr.payload_bytes);
     if (hdr.payload_bytes > 0u) std::memcpy(out->data.data(), pbuf.ptr, hdr.payload_bytes);
 
+    if (out_pinned != nullptr) *out_pinned = (hdr.pinned != 0u);
     *out_file_bytes = file_bytes;
     *out_secs       = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return Status::Ok();
+}
+
+void Qwen4PrefixCache::drop_ram_locked(Entry& e) {
+    if (!e.in_ram) return;
+    const uint64_t sz = e.mem_payload.data.size();
+    ram_used_bytes_ -= sz;
+    if (e.ram_pinned) {
+        ram_pinned_bytes_ -= sz;
+        e.ram_pinned = false;
+    }
+    ram_lru_.erase(e.ram_lru_it);
+    e.mem_payload.data.clear();
+    e.mem_payload.data.shrink_to_fit();
+    e.in_ram = false;
+}
+
+void Qwen4PrefixCache::drop_ssd_locked(Entry& e, bool unlink) {
+    if (!e.in_ssd) return;
+    ssd_used_bytes_ -= e.ssd_file_bytes;
+    if (e.ssd_pinned) {
+        ssd_pinned_bytes_ -= e.ssd_file_bytes;
+        e.ssd_pinned = false;
+    }
+    ssd_lru_.erase(e.ssd_lru_it);
+    e.ssd_file_bytes = 0;
+    e.in_ssd         = false;
+    if (unlink) unlink_ssd_file(e.key);
 }
 
 void Qwen4PrefixCache::touch_ram_locked(Entry& e) {
@@ -386,91 +463,121 @@ void Qwen4PrefixCache::erase_if_orphaned_locked(std::unordered_map<Hash256, Entr
     entries_.erase(it);
 }
 
-void Qwen4PrefixCache::evict_ram_for_locked(uint64_t need_bytes) {
-    while (!ram_lru_.empty() && ram_used_bytes_ + need_bytes > cfg_.ram_max_bytes) {
-        const Hash256 k = ram_lru_.back();
-        ram_lru_.pop_back();
-        auto it = entries_.find(k);
-        if (it == entries_.end()) continue;
-        Entry& e = it->second;
-        if (e.in_ram) {
-            ram_used_bytes_ -= e.mem_payload.data.size();
-            e.mem_payload.data.clear();
-            e.mem_payload.data.shrink_to_fit();
-            e.in_ram = false;
+void Qwen4PrefixCache::evict_ram_for_locked(uint64_t need_bytes, bool pin_ram) {
+    const uint64_t pcap = ram_pinned_cap();
+    if (pin_ram && need_bytes <= pcap) {
+        auto it = ram_lru_.end();
+        while (ram_pinned_bytes_ + need_bytes > pcap && it != ram_lru_.begin()) {
+            --it;
+            auto mit = entries_.find(*it);
+            if (mit == entries_.end() || !mit->second.ram_pinned) continue;
+            auto next_it = it;
+            ++next_it;
+            drop_ram_locked(mit->second);
+            erase_if_orphaned_locked(mit);
+            it = next_it;
         }
-        erase_if_orphaned_locked(it);
+    }
+    auto it = ram_lru_.end();
+    while (ram_used_bytes_ + need_bytes > cfg_.ram_max_bytes && it != ram_lru_.begin()) {
+        --it;
+        auto mit = entries_.find(*it);
+        if (mit == entries_.end() || mit->second.ram_pinned) continue;
+        auto next_it = it;
+        ++next_it;
+        drop_ram_locked(mit->second);
+        erase_if_orphaned_locked(mit);
+        it = next_it;
+    }
+    while (!ram_lru_.empty() && ram_used_bytes_ + need_bytes > cfg_.ram_max_bytes) {
+        auto mit = entries_.find(ram_lru_.back());
+        if (mit == entries_.end()) {
+            ram_lru_.pop_back();
+            continue;
+        }
+        drop_ram_locked(mit->second);
+        erase_if_orphaned_locked(mit);
     }
 }
 
-void Qwen4PrefixCache::evict_ssd_for_locked(uint64_t need_bytes) {
-    while (!ssd_lru_.empty() && ssd_used_bytes_ + need_bytes > cfg_.ssd_max_bytes) {
-        const Hash256 k = ssd_lru_.back();
-        ssd_lru_.pop_back();
-        auto it = entries_.find(k);
-        if (it == entries_.end()) continue;
-        Entry& e = it->second;
-        if (e.in_ssd) {
-            ssd_used_bytes_ -= e.ssd_file_bytes;
-            e.ssd_file_bytes = 0;
-            e.in_ssd = false;
-            unlink_ssd_file(k);
+void Qwen4PrefixCache::evict_ssd_for_locked(uint64_t need_bytes, bool pin_ssd) {
+    const uint64_t pcap = ssd_pinned_cap();
+    if (pin_ssd && need_bytes <= pcap) {
+        auto it = ssd_lru_.end();
+        while (ssd_pinned_bytes_ + need_bytes > pcap && it != ssd_lru_.begin()) {
+            --it;
+            auto mit = entries_.find(*it);
+            if (mit == entries_.end() || !mit->second.ssd_pinned) continue;
+            auto next_it = it;
+            ++next_it;
+            drop_ssd_locked(mit->second, true);
+            erase_if_orphaned_locked(mit);
+            it = next_it;
         }
-        erase_if_orphaned_locked(it);
+    }
+    auto it = ssd_lru_.end();
+    while (ssd_used_bytes_ + need_bytes > cfg_.ssd_max_bytes && it != ssd_lru_.begin()) {
+        --it;
+        auto mit = entries_.find(*it);
+        if (mit == entries_.end() || mit->second.ssd_pinned) continue;
+        auto next_it = it;
+        ++next_it;
+        drop_ssd_locked(mit->second, true);
+        erase_if_orphaned_locked(mit);
+        it = next_it;
+    }
+    while (!ssd_lru_.empty() && ssd_used_bytes_ + need_bytes > cfg_.ssd_max_bytes) {
+        auto mit = entries_.find(ssd_lru_.back());
+        if (mit == entries_.end()) {
+            ssd_lru_.pop_back();
+            continue;
+        }
+        drop_ssd_locked(mit->second, true);
+        erase_if_orphaned_locked(mit);
     }
 }
 
 void Qwen4PrefixCache::insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes,
-                                           bool stored_ssd) {
-    const uint64_t pbytes = payload.data.size();
-    const bool store_ram = cfg_.ram_max_bytes >= pbytes && pbytes > 0u;
+                                           bool stored_ssd, bool pinned) {
+    const uint64_t pbytes    = payload.data.size();
+    const bool     store_ram = cfg_.ram_max_bytes >= pbytes && pbytes > 0u;
     if (!store_ram && !stored_ssd) return;
 
-    auto it = entries_.find(key);
-    if (it != entries_.end()) {
-        Entry& e = it->second;
-        if (store_ram && !e.in_ram) {
-            evict_ram_for_locked(pbytes);
-            e.mem_payload = std::move(payload);
-            e.in_ram      = true;
-            ram_lru_.push_front(key);
-            e.ram_lru_it  = ram_lru_.begin();
-            ram_used_bytes_ += pbytes;
-        } else if (e.in_ram) {
-            touch_ram_locked(e);
-        }
-        if (stored_ssd && !e.in_ssd) {
-            evict_ssd_for_locked(ssd_file_bytes);
-            e.in_ssd         = true;
-            e.ssd_file_bytes = ssd_file_bytes;
-            ssd_lru_.push_front(key);
-            e.ssd_lru_it     = ssd_lru_.begin();
-            ssd_used_bytes_ += ssd_file_bytes;
-        } else if (e.in_ssd) {
-            touch_ssd_locked(e);
-        }
-        return;
+    const uint32_t tok_count = payload.token_count;
+    bool           want_pin  = pinned;
+    if (auto prev = entries_.find(key); prev != entries_.end()) {
+        want_pin = want_pin || prev->second.ram_pinned || prev->second.ssd_pinned;
+        drop_ram_locked(prev->second);
+        drop_ssd_locked(prev->second, !stored_ssd);
+        erase_if_orphaned_locked(prev);
     }
+
+    const bool pin_ram = store_ram && want_pin && (pbytes <= ram_pinned_cap());
+    const bool pin_ssd = stored_ssd && want_pin && (ssd_file_bytes <= ssd_pinned_cap());
+    if (store_ram) evict_ram_for_locked(pbytes, pin_ram);
+    if (stored_ssd) evict_ssd_for_locked(ssd_file_bytes, pin_ssd);
 
     Entry e;
     e.key           = key;
-    e.token_count   = payload.token_count;
+    e.token_count   = tok_count;
     e.payload_bytes = pbytes;
     if (store_ram) {
-        evict_ram_for_locked(pbytes);
         e.in_ram      = true;
+        e.ram_pinned  = pin_ram;
         e.mem_payload = std::move(payload);
         ram_lru_.push_front(key);
         e.ram_lru_it  = ram_lru_.begin();
         ram_used_bytes_ += pbytes;
+        if (pin_ram) ram_pinned_bytes_ += pbytes;
     }
     if (stored_ssd) {
-        evict_ssd_for_locked(ssd_file_bytes);
         e.in_ssd         = true;
+        e.ssd_pinned     = pin_ssd;
         e.ssd_file_bytes = ssd_file_bytes;
         ssd_lru_.push_front(key);
         e.ssd_lru_it     = ssd_lru_.begin();
         ssd_used_bytes_ += ssd_file_bytes;
+        if (pin_ssd) ssd_pinned_bytes_ += ssd_file_bytes;
     }
     ++len_counts_[e.token_count];
     entries_.emplace(key, std::move(e));
@@ -483,9 +590,77 @@ bool Qwen4PrefixCache::contains(std::span<const int32_t> tokens) const {
     return entries_.count(key) != 0u;
 }
 
+bool Qwen4PrefixCache::is_pinned(std::span<const int32_t> tokens) const {
+    if (tokens.empty()) return false;
+    const Hash256 key = compute_key(cfg_.build_fp, tokens);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(key);
+    return it != entries_.end() && (it->second.ram_pinned || it->second.ssd_pinned);
+}
+
+bool Qwen4PrefixCache::pin(std::span<const int32_t> tokens) {
+    if (tokens.empty()) return false;
+    const Hash256 key = compute_key(cfg_.build_fp, tokens);
+    bool          need_disk_persist = false;
+    bool          any_pinned        = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return false;
+
+        const bool     was_in_ram    = it->second.in_ram;
+        const bool     was_ram_pin   = it->second.ram_pinned;
+        const uint64_t ram_sz        = was_in_ram ? it->second.mem_payload.data.size() : 0u;
+        const bool     can_pin_ram   = was_in_ram && (ram_sz <= ram_pinned_cap());
+
+        const bool     was_in_ssd    = it->second.in_ssd;
+        const bool     was_ssd_pin   = it->second.ssd_pinned;
+        const uint64_t ssd_sz        = was_in_ssd ? it->second.ssd_file_bytes : 0u;
+        const bool     can_pin_ssd   = was_in_ssd && (ssd_sz <= ssd_pinned_cap());
+
+        if (!can_pin_ram && !can_pin_ssd) return false;
+
+        if (can_pin_ram && !was_ram_pin) {
+            evict_ram_for_locked(ram_sz, /*pin_ram=*/true);
+            it = entries_.find(key);
+            if (it != entries_.end() && it->second.in_ram) {
+                it->second.ram_pinned = true;
+                ram_pinned_bytes_ += ram_sz;
+                touch_ram_locked(it->second);
+            }
+        } else if (can_pin_ram) {
+            touch_ram_locked(it->second);
+        }
+
+        it = entries_.find(key);
+        if (it != entries_.end() && can_pin_ssd && !was_ssd_pin && it->second.in_ssd) {
+            evict_ssd_for_locked(ssd_sz, /*pin_ssd=*/true);
+            it = entries_.find(key);
+            if (it != entries_.end() && it->second.in_ssd) {
+                it->second.ssd_pinned = true;
+                ssd_pinned_bytes_ += ssd_sz;
+                touch_ssd_locked(it->second);
+                need_disk_persist = true;
+            }
+        } else if (it != entries_.end() && can_pin_ssd && it->second.in_ssd) {
+            touch_ssd_locked(it->second);
+        }
+
+        it = entries_.find(key);
+        any_pinned = (it != entries_.end()) && (it->second.ram_pinned || it->second.ssd_pinned);
+    }
+    if (need_disk_persist) (void)persist_ssd_pin(key);
+    return any_pinned;
+}
+
 uint64_t Qwen4PrefixCache::ram_used_bytes() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     return ram_used_bytes_;
+}
+
+uint64_t Qwen4PrefixCache::ram_pinned_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ram_pinned_bytes_;
 }
 
 uint64_t Qwen4PrefixCache::ssd_used_bytes() const noexcept {
@@ -493,12 +668,17 @@ uint64_t Qwen4PrefixCache::ssd_used_bytes() const noexcept {
     return ssd_used_bytes_;
 }
 
+uint64_t Qwen4PrefixCache::ssd_pinned_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ssd_pinned_bytes_;
+}
+
 size_t Qwen4PrefixCache::entry_count() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     return entries_.size();
 }
 
-Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload) {
+Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayload payload, bool pinned) {
     if (tokens.empty() || payload.token_count != tokens.size()) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: put_raw token count mismatch");
     }
@@ -507,14 +687,24 @@ Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayloa
     }
     const Hash256 key = compute_key(cfg_.build_fp, tokens);
 
+    bool want_pin = pinned;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = entries_.find(key); it != entries_.end()) {
+            want_pin = want_pin || it->second.ram_pinned || it->second.ssd_pinned;
+        }
+    }
+
     uint64_t ssd_file_bytes = 0;
     bool stored_ssd = false;
-    if (ssd_enabled_ && align_up_16k(kSsdFileAlign + payload.data.size()) <= cfg_.ssd_max_bytes) {
-        if (write_ssd_entry(key, payload, &ssd_file_bytes).ok()) stored_ssd = true;
+    const uint64_t expected_fbytes = align_up_16k(kSsdFileAlign + payload.data.size());
+    if (ssd_enabled_ && expected_fbytes <= cfg_.ssd_max_bytes) {
+        const bool pin_ssd = want_pin && (expected_fbytes <= ssd_pinned_cap());
+        if (write_ssd_entry(key, payload, pin_ssd, &ssd_file_bytes).ok()) stored_ssd = true;
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    insert_entry_locked(key, std::move(payload), ssd_file_bytes, stored_ssd);
+    insert_entry_locked(key, std::move(payload), ssd_file_bytes, stored_ssd, want_pin);
     return Status::Ok();
 }
 
@@ -548,6 +738,7 @@ Status Qwen4PrefixCache::lookup_raw(std::span<const int32_t> prompt_tokens, Q4Pr
                 *out                    = e.mem_payload;
                 match->matched_tokens   = N;
                 match->from_ram         = true;
+                match->pinned           = e.ram_pinned || e.ssd_pinned;
                 match->has_mtp_state    = (e.mem_payload.flags & kQ4PrefixFlagMtp) != 0u;
                 match->has_dflash_state = (e.mem_payload.flags & kQ4PrefixFlagDFlash) != 0u;
                 return Status::Ok();
@@ -557,27 +748,37 @@ Status Qwen4PrefixCache::lookup_raw(std::span<const int32_t> prompt_tokens, Q4Pr
 
         if (need_ssd && ssd_enabled_) {
             Q4PrefixPayload disk_payload;
+            bool disk_pinned = false;
             uint64_t fbytes = 0;
             double secs = 0.0;
-            if (read_ssd_entry(key, &disk_payload, &fbytes, &secs).ok() && disk_payload.token_count == N) {
+            if (read_ssd_entry(key, &disk_payload, &disk_pinned, &fbytes, &secs).ok() && disk_payload.token_count == N) {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = entries_.find(key);
                 if (it != entries_.end()) touch_ssd_locked(it->second);
+                const bool was_pinned = disk_pinned || (it != entries_.end() && (it->second.ssd_pinned || it->second.ram_pinned));
                 match->matched_tokens   = N;
                 match->from_ssd         = true;
+                match->pinned           = was_pinned;
                 match->ssd_bytes        = fbytes;
                 match->ssd_secs         = secs;
                 match->has_mtp_state    = (disk_payload.flags & kQ4PrefixFlagMtp) != 0u;
                 match->has_dflash_state = (disk_payload.flags & kQ4PrefixFlagDFlash) != 0u;
                 *out = disk_payload;
-                if (it != entries_.end() && !it->second.in_ram && cfg_.ram_max_bytes >= disk_payload.data.size() &&
-                    !disk_payload.data.empty()) {
-                    evict_ram_for_locked(disk_payload.data.size());
-                    it->second.mem_payload = std::move(disk_payload);
-                    it->second.in_ram      = true;
-                    ram_lru_.push_front(key);
-                    it->second.ram_lru_it  = ram_lru_.begin();
-                    ram_used_bytes_ += it->second.mem_payload.data.size();
+                const uint64_t dbytes = disk_payload.data.size();
+                if (it != entries_.end() && !it->second.in_ram && cfg_.ram_max_bytes >= dbytes && dbytes > 0u) {
+                    const bool pin_ram = was_pinned && (dbytes <= ram_pinned_cap());
+                    evict_ram_for_locked(dbytes, pin_ram);
+                    it = entries_.find(key);
+                    if (it != entries_.end() && !it->second.in_ram) {
+                        it->second.mem_payload = std::move(disk_payload);
+                        it->second.in_ram      = true;
+                        it->second.ram_pinned  = pin_ram;
+                        ram_lru_.push_front(key);
+                        it->second.ram_lru_it  = ram_lru_.begin();
+                        ram_used_bytes_ += dbytes;
+                        if (pin_ram) ram_pinned_bytes_ += dbytes;
+                        match->pinned = it->second.ram_pinned || it->second.ssd_pinned;
+                    }
                 }
                 return Status::Ok();
             } else {
@@ -585,11 +786,7 @@ Status Qwen4PrefixCache::lookup_raw(std::span<const int32_t> prompt_tokens, Q4Pr
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = entries_.find(key);
                 if (it != entries_.end() && it->second.in_ssd) {
-                    ssd_lru_.erase(it->second.ssd_lru_it);
-                    ssd_used_bytes_ -= it->second.ssd_file_bytes;
-                    it->second.in_ssd = false;
-                    it->second.ssd_file_bytes = 0;
-                    unlink_ssd_file(key);
+                    drop_ssd_locked(it->second, true);
                     erase_if_orphaned_locked(it);
                 }
             }
@@ -599,7 +796,7 @@ Status Qwen4PrefixCache::lookup_raw(std::span<const int32_t> prompt_tokens, Q4Pr
 }
 
 Status Qwen4PrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens, const Qwen4StatePool& pool,
-                                 const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash) {
+                                 const Qwen4MtpDrafter* mtp, const Qwen4DFlashDrafter* dflash, bool pinned) {
     if (stage_.size() != cfg_.tp) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: no GPU staging buffers");
     }
@@ -662,7 +859,7 @@ Status Qwen4PrefixCache::capture(uint32_t slot, std::span<const int32_t> tokens,
         }
     }
 
-    return put_raw(tokens, std::move(p));
+    return put_raw(tokens, std::move(p), pinned);
 }
 
 Status Qwen4PrefixCache::lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens, Qwen4StatePool& pool,
