@@ -22741,16 +22741,12 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
     const int8_t*  wd0  = w_down_i8 + uint64_t(r_t0 + l_idx) * kFK + h_hlf * 64u;
     const int8_t*  wd1  = w_down_i8 + uint64_t(r_t1 + l_idx) * kFK + h_hlf * 64u;
 
-    v8f32 acc0[kNT], acc1[kNT];
-#pragma unroll
-    for (uint32_t t = 0u; t < kNT; ++t) {
-        acc0[t] = z8;
-        acc1[t] = z8;
-    }
-    [[maybe_unused]] float ia0[kNT] = {0.0f, 0.0f};
-    [[maybe_unused]] float ia1[kNT] = {0.0f, 0.0f};
-    [[maybe_unused]] float ia2[kNT] = {0.0f, 0.0f};
-    [[maybe_unused]] float ia3[kNT] = {0.0f, 0.0f};
+    v8f32 acc0_0 = z8, acc0_1 = z8;
+    v8f32 acc1_0 = z8, acc1_1 = z8;
+    float ia0_0 = 0.0f, ia0_1 = 0.0f;
+    float ia1_0 = 0.0f, ia1_1 = 0.0f;
+    float ia2_0 = 0.0f, ia2_1 = 0.0f;
+    float ia3_0 = 0.0f, ia3_1 = 0.0f;
 
     auto stage_chunk = [&](uint32_t buf, uint32_t kb) __attribute__((always_inline)) {
         const uint32_t s     = kb >> 11;        // kb / 2048 -> 0..3
@@ -22785,10 +22781,17 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
                     acc = fmaf(bf_hi(wv.w), b.w, acc);
                     return acc;
                 };
-                ia0[pp] = dot8_f32(wi0, x0, x1, ia0[pp]);
-                ia1[pp] = dot8_f32(wi1, x0, x1, ia1[pp]);
-                ia2[pp] = dot8_f32(wi2, x0, x1, ia2[pp]);
-                ia3[pp] = dot8_f32(wi3, x0, x1, ia3[pp]);
+                if (pp == 0u) {
+                    ia0_0 = dot8_f32(wi0, x0, x1, ia0_0);
+                    ia1_0 = dot8_f32(wi1, x0, x1, ia1_0);
+                    ia2_0 = dot8_f32(wi2, x0, x1, ia2_0);
+                    ia3_0 = dot8_f32(wi3, x0, x1, ia3_0);
+                } else {
+                    ia0_1 = dot8_f32(wi0, x0, x1, ia0_1);
+                    ia1_1 = dot8_f32(wi1, x0, x1, ia1_1);
+                    ia2_1 = dot8_f32(wi2, x0, x1, ia2_1);
+                    ia3_1 = dot8_f32(wi3, x0, x1, ia3_1);
+                }
             }
             float mx = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
             mx       = fmaxf(mx, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
@@ -22802,12 +22805,10 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
     };
 
     auto mma_chunk = [&](uint32_t buf, uint32_t kb) __attribute__((always_inline)) {
-        v8i32_w16 d0[kNT], d1[kNT];
-#pragma unroll
-        for (uint32_t t = 0u; t < kNT; ++t) {
-            d0[t] = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
-            d1[t] = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
-        }
+        v8i32_w16 d0_0 = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+        v8i32_w16 d0_1 = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+        v8i32_w16 d1_0 = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+        v8i32_w16 d1_1 = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
         const uint4* wp0 = reinterpret_cast<const uint4*>(wd0 + kb);
         const uint4* wp1 = reinterpret_cast<const uint4*>(wd1 + kb);
 #pragma unroll
@@ -22818,24 +22819,32 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
             const uint2 a10 = make_uint2(w1.x, w1.y), a11 = make_uint2(w1.z, w1.w);
             const uint32_t qk0 = h_hlf * 8u + i * 2u;
             const uint32_t qk1 = qk0 + 1u;
-#pragma unroll
-            for (uint32_t t = 0u; t < kNT; ++t) {
-                const uint32_t row = t * 16u + l_idx;
-                const uint2    b0  = s_q[buf][row][qk0];
-                const uint2    b1  = s_q[buf][row][qk1];
-                d0[t]              = wmma_iu8_w16(a00, b0, d0[t]);
-                d0[t]              = wmma_iu8_w16(a01, b1, d0[t]);
-                d1[t]              = wmma_iu8_w16(a10, b0, d1[t]);
-                d1[t]              = wmma_iu8_w16(a11, b1, d1[t]);
+            {
+                const uint2 b0 = s_q[buf][l_idx][qk0];
+                const uint2 b1 = s_q[buf][l_idx][qk1];
+                d0_0           = wmma_iu8_w16(a00, b0, d0_0);
+                d0_0           = wmma_iu8_w16(a01, b1, d0_0);
+                d1_0           = wmma_iu8_w16(a10, b0, d1_0);
+                d1_0           = wmma_iu8_w16(a11, b1, d1_0);
+            }
+            {
+                const uint2 b0 = s_q[buf][16u + l_idx][qk0];
+                const uint2 b1 = s_q[buf][16u + l_idx][qk1];
+                d0_1           = wmma_iu8_w16(a00, b0, d0_1);
+                d0_1           = wmma_iu8_w16(a01, b1, d0_1);
+                d1_1           = wmma_iu8_w16(a10, b0, d1_1);
+                d1_1           = wmma_iu8_w16(a11, b1, d1_1);
             }
         }
-#pragma unroll
-        for (uint32_t t = 0u; t < kNT; ++t) {
-            const float sc = s_hsc[buf][t * 16u + l_idx];
+        {
+            const float sc0 = s_hsc[buf][l_idx];
+            const float sc1 = s_hsc[buf][16u + l_idx];
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
-                acc0[t][e] = fmaf(static_cast<float>(d0[t][e]), sc, acc0[t][e]);
-                acc1[t][e] = fmaf(static_cast<float>(d1[t][e]), sc, acc1[t][e]);
+                acc0_0[e] = fmaf(static_cast<float>(d0_0[e]), sc0, acc0_0[e]);
+                acc1_0[e] = fmaf(static_cast<float>(d1_0[e]), sc0, acc1_0[e]);
+                acc0_1[e] = fmaf(static_cast<float>(d0_1[e]), sc1, acc0_1[e]);
+                acc1_1[e] = fmaf(static_cast<float>(d1_1[e]), sc1, acc1_1[e]);
             }
         }
     };
@@ -22861,29 +22870,28 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
         a[4] *= sb.x; a[5] *= sb.y; a[6] *= sb.z; a[7] *= sb.w;
         store_silu8(dst, a);
     };
-#pragma unroll
-    for (uint32_t t = 0u; t < kNT; ++t) {
-        const uint32_t tm = t * 16u + l_idx;
-        if (tm < m_valid) {
-            float* dp = d_out + uint64_t(t0 + tm) * kSp2HcCount * 64u;
-            scale_silu(acc0[t], ws0a, ws0b, dp + r_t0 + h_hlf * 8u);
-            scale_silu(acc1[t], ws1a, ws1b, dp + r_t1 + h_hlf * 8u);
-        }
+    if (l_idx < m_valid) {
+        float* dp = d_out + uint64_t(t0 + l_idx) * kSp2HcCount * 64u;
+        scale_silu(acc0_0, ws0a, ws0b, dp + r_t0 + h_hlf * 8u);
+        scale_silu(acc1_0, ws1a, ws1b, dp + r_t1 + h_hlf * 8u);
+    }
+    if (16u + l_idx < m_valid) {
+        float* dp = d_out + uint64_t(t0 + 16u + l_idx) * kSp2HcCount * 64u;
+        scale_silu(acc0_1, ws0a, ws0b, dp + r_t0 + h_hlf * 8u);
+        scale_silu(acc1_1, ws1a, ws1b, dp + r_t1 + h_hlf * 8u);
     }
 
     if constexpr (kWithInj) {
         if (inj_out != nullptr) {
-#pragma unroll
-            for (uint32_t pp = 0u; pp < kNT; ++pp) {
-                const uint32_t tm = pp * 16u + tr;
-                auto           g16_sum = [](float v) __attribute__((always_inline)) {
-                    v = group8_sum(v);
-                    return v + __shfl_xor(v, 8, 32);
-                };
-                const float s0 = g16_sum(ia0[pp]);
-                const float s1 = g16_sum(ia1[pp]);
-                const float s2 = g16_sum(ia2[pp]);
-                const float s3 = g16_sum(ia3[pp]);
+            auto g16_sum = [](float v) __attribute__((always_inline)) {
+                v = group8_sum(v);
+                return v + __shfl_xor(v, 8, 32);
+            };
+            auto emit_inj = [&](uint32_t tm, float v0, float v1, float v2, float v3) __attribute__((always_inline)) {
+                const float s0 = g16_sum(v0);
+                const float s1 = g16_sum(v1);
+                const float s2 = g16_sum(v2);
+                const float s3 = g16_sum(v3);
                 if (gq == 0u && tm < m_valid) {
                     float* ip = inj_out + uint64_t(t0 + tm) * 4u;
                     ip[0]     = 2.0f * sigmoid_f32(s0 * 0.25f);
@@ -22891,7 +22899,9 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
                     ip[2]     = 2.0f * sigmoid_f32(s2 * 0.25f);
                     ip[3]     = 2.0f * sigmoid_f32(s3 * 0.25f);
                 }
-            }
+            };
+            emit_inj(tr, ia0_0, ia1_0, ia2_0, ia3_0);
+            emit_inj(16u + tr, ia0_1, ia1_1, ia2_1, ia3_1);
         }
     }
 }
