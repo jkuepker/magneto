@@ -22702,7 +22702,7 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_inject_rinv_sp2(
 // Planar INT8 WMMA down (+ exact F32 inj when kWithInj): BM = 32, BN = 256, BK = 128, 256 threads (8 waves).
 // Reads h_planar[s * plane_stride + r * 2176 + d] directly (MALL-hot), zero spills, LDS-only barriers.
 template <bool kWithInj>
-__global__ __launch_bounds__(kThreads, 1) void k_hc_planar_down_wmma_i8_sp2(
+__global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
     const uint16_t* __restrict__ h_planar, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
     const float* __restrict__ w_down_s, [[maybe_unused]] const uint16_t* __restrict__ w_inj,
     const float* __restrict__ r_inv, float* __restrict__ d_out, [[maybe_unused]] float* __restrict__ inj_out,
@@ -22733,7 +22733,6 @@ __global__ __launch_bounds__(kThreads, 1) void k_hc_planar_down_wmma_i8_sp2(
     }
     q4_lds_barrier();
 
-    const uint4 z4   = make_uint4(0u, 0u, 0u, 0u);
     const v8f32 z8   = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     // Each of the 8 waves owns 2 contiguous 16-row W_down tiles: rows [wid*32 .. wid*32+31].
     const uint32_t r_t0 = wid * 32u;
@@ -22764,9 +22763,10 @@ __global__ __launch_bounds__(kThreads, 1) void k_hc_planar_down_wmma_i8_sp2(
 #pragma unroll
         for (uint32_t pp = 0u; pp < kNT; ++pp) {
             const uint32_t tm = pp * 16u + tr;
-            const uint4    hv = tm < m_valid
-                                    ? *reinterpret_cast<const uint4*>(hs + uint64_t(t0 + tm) * kSp2PlanarRowStride)
-                                    : z4;
+            uint4 hv = make_uint4(0u, 0u, 0u, 0u);
+            if (tm < m_valid) {
+                hv = *reinterpret_cast<const uint4*>(hs + uint64_t(t0 + tm) * kSp2PlanarRowStride);
+            }
             float4 x0, x1;
             hc_hn8(hv, nw, s_rinv[tm][s], x0, x1);
             if constexpr (kWithInj) {
