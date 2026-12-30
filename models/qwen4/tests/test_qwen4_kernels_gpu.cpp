@@ -39,6 +39,7 @@
 #include "magneto/fitq.hpp"
 #include "qwen4/weights_fitq.hpp"
 
+#include "armature/kv_quant.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/types.hpp"
 #include "qwen4_prefix_cache.hpp"
@@ -10794,6 +10795,358 @@ void test_hc_int8_w32_12_8_property() {
 #include "test_p33_mhc_wmma_dec.inc"
 #include "test_p33_fitq_moe_dec.inc"
 
+// ============================================================================
+// [Wave 8] Qwen4 GPU WHT-128 K8/V4 KV cache oracle (`--kv-dtype wht-q4`)
+//   1. Byte-for-byte KV pack parity vs `armature::cache::WhtKvCodec(K8V4)` on head_dim=256
+//      (including non-zero RMSNorm + RoPE-64, multiple KV heads, multiple pages, zero rows,
+//      subnormal FP16 scales, and huge inputs saturating FP16 scales at 65504.0f = 0x7BFF).
+//   2. Attention oracle vs FP32 CPU reference on unquantized BF16 K/V (`rel_l2 < 3e-2`, 0 nonfinite),
+//      plus `R=1 == R=16` 0-bit rows-exact parity, dense==sparse exact parity, and P22 fusion parity.
+// ============================================================================
+void test_qwen4_wht_q4_kv_gpu() {
+    std::printf("[w8-qwen4-wht-q4] GPU WHT-128 K8/V4 KV pack & attention oracle\n");
+    Rng rng(0x57485434ULL);
+
+    const uint32_t hd          = kQ4GqaHeadDim;  // 256
+    const uint32_t nkv         = 2u;
+    const uint32_t nq          = 16u;
+    const uint32_t page_tokens = 16u;
+    const uint32_t L           = 320u;           // 20 pages (> 256 -> exercises multi-split Split-K + single-split!)
+    const uint32_t max_pages   = L / page_tokens;
+
+    GqaDims gd;
+    gd.num_q_heads  = nq;
+    gd.num_kv_heads = nkv;
+    gd.head_dim     = hd;
+    gd.rotary_dim   = kQ4RotaryDim;
+    gd.rope_theta   = kQ4RopeTheta;
+
+    // Scrambled physical page table for slot 0 to catch any page-indexing bugs.
+    std::vector<int32_t> pt(max_pages);
+    for (uint32_t p = 0; p < max_pages; ++p) pt[p] = static_cast<int32_t>((p * 7u + 3u) % max_pages);
+    DeviceBuffer d_pt = dup(pt);
+
+    // 1. Generate L tokens of (qg, k_raw, v_raw) + norm weights, injecting corner cases in early tokens:
+    //    t=0: all zeros; t=1: huge values (> 1e6 -> saturate FP16 scale at 65504.0f); t=2: tiny values (subnormal scales).
+    std::vector<uint16_t> h_qg(size_t(L) * nq * 2u * hd);
+    std::vector<uint16_t> h_kr = rand_bf16(rng, size_t(L) * nkv * hd, 1.5);
+    std::vector<uint16_t> h_vr = rand_bf16(rng, size_t(L) * nkv * hd, 1.2);
+    for (size_t i = 0; i < h_qg.size(); ++i) h_qg[i] = f2b(static_cast<float>(rng.gauss() * 1.1));
+    std::vector<uint16_t> h_qnw = rand_bf16(rng, hd, 0.25);
+    std::vector<uint16_t> h_knw = rand_bf16(rng, hd, 0.25);
+
+    // Corner cases for pack parity (tokens 0..2, tested separately before full attention):
+    std::vector<uint16_t> h_kr_edge = rand_bf16(rng, size_t(4u) * nkv * hd, 1.5);
+    std::vector<uint16_t> h_vr_edge = rand_bf16(rng, size_t(4u) * nkv * hd, 1.2);
+    // t=0: all-zero K and V
+    std::fill_n(h_kr_edge.begin(), size_t(nkv) * hd, uint16_t(0u));
+    std::fill_n(h_vr_edge.begin(), size_t(nkv) * hd, uint16_t(0u));
+    // t=1: huge V (> 65504 * 7 -> FP16 scale saturates at 0x7BFF)
+    for (uint32_t i = 0; i < nkv * hd; ++i) {
+        h_vr_edge[size_t(1u) * nkv * hd + i] = f2b((i & 1u) ? 1.0e7f : -1.0e7f);
+    }
+    // t=2: tiny V (~1e-6 -> FP16 subnormal scale)
+    for (uint32_t i = 0; i < nkv * hd; ++i) {
+        h_vr_edge[size_t(2u) * nkv * hd + i] = f2b(static_cast<float>(rng.gauss() * 1.0e-6));
+    }
+
+    auto build_kv_bf16 = [&](uint32_t num_pg, DeviceBuffer& dk, DeviceBuffer& dv) -> PagedKvView {
+        const uint64_t ps = uint64_t(page_tokens) * nkv * hd * 2u;
+        dk                = dalloc(uint64_t(num_pg) * ps, true);
+        dv                = dalloc(uint64_t(num_pg) * ps, true);
+        PagedKvView kv;
+        kv.k                 = dk.view();
+        kv.v                 = dv.view();
+        kv.page_stride_bytes = ps;
+        kv.page_tokens       = page_tokens;
+        kv.page_table        = d_pt.view();
+        kv.max_pages         = max_pages;
+        return kv;
+    };
+
+    auto build_kv_wht = [&](uint32_t num_pg, DeviceBuffer& dk, DeviceBuffer& dv, DeviceBuffer& dks,
+                            DeviceBuffer& dvs) -> PagedKvView {
+        const uint64_t k_ps  = uint64_t(page_tokens) * nkv * hd;
+        const uint64_t v_ps  = uint64_t(page_tokens) * nkv * (hd / 2u);
+        const uint64_t ks_ps = q4_align256(uint64_t(page_tokens) * nkv * (hd / 16u) * 2u);
+        const uint64_t vs_ps = q4_align256(uint64_t(page_tokens) * nkv * (hd / 32u) * 2u);
+        dk                   = dalloc(uint64_t(num_pg) * k_ps, true);
+        dv                   = dalloc(uint64_t(num_pg) * v_ps, true);
+        dks                  = dalloc(uint64_t(num_pg) * ks_ps, true);
+        dvs                  = dalloc(uint64_t(num_pg) * vs_ps, true);
+        PagedKvView kv;
+        kv.k                         = dk.view();
+        kv.v                         = dv.view();
+        kv.page_stride_bytes         = k_ps;
+        kv.v_page_stride_bytes       = v_ps;
+        kv.page_tokens               = page_tokens;
+        kv.page_table                = d_pt.view();
+        kv.max_pages                 = max_pages;
+        kv.k_scales                  = dks.view();
+        kv.v_scales                  = dvs.view();
+        kv.scale_page_stride_bytes   = ks_ps;
+        kv.v_scale_page_stride_bytes = vs_ps;
+        kv.kv_wht_q4                 = true;
+        return kv;
+    };
+
+    // ---- (1) Byte-for-byte pack parity vs armature::cache::WhtKvCodec(K8V4) ----
+    {
+        const uint32_t       Te = 4u;
+        std::vector<int32_t> pos_e{0, 17, 35, 63};
+        std::vector<int32_t> slot_e(Te, 0);
+        DeviceBuffer         d_pos = dup(pos_e), d_slot = dup(slot_e);
+        Q4Batch              b{};
+        b.num_tokens = Te;
+        b.tok_pos    = d_pos.view();
+        b.tok_slot   = d_slot.view();
+
+        DeviceBuffer d_qg = dup(std::vector<uint16_t>(h_qg.begin(), h_qg.begin() + ptrdiff_t(size_t(Te) * nq * 2u * hd)));
+        DeviceBuffer d_kr = dup(h_kr_edge), d_vr = dup(h_vr_edge);
+        DeviceBuffer d_qnw = dup(h_qnw), d_knw = dup(h_knw);
+        DeviceBuffer d_q0 = dalloc(size_t(Te) * nq * hd * 2u), d_g0 = dalloc(size_t(Te) * nq * hd * 2u);
+        DeviceBuffer d_q1 = dalloc(size_t(Te) * nq * hd * 2u), d_g1 = dalloc(size_t(Te) * nq * hd * 2u);
+
+        DeviceBuffer bk, bv, wk, wv, wks, wvs;
+        PagedKvView  kv_bf  = build_kv_bf16(max_pages, bk, bv);
+        PagedKvView  kv_wht = build_kv_wht(max_pages, wk, wv, wks, wvs);
+
+        CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b, gd, d_qg.view(), d_kr.view(), d_vr.view(), d_qnw.view(),
+                                              d_knw.view(), kv_bf, d_q0.view(), d_g0.view()));
+        CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b, gd, d_qg.view(), d_kr.view(), d_vr.view(), d_qnw.view(),
+                                              d_knw.view(), kv_wht, d_q1.view(), d_g1.view()));
+        sync();
+
+        // q_out and gate_out must be 0-bit identical between BF16 and WHT-Q4!
+        CHECK(dl<uint16_t>(d_q0.view(), size_t(Te) * nq * hd) == dl<uint16_t>(d_q1.view(), size_t(Te) * nq * hd));
+        CHECK(dl<uint16_t>(d_g0.view(), size_t(Te) * nq * hd) == dl<uint16_t>(d_g1.view(), size_t(Te) * nq * hd));
+
+        const auto h_bk  = dl<uint16_t>(bk.view(), bk.size() / 2u);
+        const auto h_bv  = dl<uint16_t>(bv.view(), bv.size() / 2u);
+        const auto h_wk  = dl<uint8_t>(wk.view(), wk.size());
+        const auto h_wv  = dl<uint8_t>(wv.view(), wv.size());
+        const auto h_wks = dl<uint16_t>(wks.view(), wks.size() / 2u);
+        const auto h_wvs = dl<uint16_t>(wvs.view(), wvs.size() / 2u);
+
+        const armature::cache::WhtKvCodec codec(armature::cache::WhtKvFormat::K8V4);
+        CHECK(codec.key_row_bytes(hd) == 288u);
+        CHECK(codec.value_row_bytes(hd) == 144u);
+
+        uint64_t k_mismatches = 0u, v_mismatches = 0u;
+        for (uint32_t t = 0; t < Te; ++t) {
+            const uint32_t pos  = static_cast<uint32_t>(pos_e[t]);
+            const uint32_t page = static_cast<uint32_t>(pt[pos / page_tokens]);
+            const uint32_t row  = pos % page_tokens;
+            for (uint32_t h = 0; h < nkv; ++h) {
+                const uint64_t ri = uint64_t(row) * nkv + h;
+                std::vector<float> kf(hd), vf(hd);
+                const uint64_t     bf_off = (uint64_t(page) * kv_bf.page_stride_bytes) / 2u + ri * hd;
+                for (uint32_t d = 0; d < hd; ++d) {
+                    kf[d] = b2f(h_bk[bf_off + d]);
+                    vf[d] = b2f(h_bv[bf_off + d]);
+                }
+                std::vector<uint8_t> ref_k(codec.key_row_bytes(hd)), ref_v(codec.value_row_bytes(hd));
+                CHECK_OK(codec.encode_key(kf, ref_k));
+                CHECK_OK(codec.encode_value(vf, ref_v));
+
+                std::vector<uint8_t> got_k(288u), got_v(144u);
+                const uint64_t       k_off = uint64_t(page) * kv_wht.page_stride_bytes + ri * hd;
+                const uint64_t       v_off = uint64_t(page) * kv_wht.v_page_stride_bytes + ri * (hd / 2u);
+                const uint64_t       ks_i  = uint64_t(page) * (kv_wht.scale_page_stride_bytes / 2u) + ri * 16u;
+                const uint64_t       vs_i  = uint64_t(page) * (kv_wht.v_scale_page_stride_bytes / 2u) + ri * 8u;
+                std::memcpy(got_k.data(), h_wk.data() + k_off, hd);
+                std::memcpy(got_k.data() + hd, h_wks.data() + ks_i, 32u);
+                std::memcpy(got_v.data(), h_wv.data() + v_off, hd / 2u);
+                std::memcpy(got_v.data() + hd / 2u, h_wvs.data() + vs_i, 16u);
+
+                for (size_t i = 0; i < ref_k.size(); ++i) k_mismatches += (got_k[i] != ref_k[i]) ? 1u : 0u;
+                for (size_t i = 0; i < ref_v.size(); ++i) v_mismatches += (got_v[i] != ref_v[i]) ? 1u : 0u;
+                if (t == 1u) {
+                    // Huge V input must saturate every FP16 scale at 0x7BFF (65504.0f), never Inf/NaN.
+                    for (uint32_t b_i = 0; b_i < 8u; ++b_i) CHECK(h_wvs[vs_i + b_i] == 0x7BFFu);
+                }
+            }
+        }
+        CHECK(k_mismatches == 0u);
+        CHECK(v_mismatches == 0u);
+        std::printf("  ok   WHT-128 K8/V4 pack byte-for-byte vs WhtKvCodec(K8V4): k_bad=%llu v_bad=%llu\n",
+                    (unsigned long long)k_mismatches, (unsigned long long)v_mismatches);
+    }
+
+    // ---- (2) Attention accuracy vs FP32 ref + R=1 == R=16 0-bit rows_exact + dense==sparse + P22 fuse ----
+    {
+        std::vector<int32_t> pos_all(L), slot_all(L, 0), cu_all{0, static_cast<int32_t>(L)};
+        std::iota(pos_all.begin(), pos_all.end(), 0);
+        DeviceBuffer d_pos = dup(pos_all), d_slot = dup(slot_all), d_cu = dup(cu_all);
+        Q4Batch      b_all{};
+        b_all.num_tokens = L;
+        b_all.num_seqs   = 1u;
+        b_all.tok_pos    = d_pos.view();
+        b_all.tok_slot   = d_slot.view();
+        b_all.cu_seqlens = d_cu.view();
+
+        DeviceBuffer d_qg = dup(h_qg), d_kr = dup(h_kr), d_vr = dup(h_vr);
+        DeviceBuffer d_qnw = dup(h_qnw), d_knw = dup(h_knw);
+        DeviceBuffer d_q = dalloc(size_t(L) * nq * hd * 2u), d_g = dalloc(size_t(L) * nq * hd * 2u);
+        DeviceBuffer d_q2 = dalloc(size_t(L) * nq * hd * 2u), d_g2 = dalloc(size_t(L) * nq * hd * 2u);
+
+        DeviceBuffer bk, bv, wk, wv, wks, wvs;
+        PagedKvView  kv_bf  = build_kv_bf16(max_pages, bk, bv);
+        PagedKvView  kv_wht = build_kv_wht(max_pages, wk, wv, wks, wvs);
+
+        CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_all, gd, d_qg.view(), d_kr.view(), d_vr.view(), d_qnw.view(),
+                                              d_knw.view(), kv_bf, d_q.view(), d_g.view()));
+        CHECK_OK(launch_gqa_split_q_gate_rope(*gpu.st, b_all, gd, d_qg.view(), d_kr.view(), d_vr.view(), d_qnw.view(),
+                                              d_knw.view(), kv_wht, d_q2.view(), d_g2.view()));
+        sync();
+
+        // Download exact post-RoPE BF16 Q, gate, K, V for CPU FP32 reference.
+        const auto h_q  = dl<uint16_t>(d_q.view(), size_t(L) * nq * hd);
+        const auto h_gt = dl<uint16_t>(d_g.view(), size_t(L) * nq * hd);
+        const auto h_bk = dl<uint16_t>(bk.view(), bk.size() / 2u);
+        const auto h_bv = dl<uint16_t>(bv.view(), bv.size() / 2u);
+
+        // Pick 16 query positions spanning both single-split (<256) and multi-split (>=256) regimes.
+        constexpr uint32_t R = 16u;
+        std::vector<int32_t> qpos{0, 1, 15, 16, 31, 63, 127, 255, 256, 257, 270, 287, 300, 310, 318, 319};
+        std::vector<int32_t> qslot(R, 0), qcu{0, int32_t(R)};
+        std::vector<uint16_t> h_qr(size_t(R) * nq * hd), h_gr(size_t(R) * nq * hd);
+        for (uint32_t r = 0; r < R; ++r) {
+            const size_t src = size_t(qpos[r]) * nq * hd;
+            std::copy_n(h_q.begin() + ptrdiff_t(src), size_t(nq) * hd, h_qr.begin() + ptrdiff_t(size_t(r) * nq * hd));
+            std::copy_n(h_gt.begin() + ptrdiff_t(src), size_t(nq) * hd, h_gr.begin() + ptrdiff_t(size_t(r) * nq * hd));
+        }
+
+        // FP32 CPU reference on unquantized BF16 K/V for all 16 query rows.
+        std::vector<float> cpu_ref(size_t(R) * nq * hd, 0.0f);
+        const uint32_t     ratio = nq / nkv;
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint32_t pos = static_cast<uint32_t>(qpos[r]);
+            for (uint32_t hq = 0; hq < nq; ++hq) {
+                const uint32_t kvh = hq / ratio;
+                const uint16_t* qp = h_qr.data() + (size_t(r) * nq + hq) * hd;
+                const uint16_t* gp = h_gr.data() + (size_t(r) * nq + hq) * hd;
+                std::vector<float> sc(pos + 1u, 0.0f);
+                float              mx = -std::numeric_limits<float>::infinity();
+                for (uint32_t j = 0; j <= pos; ++j) {
+                    const uint32_t pg  = static_cast<uint32_t>(pt[j / page_tokens]);
+                    const uint64_t ri  = uint64_t(j % page_tokens) * nkv + kvh;
+                    const uint64_t off = (uint64_t(pg) * kv_bf.page_stride_bytes) / 2u + ri * hd;
+                    float          dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot += b2f(qp[d]) * b2f(h_bk[off + d]);
+                    sc[j] = dot * 0.0625f;
+                    mx    = std::max(mx, sc[j]);
+                }
+                float sum = 0.0f;
+                for (uint32_t j = 0; j <= pos; ++j) {
+                    sc[j] = std::exp(sc[j] - mx);
+                    sum += sc[j];
+                }
+                float* dst = cpu_ref.data() + (size_t(r) * nq + hq) * hd;
+                for (uint32_t j = 0; j <= pos; ++j) {
+                    const float    w   = sc[j] / sum;
+                    const uint32_t pg  = static_cast<uint32_t>(pt[j / page_tokens]);
+                    const uint64_t ri  = uint64_t(j % page_tokens) * nkv + kvh;
+                    const uint64_t off = (uint64_t(pg) * kv_bf.page_stride_bytes) / 2u + ri * hd;
+                    for (uint32_t d = 0; d < hd; ++d) dst[d] += w * b2f(h_bv[off + d]);
+                }
+                for (uint32_t d = 0; d < hd; ++d) {
+                    const float g = b2f(gp[d]);
+                    dst[d] *= 1.0f / (1.0f + std::exp(-g));
+                }
+            }
+        }
+
+        DeviceBuffer d_qr = dup(h_qr), d_gr = dup(h_gr), d_qpos = dup(qpos), d_qslot = dup(qslot), d_qcu = dup(qcu);
+        DeviceBuffer d_ws       = dalloc(gqa_attn_workspace_bytes(R, gd));
+        DeviceBuffer d_out_r16  = dalloc(size_t(R) * nq * hd * 2u);
+        DeviceBuffer d_out_pf   = dalloc(size_t(R) * nq * hd * 2u);
+        DeviceBuffer d_out_ref  = dalloc(size_t(R) * nq * hd * 2u);
+        DeviceBuffer d_out_unf  = dalloc(size_t(R) * nq * hd * 2u);
+        DeviceBuffer d_out_sp   = dalloc(size_t(R) * nq * hd * 2u);
+
+        Q4Batch br{};
+        br.num_tokens = R;
+        br.num_seqs   = 1u;
+        br.tok_pos    = d_qpos.view();
+        br.tok_slot   = d_qslot.view();
+        br.cu_seqlens = d_qcu.view();
+
+        // Fused P22 (default) dense R=16 (`rows_exact = true` and `rows_exact = false`) + serial ref.
+        qwen4_gqa_set_decode_fuse_p22_override_for_test(1);
+        CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, br, gd, d_qr.view(), d_gr.view(), kv_wht, d_out_r16.view(),
+                                            d_ws.view(), /*rows_exact=*/true));
+        CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, br, gd, d_qr.view(), d_gr.view(), kv_wht, d_out_pf.view(),
+                                            d_ws.view(), /*rows_exact=*/false));
+        CHECK_OK(launch_gqa_dense_attn_gate_ref(*gpu.st, br, gd, d_qr.view(), d_gr.view(), kv_wht, d_out_ref.view()));
+
+        // Unfused P22=0 dense R=16: must be 0-bit identical to fused P22=1!
+        qwen4_gqa_set_decode_fuse_p22_override_for_test(0);
+        CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, br, gd, d_qr.view(), d_gr.view(), kv_wht, d_out_unf.view(),
+                                            d_ws.view(), /*rows_exact=*/true));
+        qwen4_gqa_set_decode_fuse_p22_override_for_test(-1);
+
+        // Exact-dense explicit list through `launch_gqa_paged_attn_gate`: must be 0-bit identical to dense!
+        const uint32_t       sel_stride = L;
+        std::vector<int32_t> h_sel(size_t(R) * sel_stride, 0), h_cnt(R, 0);
+        for (uint32_t r = 0; r < R; ++r) {
+            h_cnt[r] = qpos[r] + 1;
+            for (int32_t j = 0; j < h_cnt[r]; ++j) h_sel[size_t(r) * sel_stride + size_t(j)] = j;
+        }
+        DeviceBuffer d_sel = dup(h_sel), d_cnt = dup(h_cnt);
+        CHECK_OK(launch_gqa_paged_attn_gate(*gpu.st, br, gd, d_qr.view(), d_gr.view(), kv_wht, d_sel.view(),
+                                            d_cnt.view(), sel_stride, d_out_sp.view(), d_ws.view(), /*rows_exact=*/true));
+        sync();
+
+        const auto o_r16 = dl<uint16_t>(d_out_r16.view(), size_t(R) * nq * hd);
+        const auto o_pf  = dl<uint16_t>(d_out_pf.view(), size_t(R) * nq * hd);
+        const auto o_ref = dl<uint16_t>(d_out_ref.view(), size_t(R) * nq * hd);
+        const auto o_unf = dl<uint16_t>(d_out_unf.view(), size_t(R) * nq * hd);
+        const auto o_sp  = dl<uint16_t>(d_out_sp.view(), size_t(R) * nq * hd);
+
+        CHECK(o_r16 == o_pf);
+        CHECK(o_r16 == o_unf);
+        CHECK(o_r16 == o_sp);
+
+        // R=1 vs R=16 0-bit rows-exact parity for every row!
+        DeviceBuffer d_out_r1 = dalloc(size_t(nq) * hd * 2u);
+        for (uint32_t r = 0; r < R; ++r) {
+            Q4Batch b1{};
+            b1.num_tokens = 1u;
+            b1.tok_pos    = d_qpos.view(uint64_t(r) * 4u, 4u);
+            b1.tok_slot   = d_qslot.view(uint64_t(r) * 4u, 4u);
+            const uint64_t row_b = uint64_t(nq) * hd * 2u;
+            CHECK_OK(launch_gqa_dense_attn_gate(*gpu.st, b1, gd, d_qr.view(uint64_t(r) * row_b, row_b),
+                                                d_gr.view(uint64_t(r) * row_b, row_b), kv_wht, d_out_r1.view(),
+                                                d_ws.view(), /*rows_exact=*/true));
+            sync();
+            const auto o1 = dl<uint16_t>(d_out_r1.view(), size_t(nq) * hd);
+            for (size_t i = 0; i < o1.size(); ++i) {
+                CHECK(o1[i] == o_r16[size_t(r) * nq * hd + i]);
+            }
+        }
+
+        // Non-finite check + rel_l2 vs FP32 unquantized BF16 reference (< 3e-2).
+        uint64_t           nonfinite = 0u;
+        std::vector<float> f_r16(o_r16.size()), f_ref(o_ref.size());
+        for (size_t i = 0; i < o_r16.size(); ++i) {
+            f_r16[i] = b2f(o_r16[i]);
+            f_ref[i] = b2f(o_ref[i]);
+            if (!std::isfinite(f_r16[i]) || !std::isfinite(f_ref[i])) ++nonfinite;
+        }
+        const double err_split = rel_l2(f_r16.data(), cpu_ref.data(), cpu_ref.size());
+        const double err_ref   = rel_l2(f_ref.data(), cpu_ref.data(), cpu_ref.size());
+        const double err_sr    = rel_l2(f_r16.data(), f_ref.data(), f_ref.size());
+        CHECK(nonfinite == 0u);
+        CHECK(err_split < 3.0e-2);
+        CHECK(err_ref < 3.0e-2);
+        CHECK(err_sr < 2.0e-3);
+        std::printf("  ok   WHT-128 K8/V4 attn rel_l2(split vs fp32)=%.4e rel_l2(ref vs fp32)=%.4e "
+                    "rel_l2(split vs ref)=%.4e nonfinite=%llu R=1==R=16 0-bit PASS\n",
+                    err_split, err_ref, err_sr, (unsigned long long)nonfinite);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -11202,6 +11555,7 @@ int main() {
     }
 
     if (g_failures == 0) test_qwen4_mhc_fitq2_p33(*gpu.dev);
+    test_qwen4_wht_q4_kv_gpu();
 
     gpu.stage.reset();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

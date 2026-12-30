@@ -329,6 +329,131 @@ void ncw4_chain_graph_case(std::vector<Gpu*> gpus, const HostModel& M, const Nem
     std::printf("  tp=%u mtp_forward_chain(depth 3) vs sequential mtp_forward: %u / %u cases bitwise identical\n", tp,
                 matched, cases);
 
+    // [nc-w8-embed-host-chain] Zero-copy host_embed mtp_forward_chain vs VRAM embed_host=false (0-bit identical,
+    // both eager 1st run and HipGraph replay 2nd run) + MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN=1 rollback check.
+    {
+        auto host_emb = std::make_shared<std::vector<uint16_t>>();
+        const HT& emb_t = M.at(std::string(NcNames::kEmbed));
+        host_emb->resize(emb_t.f.size());
+        for (size_t i = 0; i < emb_t.f.size(); ++i) (*host_emb)[i] = f2bf(emb_t.f[i]);
+
+        std::vector<NemoChonkRankViews> eh_views(tp);
+        for (uint32_t r = 0; r < tp; ++r) {
+            ST(bind_uploaded(*gpus[r], tp == 1u ? M : shard(M, D, r), D, tp, false, &eh_views[r]));
+            eh_views[r].embed      = DeviceView{};
+            eh_views[r].host_embed = host_emb;
+        }
+        NemoChonkGraphOptions eho = o;
+        eho.embed_host            = true;
+        std::unique_ptr<NemoChonkGraph> eh_graph;
+        ST(NemoChonkGraph::create(eho, D, std::span<HipDevice* const>(devs.data(), devs.size()), std::move(eh_views),
+                                  {}, &eh_graph));
+        NemoChonkStatePool& eh_pool = eh_graph->state_pool();
+
+        auto run_eh = [&](uint32_t S, uint32_t n0, std::vector<int32_t>* out) {
+            out->assign(size_t(K) * S, -1);
+            std::vector<uint32_t> slots(S);
+            for (uint32_t i = 0; i < S; ++i) ST(eh_pool.acquire_any_slot(&slots[i]));
+            std::vector<NcSeqInput> in(S);
+            std::vector<int32_t>    hoff(S);
+            int32_t                 off = 0;
+            for (uint32_t i = 0; i < S; ++i) {
+                in[i].slot   = slots[i];
+                in[i].tokens = std::span<const int32_t>(prompts[i].data(), prompts[i].size());
+                hoff[i]      = off;
+                off += int32_t(prompts[i].size());
+            }
+            NcForwardRequest fr;
+            fr.seqs = std::span<const NcSeqInput>(in.data(), in.size());
+            NcForwardResult res;
+            ST(eh_graph->forward(fr, &res));
+
+            std::vector<std::vector<int32_t>> pre_t(S), cat_t(S);
+            std::vector<NcMtpSeq>             pre(S), cat(S);
+            for (uint32_t i = 0; i < S; ++i) {
+                const std::vector<int32_t>& p     = prompts[i];
+                const uint32_t              P     = uint32_t(p.size());
+                const uint32_t              p0    = P - n0;
+                const int32_t               first = int32_t(3u + 5u * i);
+                pre_t[i].assign(p.begin() + 1, p.begin() + ptrdiff_t(p0) + 1);
+                for (uint32_t j = 0; j < n0; ++j) cat_t[i].push_back(p0 + j + 1u < P ? p[p0 + j + 1u] : first);
+                pre[i].slot = slots[i], pre[i].pos0 = 0, pre[i].h_row = hoff[i], pre[i].want_draft = false;
+                pre[i].tokens = std::span<const int32_t>(pre_t[i].data(), pre_t[i].size());
+                cat[i].slot = slots[i], cat[i].pos0 = p0, cat[i].h_row = hoff[i] + int32_t(p0), cat[i].want_draft = true;
+                cat[i].tokens = std::span<const int32_t>(cat_t[i].data(), cat_t[i].size());
+            }
+            NcMtpRequest         mr;
+            std::vector<int32_t> d(S, 0);
+            mr.seqs = std::span<const NcMtpSeq>(pre.data(), pre.size());
+            ST(eh_graph->mtp_forward(mr, d));
+            mr.seqs = std::span<const NcMtpSeq>(cat.data(), cat.size());
+            ST(eh_graph->mtp_forward_chain(mr, K, *out));
+            for (uint32_t i = 0; i < S; ++i) eh_pool.free_slot(slots[i]);
+        };
+
+        uint32_t eh_cases = 0, eh_matched = 0;
+        for (uint32_t S : {1u, 4u}) {
+            for (uint32_t n0 : {1u, 4u}) {
+                std::vector<int32_t> ref_vram, eh_eager, eh_replay;
+                run(S, n0, true, &ref_vram);
+                run_eh(S, n0, &eh_eager);
+                run_eh(S, n0, &eh_replay);   // HipGraph capture + replay
+                run_eh(S, n0, &eh_replay);   // second replay
+                CHECK(eh_eager == ref_vram,
+                      "tp=%u S=%u n0=%u: embed_host mtp_forward_chain (eager) != VRAM embed_host=false", tp, S, n0);
+                CHECK(eh_replay == ref_vram,
+                      "tp=%u S=%u n0=%u: embed_host mtp_forward_chain (HipGraph replay) != VRAM embed_host=false", tp,
+                      S, n0);
+                ++eh_cases;
+                eh_matched += (eh_eager == ref_vram && eh_replay == ref_vram) ? 1u : 0u;
+            }
+        }
+        std::printf("  tp=%u embed_host=1 mtp_forward_chain (eager + HipGraph replay) vs VRAM: %u / %u 0-bit identical\n",
+                    tp, eh_matched, eh_cases);
+        eh_graph.reset();
+
+        // Rollback check: MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN=1 must return Unsupported cleanly.
+        const char* prev_env = std::getenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN");
+        std::string saved    = prev_env ? prev_env : "";
+        const bool  had_env  = prev_env != nullptr;
+        ::setenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", "1", 1);
+        std::vector<NemoChonkRankViews> rb_views(tp);
+        for (uint32_t r = 0; r < tp; ++r) {
+            ST(bind_uploaded(*gpus[r], tp == 1u ? M : shard(M, D, r), D, tp, false, &rb_views[r]));
+            rb_views[r].embed      = DeviceView{};
+            rb_views[r].host_embed = host_emb;
+        }
+        std::unique_ptr<NemoChonkGraph> rb_graph;
+        ST(NemoChonkGraph::create(eho, D, std::span<HipDevice* const>(devs.data(), devs.size()), std::move(rb_views),
+                                  {}, &rb_graph));
+        if (had_env) ::setenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", saved.c_str(), 1);
+        else ::unsetenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN");
+
+        uint32_t rbs = 0;
+        ST(rb_graph->state_pool().acquire_any_slot(&rbs));
+        NcSeqInput rb_in;
+        rb_in.slot   = rbs;
+        rb_in.tokens = std::span<const int32_t>(prompts[0].data(), prompts[0].size());
+        NcForwardRequest rb_fr;
+        rb_fr.seqs = std::span<const NcSeqInput>(&rb_in, 1u);
+        NcForwardResult rb_res;
+        ST(rb_graph->forward(rb_fr, &rb_res));
+        const int32_t rb_tok = prompts[0][1];
+        NcMtpSeq      rb_m;
+        rb_m.slot   = rbs;
+        rb_m.pos0   = 0;
+        rb_m.tokens = std::span<const int32_t>(&rb_tok, 1u);
+        rb_m.h_row  = 0;
+        NcMtpRequest         rb_mr;
+        rb_mr.seqs = std::span<const NcMtpSeq>(&rb_m, 1u);
+        std::vector<int32_t> rb_out(K, -1);
+        const Status         rb_st = rb_graph->mtp_forward_chain(rb_mr, K, rb_out);
+        CHECK(rb_st.code == ErrorCode::Unsupported,
+              "tp=%u: MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN=1 expected Unsupported, got %d (%s)", tp, int(rb_st.code),
+              rb_st.message.c_str());
+        rb_graph->state_pool().free_slot(rbs);
+    }
+
     // API validation: out too small, chain_depth 0.
     {
         uint32_t s = 0;

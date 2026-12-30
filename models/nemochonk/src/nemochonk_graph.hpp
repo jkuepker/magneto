@@ -397,6 +397,9 @@ struct NemoChonkGraphOptions {
 
 // False when MAGNETO_NO_NC_ADAPTIVE_MTP=1: always draft the full depth, whatever the batch (pre-Wave-7 behaviour).
 bool nc_adaptive_mtp_enabled() noexcept;
+// False when MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN=1: rolls back `mtp_forward_chain` under `embed_host` to the
+// per-depth host embedding gather fallback (`ErrorCode::Unsupported`) for clean 1-by-1 A/B on tatooine.
+bool nc_w8_embed_host_chain_enabled() noexcept;
 
 // Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are

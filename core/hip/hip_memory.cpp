@@ -252,6 +252,92 @@ Status PinnedPool::create(uint64_t /*cap_bytes*/, std::unique_ptr<PinnedPool>* o
 #endif // MAGNETO_ENABLE_HIP
 
 // ============================================================================
+// HostMappedRegistration (RAII hipHostRegister / hipHostUnregister for zero-copy reads)
+// ============================================================================
+HostMappedRegistration::~HostMappedRegistration() {
+    reset();
+}
+
+HostMappedRegistration::HostMappedRegistration(HostMappedRegistration&& other) noexcept
+    : host_ptr_(std::exchange(other.host_ptr_, nullptr)),
+      size_(std::exchange(other.size_, 0)) {}
+
+HostMappedRegistration& HostMappedRegistration::operator=(HostMappedRegistration&& other) noexcept {
+    if (this != &other) {
+        reset();
+        host_ptr_ = std::exchange(other.host_ptr_, nullptr);
+        size_     = std::exchange(other.size_, 0);
+    }
+    return *this;
+}
+
+void HostMappedRegistration::reset() noexcept {
+    if (host_ptr_ != nullptr) {
+#ifdef MAGNETO_ENABLE_HIP
+        (void)hipHostUnregister(host_ptr_);
+#endif
+        host_ptr_ = nullptr;
+        size_     = 0;
+    } else {
+        size_ = 0;
+    }
+}
+
+Status HostMappedRegistration::register_host(const void* host_ptr, uint64_t bytes, HostMappedRegistration* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "HostMappedRegistration::register_host: out is null");
+    }
+    out->reset();
+    if (host_ptr == nullptr || bytes == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "HostMappedRegistration::register_host: null pointer or zero size");
+    }
+#ifdef MAGNETO_ENABLE_HIP
+    void* p = const_cast<void*>(host_ptr);
+    hipError_t err = hipHostRegister(p, static_cast<size_t>(bytes), hipHostRegisterMapped | hipHostRegisterPortable);
+    if (err == hipErrorInvalidValue || err == hipErrorNotSupported) {
+        (void)hipGetLastError();
+        err = hipHostRegister(p, static_cast<size_t>(bytes), hipHostRegisterMapped);
+    }
+    if (err != hipSuccess) {
+        return hip_detail::hip_status(err, "hipHostRegister");
+    }
+    out->host_ptr_ = p;
+    out->size_     = bytes;
+    return Status::Ok();
+#else
+    (void)host_ptr;
+    (void)bytes;
+    return hip_detail::unsupported_hip_status("HostMappedRegistration::register_host");
+#endif
+}
+
+Status HostMappedRegistration::device_view_for(int32_t device_id, DeviceView* out) const {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "HostMappedRegistration::device_view_for: out is null");
+    }
+    *out = DeviceView{};
+    if (!valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "HostMappedRegistration::device_view_for: registration not active");
+    }
+#ifdef MAGNETO_ENABLE_HIP
+    hip_detail::ScopedHipDevice dev_guard(device_id);
+    void* dev_ptr = nullptr;
+    hipError_t err = hipHostGetDevicePointer(&dev_ptr, host_ptr_, 0);
+    if (err != hipSuccess || dev_ptr == nullptr) {
+        if (err != hipSuccess) {
+            return hip_detail::hip_status(err, "hipHostGetDevicePointer");
+        }
+        return Status::Err(ErrorCode::BackendError, "hipHostGetDevicePointer returned null pointer");
+    }
+    *out = DeviceView{dev_ptr, size_};
+    return Status::Ok();
+#else
+    (void)device_id;
+    return hip_detail::unsupported_hip_status("HostMappedRegistration::device_view_for");
+#endif
+}
+
+// ============================================================================
 // DeviceArena (Static pre-allocated VRAM bump allocator, 256 B default align)
 // ============================================================================
 #ifdef MAGNETO_ENABLE_HIP

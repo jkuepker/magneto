@@ -1300,8 +1300,13 @@ Qwen4GraphOptions Qwen4GraphOptions::from_engine(const EngineConfig& e) {
         o.kv_q8  = true;
         o.kv_fp8 = false;
     }
-    if (e.kv_dtype == KVDtype::WHT_KQ8B16_VQ8B32 || e.kv_dtype == KVDtype::WHT_KQ8B16_VQ4B32) {
-        std::fprintf(stderr, "qwen4: WHT KV (--kv-dtype wht-q8 / wht-q4) is not implemented for qwen4; using %s KV\n",
+    if (const char* wht_env = std::getenv("MAGNETO_Q4_KV_WHT_Q4");
+        (wht_env != nullptr && wht_env[0] == '1') || e.kv_dtype == KVDtype::WHT_KQ8B16_VQ4B32) {
+        o.kv_wht_q4 = true;
+        o.kv_q8     = false;
+        o.kv_fp8    = false;
+    } else if (e.kv_dtype == KVDtype::WHT_KQ8B16_VQ8B32) {
+        std::fprintf(stderr, "qwen4: WHT-Q8 KV (--kv-dtype wht-q8) is not implemented for qwen4; using %s KV\n",
                      o.kv_q8 ? "q8" : (o.kv_fp8 ? "fp8" : "bf16"));
     }
     // The exact NVFP4 HeadScreen overflows its 64-candidate cap on Qwen4's BF16 lm_head and costs 1.2-2.3 ms vs
@@ -3604,6 +3609,7 @@ Status Qwen4Graph::init_state_pool() {
     sc.enable_snapshots   = opts_.enable_snapshots;
     sc.kv_fp8             = opts_.kv_fp8;
     sc.kv_q8              = opts_.kv_q8;
+    sc.kv_wht_q4          = opts_.kv_wht_q4;
     sc.dev_snapshots      = qwen4_dev_snapshots_from_env(std::getenv("MAGNETO_Q4_DEV_SNAP_LRU"), sc.dev_snapshots);
     if (Status s = Qwen4StateConfig::from_model(cfg_, opts_.tp, &sc); !s.ok()) return s;
     return Qwen4StatePool::create(sc, std::span<HipDevice* const>(devices_.data(), devices_.size()), &pool_);
@@ -8282,9 +8288,10 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
 
     uint16_t mask = 0;
     for (uint32_t row : logit_rows) mask = uint16_t(mask | (1u << row));
-    const HipGraphKey key = make_graph_key(mode, bp.ex.num_tokens, bp.ex.num_seqs, mask, bp.want_hc_states,
-                                           bp.ex.recurrent, mode == GraphMode::VerifyChain, bp.greedy_hs,
-                                           opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)), bp.ex.tree);
+    const uint8_t     kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
+    const HipGraphKey key    = make_graph_key(mode, bp.ex.num_tokens, bp.ex.num_seqs, mask, bp.want_hc_states,
+                                              bp.ex.recurrent, mode == GraphMode::VerifyChain, bp.greedy_hs,
+                                              kv_key, bp.ex.tree);
 
     // Replay: g0 on s0 and g1 on s1 back-to-back, BEFORE either stream is synchronized (the AllReduce device
     // seq counters / SYSTEM-scope flags are the only cross-rank sync; zero cross-device hipEvent nodes).
@@ -8407,9 +8414,9 @@ Status Qwen4Graph::run_mtp_draft_graphed(uint32_t B, const std::function<Status(
 
     // MtpDraft is a distinct GraphMode: it can never alias the 40-layer decode / verify keys. Rows = seqs = B; the head
     // always produces one logits row per sequence (mask = rows 0..B-1); no hc taps, recurrent exec, full-logits head.
-    const uint16_t     mask = uint16_t((1u << B) - 1u);
-    const HipGraphKey  key  = make_graph_key(GraphMode::MtpDraft, B, B, mask, false, true, false, false,
-                                          opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
+    const uint16_t    mask   = uint16_t((1u << B) - 1u);
+    const uint8_t     kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
+    const HipGraphKey key    = make_graph_key(GraphMode::MtpDraft, B, B, mask, false, true, false, false, kv_key);
 
     auto replay = [&](const PairedGraph& pg) -> Status {
         // [P21-W4] concurrent rank-1 submission (same contract as execute_sub_batch's replay).
@@ -8547,8 +8554,9 @@ Status Qwen4Graph::prewarm_graphs() {
                                                  : GraphMode::Custom);
         // Must match execute_sub_batch's key exactly (incl. the KV dtype), or this prewarm loop never sees its own
         // captured graph (count == 0) and re-runs the shape for nothing under MAGNETO_Q4_KV_FP8 / _Q8.
-        const HipGraphKey key = make_graph_key(mode, T, S, mask, want_hc, bp.ex.recurrent, verify, bp.greedy_hs,
-                                               opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)), tree);
+        const uint8_t     kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
+        const HipGraphKey key    = make_graph_key(mode, T, S, mask, want_hc, bp.ex.recurrent, verify, bp.greedy_hs,
+                                                  kv_key, tree);
         for (uint32_t i = 0; i < warm + 2u; ++i) {  // warmup eager step(s), capture (+ replay), then done
             if (graphs_.count(key) != 0u) break;
             if (auto it = graph_seen_.find(key); it != graph_seen_.end() && it->second == kGraphDisabled) break;

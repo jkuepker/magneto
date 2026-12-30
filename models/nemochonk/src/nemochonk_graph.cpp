@@ -754,6 +754,7 @@ Status bind_rank_views_from_weights(const NemoChonkDims& dims, const NemoChonkDe
 }
 
 bool nc_adaptive_mtp_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_ADAPTIVE_MTP", false); }
+bool nc_w8_embed_host_chain_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", false); }
 
 NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) {
     NemoChonkGraphOptions o;
@@ -1008,6 +1009,7 @@ struct NemoChonkGraph::Workspace {
     PinnedBuffer chain_host;                                          // D2H chain drafts
     PinnedBuffer stage;                                               // H2D step blob
     PinnedBuffer embed_stage;                                         // H2D host-gathered embeddings (embed_host only)
+    DeviceView   host_embed_dev;                                      // zero-copy mapped [V, dim] BF16 host table (embed_host chain)
     PinnedBuffer logits_host;                                         // D2H logits shard [rows_cap, V_local] F32
     PinnedBuffer am_host;                                             // D2H argmax rows (ids | vals)
     k_p2p::P2PAllReduceState ar;
@@ -1051,9 +1053,11 @@ struct NemoChonkGraph::Impl {
     bool     poisoned    = false;   // TP = 2 step failed mid-protocol (see forward)
 
     // Phase 2 Wave 1 state.
-    bool     gemv_on      = true;
-    bool     embed_host   = false;  // host-RAM tok_embeddings (gather + async H2D into x_embed)
-    bool     fuse_mix_moe = false;  // TP = 2 MoE blocks: one P2P AllReduce over [moe_y | mix_out]
+    bool     gemv_on             = true;
+    bool     embed_host          = false; // host-RAM tok_embeddings (gather + async H2D into x_embed)
+    bool     embed_host_chain_on = true;  // latched at init: !MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN
+    std::vector<HostMappedRegistration> host_embed_regs; // RAII hipHostRegister guards for zero-copy MTP chain reads
+    bool     fuse_mix_moe        = false; // TP = 2 MoE blocks: one P2P AllReduce over [moe_y | mix_out]
     bool     exact        = false;  // current step is rows-exact (every sequence <= kNcExactMaxRows tokens)
     // MTP
     bool     mtp_on            = false;
@@ -1453,7 +1457,7 @@ struct NemoChonkGraph::Impl {
                        const NcGemvSeg* extra, uint32_t n_extra);
     Status   moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done, const DeviceView& my);
     Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my);
-    Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows);
+    Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows, bool dev_host_embed = false);
     Status   mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts);
     Status   mtp_forward_chain(const NcMtpRequest& req, uint32_t chain_depth, std::span<int32_t> out_drafts_col_major);
     // Routed MoE latent rows of a T-token step: the T * latent elements IMMEDIATELY BEFORE mix_out inside `mixmoe`,
@@ -1750,6 +1754,43 @@ Status NemoChonkGraph::Impl::init_workspace() {
         NC_TRY(dev.alloc_pinned(uint64_t(rows_capp) * 2u * kI32, &w.am_host));
         NC_TRY(stream(r).synchronize());
         ws_bytes = total;
+    }
+    // [nc-w8-embed-host-chain] Zero-copy map `host_embed` into each rank's GPU address space so `mtp_forward_chain`
+    // can gather drafted token rows directly inside a captured HipGraph (0 B extra VRAM, 0 host syncs, 0 AllReduce).
+    // If registration fails on a restricted/non-HMM host, fall back gracefully to the per-depth host gather path.
+    if (embed_host && embed_host_chain_on) {
+        Status map_st = Status::Ok();
+        for (uint32_t r = 0; r < t && map_st.ok(); ++r) {
+            const auto& vec = g.views_[r].host_embed;
+            if (!vec || vec->empty()) {
+                map_st = bad("embed_host mapping: empty host_embed");
+                break;
+            }
+            const void*    ptr   = vec->data();
+            const uint64_t bytes = uint64_t(vec->size()) * sizeof(uint16_t);
+            const HostMappedRegistration* reg = nullptr;
+            if (r > 0u && ptr == g.views_[0].host_embed->data() && !host_embed_regs.empty()) {
+                reg = &host_embed_regs[0];
+            } else {
+                HostMappedRegistration nr;
+                map_st = HostMappedRegistration::register_host(ptr, bytes, &nr);
+                if (map_st.ok()) {
+                    host_embed_regs.push_back(std::move(nr));
+                    reg = &host_embed_regs.back();
+                }
+            }
+            if (map_st.ok() && reg != nullptr) {
+                map_st = reg->device_view_for(g.devices_[r]->caps().device_id, &ws[r].host_embed_dev);
+            }
+        }
+        if (!map_st.ok()) {
+            std::fprintf(stderr,
+                         "nemochonk_graph: embed_host zero-copy mapping unavailable (%s); "
+                         "mtp_forward_chain will use per-depth fallback\n",
+                         map_st.message.c_str());
+            for (uint32_t r = 0; r < t; ++r) ws[r].host_embed_dev = DeviceView{};
+            host_embed_regs.clear();
+        }
     }
     return Status::Ok();
 }
@@ -2393,7 +2434,8 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
 // MTP layer body over T rows (mtp_hin = normed h rows already gathered; tokens / positions in the step blob).
 // Ends with xr = rmsnorm(h2, mtp_norm) (draft head input) and mtp_hnext = the next depth's normed h for every row.
 // =====================================================================================================================
-Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows) {
+Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows,
+                                      bool dev_host_embed) {
     (void)n_logit_rows;
     const NemoChonkDims& D   = d();
     const uint32_t       t   = tp();
@@ -2402,7 +2444,8 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
     const float          eps = D.rms_eps;
     auto M = [&](uint32_t r) -> const NcMtpViews& { return g.views_[r].mtp; };
 
-    // 1. en = rmsnorm(embed(next token), mtp_norm_e) (vocab-sharded gather + AllReduce, or host-gathered into x_embed).
+    // 1. en = rmsnorm(embed(next token), mtp_norm_e) (vocab-sharded gather + AllReduce, zero-copy host_embed gather
+    //    for mtp_forward_chain, or already host-gathered into x_embed by mtp_forward).
     if (!embed_host) {
         NC_TRY(each([&](uint32_t r) {
             const NemoChonkRankViews& rv = g.views_[r];
@@ -2410,6 +2453,12 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
                                         rv.vocab_end);
         }));
         NC_TRY(allreduce_shaped(&Workspace::x_embed, T, dim));
+    } else if (dev_host_embed) {
+        // Direct zero-copy PCIe read of full [0, vocab_size) host table on each rank (0 VRAM, 0 AllReduce, HipGraph-safe).
+        NC_TRY(each([&](uint32_t r) {
+            return nck::embed_gather_tp(stream(r), dsc[r].token_ids, ws[r].host_embed_dev, ws[r].x_embed, T, dim, 0u,
+                                        D.vocab_size);
+        }));
     }
     // 2. x0 = mtp_linear @ [first | second] (first / second = en / hn, swapped by MAGNETO_NC_MTP_SWAP_EH): TP = 2
     //    rank r multiplies its column half with its half of the concatenation, the partials meet in ONE AllReduce;
@@ -2660,7 +2709,9 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         return Status::Err(ErrorCode::Unsupported, std::string("nemochonk_graph: mtp_forward_chain: ") + m);
     };
     // ---- validation: NOTHING below touches state before every check passed ----
-    if (embed_host) return unsup("embed_host requires per-depth host embedding gather");
+    bool dev_host_embed = embed_host && embed_host_chain_on;
+    for (uint32_t r = 0; dev_host_embed && r < tp(); ++r) dev_host_embed = ws[r].host_embed_dev.valid();
+    if (embed_host && !dev_host_embed) return unsup("embed_host requires per-depth host embedding gather");
     if (S == 0u || S > max_seqs) return bad("mtp_forward_chain: seqs must be in [1, max_slots]");
     if (K == 0u) return bad("mtp_forward_chain: chain_depth must be >= 1");
     if (uint64_t(out.size()) < uint64_t(K) * S) return bad("mtp_forward_chain: out_drafts_col_major < chain_depth * S");
@@ -2810,11 +2861,11 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
                                           w.blob.slice(uint64_t(off_hcodes) * kI32, uint64_t(T) * kI32), w.mtp_hin, T,
                                           dim);
         }));
-        NC_TRY(mtp_body(std::span<const NcStepDesc>(dsc0.data(), tp()), T, S));
+        NC_TRY(mtp_body(std::span<const NcStepDesc>(dsc0.data(), tp()), T, S, dev_host_embed));
         NC_TRY(draft(0u, T));
         // depth d >= 1: one row per sequence (token / position / h row written by the previous advance)
         for (uint32_t dd = 1; dd < K; ++dd) {
-            NC_TRY(mtp_body(std::span<const NcStepDesc>(dscc[dd].data(), tp()), S, S));
+            NC_TRY(mtp_body(std::span<const NcStepDesc>(dscc[dd].data(), tp()), S, S, dev_host_embed));
             NC_TRY(draft(dd, S));
         }
         return Status::Ok();
@@ -3352,8 +3403,9 @@ Status NemoChonkGraph::init() {
     impl_->trunk_fp8_w6      = nc_trunk_fp8_w6_enabled();
     impl_->head_screen_4b_w6 = nc_head_screen_4b_w6_enabled();
     impl_->hs4_stats         = env_flag("MAGNETO_NC_HEAD_SCREEN_4B_STATS", false);
-    impl_->gemv_on    = opts_.use_gemv;
-    impl_->embed_host = has_host_embed;
+    impl_->gemv_on             = opts_.use_gemv;
+    impl_->embed_host          = has_host_embed;
+    impl_->embed_host_chain_on = nc_w8_embed_host_chain_enabled();
     impl_->graphs_on  = opts_.use_hip_graphs;
     impl_->dev_argmax = opts_.device_argmax;
     impl_->warmup     = std::max<uint32_t>(1u, opts_.graph_warmup_steps);

@@ -674,9 +674,10 @@ public:
         server_info_.draft_tier         = mtp_ ? (graph_->config().is_exl3 ? "exl3" : "bf16")
                                                : (dflash_ ? dflash_->weights_tier() : "");  // "fitq" | "bf16" (safetensors)
         server_info_.dflash_model       = df_path_;
-        server_info_.kv_dtype           = graph_->state_pool().config().kv_q8    ? "q8"
-                                          : graph_->state_pool().config().kv_fp8 ? "fp8_e4m3"
-                                                                                 : "bf16";
+        server_info_.kv_dtype           = graph_->state_pool().config().kv_wht_q4 ? "wht_q4"
+                                          : graph_->state_pool().config().kv_q8   ? "q8"
+                                          : graph_->state_pool().config().kv_fp8  ? "fp8_e4m3"
+                                                                                  : "bf16";
         server_info_.spec_mode          = spec_mode_str(mode);
         server_info_.max_model_len      = cfg_.max_model_len;
         server_info_.max_num_seqs       = cfg_.max_num_seqs;

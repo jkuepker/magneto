@@ -395,6 +395,7 @@ struct Qwen4GraphOptions {
     bool        use_hip_graphs        = true;
     bool        kv_fp8                = false;   // opt-in via MAGNETO_Q4_KV_FP8=1 (E4M3 paged KV + F32 scales)
     bool        kv_q8                 = false;   // opt-in via MAGNETO_Q4_KV_Q8=1 (int8 paged KV; wins over kv_fp8)
+    bool        kv_wht_q4             = false;   // opt-in via `--kv-dtype wht-q4` or MAGNETO_Q4_KV_WHT_Q4=1 (WHT-128 K8/V4)
     bool        embed_host            = false;   // opt-in via MAGNETO_Q4_EMBED_HOST=1 (keep embed_tokens in host RAM)
     bool        no_head_screen        = true;    // true (default): never build the per-rank NVFP4 lm_head HeadScreen
     bool        no_fitq_head_screen   = false;   // false (default): build the exact FITQ Plain8 lm_head HeadScreen

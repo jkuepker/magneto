@@ -213,6 +213,74 @@ __device__ __forceinline__ uint4 kv_dequant8_m(uint2 raw, float scale) {
     }
 }
 
+// ---- WHT-128 K8/V4 (`--kv-dtype wht-q4`, kKvMode == 3u; matches armature::cache::WhtKvCodec(K8V4) byte-for-byte) ----
+// In-register normalized Sylvester Block-128 WHT (H_128 / sqrt(128)) simultaneously on both 128-element halves
+// [0..127] (lanes 0..15) and [128..255] (lanes 16..31) of a 256-dim head (each lane owns 8 contiguous elements).
+// Exact butterfly stage order (len = 1, 2, 4, 8, 16, 32, 64) matches `armature::cache::wht128`. Zero LDS, zero spills.
+__device__ __forceinline__ void wht128_256_wave32(float (&x)[8], uint32_t lane) {
+    {
+        const float a0 = x[0] + x[1], a1 = x[0] - x[1];
+        const float a2 = x[2] + x[3], a3 = x[2] - x[3];
+        const float a4 = x[4] + x[5], a5 = x[4] - x[5];
+        const float a6 = x[6] + x[7], a7 = x[6] - x[7];
+        const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+        const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+        x[0] = b0 + b4;
+        x[1] = b1 + b5;
+        x[2] = b2 + b6;
+        x[3] = b3 + b7;
+        x[4] = b0 - b4;
+        x[5] = b1 - b5;
+        x[6] = b2 - b6;
+        x[7] = b3 - b7;
+    }
+#pragma unroll
+    for (uint32_t off = 1u; off <= 8u; off <<= 1u) {
+        const bool hi = (lane & off) != 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float p = __shfl_xor(x[j], static_cast<int>(off), 32);
+            x[j]          = hi ? (p - x[j]) : (x[j] + p);
+        }
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) x[j] *= kInvSqrt128;
+}
+
+__device__ __forceinline__ uint32_t kv_wht_k8_code(float x, float inv) {
+    const float r = fminf(fmaxf(rintf(x * inv), -127.0f), 127.0f);
+    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int32_t>(r))));
+}
+
+// Packs 8 unrotated V elements into 4 bytes (low nibble even, high nibble odd, code = clamp(rint(v * inv), -8, 7) + 8).
+__device__ __forceinline__ uint32_t kv_wht_v4_pack8(const float (&v)[8], float inv) {
+    uint32_t q[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const float r = fminf(fmaxf(rintf(v[j] * inv), -8.0f), 7.0f);
+        q[j]          = static_cast<uint32_t>(static_cast<int32_t>(r) + 8);
+    }
+    return (q[0] | (q[1] << 4)) | ((q[2] | (q[3] << 4)) << 8) | ((q[4] | (q[5] << 4)) << 16) |
+           ((q[6] | (q[7] << 4)) << 24);
+}
+
+// 8 packed INT4 nibbles (code + 8, low nibble even) * scale -> 8 BF16 (RNE) packed as uint4.
+__device__ __forceinline__ uint4 kv_dequant8_v4(uint32_t raw, float scale) {
+    const int32_t q0 = static_cast<int32_t>(raw & 0xFu) - 8;
+    const int32_t q1 = static_cast<int32_t>((raw >> 4) & 0xFu) - 8;
+    const int32_t q2 = static_cast<int32_t>((raw >> 8) & 0xFu) - 8;
+    const int32_t q3 = static_cast<int32_t>((raw >> 12) & 0xFu) - 8;
+    const int32_t q4 = static_cast<int32_t>((raw >> 16) & 0xFu) - 8;
+    const int32_t q5 = static_cast<int32_t>((raw >> 20) & 0xFu) - 8;
+    const int32_t q6 = static_cast<int32_t>((raw >> 24) & 0xFu) - 8;
+    const int32_t q7 = static_cast<int32_t>((raw >> 28) & 0xFu) - 8;
+    return make_uint4(bf_pack2(static_cast<float>(q0) * scale, static_cast<float>(q1) * scale),
+                      bf_pack2(static_cast<float>(q2) * scale, static_cast<float>(q3) * scale),
+                      bf_pack2(static_cast<float>(q4) * scale, static_cast<float>(q5) * scale),
+                      bf_pack2(static_cast<float>(q6) * scale, static_cast<float>(q7) * scale));
+}
+
 __device__ __forceinline__ float wave32_max_f(float v) {
     v = fmaxf(v, __shfl_xor(v, 1, 32));
     v = fmaxf(v, __shfl_xor(v, 2, 32));
@@ -257,7 +325,9 @@ __device__ __forceinline__ void gqa_qk_norm_rope_body(const uint16_t* __restrict
                                                            uint16_t* __restrict__ q_out, uint16_t* __restrict__ gate_out,
                                                            uint32_t nq, uint32_t nkv, uint32_t rot, float theta,
                                                            float eps, uint32_t num_tokens,
-                                                           [[maybe_unused]] const int32_t* __restrict__ kv_pos = nullptr) {
+                                                           [[maybe_unused]] const int32_t* __restrict__ kv_pos = nullptr,
+                                                           [[maybe_unused]] uint64_t v_page_stride = 0u,
+                                                           [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t w    = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const uint32_t t    = blockIdx.x;
@@ -317,7 +387,59 @@ __device__ __forceinline__ void gqa_qk_norm_rope_body(const uint16_t* __restrict
     if constexpr (kTree) wpos = kv_pos[t];
     if (slot < 0 || pos < 0 || wpos < 0) return;
     const uint16_t* vs = v_raw + (uint64_t(t) * nkv + hh) * kGqaHd;
-    if constexpr (kKvMode == 2u) {
+    if constexpr (kKvMode == 3u) {
+        // WHT-128 K8/V4 (`--kv-dtype wht-q4`): matches armature::cache::WhtKvCodec(K8V4) byte-for-byte.
+        // K first (so K and V scratch registers never overlap): BF16-rounded post-RoPE K -> Block-128 WHT on
+        // [0..127] and [128..255] -> INT8 per 16 elems (2 lanes) with saturated FP16 scale.
+        const int32_t  page = page_table[uint64_t(slot) * max_pages + uint32_t(wpos) / page_tokens];
+        const uint32_t row  = uint32_t(wpos) % page_tokens;
+        const uint64_t ri   = uint64_t(row) * nkv + hh;
+        {
+            float kb[8];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float v = rA_f32(x[j]);
+                kb[j]         = kernels::ink_isfinite(v) ? v : 0.0f;
+            }
+            wht128_256_wave32(kb, lane);
+            float ka = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) ka = fmaxf(ka, fabsf(kb[j]));
+            ka = fmaxf(ka, __shfl_xor(ka, 1, 32));  // block-16 = 2 consecutive lanes
+            const uint16_t ks_u16 = detail::q4_f32_to_f16_sat(ka / 127.0f);
+            const float    ks_f   = detail::q4_f16_to_f32(ks_u16);
+            const float    k_inv  = (ks_f > 0.0f) ? (1.0f / ks_f) : 0.0f;
+            uint32_t       kc[8];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) kc[j] = kv_wht_k8_code(kb[j], k_inv);
+            const uint64_t koff = uint64_t(page) * page_stride + ri * kGqaHd;
+            *reinterpret_cast<uint2*>(k_cache + koff + d0) = kv_pack8_codes(kc);
+            if ((lane & 1u) == 0u) {
+                reinterpret_cast<uint16_t*>(k_scales)[uint64_t(page) * scale_stride + ri * 16u + (lane >> 1)] = ks_u16;
+            }
+        }
+        // V: unrotated raw BF16 -> symmetric INT4 per 32 elems (4 lanes) with saturated FP16 scale.
+        {
+            float vb[8];
+            bf_unpack8(*reinterpret_cast<const uint4*>(vs + d0), vb);
+            float va = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                if (!kernels::ink_isfinite(vb[j])) vb[j] = 0.0f;
+                va = fmaxf(va, fabsf(vb[j]));
+            }
+            va = fmaxf(va, __shfl_xor(va, 1, 32));
+            va = fmaxf(va, __shfl_xor(va, 2, 32));  // block-32 = 4 consecutive lanes
+            const uint16_t vs_u16 = detail::q4_f32_to_f16_sat(va / 7.0f);
+            const float    vs_f   = detail::q4_f16_to_f32(vs_u16);
+            const float    v_inv  = (vs_f > 0.0f) ? (1.0f / vs_f) : 0.0f;
+            const uint64_t voff   = uint64_t(page) * v_page_stride + ri * (kGqaHd / 2u);
+            *reinterpret_cast<uint32_t*>(v_cache + voff + lane * 4u) = kv_wht_v4_pack8(vb, v_inv);
+            if ((lane & 3u) == 0u) {
+                reinterpret_cast<uint16_t*>(v_scales)[uint64_t(page) * v_scale_stride + ri * 8u + (lane >> 2)] = vs_u16;
+            }
+        }
+    } else if constexpr (kKvMode == 2u) {
         // Symmetric INT8 write: same wave-owns-the-head amax scheme as the FP8 branch below (K quantized from the
         // BF16-rounded post-RoPE value, V from the raw BF16 input; non-finite values are excluded from amax and
         // encode to 0). scale = max(amax * (1 / 127), 1e-12); code = clamp(rne(x / scale), -127, 127).
@@ -402,10 +524,12 @@ __global__ __launch_bounds__(256) void k_gqa_qk_norm_rope(const uint16_t* __rest
                                                            uint64_t page_stride,
                                                            uint16_t* __restrict__ q_out, uint16_t* __restrict__ gate_out,
                                                            uint32_t nq, uint32_t nkv, uint32_t rot, float theta,
-                                                           float eps, uint32_t num_tokens) {
+                                                           float eps, uint32_t num_tokens,
+                                                           [[maybe_unused]] uint64_t v_page_stride = 0u,
+                                                           [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     gqa_qk_norm_rope_body<kKvMode>(qg, k_raw, v_raw, q_norm_w, k_norm_w, tok_pos, tok_slot, k_cache, v_cache, k_scales, v_scales,
                                    scale_stride, page_table, max_pages, page_tokens, page_stride, q_out, gate_out, nq, nkv, rot,
-                                   theta, eps, num_tokens);
+                                   theta, eps, num_tokens, nullptr, v_page_stride, v_scale_stride);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -425,7 +549,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict
                                                        const int32_t* __restrict__ tok_slot,
                                                        const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_count,
                                                        uint32_t sel_stride, uint16_t* __restrict__ out,
-                                                       uint32_t nq, uint32_t nkv) {
+                                                       uint32_t nq, uint32_t nkv,
+                                                       [[maybe_unused]] uint64_t v_page_stride = 0u,
+                                                       [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t t    = blockIdx.x;
     const uint32_t kvh  = blockIdx.y;
@@ -442,6 +568,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict
         qv[0] = bf_lo(u.x); qv[1] = bf_hi(u.x); qv[2] = bf_lo(u.y); qv[3] = bf_hi(u.y);
         qv[4] = bf_lo(u.z); qv[5] = bf_hi(u.z); qv[6] = bf_lo(u.w); qv[7] = bf_hi(u.w);
     }
+    if constexpr (kKvMode == 3u) {
+        wht128_256_wave32(qv, lane);
+    }
     float acc[8];
 #pragma unroll
     for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
@@ -453,8 +582,17 @@ __global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict
         [[maybe_unused]] const uint16_t* kr = nullptr;
         [[maybe_unused]] const uint16_t* vr = nullptr;
         [[maybe_unused]] uint64_t        foff = 0u, fsidx = 0u;
+        [[maybe_unused]] int32_t         wpage = 0;
+        [[maybe_unused]] uint64_t        wri   = 0u;
         uint4 ku;
-        if constexpr (kKvMode != 0u) {
+        if constexpr (kKvMode == 3u) {
+            wpage              = page_table[uint64_t(slot) * max_pages + uint32_t(j) / page_tokens];
+            const uint32_t row = uint32_t(j) % page_tokens;
+            wri                = uint64_t(row) * nkv + kvh;
+            const uint64_t ko  = uint64_t(wpage) * page_stride + wri * kGqaHd;
+            const uint16_t ks  = reinterpret_cast<const uint16_t*>(k_scales)[uint64_t(wpage) * scale_stride + wri * 16u + (lane >> 1)];
+            ku                 = kv_dequant8_q8(*reinterpret_cast<const uint2*>(k_cache + ko + lane * 8u), detail::q4_f16_to_f32(ks));
+        } else if constexpr (kKvMode != 0u) {
             kv_loc_fp8(page_table, max_pages, slot, j, page_tokens, page_stride, scale_stride, nkv, kvh, foff, fsidx);
             ku = kv_dequant8_m<kKvMode>(*reinterpret_cast<const uint2*>(k_cache + foff + lane * 8u), k_scales[fsidx]);
         } else {
@@ -477,7 +615,11 @@ __global__ __launch_bounds__(256) void k_gqa_attn_ref(const uint16_t* __restrict
         l  = l * corr + e;
         mx = m_new;
         uint4 vu;
-        if constexpr (kKvMode != 0u) {
+        if constexpr (kKvMode == 3u) {
+            const uint64_t vo = uint64_t(wpage) * v_page_stride + wri * (kGqaHd / 2u);
+            const uint16_t vs = reinterpret_cast<const uint16_t*>(v_scales)[uint64_t(wpage) * v_scale_stride + wri * 8u + (lane >> 2)];
+            vu                = kv_dequant8_v4(*reinterpret_cast<const uint32_t*>(v_cache + vo + lane * 4u), detail::q4_f16_to_f32(vs));
+        } else if constexpr (kKvMode != 0u) {
             vu = kv_dequant8_m<kKvMode>(*reinterpret_cast<const uint2*>(v_cache + foff + lane * 8u), v_scales[fsidx]);
         } else {
             vu = *reinterpret_cast<const uint4*>(vr + lane * 8u);
@@ -545,6 +687,8 @@ struct GqaRowMap {
     const int32_t* selt;
     uint64_t       page_stride;
     uint64_t       scale_stride;
+    uint64_t       v_page_stride;
+    uint64_t       v_scale_stride;
     uint32_t       max_pages;
     uint32_t       page_tokens;
     uint32_t       pt_shift;
@@ -557,7 +701,7 @@ struct GqaRowMap {
 };
 
 // Page-table lookups of the thread's rows w + 8 k (< n_t) of the tile starting at list index i0: row byte offset ro[k]
-// (and F32 scale index rs[k] for 1 B KV) -- the exact offsets the pre-P14 kernel staged in s_kv_off / s_sc_idx.
+// (and F32 scale index rs[k] for 1 B KV; for kKvMode == 3u WHT-Q4, ro[k] packs `(page << 32) | ri` so zero extra VGPRs).
 template <uint32_t kKvMode>
 __device__ __forceinline__ void gqa_resolve_rows(const GqaRowMap& mp, uint32_t i0, uint32_t n_t, uint32_t w,
                                                  uint64_t (&ro)[4], uint32_t (&rs)[4]) {
@@ -572,7 +716,9 @@ __device__ __forceinline__ void gqa_resolve_rows(const GqaRowMap& mp, uint32_t i
             const uint32_t row   = mp.pt_pow2 ? (j & mp.pt_mask) : (j % mp.page_tokens);
             const int32_t  page  = mp.page_table[uint64_t(mp.slot) * mp.max_pages + p_idx];
             const uint64_t ri    = uint64_t(row) * mp.nkv + mp.kvh;
-            if constexpr (kKvMode != 0u) {
+            if constexpr (kKvMode == 3u) {
+                ro[k] = (uint64_t(static_cast<uint32_t>(page)) << 32) | static_cast<uint32_t>(ri);
+            } else if constexpr (kKvMode != 0u) {
                 ro[k] = uint64_t(page) * mp.page_stride + ri * kGqaHd;
                 rs[k] = static_cast<uint32_t>(uint64_t(page) * mp.scale_stride + ri);
             } else {
@@ -583,14 +729,31 @@ __device__ __forceinline__ void gqa_resolve_rows(const GqaRowMap& mp, uint32_t i
 }
 
 // Global -> registers: chunk `lane` of the thread's rows (< n_t) at the resolved offsets.
-template <uint32_t kKvMode>
+template <uint32_t kKvMode, bool kIsV = false>
 __device__ __forceinline__ void gqa_load_rows(const uint8_t* __restrict__ cache, const float* __restrict__ scales,
                                               const uint64_t (&ro)[4], const uint32_t (&rs)[4], uint32_t w,
-                                              uint32_t lane, uint32_t n_t, GqaRowData<kKvMode>& d) {
+                                              uint32_t lane, uint32_t n_t, GqaRowData<kKvMode>& d,
+                                              [[maybe_unused]] uint64_t page_stride = 0u,
+                                              [[maybe_unused]] uint64_t scale_stride = 0u) {
 #pragma unroll
     for (uint32_t k = 0u; k < 4u; ++k) {
         if (w + 8u * k < n_t) {
-            if constexpr (kKvMode != 0u) {
+            if constexpr (kKvMode == 3u) {
+                (void)rs;
+                const uint64_t page = ro[k] >> 32;
+                const uint64_t ri   = static_cast<uint32_t>(ro[k]);
+                if constexpr (!kIsV) {
+                    const uint64_t koff = page * page_stride + ri * kGqaHd;
+                    const uint16_t ks   = reinterpret_cast<const uint16_t*>(scales)[page * scale_stride + ri * 16u + (lane >> 1)];
+                    d.c[k]              = *(reinterpret_cast<const uint2*>(cache + koff) + lane);
+                    d.s[k]              = detail::q4_f16_to_f32(ks);
+                } else {
+                    const uint64_t voff = page * page_stride + ri * (kGqaHd / 2u);
+                    const uint16_t vs   = reinterpret_cast<const uint16_t*>(scales)[page * scale_stride + ri * 8u + (lane >> 2)];
+                    d.c[k]              = make_uint2(*(reinterpret_cast<const uint32_t*>(cache + voff) + lane), 0u);
+                    d.s[k]              = detail::q4_f16_to_f32(vs);
+                }
+            } else if constexpr (kKvMode != 0u) {
                 d.c[k] = *(reinterpret_cast<const uint2*>(cache + ro[k]) + lane);
                 d.s[k] = scales[rs[k]];
             } else {
@@ -603,7 +766,7 @@ __device__ __forceinline__ void gqa_load_rows(const uint8_t* __restrict__ cache,
 }
 
 // Registers -> LDS tile (rows >= n_t zero-filled exactly like the pre-P14 staging loop; never read).
-template <uint32_t kKvMode>
+template <uint32_t kKvMode, bool kIsV = false>
 __device__ __forceinline__ void gqa_store_rows(uint16_t* s_kv, const GqaRowData<kKvMode>& d, uint32_t w, uint32_t lane,
                                                uint32_t n_t) {
 #pragma unroll
@@ -611,7 +774,13 @@ __device__ __forceinline__ void gqa_store_rows(uint16_t* s_kv, const GqaRowData<
         const uint32_t r = w + 8u * k;
         uint4          u = make_uint4(0u, 0u, 0u, 0u);
         if (r < n_t) {
-            if constexpr (kKvMode != 0u) {
+            if constexpr (kKvMode == 3u) {
+                if constexpr (!kIsV) {
+                    u = kv_dequant8_q8(d.c[k], d.s[k]);
+                } else {
+                    u = kv_dequant8_v4(d.c[k].x, d.s[k]);
+                }
+            } else if constexpr (kKvMode != 0u) {
                 u = kv_dequant8_m<kKvMode>(d.c[k], d.s[k]);
             } else {
                 u = d.c[k];
@@ -720,7 +889,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
                                                          const int32_t* __restrict__ sel_count, uint32_t sel_stride,
                                                          float* __restrict__ part, const uint16_t* __restrict__ gate,
                                                          uint16_t* __restrict__ out, uint32_t T, uint32_t nq,
-                                                         uint32_t nkv) {
+                                                         uint32_t nkv,
+                                                         [[maybe_unused]] uint64_t v_page_stride = 0u,
+                                                         [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     // K/V union: the tile's K rows live here until every wave has its scores, then the V rows overwrite them.
     __shared__ __attribute__((aligned(16))) uint16_t s_kv[kGqaTile * kGqaRowLds];
     __shared__ float    s_q[kGqaMaxR * kGqaHd];
@@ -769,8 +940,9 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
     const uint32_t pt_mask   = page_tokens - 1u;
 
     // ---- register pipeline: ro / rs = row byte offsets / scale indices of the NEXT tile to load ----
-    const GqaRowMap mp{page_table, selt,  page_stride, scale_stride, max_pages, page_tokens, pt_shift,
-                       pt_mask,    nkv,   kvh,         slot,         dense_pfx, pt_pow2};
+    const GqaRowMap mp{page_table, selt,     page_stride, scale_stride, v_page_stride, v_scale_stride,
+                       max_pages,  page_tokens, pt_shift, pt_mask,      nkv,           kvh,
+                       slot,       dense_pfx,   pt_pow2};
     uint64_t             ro[4] = {};
     uint32_t             rs[4] = {};
     GqaRowData<kKvMode>  kd{};
@@ -780,15 +952,26 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
     {
         const uint32_t n0 = min(kGqaTile, end - start);
         gqa_resolve_rows<kKvMode>(mp, start, n0, w, ro, rs);
-        gqa_load_rows<kKvMode>(k_cache, k_scales, ro, rs, w, lane, n0, kd);
-        gqa_load_rows<kKvMode>(v_cache, v_scales, ro, rs, w, lane, n0, vd);
+        gqa_load_rows<kKvMode, false>(k_cache, k_scales, ro, rs, w, lane, n0, kd, mp.page_stride, mp.scale_stride);
+        gqa_load_rows<kKvMode, true>(v_cache, v_scales, ro, rs, w, lane, n0, vd, mp.v_page_stride, mp.v_scale_stride);
         if (start + kGqaTile < end) {
             gqa_resolve_rows<kKvMode>(mp, start + kGqaTile, min(kGqaTile, end - (start + kGqaTile)), w, ro, rs);
         }
     }
 
-    for (uint32_t i = tid; i < ratio * kGqaHd; i += blockDim.x) {
-        s_q[i] = bf2f(q[(uint64_t(t) * nq + uint64_t(kvh) * ratio + (i >> 8)) * kGqaHd + (i & 255u)]);
+    if constexpr (kKvMode == 3u) {
+        if (qw_ok) {
+            float qx[8];
+            bf_unpack8(*reinterpret_cast<const uint4*>(q + (uint64_t(t) * nq + hq) * kGqaHd + lane * 8u), qx);
+            wht128_256_wave32(qx, lane);
+            float* const qdst = &s_q[w * kGqaHd + lane * 8u];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) qdst[j] = qx[j];
+        }
+    } else {
+        for (uint32_t i = tid; i < ratio * kGqaHd; i += blockDim.x) {
+            s_q[i] = bf2f(q[(uint64_t(t) * nq + uint64_t(kvh) * ratio + (i >> 8)) * kGqaHd + (i & 255u)]);
+        }
     }
 
     float acc[8];
@@ -805,8 +988,10 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
         const uint32_t n_next   = has_next ? min(kGqaTile, end - i1) : 0u;
         // ---- K of this tile -> LDS (the previous iteration's trailing barrier retired every read of s_kv); then the
         //      next tile's K loads go out (its offsets were resolved one iteration ago) ----
-        gqa_store_rows<kKvMode>(s_kv, kd, w, lane, n_tile);
-        if (has_next) gqa_load_rows<kKvMode>(k_cache, k_scales, ro, rs, w, lane, n_next, kd);
+        gqa_store_rows<kKvMode, false>(s_kv, kd, w, lane, n_tile);
+        if (has_next) {
+            gqa_load_rows<kKvMode, false>(k_cache, k_scales, ro, rs, w, lane, n_next, kd, mp.page_stride, mp.scale_stride);
+        }
         q4_lds_barrier();
 
         // ---- scores: lane r <-> position i0 + r ----
@@ -842,9 +1027,10 @@ __global__ __launch_bounds__(256) void k_gqa_attn_split(const uint16_t* __restri
         // ---- every wave is done with the K rows: V of this tile -> the same LDS buffer, then the next tile's V loads
         //      and (two tiles ahead) page-table lookups go out ----
         q4_lds_barrier();
-        gqa_store_rows<kKvMode>(s_kv, vd, w, lane, n_tile);
+        gqa_store_rows<kKvMode, true>(s_kv, vd, w, lane, n_tile);
         if (has_next) {
-            gqa_load_rows<kKvMode>(v_cache, v_scales, ro, rs, w, lane, n_next, vd);
+            gqa_load_rows<kKvMode, true>(v_cache, v_scales, ro, rs, w, lane, n_next, vd, mp.v_page_stride,
+                                         mp.v_scale_stride);
             const uint32_t i2 = i1 + kGqaTile;
             if (i2 < end) gqa_resolve_rows<kKvMode>(mp, i2, min(kGqaTile, end - i2), w, ro, rs);
         }
@@ -1182,7 +1368,8 @@ __global__ __launch_bounds__(256) void k_gqa_qk_norm_rope_qsa_update_p18(
     uint32_t gqa_gy, const uint16_t* __restrict__ iqk, const uint16_t* __restrict__ iq_q_ln_w,
     const uint16_t* __restrict__ iq_k_ln_w, uint16_t* __restrict__ iq_out, uint16_t* __restrict__ ik_out,
     uint8_t* pending, uint64_t pending_stride, uint8_t* groups, uint64_t groups_stride, uint32_t max_groups,
-    uint32_t qsa_rot, float qsa_theta, float qsa_eps) {
+    uint32_t qsa_rot, float qsa_theta, float qsa_eps,
+    [[maybe_unused]] uint64_t v_page_stride = 0u, [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     if (blockIdx.y == gqa_gy) {  // block-uniform
         if (blockIdx.x != 0u) return;
         qsa_update_fused_w16_body(iqk, iq_q_ln_w, iq_k_ln_w, tok_pos, tok_slot, iq_out, ik_out, pending, pending_stride,
@@ -1191,7 +1378,7 @@ __global__ __launch_bounds__(256) void k_gqa_qk_norm_rope_qsa_update_p18(
     }
     gqa_qk_norm_rope_body<kKvMode>(qg, k_raw, v_raw, q_norm_w, k_norm_w, tok_pos, tok_slot, k_cache, v_cache, k_scales, v_scales,
                                    scale_stride, page_table, max_pages, page_tokens, page_stride, q_out, gate_out, nq, nkv, rot,
-                                   theta, eps, num_tokens);
+                                   theta, eps, num_tokens, nullptr, v_page_stride, v_scale_stride);
 }
 
 // Scores for complete groups. grid (min(ceil(gbound / 8), 256), >= T), block 256: wave -> group g of token t,
@@ -2347,10 +2534,13 @@ __global__ __launch_bounds__(256) void k_gqa_qk_norm_rope_tree_p25(const uint16_
                                                                    uint16_t* __restrict__ q_out, uint16_t* __restrict__ gate_out,
                                                                    uint32_t nq, uint32_t nkv, uint32_t rot, float theta,
                                                                    float eps, uint32_t num_tokens,
-                                                                   const int32_t* __restrict__ tree) {
+                                                                   const int32_t* __restrict__ tree,
+                                                                   [[maybe_unused]] uint64_t v_page_stride = 0u,
+                                                                   [[maybe_unused]] uint64_t v_scale_stride = 0u) {
     gqa_qk_norm_rope_body<kKvMode, true>(qg, k_raw, v_raw, q_norm_w, k_norm_w, tok_pos, tok_slot, k_cache, v_cache, k_scales,
                                          v_scales, scale_stride, page_table, max_pages, page_tokens, page_stride, q_out, gate_out,
-                                         nq, nkv, rot, theta, eps, num_tokens, tree + kQ4TreeOffKvPos);
+                                         nq, nkv, rot, theta, eps, num_tokens, tree + kQ4TreeOffKvPos, v_page_stride,
+                                         v_scale_stride);
 }
 
 // Per-node QSA scores (L > 2051 rows only), score[t][g] for every complete group g < (pos + 1) / 4 of node t's LOGICAL
@@ -2492,31 +2682,33 @@ __global__ __launch_bounds__(256) void k_qsa_tree_list_p25(const int32_t* __rest
 // PRIV = 0: the kernel argument is NEVER dynamically indexed. win[0 .. L) (validated in 0 .. 15 on the host) is nibble-packed
 // Per-layer compact params: NO 16-element arrays -> tiny by-value struct (~140 B) and SSP=0!
 struct TreeCompactDev {
-    const int32_t*  page_table   = nullptr;
-    uint64_t        page_stride  = 0;
-    uint64_t        scale_stride = 0;  // F32 elements per scale page
-    uint64_t        pend_stride  = 0;
-    uint64_t        grp_stride   = 0;
-    uint64_t        win_pack     = 0;  // win[j] = (win_pack >> 4 j) & 0xF for j < num_kept (win[0] = 0)
-    uint32_t        max_pages    = 0;
-    uint32_t        page_tokens  = 0;
-    uint32_t        nkv          = 0;
-    uint32_t        kv_1byte     = 0;
-    int32_t         slot         = -1;
-    int32_t         pos0         = 0;
-    uint32_t        num_kept     = 0;
-    uint32_t        move_kv      = 0;
-    uint32_t        replay_qsa   = 0;
-    uint32_t        rot          = 64;
-    float           theta        = 0.0f;
-    uint32_t        max_groups   = 0;
-    uint8_t*        k            = nullptr;
-    uint8_t*        v            = nullptr;
-    float*          ks           = nullptr;
-    float*          vs           = nullptr;
-    uint8_t*        pend         = nullptr;
-    uint8_t*        grp          = nullptr;
-    const uint16_t* ik           = nullptr;
+    const int32_t*  page_table     = nullptr;
+    uint64_t        page_stride    = 0;
+    uint64_t        scale_stride   = 0;  // F32 elements (kv_mode==1) or U16 elements (kv_mode==2) per K scale page
+    uint64_t        v_page_stride  = 0;  // kv_mode==2: V data page stride
+    uint64_t        v_scale_stride = 0;  // kv_mode==2: U16 elements per V scale page
+    uint64_t        pend_stride    = 0;
+    uint64_t        grp_stride     = 0;
+    uint64_t        win_pack       = 0;  // win[j] = (win_pack >> 4 j) & 0xF for j < num_kept (win[0] = 0)
+    uint32_t        max_pages      = 0;
+    uint32_t        page_tokens    = 0;
+    uint32_t        nkv            = 0;
+    uint32_t        kv_mode        = 0;  // 0 = BF16, 1 = 1B (fp8/q8), 2 = WHT-128 K8/V4
+    int32_t         slot           = -1;
+    int32_t         pos0           = 0;
+    uint32_t        num_kept       = 0;
+    uint32_t        move_kv        = 0;
+    uint32_t        replay_qsa     = 0;
+    uint32_t        rot            = 64;
+    float           theta          = 0.0f;
+    uint32_t        max_groups     = 0;
+    uint8_t*        k              = nullptr;
+    uint8_t*        v              = nullptr;
+    float*          ks             = nullptr;
+    float*          vs             = nullptr;
+    uint8_t*        pend           = nullptr;
+    uint8_t*        grp            = nullptr;
+    const uint16_t* ik             = nullptr;
 };
 static_assert(kQ4TreeMaxNodes * 4u <= 64u, "win_pack holds 16 nibbles");
 
@@ -2528,7 +2720,7 @@ __device__ __forceinline__ void tree_kv_loc(const TreeCompactDev& a, int32_t pos
     const int32_t  page = a.page_table[uint64_t(a.slot) * a.max_pages + uint32_t(pos) / a.page_tokens];
     const uint32_t row  = uint32_t(pos) % a.page_tokens;
     const uint64_t ri   = uint64_t(row) * a.nkv + kvh;
-    off                 = uint64_t(page) * a.page_stride + ri * (a.kv_1byte != 0u ? kGqaHd : kGqaHd * 2u);
+    off                 = uint64_t(page) * a.page_stride + ri * (a.kv_mode != 0u ? kGqaHd : kGqaHd * 2u);
     sidx                = uint64_t(page) * a.scale_stride + ri;
 }
 
@@ -2549,40 +2741,76 @@ __global__ __launch_bounds__(256) void k_gqa_compact_tree_kv_p25(const TreeCompa
         for (uint32_t j = 1u + w; j < L; j += 8u) {
             const uint32_t src = tree_win(a, j);
             if (src == j) continue;
-            uint64_t off = 0u, sidx = 0u;
-            tree_kv_loc(a, a.pos0 + int32_t(src), kvh, off, sidx);
-            if (a.kv_1byte != 0u) {
-                const uint2 kk = *(reinterpret_cast<const uint2*>(a.k + off) + lane);
-                const uint2 vv = *(reinterpret_cast<const uint2*>(a.v + off) + lane);
-                s_k[j][lane]   = make_uint4(kk.x, kk.y, 0u, 0u);
-                s_v[j][lane]   = make_uint4(vv.x, vv.y, 0u, 0u);
-                if (lane == 0u) {
-                    s_ks[j] = a.ks[sidx];
-                    s_vs[j] = a.vs[sidx];
-                }
+            if (a.kv_mode == 2u) {
+                const int32_t  spos = a.pos0 + int32_t(src);
+                const int32_t  page = a.page_table[uint64_t(a.slot) * a.max_pages + uint32_t(spos) / a.page_tokens];
+                const uint32_t row  = uint32_t(spos) % a.page_tokens;
+                const uint64_t ri   = uint64_t(row) * a.nkv + kvh;
+                const uint64_t koff = uint64_t(page) * a.page_stride + ri * kGqaHd;
+                const uint64_t voff = uint64_t(page) * a.v_page_stride + ri * (kGqaHd / 2u);
+                const uint2    kk   = *(reinterpret_cast<const uint2*>(a.k + koff) + lane);
+                const uint32_t vv   = *(reinterpret_cast<const uint32_t*>(a.v + voff) + lane);
+                const uint32_t ksc  = (lane < 16u) ? reinterpret_cast<const uint16_t*>(a.ks)[uint64_t(page) * a.scale_stride + ri * 16u + lane] : 0u;
+                const uint32_t vsc  = (lane < 8u) ? reinterpret_cast<const uint16_t*>(a.vs)[uint64_t(page) * a.v_scale_stride + ri * 8u + lane] : 0u;
+                s_k[j][lane]        = make_uint4(kk.x, kk.y, ksc, 0u);
+                s_v[j][lane]        = make_uint4(vv, 0u, vsc, 0u);
             } else {
-                s_k[j][lane] = *(reinterpret_cast<const uint4*>(a.k + off) + lane);
-                s_v[j][lane] = *(reinterpret_cast<const uint4*>(a.v + off) + lane);
+                uint64_t off = 0u, sidx = 0u;
+                tree_kv_loc(a, a.pos0 + int32_t(src), kvh, off, sidx);
+                if (a.kv_mode == 1u) {
+                    const uint2 kk = *(reinterpret_cast<const uint2*>(a.k + off) + lane);
+                    const uint2 vv = *(reinterpret_cast<const uint2*>(a.v + off) + lane);
+                    s_k[j][lane]   = make_uint4(kk.x, kk.y, 0u, 0u);
+                    s_v[j][lane]   = make_uint4(vv.x, vv.y, 0u, 0u);
+                    if (lane == 0u) {
+                        s_ks[j] = a.ks[sidx];
+                        s_vs[j] = a.vs[sidx];
+                    }
+                } else {
+                    s_k[j][lane] = *(reinterpret_cast<const uint4*>(a.k + off) + lane);
+                    s_v[j][lane] = *(reinterpret_cast<const uint4*>(a.v + off) + lane);
+                }
             }
         }
         q4_lds_barrier();
         // (2) write them to their committed slots
         for (uint32_t j = 1u + w; j < L; j += 8u) {
             if (tree_win(a, j) == j) continue;
-            uint64_t off = 0u, sidx = 0u;
-            tree_kv_loc(a, a.pos0 + int32_t(j), kvh, off, sidx);
-            if (a.kv_1byte != 0u) {
-                const uint4 kk = s_k[j][lane];
-                const uint4 vv = s_v[j][lane];
-                *(reinterpret_cast<uint2*>(a.k + off) + lane) = make_uint2(kk.x, kk.y);
-                *(reinterpret_cast<uint2*>(a.v + off) + lane) = make_uint2(vv.x, vv.y);
-                if (lane == 0u) {
-                    a.ks[sidx] = s_ks[j];
-                    a.vs[sidx] = s_vs[j];
+            if (a.kv_mode == 2u) {
+                const int32_t  dpos = a.pos0 + int32_t(j);
+                const int32_t  page = a.page_table[uint64_t(a.slot) * a.max_pages + uint32_t(dpos) / a.page_tokens];
+                const uint32_t row  = uint32_t(dpos) % a.page_tokens;
+                const uint64_t ri   = uint64_t(row) * a.nkv + kvh;
+                const uint64_t koff = uint64_t(page) * a.page_stride + ri * kGqaHd;
+                const uint64_t voff = uint64_t(page) * a.v_page_stride + ri * (kGqaHd / 2u);
+                const uint4    kk   = s_k[j][lane];
+                const uint4    vv   = s_v[j][lane];
+                *(reinterpret_cast<uint2*>(a.k + koff) + lane)    = make_uint2(kk.x, kk.y);
+                *(reinterpret_cast<uint32_t*>(a.v + voff) + lane) = vv.x;
+                if (lane < 16u) {
+                    reinterpret_cast<uint16_t*>(a.ks)[uint64_t(page) * a.scale_stride + ri * 16u + lane] =
+                        static_cast<uint16_t>(kk.z);
+                }
+                if (lane < 8u) {
+                    reinterpret_cast<uint16_t*>(a.vs)[uint64_t(page) * a.v_scale_stride + ri * 8u + lane] =
+                        static_cast<uint16_t>(vv.z);
                 }
             } else {
-                *(reinterpret_cast<uint4*>(a.k + off) + lane) = s_k[j][lane];
-                *(reinterpret_cast<uint4*>(a.v + off) + lane) = s_v[j][lane];
+                uint64_t off = 0u, sidx = 0u;
+                tree_kv_loc(a, a.pos0 + int32_t(j), kvh, off, sidx);
+                if (a.kv_mode == 1u) {
+                    const uint4 kk = s_k[j][lane];
+                    const uint4 vv = s_v[j][lane];
+                    *(reinterpret_cast<uint2*>(a.k + off) + lane) = make_uint2(kk.x, kk.y);
+                    *(reinterpret_cast<uint2*>(a.v + off) + lane) = make_uint2(vv.x, vv.y);
+                    if (lane == 0u) {
+                        a.ks[sidx] = s_ks[j];
+                        a.vs[sidx] = s_vs[j];
+                    }
+                } else {
+                    *(reinterpret_cast<uint4*>(a.k + off) + lane) = s_k[j][lane];
+                    *(reinterpret_cast<uint4*>(a.v + off) + lane) = s_v[j][lane];
+                }
             }
         }
         return;
@@ -2644,6 +2872,22 @@ Status check_tokens(const Q4Batch& b) {
     return Status::Ok();
 }
 
+uint64_t kv_eff_v_page_stride(const PagedKvView& kv) noexcept {
+    if (!kv.kv_wht_q4) return kv.page_stride_bytes;
+    return kv.v_page_stride_bytes != 0u ? kv.v_page_stride_bytes : (kv.page_stride_bytes / 2u);
+}
+
+uint64_t kv_eff_k_scale_stride(const PagedKvView& kv) noexcept {
+    return kv.kv_wht_q4 ? (kv.scale_page_stride_bytes / 2u) : (kv.scale_page_stride_bytes / 4u);
+}
+
+uint64_t kv_eff_v_scale_stride(const PagedKvView& kv) noexcept {
+    if (!kv.kv_wht_q4) return kv.scale_page_stride_bytes / 4u;
+    const uint64_t sb = kv.v_scale_page_stride_bytes != 0u ? kv.v_scale_page_stride_bytes
+                                                           : (kv.scale_page_stride_bytes / 2u);
+    return sb / 2u;
+}
+
 Status check_gqa(const GqaDims& d, const PagedKvView& kv) {
     if (d.head_dim != kGqaHd) return bad("GQA head_dim must be 256");
     if (d.rotary_dim != kQ4RotaryDim) return bad("GQA rotary_dim must be 64");
@@ -2653,7 +2897,34 @@ Status check_gqa(const GqaDims& d, const PagedKvView& kv) {
     }
     if (kv.k.dev_ptr == nullptr || kv.v.dev_ptr == nullptr || kv.page_table.dev_ptr == nullptr) return bad("KV view null");
     if (kv.page_tokens == 0u || kv.max_pages == 0u) return bad("page_tokens / max_pages must be non-zero");
-    if (kv.kv_fp8 && kv.kv_q8) return bad("KV view: kv_fp8 and kv_q8 are mutually exclusive");
+    if ((kv.kv_fp8 ? 1 : 0) + (kv.kv_q8 ? 1 : 0) + (kv.kv_wht_q4 ? 1 : 0) > 1) {
+        return bad("KV view: kv_fp8, kv_q8, and kv_wht_q4 are mutually exclusive");
+    }
+    if (kv.kv_wht_q4) {
+        const uint64_t v_ps   = kv_eff_v_page_stride(kv);
+        const uint64_t v_sc_b = kv.v_scale_page_stride_bytes != 0u ? kv.v_scale_page_stride_bytes
+                                                                   : (kv.scale_page_stride_bytes / 2u);
+        if (kv.page_stride_bytes < uint64_t(kv.page_tokens) * d.num_kv_heads * kGqaHd ||
+            (kv.page_stride_bytes % 16u) != 0u || !aligned16(kv.k)) {
+            return bad("WHT-Q4 KV K page stride too small / unaligned");
+        }
+        if (v_ps < uint64_t(kv.page_tokens) * d.num_kv_heads * (kGqaHd / 2u) || (v_ps % 16u) != 0u || !aligned16(kv.v)) {
+            return bad("WHT-Q4 KV V page stride too small / unaligned");
+        }
+        if (kv.k_scales.dev_ptr == nullptr || kv.v_scales.dev_ptr == nullptr) return bad("WHT-Q4 KV scale views null");
+        if (kv.scale_page_stride_bytes < uint64_t(kv.page_tokens) * d.num_kv_heads * (kGqaHd / 16u) * 2u ||
+            (kv.scale_page_stride_bytes % 16u) != 0u || !aligned16(kv.k_scales)) {
+            return bad("WHT-Q4 KV K scale page stride too small / unaligned");
+        }
+        if (v_sc_b < uint64_t(kv.page_tokens) * d.num_kv_heads * (kGqaHd / 32u) * 2u ||
+            (v_sc_b % 16u) != 0u || !aligned16(kv.v_scales)) {
+            return bad("WHT-Q4 KV V scale page stride too small / unaligned");
+        }
+        if (kv.k_scales.size / 2u > 0xFFFFFFFFull || kv.v_scales.size / 2u > 0xFFFFFFFFull) {
+            return bad("WHT-Q4 KV scale slab exceeds 2^32 FP16 entries");
+        }
+        return Status::Ok();
+    }
     // BF16 rows are 2 B / element, FP8 (E4M3) and symmetric INT8 rows 1 B / element.
     const bool     kv_1byte      = kv.kv_fp8 || kv.kv_q8;
     const uint64_t kv_elem_bytes = kv_1byte ? 1u : 2u;
@@ -2703,10 +2974,12 @@ Status launch_attn_split(HipStream& stream, const Q4Batch& batch, const GqaDims&
     auto*          part  = static_cast<float*>(workspace.dev_ptr);
     // [P14-W2] Block = 8 waves for every ratio (all stage K / V; waves < ratio own a Q head). Padded rows (x) avoid the
     // 2048*k +- 64 wave stall windows; they exit on the device (t >= T). Grid / block depend on (T, nkv) only.
-    const uint32_t gx = detail::moe_grid_avoid_stall(uint64_t(dims.num_kv_heads) * kQ4GqaMaxSplits, T, kGqaMaxR);
-    const auto*    k_sc  = static_cast<const float*>(kv.k_scales.dev_ptr);  // nullptr when !kv_fp8
+    const uint32_t gx    = detail::moe_grid_avoid_stall(uint64_t(dims.num_kv_heads) * kQ4GqaMaxSplits, T, kGqaMaxR);
+    const auto*    k_sc  = static_cast<const float*>(kv.k_scales.dev_ptr);  // nullptr when BF16
     const auto*    v_sc  = static_cast<const float*>(kv.v_scales.dev_ptr);
-    const uint64_t sc_st = kv.scale_page_stride_bytes / 4u;                  // F32 elements per scale page
+    const uint64_t sc_st = kv_eff_k_scale_stride(kv);
+    const uint64_t v_ps  = kv_eff_v_page_stride(kv);
+    const uint64_t v_ss  = kv_eff_v_scale_stride(kv);
     // [P22-W2] MAGNETO_Q4_GQA_DECODE_FUSE_P22: split + combine in ONE launch (k_gqa_attn_split<kMode, true>, same grid / block /
     // arguments; no combine launch). Host-shape predicate only (HipGraph-invariant).
     const bool     fuse  = q4_gqa_decode_fuse_p22_enabled() && detail::gqa_decode_fuse_p22_attn_geometry_ok(T, dims.num_kv_heads);
@@ -2720,17 +2993,18 @@ Status launch_attn_split(HipStream& stream, const Q4Batch& batch, const GqaDims&
                                sc_st, static_cast<const int32_t*>(kv.page_table.dev_ptr), kv.max_pages, kv.page_tokens,
                                kv.page_stride_bytes, pos, slot, sel, sel_count, sel_stride, part,
                                static_cast<const uint16_t*>(gate.dev_ptr), static_cast<uint16_t*>(out.dev_ptr), T,
-                               dims.num_q_heads, dims.num_kv_heads);
+                               dims.num_q_heads, dims.num_kv_heads, v_ps, v_ss);
         } else {
             hipLaunchKernelGGL((k_gqa_attn_split<kMode, false>), grid, block, 0, st, static_cast<const uint16_t*>(q.dev_ptr),
                                static_cast<const uint8_t*>(kv.k.dev_ptr), static_cast<const uint8_t*>(kv.v.dev_ptr), k_sc, v_sc,
                                sc_st, static_cast<const int32_t*>(kv.page_table.dev_ptr), kv.max_pages, kv.page_tokens,
                                kv.page_stride_bytes, pos, slot, sel, sel_count, sel_stride, part,
                                static_cast<const uint16_t*>(gate.dev_ptr), static_cast<uint16_t*>(out.dev_ptr), T,
-                               dims.num_q_heads, dims.num_kv_heads);
+                               dims.num_q_heads, dims.num_kv_heads, v_ps, v_ss);
         }
     };
-    if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});       // symmetric INT8 (check_gqa rejects fp8 && q8)
+    if (kv.kv_wht_q4) go(std::integral_constant<uint32_t, 3u>{});    // WHT-128 K8/V4
+    else if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});   // symmetric INT8
     else if (kv.kv_fp8) go(std::integral_constant<uint32_t, 1u>{});  // FP8 E4M3
     else go(std::integral_constant<uint32_t, 0u>{});                 // BF16
     s = hip_err(hipGetLastError(), fuse ? "k_gqa_attn_split(fused_p22)" : "k_gqa_attn_split");
@@ -2754,9 +3028,11 @@ Status launch_attn(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
     const Status s = check_attn_args(batch, dims, q, gate, kv, out);
     if (!s.ok()) return s;
     const auto     st    = static_cast<hipStream_t>(stream.native_handle());
-    const auto*    k_sc  = static_cast<const float*>(kv.k_scales.dev_ptr);  // nullptr when !kv_fp8
+    const auto*    k_sc  = static_cast<const float*>(kv.k_scales.dev_ptr);  // nullptr when BF16
     const auto*    v_sc  = static_cast<const float*>(kv.v_scales.dev_ptr);
-    const uint64_t sc_st = kv.scale_page_stride_bytes / 4u;                  // F32 elements per scale page
+    const uint64_t sc_st = kv_eff_k_scale_stride(kv);
+    const uint64_t v_ps  = kv_eff_v_page_stride(kv);
+    const uint64_t v_ss  = kv_eff_v_scale_stride(kv);
     auto           go    = [&](auto mode_tag) {
         constexpr uint32_t kMode = decltype(mode_tag)::value;
         hipLaunchKernelGGL(k_gqa_attn_ref<kMode>, dim3(batch.num_tokens, dims.num_kv_heads),
@@ -2766,9 +3042,10 @@ Status launch_attn(HipStream& stream, const Q4Batch& batch, const GqaDims& dims,
                            v_sc, sc_st, static_cast<const int32_t*>(kv.page_table.dev_ptr), kv.max_pages,
                            kv.page_tokens, kv.page_stride_bytes, static_cast<const int32_t*>(batch.tok_pos.dev_ptr),
                            static_cast<const int32_t*>(batch.tok_slot.dev_ptr), sel, sel_count, sel_stride,
-                           static_cast<uint16_t*>(out.dev_ptr), dims.num_q_heads, dims.num_kv_heads);
+                           static_cast<uint16_t*>(out.dev_ptr), dims.num_q_heads, dims.num_kv_heads, v_ps, v_ss);
     };
-    if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});       // symmetric INT8 (check_gqa rejects fp8 && q8)
+    if (kv.kv_wht_q4) go(std::integral_constant<uint32_t, 3u>{});    // WHT-128 K8/V4
+    else if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});   // symmetric INT8
     else if (kv.kv_fp8) go(std::integral_constant<uint32_t, 1u>{});  // FP8 E4M3
     else go(std::integral_constant<uint32_t, 0u>{});                 // BF16
     return hip_err(hipGetLastError(), "k_gqa_attn");
@@ -2803,9 +3080,11 @@ Status launch_gqa_split_q_gate_rope(HipStream& stream, const Q4Batch& batch, con
     }
     if (batch.num_tokens > 0x7FFFFFFFu) return bad("num_tokens too large");
     const auto     st    = static_cast<hipStream_t>(stream.native_handle());
-    auto*          k_sc  = static_cast<float*>(kv.k_scales.dev_ptr);  // nullptr when !kv_fp8
+    auto*          k_sc  = static_cast<float*>(kv.k_scales.dev_ptr);  // nullptr when BF16
     auto*          v_sc  = static_cast<float*>(kv.v_scales.dev_ptr);
-    const uint64_t sc_st = kv.scale_page_stride_bytes / 4u;            // F32 elements per scale page
+    const uint64_t sc_st = kv_eff_k_scale_stride(kv);
+    const uint64_t v_ps  = kv_eff_v_page_stride(kv);
+    const uint64_t v_ss  = kv_eff_v_scale_stride(kv);
     // [P14b] Decode / verify (T <= 16): one wave per workgroup, so the nq + nkv (= 9 at TP = 2) head waves of a token
     // spread over 9 WGPs instead of 2 workgroups of 8 mostly-idle waves; prefill keeps 8-wave workgroups. The token
     // grid is padded out of the 2048 * k +- 64 wave windows (padding rows exit). Pure function of (T, nq, nkv).
@@ -2825,9 +3104,10 @@ Status launch_gqa_split_q_gate_rope(HipStream& stream, const Q4Batch& batch, con
                            static_cast<const int32_t*>(kv.page_table.dev_ptr), kv.max_pages, kv.page_tokens,
                            kv.page_stride_bytes, static_cast<uint16_t*>(q_out.dev_ptr),
                            static_cast<uint16_t*>(gate_out.dev_ptr), dims.num_q_heads, dims.num_kv_heads,
-                           dims.rotary_dim, dims.rope_theta, eps, batch.num_tokens);
+                           dims.rotary_dim, dims.rope_theta, eps, batch.num_tokens, v_ps, v_ss);
     };
-    if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});       // symmetric INT8 (check_gqa rejects fp8 && q8)
+    if (kv.kv_wht_q4) go(std::integral_constant<uint32_t, 3u>{});    // WHT-128 K8/V4
+    else if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});   // symmetric INT8
     else if (kv.kv_fp8) go(std::integral_constant<uint32_t, 1u>{});  // FP8 E4M3
     else go(std::integral_constant<uint32_t, 0u>{});                 // BF16
     return hip_err(hipGetLastError(), "launch_gqa_split_q_gate_rope");
@@ -2851,7 +3131,7 @@ Status launch_gqa_paged_attn_gate(HipStream& stream, const Q4Batch& batch, const
     if (batch.num_tokens == 0u) return Status::Ok();
     const Status s = check_sel(batch, sel_idx, sel_count, sel_stride);
     if (!s.ok()) return s;
-    if (!rows_exact && batch.num_tokens >= detail::kGqaSparseWmmaMinTokens &&
+    if (!kv.kv_wht_q4 && !rows_exact && batch.num_tokens >= detail::kGqaSparseWmmaMinTokens &&
         dims.num_q_heads == detail::kGqaSparseWmmaRatio * dims.num_kv_heads && dims.head_dim == kGqaHd) {
         const Status ws = check_attn_args(batch, dims, q, gate, kv, out);
         if (!ws.ok()) return ws;
@@ -2895,7 +3175,8 @@ Status launch_gqa_dense_attn_gate(HipStream& stream, const Q4Batch& batch, const
     if (batch.num_tokens == 0u) return Status::Ok();
     // Class F prefill: BF16 WMMA FlashAttention over contiguous per-sequence segments. Anything the segment
     // table cannot describe (no / short cu_seqlens, rows outside every segment) takes the split-K path.
-    if (!rows_exact && batch.num_seqs > 0u && fits(batch.cu_seqlens, uint64_t(batch.num_seqs + 1u) * 4u)) {
+    if (!kv.kv_wht_q4 && !rows_exact && batch.num_seqs > 0u &&
+        fits(batch.cu_seqlens, uint64_t(batch.num_seqs + 1u) * 4u)) {
         const Status s = check_attn_args(batch, dims, q, gate, kv, out);
         if (!s.ok()) return s;
         // cu_seqlens lives in device memory: the host cannot validate cu_seqlens[num_seqs] == num_tokens, so that
@@ -3208,9 +3489,11 @@ Status launch_gqa_rope_qsa_update_p18(HipStream& stream, const Q4Batch& batch, c
     }
 
     const auto     st    = static_cast<hipStream_t>(stream.native_handle());
-    auto*          k_sc  = static_cast<float*>(kv.k_scales.dev_ptr);  // nullptr when !kv_fp8
+    auto*          k_sc  = static_cast<float*>(kv.k_scales.dev_ptr);  // nullptr when BF16
     auto*          v_sc  = static_cast<float*>(kv.v_scales.dev_ptr);
-    const uint64_t sc_st = kv.scale_page_stride_bytes / 4u;
+    const uint64_t sc_st = kv_eff_k_scale_stride(kv);
+    const uint64_t v_ps  = kv_eff_v_page_stride(kv);
+    const uint64_t v_ss  = kv_eff_v_scale_stride(kv);
     // 8-wave blocks: grid (tokens [stall-padded], gqa_gy + 1): rows 0 .. gqa_gy - 1 are GQA head groups, row gqa_gy is the QSA block.
     const uint32_t heads = dims.num_q_heads + dims.num_kv_heads;
     const uint32_t gy    = (heads + 7u) / 8u;
@@ -3232,9 +3515,10 @@ Status launch_gqa_rope_qsa_update_p18(HipStream& stream, const Q4Batch& batch, c
                            static_cast<uint16_t*>(iq_out.dev_ptr), static_cast<uint16_t*>(ik_out.dev_ptr),
                            static_cast<uint8_t*>(bufs.ik_pending.base.dev_ptr), bufs.ik_pending.stride_bytes,
                            static_cast<uint8_t*>(bufs.ik_groups.base.dev_ptr), bufs.ik_groups.stride_bytes,
-                           bufs.max_groups, qdims.rotary_dim, qdims.rope_theta, eps);
+                           bufs.max_groups, qdims.rotary_dim, qdims.rope_theta, eps, v_ps, v_ss);
     };
-    if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});
+    if (kv.kv_wht_q4) go(std::integral_constant<uint32_t, 3u>{});
+    else if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});
     else if (kv.kv_fp8) go(std::integral_constant<uint32_t, 1u>{});
     else go(std::integral_constant<uint32_t, 0u>{});
     s = hip_err(hipGetLastError(), "launch_gqa_rope_qsa_update_p18");
@@ -3402,7 +3686,9 @@ Status launch_gqa_tree_q_gate_rope_p25(HipStream& stream, const Q4Batch& batch, 
     const auto     st    = static_cast<hipStream_t>(stream.native_handle());
     auto*          k_sc  = static_cast<float*>(kv.k_scales.dev_ptr);
     auto*          v_sc  = static_cast<float*>(kv.v_scales.dev_ptr);
-    const uint64_t sc_st = kv.scale_page_stride_bytes / 4u;
+    const uint64_t sc_st = kv_eff_k_scale_stride(kv);
+    const uint64_t v_ps  = kv_eff_v_page_stride(kv);
+    const uint64_t v_ss  = kv_eff_v_scale_stride(kv);
     // launch_gqa_split_q_gate_rope's T <= 16 geometry: one wave per workgroup (rows are row-local; the geometry never
     // changes a value).
     const uint32_t heads = dims.num_q_heads + dims.num_kv_heads;
@@ -3420,9 +3706,10 @@ Status launch_gqa_tree_q_gate_rope_p25(HipStream& stream, const Q4Batch& batch, 
                            kv.page_stride_bytes, static_cast<uint16_t*>(q_out.dev_ptr),
                            static_cast<uint16_t*>(gate_out.dev_ptr), dims.num_q_heads, dims.num_kv_heads,
                            dims.rotary_dim, dims.rope_theta, eps, batch.num_tokens,
-                           static_cast<const int32_t*>(tree.dev_ptr));
+                           static_cast<const int32_t*>(tree.dev_ptr), v_ps, v_ss);
     };
-    if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});
+    if (kv.kv_wht_q4) go(std::integral_constant<uint32_t, 3u>{});
+    else if (kv.kv_q8) go(std::integral_constant<uint32_t, 2u>{});
     else if (kv.kv_fp8) go(std::integral_constant<uint32_t, 1u>{});
     else go(std::integral_constant<uint32_t, 0u>{});
     return hip_err(hipGetLastError(), "launch_gqa_tree_q_gate_rope_p25");
@@ -3567,40 +3854,51 @@ Status launch_gqa_compact_tree_kv_p25(HipStream& stream, const Q4TreeCompactArgs
         TreeCompactDev dl = base;
         if (args.move_kv && L.kv.k.valid() && L.kv.v.valid()) {
             const bool k1 = L.kv.kv_fp8 || L.kv.kv_q8;
-            if (L.kv.kv_fp8 && L.kv.kv_q8) return bad("tree compact: kv_fp8 and kv_q8 are mutually exclusive");
+            const bool kw = L.kv.kv_wht_q4;
+            if ((L.kv.kv_fp8 ? 1 : 0) + (L.kv.kv_q8 ? 1 : 0) + (kw ? 1 : 0) > 1) {
+                return bad("tree compact: kv_fp8, kv_q8, and kv_wht_q4 are mutually exclusive");
+            }
             if (L.kv.page_table.dev_ptr == nullptr || L.kv.page_tokens == 0u || L.kv.max_pages == 0u) {
                 return bad("tree compact: KV page table missing");
             }
-            if (k1 && (L.kv.k_scales.dev_ptr == nullptr || L.kv.v_scales.dev_ptr == nullptr)) {
-                return bad("tree compact: 1 B KV scales missing");
+            if ((k1 || kw) && (L.kv.k_scales.dev_ptr == nullptr || L.kv.v_scales.dev_ptr == nullptr)) {
+                return bad("tree compact: quantized KV scales missing");
             }
-            if (!aligned16(L.kv.k) || !aligned16(L.kv.v) || (L.kv.page_stride_bytes % 16u) != 0u) {
+            const uint32_t km    = kw ? 2u : (k1 ? 1u : 0u);
+            const uint64_t k_ss  = kv_eff_k_scale_stride(L.kv);
+            const uint64_t v_ps  = kv_eff_v_page_stride(L.kv);
+            const uint64_t v_ss  = kv_eff_v_scale_stride(L.kv);
+            if (!aligned16(L.kv.k) || !aligned16(L.kv.v) || (L.kv.page_stride_bytes % 16u) != 0u || (v_ps % 16u) != 0u) {
                 return bad("tree compact: KV rows must be 16 B aligned");
             }
             if (!have_kv) {
-                base.page_table   = static_cast<const int32_t*>(L.kv.page_table.dev_ptr);
-                base.page_stride  = L.kv.page_stride_bytes;
-                base.scale_stride = L.kv.scale_page_stride_bytes / 4u;
-                base.max_pages    = L.kv.max_pages;
-                base.page_tokens  = L.kv.page_tokens;
-                base.kv_1byte     = k1 ? 1u : 0u;
-                have_kv           = true;
+                base.page_table     = static_cast<const int32_t*>(L.kv.page_table.dev_ptr);
+                base.page_stride    = L.kv.page_stride_bytes;
+                base.scale_stride   = k_ss;
+                base.v_page_stride  = v_ps;
+                base.v_scale_stride = v_ss;
+                base.max_pages      = L.kv.max_pages;
+                base.page_tokens    = L.kv.page_tokens;
+                base.kv_mode        = km;
+                have_kv             = true;
             } else if (base.page_table != L.kv.page_table.dev_ptr || base.page_stride != L.kv.page_stride_bytes ||
-                       base.max_pages != L.kv.max_pages || base.page_tokens != L.kv.page_tokens ||
-                       base.kv_1byte != (k1 ? 1u : 0u) ||
-                       base.scale_stride != L.kv.scale_page_stride_bytes / 4u) {
+                       base.v_page_stride != v_ps || base.max_pages != L.kv.max_pages ||
+                       base.page_tokens != L.kv.page_tokens || base.kv_mode != km ||
+                       base.scale_stride != k_ss || base.v_scale_stride != v_ss) {
                 return bad("tree compact: every kv layer must share the page table / page geometry / KV format");
             }
-            dl.page_table   = base.page_table;
-            dl.page_stride  = base.page_stride;
-            dl.scale_stride = base.scale_stride;
-            dl.max_pages    = base.max_pages;
-            dl.page_tokens  = base.page_tokens;
-            dl.kv_1byte     = base.kv_1byte;
-            dl.move_kv      = 1u;
-            dl.k            = static_cast<uint8_t*>(L.kv.k.dev_ptr);
-            dl.v            = static_cast<uint8_t*>(L.kv.v.dev_ptr);
-            if (k1) {
+            dl.page_table     = base.page_table;
+            dl.page_stride    = base.page_stride;
+            dl.scale_stride   = base.scale_stride;
+            dl.v_page_stride  = base.v_page_stride;
+            dl.v_scale_stride = base.v_scale_stride;
+            dl.max_pages      = base.max_pages;
+            dl.page_tokens    = base.page_tokens;
+            dl.kv_mode        = base.kv_mode;
+            dl.move_kv        = 1u;
+            dl.k              = static_cast<uint8_t*>(L.kv.k.dev_ptr);
+            dl.v              = static_cast<uint8_t*>(L.kv.v.dev_ptr);
+            if (km != 0u) {
                 dl.ks = static_cast<float*>(L.kv.k_scales.dev_ptr);
                 dl.vs = static_cast<float*>(L.kv.v_scales.dev_ptr);
             }

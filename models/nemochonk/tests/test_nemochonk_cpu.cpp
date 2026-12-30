@@ -10,6 +10,7 @@
 #include "nemochonk/weights_nemochonk.hpp"
 #include "../kernels/nemochonk_dsa_moe.hpp"
 #include "../kernels/nemochonk_linear.hpp"
+#include "../src/nemochonk_graph.hpp"
 #include "../src/nemochonk_prefix_cache.hpp"
 #include "../src/nemochonk_spec_helpers.hpp"
 
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2190,6 +2192,42 @@ static void test_think_guard_speculation_parity() {
     CHECK(off.cut(two, 2u) == 2u);
 }
 
+void test_w8_embed_host_chain_cpu() {
+    // 1. MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN rollback knob: default ON, "1" -> OFF, "0" -> ON.
+    const char* prev    = std::getenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN");
+    std::string saved   = prev ? prev : "";
+    const bool  had_env = prev != nullptr;
+
+    ::unsetenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN");
+    CHECK(nc_w8_embed_host_chain_enabled());
+    ::setenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", "1", 1);
+    CHECK(!nc_w8_embed_host_chain_enabled());
+    ::setenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", "0", 1);
+    CHECK(nc_w8_embed_host_chain_enabled());
+
+    if (had_env) ::setenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", saved.c_str(), 1);
+    else ::unsetenv("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN");
+
+    // 2. HostMappedRegistration RAII contract on CPU (invalid default, null/zero rejection, clean Unsupported when HIP off).
+    HostMappedRegistration reg;
+    CHECK(!reg.valid() && reg.size() == 0u);
+    DeviceView dv;
+    CHECK(!reg.device_view_for(0, &dv).ok());
+    CHECK(!HostMappedRegistration::register_host(nullptr, 64u, &reg).ok());
+    std::vector<uint16_t> buf(256u, 0x3F80u);
+    CHECK(!HostMappedRegistration::register_host(buf.data(), 0u, &reg).ok());
+    const Status st = HostMappedRegistration::register_host(buf.data(), buf.size() * sizeof(uint16_t), &reg);
+#if !defined(MAGNETO_ENABLE_HIP)
+    CHECK(st.code == ErrorCode::Unsupported);
+    CHECK(!reg.valid());
+#else
+    (void)st;
+#endif
+    HostMappedRegistration moved(std::move(reg));
+    moved.reset();
+    CHECK(!moved.valid());
+}
+
 int main() {
     const fs::path root = fs::temp_directory_path() / ("nemochonk_cpu_" + std::to_string(::getpid()));
     fs::create_directories(root);
@@ -2208,6 +2246,7 @@ int main() {
     test_early_reject_lm_head_property();
     test_short_chat_min_unpinned_tokens_property(root);
     test_think_guard_speculation_parity();
+    test_w8_embed_host_chain_cpu();
 
     std::error_code ec;
     fs::remove_all(root, ec);

@@ -109,7 +109,10 @@ struct Qwen4StateConfig {
     bool     kv_fp8             = false;          // OCP E4M3 K / V (1 B) + per-(page, row, kvh) F32 scales; false => BF16
     bool     kv_q8              = false;          // symmetric INT8 K / V (1 B, same layout + F32 scales as kv_fp8); excl. kv_fp8
     // Device snapshot records (LRU over slots; MAGNETO_Q4_DEV_SNAP_LRU). 0 = none, >= num_slots = one per slot.
-    uint32_t dev_snapshots = kQ4DefaultDevSnapshots;
+    uint32_t dev_snapshots      = kQ4DefaultDevSnapshots;
+    // Opt-in WHT-128 K8/V4 (`--kv-dtype wht-q4`, KVDtype::WHT_KQ8B16_VQ4B32; excl. kv_fp8 / kv_q8):
+    // K = WHT-128 + INT8 b16 + FP16 scales (288 B/tok/kvh), V = INT4 b32 + FP16 scales (144 B/tok/kvh) => 432 B/tok/kvh (~2.37x vs BF16).
+    bool     kv_wht_q4          = false;
 
     // True for both 1 B / element KV formats (kv_fp8 / kv_q8): they share the data + F32 scale slab layout.
     bool kv_is_1byte() const noexcept { return kv_fp8 || kv_q8; }
@@ -163,22 +166,39 @@ struct Qwen4StateConfig {
     uint64_t gdn_conv_record_bytes() const noexcept { return gdn_conv_layer_bytes() * num_linear_layers; }
     uint64_t ple_conv_record_bytes() const noexcept { return ple_conv_layer_bytes() * num_ple_layers; }
 
-    // KV bytes for one token row in one kv layer (K + V [+ their F32 scales when kv_is_1byte()]), one physical page
-    // across ALL kv layers. `kv_page_layer_bytes` is the K (or V) DATA page stride; `kv_scale_page_layer_bytes` the
-    // K (or V) scale page stride (0 unless kv_fp8 / kv_q8). `kv_page_bytes_all_layers` is the single source of truth for the page
-    // budget, `bytes_per_rank_`, metrics and prefix export.
-    uint32_t kv_elem_bytes() const noexcept { return kv_is_1byte() ? 1u : 2u; }
+    // KV bytes for one token row in one kv layer, and per physical page across ALL kv layers.
+    //   - BF16     : K = 512 B, V = 512 B -> 1024 B/tok/kvh (scales = 0)
+    //   - FP8 / Q8 : K = 256 B + 4 B, V = 256 B + 4 B -> 520 B/tok/kvh (~1.97x vs BF16)
+    //   - WHT-Q4   : K = 256 B + 32 B (16 F16), V = 128 B + 16 B (8 F16) -> 432 B/tok/kvh (~2.37x vs BF16, ~1.20x vs Q8/FP8)
+    // `kv_page_layer_bytes` = K data page stride, `kv_v_page_layer_bytes` = V data page stride,
+    // `kv_scale_page_layer_bytes` = K scale page stride, `kv_v_scale_page_layer_bytes` = V scale page stride.
+    uint32_t kv_elem_bytes() const noexcept { return (kv_is_1byte() || kv_wht_q4) ? 1u : 2u; }
     uint64_t kv_token_layer_bytes() const noexcept {
+        if (kv_wht_q4) {
+            return uint64_t(nkv_local) *
+                   (uint64_t(head_dim) + uint64_t(head_dim / 2u) + uint64_t(head_dim / 16u) * 2u +
+                    uint64_t(head_dim / 32u) * 2u);
+        }
         return 2ull * nkv_local * head_dim * kv_elem_bytes() + (kv_is_1byte() ? 2ull * nkv_local * 4u : 0ull);
     }
     uint64_t kv_page_layer_bytes() const noexcept {
         return uint64_t(page_tokens) * nkv_local * head_dim * kv_elem_bytes();
     }
+    uint64_t kv_v_page_layer_bytes() const noexcept {
+        return kv_wht_q4 ? uint64_t(page_tokens) * nkv_local * (head_dim / 2u) : kv_page_layer_bytes();
+    }
     uint64_t kv_scale_page_layer_bytes() const noexcept {
+        if (kv_wht_q4) return q4_align256(uint64_t(page_tokens) * nkv_local * (head_dim / 16u) * 2u);
         return kv_is_1byte() ? q4_align256(uint64_t(page_tokens) * nkv_local * 4u) : 0ull;
     }
+    uint64_t kv_v_scale_page_layer_bytes() const noexcept {
+        if (kv_wht_q4) return q4_align256(uint64_t(page_tokens) * nkv_local * (head_dim / 32u) * 2u);
+        return kv_scale_page_layer_bytes();
+    }
     uint64_t kv_page_bytes_all_layers() const noexcept {
-        return 2ull * (kv_page_layer_bytes() + kv_scale_page_layer_bytes()) * num_kv_layers();
+        return (kv_page_layer_bytes() + kv_v_page_layer_bytes() + kv_scale_page_layer_bytes() +
+                kv_v_scale_page_layer_bytes()) *
+               num_kv_layers();
     }
 
     uint64_t qsa_groups_layer_bytes() const noexcept { return uint64_t(qsa_max_groups()) * qsa_head_dim * 2u; }

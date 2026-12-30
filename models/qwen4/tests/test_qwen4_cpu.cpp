@@ -10,6 +10,8 @@
 #include "qwen4/weights_fitq.hpp"
 #include "qwen4/weights_exl3.hpp"
 #include "qwen4/weights_qwen4.hpp"
+#include "armature/kv_quant.hpp"
+#include "../kernels/qwen4_gqa_internal.hpp"
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
 #include "../src/qwen4_dflash.hpp"
 #include "../src/qwen4_graph.hpp"
@@ -5345,8 +5347,114 @@ static void test_enigma_q4_cpu_property() {
     }
 }
 
+void test_w8_wht_q4_kv_cpu() {
+    // 1. Qwen4StateConfig memory sizing for kv_wht_q4 (~2.37x smaller than BF16, ~1.20x smaller than Q8/FP8).
+    auto make_cfg = [](bool fp8, bool q8, bool wht_q4) {
+        Qwen4StateConfig c;
+        c.tp              = 2u;
+        c.num_slots       = 16u;
+        c.max_model_len   = 65536u;
+        c.page_tokens     = 256u;
+        c.num_full_layers = 10u;
+        c.num_mtp_layers  = 1u;
+        c.nkv_local       = 1u;
+        c.head_dim        = kQ4GqaHeadDim;  // 256
+        c.kv_fp8          = fp8;
+        c.kv_q8           = q8;
+        c.kv_wht_q4       = wht_q4;
+        return c;
+    };
+    const Qwen4StateConfig bf  = make_cfg(false, false, false);
+    const Qwen4StateConfig fp8 = make_cfg(true, false, false);
+    const Qwen4StateConfig q8  = make_cfg(false, true, false);
+    const Qwen4StateConfig w4  = make_cfg(false, false, true);
+
+    CHECK(bf.validate().ok());
+    CHECK(fp8.validate().ok());
+    CHECK(q8.validate().ok());
+    CHECK(w4.validate().ok());
+
+    // Mutual exclusivity checks.
+    CHECK(!make_cfg(true, false, true).validate().ok());
+    CHECK(!make_cfg(false, true, true).validate().ok());
+    CHECK(!make_cfg(true, true, true).validate().ok());
+
+    // Exact byte sizes per token-layer and per physical page.
+    CHECK(bf.kv_token_layer_bytes() == 1024u);
+    CHECK(fp8.kv_token_layer_bytes() == 520u);
+    CHECK(q8.kv_token_layer_bytes() == 520u);
+    CHECK(w4.kv_token_layer_bytes() == 432u);  // 256 + 32 + 128 + 16 = 432 B
+
+    CHECK(w4.kv_page_layer_bytes() == 65536u);         // K codes: 256 * 1 * 256
+    CHECK(w4.kv_v_page_layer_bytes() == 32768u);       // V codes: 256 * 1 * 128
+    CHECK(w4.kv_scale_page_layer_bytes() == 8192u);    // K scales: 256 * 1 * 16 * 2
+    CHECK(w4.kv_v_scale_page_layer_bytes() == 4096u);  // V scales: 256 * 1 * 8 * 2
+
+    const uint64_t bf_pg = bf.kv_page_bytes_all_layers();   // 262144 * 11
+    const uint64_t q8_pg = q8.kv_page_bytes_all_layers();   // 133120 * 11
+    const uint64_t w4_pg = w4.kv_page_bytes_all_layers();   // 110592 * 11
+    CHECK(bf_pg == 262144ull * 11u);
+    CHECK(q8_pg == 133120ull * 11u);
+    CHECK(w4_pg == 110592ull * 11u);
+    const double ratio_bf = double(bf_pg) / double(w4_pg);
+    const double ratio_q8 = double(q8_pg) / double(w4_pg);
+    CHECK(ratio_bf > 2.36 && ratio_bf < 2.38);  // 2.37037x smaller than BF16
+    CHECK(ratio_q8 > 1.18 && ratio_q8 < 1.22);  // 1.20370x smaller than Q8/FP8
+
+    // 2. Qwen4GraphOptions::from_engine maps KVDtype::WHT_KQ8B16_VQ4B32 -> kv_wht_q4 = true (and leaves BF16 untouched).
+    {
+        EngineConfig ec;
+        ec.kv_dtype                 = KVDtype::WHT_KQ8B16_VQ4B32;
+        const Qwen4GraphOptions opt = Qwen4GraphOptions::from_engine(ec);
+        CHECK(opt.kv_wht_q4 && !opt.kv_fp8 && !opt.kv_q8);
+
+        EngineConfig ec_bf;
+        ec_bf.kv_dtype                 = KVDtype::BF16;
+        const Qwen4GraphOptions opt_bf = Qwen4GraphOptions::from_engine(ec_bf);
+        if (std::getenv("MAGNETO_Q4_KV_WHT_Q4") == nullptr) {
+            CHECK(!opt_bf.kv_wht_q4);
+        }
+    }
+
+    // 3. Bit-exact FP16 scale codec parity between `detail::q4_f32_to_f16_sat` and `armature::cache::WhtKvCodec(K8V4)`.
+    {
+        const armature::cache::WhtKvCodec codec(armature::cache::WhtKvFormat::K8V4);
+        std::vector<float>                v(256u, 0.0f);
+        std::vector<uint8_t>              enc(codec.value_row_bytes(256u), 0u);
+        uint64_t                          rng = 0x57485434C0DEULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return static_cast<uint32_t>(rng);
+        };
+        const std::array<float, 8> scales = {0.0f, 1e-7f, 1e-5f, 1e-3f, 1.0f, 123.45f, 50000.0f, 1.0e8f};
+        for (uint32_t trial = 0; trial < 32u; ++trial) {
+            for (uint32_t b = 0; b < 8u; ++b) {
+                const float sc = scales[(trial + b) % scales.size()];
+                float       amax = 0.0f;
+                for (uint32_t i = 0; i < 32u; ++i) {
+                    const float u = (static_cast<float>(next_u32() & 0xFFFFu) / 32768.0f) - 1.0f;
+                    v[b * 32u + i] = u * sc;
+                    amax           = std::max(amax, std::fabs(v[b * 32u + i]));
+                }
+                (void)amax;
+            }
+            CHECK(codec.encode_value(v, enc).ok());
+            for (uint32_t b = 0; b < 8u; ++b) {
+                float amax = 0.0f;
+                for (uint32_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(v[b * 32u + i]));
+                const uint16_t got_s = magneto::qwen4::detail::q4_f32_to_f16_sat(amax / 7.0f);
+                const uint16_t ref_s = static_cast<uint16_t>(enc[128u + b * 2u] | (static_cast<uint16_t>(enc[128u + b * 2u + 1u]) << 8));
+                CHECK(got_s == ref_s);
+            }
+        }
+    }
+}
+
 int main() {
     test_enigma_q4_cpu_property();
+    test_w8_wht_q4_kv_cpu();
     test_p17w3_dflash_fitq_hs_precedence();
     test_p17w3_fitq_concat_eligibility();
     test_p17w2_dflash_fitq_t6_loader();     // [p17w2-df-fitq]

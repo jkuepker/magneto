@@ -56,6 +56,51 @@ constexpr uint8_t q4_f32_to_e4m3(float x) noexcept {
     return static_cast<uint8_t>(sign | code);
 }
 
+// ---- Saturated IEEE-754 binary16 scale helpers for WHT-128 K8/V4 (`--kv-dtype wht-q4`) ------------------------------
+// Exact bit-for-bit match with `armature::cache::WhtKvCodec` (`to_f16_sat` / `from_f16`):
+//   - non-positive or NaN -> 0
+//   - >= 65504.0f -> 0x7BFF (max finite FP16, saturating instead of emitting Inf)
+//   - subnormals (< 2^-14) rounded to nearest even in units of 2^-24 (pure integer bit math, constexpr host + device)
+constexpr uint16_t q4_f32_to_f16_sat(float f) noexcept {
+    if (!(f > 0.0f)) return 0u;
+    if (f >= 65504.0f) return 0x7BFFu;
+    const uint32_t abs = __builtin_bit_cast(uint32_t, f);
+    if (abs < 0x38800000u) {
+        if (abs <= 0x33000000u) return 0u;  // <= 2^-25 (half of min subnormal 2^-24; ties to even = 0)
+        const uint32_t e32  = abs >> 23;
+        const uint32_t sig  = (abs & 0x007FFFFFu) | 0x00800000u;
+        const uint32_t sh   = 126u - e32;   // 14..24
+        const uint32_t q    = sig >> sh;
+        const uint32_t rem  = sig & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1u);
+        const uint32_t up   = (rem > half || (rem == half && (q & 1u) != 0u)) ? 1u : 0u;
+        return static_cast<uint16_t>(q + up);
+    }
+    const uint32_t r = abs + 0x0FFFu + ((abs >> 13) & 1u) - 0x38000000u;
+    const uint32_t q = r >> 13;
+    return static_cast<uint16_t>(q < 0x7BFFu ? q : 0x7BFFu);
+}
+
+constexpr float q4_f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x03FFu;
+    if (exp == 0u) {
+        const float v = static_cast<float>(man) * 0x1.0p-24f;
+        return sign != 0u ? -v : v;
+    }
+    if (exp == 31u) return sign != 0u ? -65504.0f : 65504.0f;
+    return __builtin_bit_cast(float, sign | ((exp + 112u) << 23) | (man << 13));
+}
+
+static_assert(q4_f32_to_f16_sat(0.0f) == 0u && q4_f32_to_f16_sat(-3.0f) == 0u &&
+                  q4_f32_to_f16_sat(1.0f) == 0x3C00u && q4_f32_to_f16_sat(65504.0f) == 0x7BFFu &&
+                  q4_f32_to_f16_sat(1.0e9f) == 0x7BFFu && q4_f32_to_f16_sat(0x1.0p-24f) == 1u &&
+                  q4_f32_to_f16_sat(0x1.0p-25f) == 0u && q4_f32_to_f16_sat(1.5f * 0x1.0p-24f) == 2u &&
+                  q4_f32_to_f16_sat(2.5f * 0x1.0p-24f) == 2u && q4_f16_to_f32(0x3C00u) == 1.0f &&
+                  q4_f16_to_f32(0x7BFFu) == 65504.0f && q4_f16_to_f32(1u) == 0x1.0p-24f,
+              "WHT-Q4 FP16 scale codec");
+
 // Query rows per Class F block (one WMMA column tile).
 inline constexpr uint32_t kGqaWmmaRows = 16u;
 

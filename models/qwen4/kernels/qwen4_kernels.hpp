@@ -936,19 +936,31 @@ struct GqaDims {
 //                    1 B / element row layout and the SAME per-(page, row, kvh) F32 scale layout as kv_fp8:
 //                    K ~= int8_q * k_scales[...], scale = max(amax / 127, 1e-12). kv_fp8 && kv_q8 is invalid (the
 //                    launchers return InvalidArgument).
+//   kv_wht_q4 == true : WHT-128 K8/V4 (`--kv-dtype wht-q4`, `KVDtype::WHT_KQ8B16_VQ4B32`), matching
+//                    `armature::cache::WhtKvCodec(WhtKvFormat::K8V4)` byte-for-byte on two contiguous 128-element
+//                    blocks ([0..127], [128..255]):
+//                      K: normalized Block-128 WHT -> symmetric INT8 per 16 elems (256 B codes) + 16 FP16 scales (32 B,
+//                         saturated at 65504.0f) in `k_scales` (`scale_page_stride_bytes` >= page_tokens * nkv * 32).
+//                      V: unrotated symmetric INT4 per 32 elems (128 B nibble-packed, low nibble even, code + 8) +
+//                         8 FP16 scales (16 B, saturated at 65504.0f) in `v_scales` (`v_scale_page_stride_bytes` >=
+//                         page_tokens * nkv * 16). V data uses `v_page_stride_bytes` (>= page_tokens * nkv * 128).
+//                    Mutually exclusive with `kv_fp8` and `kv_q8`.
 // The new fields are appended last so existing aggregate initializers keep working.
 struct PagedKvView {
     DeviceView k;
     DeviceView v;
-    uint64_t   page_stride_bytes = 0;
+    uint64_t   page_stride_bytes = 0;       // K (and V for BF16/FP8/Q8) data page stride
     uint32_t   page_tokens       = 256;
     DeviceView page_table;                  // I32 [num_slots, max_pages]
     uint32_t   max_pages         = 0;       // row stride of page_table (elements)
     bool       kv_fp8            = false;   // OCP E4M3 K / V + per-(page, row, kvh) F32 scales
-    DeviceView k_scales;                    // F32 [num_pages][scale_page_stride_bytes / 4]  (kv_fp8 only)
-    DeviceView v_scales;                    // F32 [num_pages][scale_page_stride_bytes / 4]  (kv_fp8 only)
-    uint64_t   scale_page_stride_bytes = 0; // 256 B aligned; >= page_tokens * kv_heads * 4 (kv_fp8 / kv_q8 only)
-    bool       kv_q8             = false;   // symmetric INT8 K / V (same 1 B + F32 scale layout as kv_fp8); exclusive with kv_fp8
+    DeviceView k_scales;                    // F32 (fp8/q8) or F16 [num_pages][scale_page_stride_bytes / 2] (wht_q4)
+    DeviceView v_scales;                    // F32 (fp8/q8) or F16 [num_pages][v_scale_page_stride_bytes / 2] (wht_q4)
+    uint64_t   scale_page_stride_bytes = 0; // K (and V for fp8/q8) scale page stride, 256 B aligned
+    bool       kv_q8             = false;   // symmetric INT8 K / V; exclusive with kv_fp8 / kv_wht_q4
+    bool       kv_wht_q4         = false;   // WHT-128 K8 b16 + V4 b32 (FP16 scales); exclusive with kv_fp8 / kv_q8
+    uint64_t   v_page_stride_bytes       = 0; // V data page stride for kv_wht_q4 (0 => page_stride_bytes / 2)
+    uint64_t   v_scale_page_stride_bytes = 0; // V scale page stride for kv_wht_q4 (0 => scale_page_stride_bytes / 2)
 };
 
 // qg BF16 [T, nq, 2*hd] -> q = q_norm(qg[..., :hd]) + RoPE, gate = qg[..., hd:]; k = k_norm(k_raw) + RoPE;

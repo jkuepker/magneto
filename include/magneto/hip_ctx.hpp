@@ -176,6 +176,37 @@ public:
     virtual void release_accounting(uint64_t bytes) noexcept = 0;
 };
 
+// Move-only RAII wrapper around `hipHostRegister(..., hipHostRegisterMapped | hipHostRegisterPortable)`
+// + `hipHostUnregister` on destruction. Maps caller-owned host RAM into GPU address space for direct
+// zero-copy PCIe reads without consuming discrete VRAM or `PinnedPool` quota. The caller MUST keep the
+// underlying host allocation alive until this registration is reset or destroyed.
+class HostMappedRegistration {
+public:
+    HostMappedRegistration() noexcept = default;
+    ~HostMappedRegistration();
+
+    HostMappedRegistration(const HostMappedRegistration&) = delete;
+    HostMappedRegistration& operator=(const HostMappedRegistration&) = delete;
+
+    HostMappedRegistration(HostMappedRegistration&& other) noexcept;
+    HostMappedRegistration& operator=(HostMappedRegistration&& other) noexcept;
+
+    // Registers `[host_ptr, host_ptr + bytes)` as GPU-mapped host memory.
+    // Returns Unsupported on HIP-off builds, or BackendError/OutOfMemory if registration fails.
+    static Status register_host(const void* host_ptr, uint64_t bytes, HostMappedRegistration* out);
+
+    // Resolves the GPU-accessible DeviceView for `device_id` (`hipHostGetDevicePointer`).
+    Status device_view_for(int32_t device_id, DeviceView* out) const;
+
+    bool     valid() const noexcept { return host_ptr_ != nullptr && size_ > 0; }
+    uint64_t size() const noexcept { return size_; }
+    void     reset() noexcept;
+
+private:
+    void*    host_ptr_ = nullptr;
+    uint64_t size_     = 0;
+};
+
 // ============================================================================
 // 3. Static Pre-Allocated DeviceArena (Bump Allocator, 256 B Aligned)
 // ============================================================================
