@@ -1076,7 +1076,7 @@ Status   launch_hc_write_read_f_tokens_w10(HipStream& stream, const HcWeights& w
 // Each rank owns ONLY its local half of planar h_planar[4, half_cap, 2176] BF16 (plane stride = half_cap * 2176 + 256) and
 // local inj[local_rows, 4] F32 across the entire chunk, runs Reduce-Scatter before HC, runs zero-spill planar HC on half the
 // rows (2x less HC compute & memory traffic — benefits BOTH FITQ2 and EXL3!), and AllGathers ONLY mixed[M, 2048].
-bool     q4_pf_sp2_enabled() noexcept;                         // override / cached env (default OFF; exact "1" enables)
+bool     q4_pf_sp2_enabled() noexcept;                         // override / cached env (default ON; MAGNETO_NO_Q4_PF_SP2=1 or MAGNETO_Q4_PF_SP2=0 disables)
 void     qwen4_set_pf_sp2_override_for_test(int mode) noexcept;  // -1 = env / default, 0 = off, >0 = on
 int      qwen4_get_pf_sp2_override_for_test() noexcept;
 uint64_t qwen4_pf_sp2_launches_for_test() noexcept;

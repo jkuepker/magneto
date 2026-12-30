@@ -17,10 +17,18 @@
 namespace magneto::qwen4 {
 
 // ============================================================================
-// Opt-in flag parser (strict default OFF: ONLY exact "1" enables)
+// Flag parsers:
+//   - opt-in default OFF: ONLY exact "1" enables
+//   - promoted default ON: enabled unless negative kill-switch is "1" or positive env is "0"
 // ============================================================================
 inline constexpr bool q4_sf_parse_optin(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline constexpr bool q4_sf_parse_default_on(const char* pos_env, const char* no_env) noexcept {
+    if (no_env != nullptr && no_env[0] != '\0' && !(no_env[0] == '0' && no_env[1] == '\0')) return false;
+    if (pos_env != nullptr && pos_env[0] == '0' && pos_env[1] == '\0') return false;
+    return true;
 }
 
 inline constexpr uint64_t q4_sf_align256(uint64_t bytes) noexcept {
@@ -30,6 +38,10 @@ inline constexpr uint64_t q4_sf_align256(uint64_t bytes) noexcept {
 static_assert(!q4_sf_parse_optin(nullptr) && !q4_sf_parse_optin("") && !q4_sf_parse_optin("0") &&
                   !q4_sf_parse_optin("true") && !q4_sf_parse_optin("10") && q4_sf_parse_optin("1"),
               "SubFrame opt-in levers default OFF unless env is exact \"1\"");
+static_assert(q4_sf_parse_default_on(nullptr, nullptr) && q4_sf_parse_default_on("1", nullptr) &&
+                  q4_sf_parse_default_on(nullptr, "0") && !q4_sf_parse_default_on("0", nullptr) &&
+                  !q4_sf_parse_default_on(nullptr, "1") && !q4_sf_parse_default_on("1", "1"),
+              "Promoted Wave 11 levers default ON with MAGNETO_NO_*=1 or =0 rollback");
 
 // ============================================================================
 // 1. Persistent Planar Sequence-Parallel (SP2) Prefill Partition Planner

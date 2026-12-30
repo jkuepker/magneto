@@ -84,10 +84,16 @@ void test_opt_in_flags_default_off() {
     qwen4_set_dflash_ingest_slotless_override_for_test(-1);
     qwen4_set_dflash_topk_w2_override_for_test(-1);
 
-    // Unless explicitly set in environment, all new toggles MUST default OFF.
+    // Unless explicitly overridden in environment: Gumbel-keyed defaults OFF, promoted DFlash wins default ON.
     if (std::getenv("MAGNETO_SPEC_GUMBEL_KEYED") == nullptr) CHECK(!qwen4_spec_gumbel_keyed_enabled());
-    if (std::getenv("MAGNETO_Q4_DFLASH_INGEST_SLOTLESS") == nullptr) CHECK(!qwen4_dflash_ingest_slotless_enabled());
-    if (std::getenv("MAGNETO_Q4_DFLASH_TOPK_W2") == nullptr) CHECK(!qwen4_dflash_topk_w2_enabled());
+    if (std::getenv("MAGNETO_Q4_DFLASH_INGEST_SLOTLESS") == nullptr &&
+        std::getenv("MAGNETO_NO_Q4_DFLASH_INGEST_SLOTLESS") == nullptr) {
+        CHECK(qwen4_dflash_ingest_slotless_enabled());
+    }
+    if (std::getenv("MAGNETO_Q4_DFLASH_TOPK_W2") == nullptr &&
+        std::getenv("MAGNETO_NO_Q4_DFLASH_TOPK_W2") == nullptr) {
+        CHECK(qwen4_dflash_topk_w2_enabled());
+    }
 
     qwen4_set_spec_gumbel_keyed_override_for_test(1);
     CHECK(qwen4_spec_gumbel_keyed_enabled());

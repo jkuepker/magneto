@@ -343,12 +343,13 @@ int32_t launch_exl3_q4_short_logits_f32(void* hip_stream, const void* x_rot_f16,
 } // namespace k_dflash_short
 
 // =================================================================================================================================
-// SubFrame-Inspired DFlash-2 Upgrades (ALL opt-in default OFF = 0, latched once per process, pure C++20 header):
-//   1. `MAGNETO_Q4_DFLASH_INGEST_SLOTLESS` (default 0): 64-entry direct-indexed width-keyed slotless ingest/absorb graph cache.
-//   2. `MAGNETO_Q4_DFLASH_TOPK_W2`         (default 0): wires `launch_dflash_head_topk_chunked` (1-barrier chunked 64-row draft
-//      head top-K) in `Qwen4DFlashDrafter::head_and_top16`. Also provides the standalone 1-barrier 2-stage wave32 block selector
-//      `launch_dflash_wave2_block_topk` (wiring into EXL3 2-bit HeadScreen deferred to HeadScreen integration / GPU A/B).
-//   3. Keyed Gumbel-Max bigram candidate selector (`logit / T + 0.7f * g(key(seq_seed, pos0 + d), tok)`).
+// SubFrame-Inspired DFlash-2 Upgrades (latched once per process, pure C++20 header):
+//   1. `MAGNETO_Q4_DFLASH_INGEST_SLOTLESS` (default ON; rollback `MAGNETO_NO_Q4_DFLASH_INGEST_SLOTLESS=1` or `=0`):
+//      64-entry direct-indexed width-keyed slotless ingest/absorb graph cache.
+//   2. `MAGNETO_Q4_DFLASH_TOPK_W2`         (default ON; rollback `MAGNETO_NO_Q4_DFLASH_TOPK_W2=1` or `=0`):
+//      wires `launch_dflash_head_topk_chunked` (1-barrier chunked 64-row draft head top-K) in `Qwen4DFlashDrafter::head_and_top16`.
+//      Also provides the standalone 1-barrier 2-stage wave32 block selector `launch_dflash_wave2_block_topk`.
+//   3. Keyed Gumbel-Max bigram candidate selector (`MAGNETO_SPEC_GUMBEL_KEYED=1`, opt-in default OFF).
 // =================================================================================================================================
 namespace detail_subframe {
 inline std::atomic<int>& ingest_slotless_override() noexcept {
@@ -359,9 +360,12 @@ inline std::atomic<int>& topk_w2_override() noexcept {
     static std::atomic<int> v{-1};
     return v;
 }
-inline bool env_opt_in_default_off(const char* name) noexcept {
-    const char* e = std::getenv(name);
-    return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+inline bool env_default_on(const char* pos_name, const char* no_name) noexcept {
+    const char* no = std::getenv(no_name);
+    if (no != nullptr && no[0] != '\0' && !(no[0] == '0' && no[1] == '\0')) return false;
+    const char* pos = std::getenv(pos_name);
+    if (pos != nullptr && pos[0] == '0' && pos[1] == '\0') return false;
+    return true;
 }
 } // namespace detail_subframe
 
@@ -371,7 +375,8 @@ inline void qwen4_set_dflash_ingest_slotless_override_for_test(int mode) noexcep
 inline bool qwen4_dflash_ingest_slotless_enabled() noexcept {
     const int ov = detail_subframe::ingest_slotless_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool enabled = detail_subframe::env_opt_in_default_off("MAGNETO_Q4_DFLASH_INGEST_SLOTLESS");
+    static const bool enabled =
+        detail_subframe::env_default_on("MAGNETO_Q4_DFLASH_INGEST_SLOTLESS", "MAGNETO_NO_Q4_DFLASH_INGEST_SLOTLESS");
     return enabled;
 }
 
@@ -381,7 +386,8 @@ inline void qwen4_set_dflash_topk_w2_override_for_test(int mode) noexcept {
 inline bool qwen4_dflash_topk_w2_enabled() noexcept {
     const int ov = detail_subframe::topk_w2_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool enabled = detail_subframe::env_opt_in_default_off("MAGNETO_Q4_DFLASH_TOPK_W2");
+    static const bool enabled =
+        detail_subframe::env_default_on("MAGNETO_Q4_DFLASH_TOPK_W2", "MAGNETO_NO_Q4_DFLASH_TOPK_W2");
     return enabled;
 }
 
