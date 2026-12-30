@@ -20066,6 +20066,268 @@ void w4_launch_moe_finalize(hipStream_t s, const W4MoeWs& mw, void* y_out, uint3
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Compact 3-bucket verify MoE (`MAGNETO_EXL3_MOE_VERIFY_COMPACT=1`, default 0; `exl3_compact_plan.hpp`), 2 <= M <= 64:
+//   `moe_compact_plan` -> `moe_dedup_preq` -> `moe_compact_w13` -> `moe_compact_epi` -> `moe_dedup_w2_wmma` -> finalize.
+// The plan kernel writes the dedup tile table (`off[u] = eid`, `toff[u] = start | rows << 16`, `sorted[]`,
+// `counts[0..1]`), so the quantizer and the `w2` kernel are the dedup ones unchanged. Integer dots and the FP32 epilogue
+// expressions equal `moe_dedup_w13_wmma`'s; Split-K partials are exact `int32`.
+// ---------------------------------------------------------------------------------------------------------------
+// One 256-thread workgroup, thread `e` = expert `e` (E <= 256). Zero atomics: every slot comes from exclusive prefixes.
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_moe_compact_plan(const int32_t* __restrict__ ids, W4MoeWs ws, uint32_t E, uint32_t P,
+                                  Exl3CompactPlanConfig cfg) {
+    __shared__ int32_t  s_id[kExl3CompactMaxPairs];
+    __shared__ uint32_t s_cnt[kExl3CompactMaxE];
+    __shared__ uint32_t s_n[kExl3CompactBuckets][kExl3CompactMaxE];
+
+    const uint32_t t = threadIdx.x;
+    for (uint32_t q = t; q < P; q += 256u) {
+        const int32_t v = ids[q];
+        s_id[q]         = (v >= 0 && static_cast<uint32_t>(v) < E) ? v : -1;
+    }
+    lds_barrier();
+
+    if (t < E) {
+        uint32_t cnt = 0u;
+        for (uint32_t q = 0u; q < P; ++q) cnt += (s_id[q] == static_cast<int32_t>(t)) ? 1u : 0u;
+        uint32_t n[kExl3CompactBuckets];
+        exl3_compact_expert_hist(cnt, cfg, n);
+        s_cnt[t] = cnt;
+        s_n[0][t] = n[0];
+        s_n[1][t] = n[1];
+        s_n[2][t] = n[2];
+    }
+    lds_barrier();
+
+    if (t >= E) return;
+    uint32_t member_off = 0u, n_valid = 0u;
+    uint32_t before[kExl3CompactBuckets] = {0u, 0u, 0u};
+    uint32_t total[kExl3CompactBuckets]  = {0u, 0u, 0u};
+    for (uint32_t i = 0u; i < E; ++i) {
+        const uint32_t c  = s_cnt[i];
+        const uint32_t n0 = s_n[0][i], n1 = s_n[1][i], n2 = s_n[2][i];
+        n_valid += c;
+        total[0] += n0;
+        total[1] += n1;
+        total[2] += n2;
+        if (i < t) {
+            member_off += c;
+            before[0] += n0;
+            before[1] += n1;
+            before[2] += n2;
+        }
+    }
+    uint32_t cursor[kExl3CompactBuckets] = {before[0], total[0] + before[1], total[0] + total[1] + before[2]};
+    const uint32_t cnt = s_cnt[t];
+    exl3_compact_emit_expert(t, cnt, member_off, cfg, cursor, [&](uint32_t u, const Exl3CompactWorkItem& it) {
+        ws.off[u]  = it.expert;
+        ws.toff[u] = it.start | (it.rows << 16);
+    });
+    if (cnt != 0u) {
+        uint32_t j = member_off;
+        for (uint32_t q = 0u; q < P; ++q) {
+            if (s_id[q] == static_cast<int32_t>(t)) ws.sorted[j++] = q;
+        }
+    }
+    if (t == 0u) {
+        ws.counts[0] = total[0] + total[1] + total[2];
+        ws.counts[1] = n_valid;
+    }
+}
+
+constexpr uint32_t kW4CompactStageVecs = 16u * kExl3LdsVecsPerRow; // 16 rows x 128 k = one staged chunk (2 KiB)
+static_assert(kW4CompactStageVecs == 256u, "the compact w13 stages one 8-byte vector per thread");
+
+// One projection (gate or up), one 128-column block, one k-slice of one work item: 8 waves = 8 N-tiles. The 16 rows of a
+// 128-k chunk are staged ONCE in XOR-swizzled LDS and shared by all 8 waves. 2 LDS buffers, 1 LDS-only barrier/chunk.
+template <uint32_t KB, bool kMul24>
+__device__ __forceinline__ void w4_moe_compact_w13_body(const uint32_t* __restrict__ tp, uint64_t tstride, uint32_t n_kt,
+                                                        const int8_t* __restrict__ a_rows, uint32_t K, uint32_t k0,
+                                                        uint32_t cnt, uint2* __restrict__ xs, v8i32& acc) {
+    constexpr bool kZs  = kW4ZeroSum<kMul24>;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t fr   = lane & 15u;
+    const uint32_t kh   = lane >> 4;
+    const uint32_t srow = tid >> 4;
+    const uint32_t svec = tid & 15u;
+    const uint32_t sdst = exl3_lds_xor_swizzle(srow, svec);
+    const uint32_t n_ch = n_kt >> 3; // 8 k-tiles = 128 k per staged chunk
+
+    auto stage = [&](uint32_t buf, uint32_t c) __attribute__((always_inline)) {
+        uint2 v = make_uint2(0u, 0u);
+        if (srow < cnt) {
+            v = *reinterpret_cast<const uint2*>(a_rows + static_cast<uint64_t>(srow) * K + k0 + c * 128u + svec * 8u);
+        }
+        xs[buf * kW4CompactStageVecs + sdst] = v;
+    };
+
+    const Mul1Lane lm = make_mul1_lane_map<KB>(lane);
+    uint32_t       d0 = 0u, d1 = 0u;
+    stage(0u, 0u);
+    load_tile_words<KB>(tp, lane, d0, d1);
+    lds_barrier();
+
+    for (uint32_t c = 0u; c < n_ch; ++c) {
+        const uint32_t buf = c & 1u;
+        if (c + 1u < n_ch) stage(buf ^ 1u, c + 1u);
+        const uint2* const xb = xs + buf * kW4CompactStageVecs;
+#pragma unroll 2
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t c0 = d0, c1 = d1;
+            if (c * 8u + j + 1u < n_kt) {
+                tp += tstride;
+                load_tile_words<KB>(tp, lane, d0, d1);
+            }
+            const uint2 wf = w4_tile_decode_wmma_b<KB, kMul24, kZs>(c0, c1, lm, lane);
+            acc            = w4_wmma<kZs>(xb[exl3_lds_xor_swizzle(fr, j * 2u + kh)], wf, acc);
+        }
+        if (c + 1u < n_ch) lds_barrier();
+    }
+}
+
+// Grid `(I / 128 [+ bump], P [+ 1], 2 * SK)` x 256 threads; `z < SK` = gate split `z`, else up split `z - SK`.
+// `part[2 * SK][P][I]` int32, indexed by grouped position.
+template <uint32_t KBG, uint32_t KBU, bool kMul24>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_moe_compact_w13(const uint32_t* __restrict__ tg, const uint32_t* __restrict__ tu, W4MoeWs ws,
+                                 int32_t* __restrict__ part, uint32_t K, uint32_t I, uint32_t P, uint32_t SK) {
+    const uint32_t nb = blockIdx.x;
+    const uint32_t u  = blockIdx.y;
+    const uint32_t z  = blockIdx.z;
+    if (nb >= (I >> 7) || u >= ws.counts[0]) return;
+
+    const uint32_t e     = ws.off[u];
+    const uint32_t desc  = ws.toff[u];
+    const uint32_t cnt   = desc >> 16; // 1 .. 16
+    const uint32_t start = desc & 0xFFFFu;
+    const bool     up    = z >= SK;
+    const uint32_t split = up ? z - SK : z;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t KT   = K >> 4;
+    const uint32_t NTc  = I >> 4;
+    const uint32_t nt   = nb * 8u + wave;
+    const uint32_t n_kt = KT / SK;
+    const uint32_t kt0  = split * n_kt;
+
+    __shared__ __attribute__((aligned(16))) uint2 xs[2u * kW4CompactStageVecs];
+
+    const int8_t* const a_rows = (up ? ws.xu : ws.xg) + static_cast<uint64_t>(start) * K;
+    v8i32               acc    = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (!up) {
+        const uint64_t strd = static_cast<uint64_t>(NTc) * (8u * KBG);
+        w4_moe_compact_w13_body<KBG, kMul24>(
+            tg + static_cast<uint64_t>(e) * KT * strd + static_cast<uint64_t>(nt) * (8u * KBG) + kt0 * strd, strd, n_kt,
+            a_rows, K, kt0 * 16u, cnt, xs, acc);
+    } else {
+        const uint64_t strd = static_cast<uint64_t>(NTc) * (8u * KBU);
+        w4_moe_compact_w13_body<KBU, kMul24>(
+            tu + static_cast<uint64_t>(e) * KT * strd + static_cast<uint64_t>(nt) * (8u * KBU) + kt0 * strd, strd, n_kt,
+            a_rows, K, kt0 * 16u, cnt, xs, acc);
+    }
+
+    const uint32_t fr  = lane & 15u;
+    const uint32_t kh  = lane >> 4;
+    const uint32_t col = nb * 128u + wave * 16u + fr;
+    int32_t* const out = part + (static_cast<uint64_t>(z) * P + start) * I + col;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t row = kh * 8u + j;
+        if (row < cnt) out[static_cast<uint64_t>(row) * I] = acc[j];
+    }
+}
+
+// Wave-private epilogue: one wave per (grouped position, 128-column block): sum the `SK` partials, then the textual
+// `moe_dedup_w13_wmma` epilogue (dequant, H128, SiLU, up, `dsuh`, H128, re-quantize). 8 waves per 256-thread block.
+template <bool kMul24>
+__global__ __launch_bounds__(256)
+void k_exl3_w4a8_moe_compact_epi(const int32_t* __restrict__ ids, const __half* __restrict__ svg,
+                                 const __half* __restrict__ svu, const __half* __restrict__ dsuh, W4MoeWs ws,
+                                 const int32_t* __restrict__ part, uint32_t I, uint32_t P, uint32_t SK) {
+    constexpr bool kZs  = kW4ZeroSum<kMul24>;
+    const uint32_t kg   = I >> 7;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t idx  = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t pos  = idx / kg;
+    const uint32_t nb   = idx % kg;
+    if (pos >= ws.counts[1]) return;
+
+    const uint32_t pair = ws.sorted[pos];
+    const uint32_t e    = static_cast<uint32_t>(ids[pair]);
+    const uint32_t c4   = lane * 4u;
+    const uint64_t eo   = static_cast<uint64_t>(e) * I + nb * 128u + c4;
+    const uint64_t row  = static_cast<uint64_t>(pos) * I + nb * 128u + c4;
+    const uint64_t zs   = static_cast<uint64_t>(P) * I;
+
+    int4 ga = make_int4(0, 0, 0, 0);
+    int4 ua = make_int4(0, 0, 0, 0);
+    for (uint32_t sk = 0u; sk < SK; ++sk) {
+        const int4 g = *reinterpret_cast<const int4*>(part + static_cast<uint64_t>(sk) * zs + row);
+        const int4 v = *reinterpret_cast<const int4*>(part + static_cast<uint64_t>(SK + sk) * zs + row);
+        ga.x += g.x; ga.y += g.y; ga.z += g.z; ga.w += g.w;
+        ua.x += v.x; ua.y += v.y; ua.z += v.z; ua.w += v.w;
+    }
+    const float gs  = ws.xg_sc[pos];
+    const float us  = ws.xu_sc[pos];
+    int32_t     gsu = 0, usu = 0;
+    if constexpr (!kZs) {
+        gsu = ws.xg_sum[pos];
+        usu = ws.xu_sum[pos];
+    }
+    const float4 h = w4_moe_epi128<kMul24, kZs>(ga, ua, gs, gsu, us, usu, svg, svu, dsuh, eo, lane);
+    w4_moe_quant_mid128(h, lane, ws.mid + static_cast<uint64_t>(pair) * I + nb * 128u,
+                        ws.mid_sc + static_cast<uint64_t>(pair) * kg + nb,
+                        ws.mid_sum + static_cast<uint64_t>(pair) * kg + nb);
+}
+
+std::atomic<uint64_t> g_exl3_w4a8_moe_compact_launches{0u};
+
+// Caller-checked: `exl3_compact_shape_ok`, validated views, and a workspace sized by `exl3_w4a8_moe_ws_bytes` with the
+// flag enabled (the compact region starts at `base_bytes`). Every grid is a fixed host upper bound (HipGraph-safe).
+void w4_launch_moe_compact(hipStream_t s, const uint16_t* x, const int32_t* ids, const float* wts,
+                           const Exl3MoeGroupView& g, const Exl3MoeGroupView& u, const Exl3MoeGroupView& d,
+                           const W4MoeWs& mw, void* ws, uint64_t base_bytes, void* y_out, uint32_t M, uint32_t topk,
+                           bool out_is_f32, bool i64) {
+    const Exl3CompactPlanConfig cfg{};
+    const uint32_t              P = M * topk, E = g.E, K = g.K, I = g.N, N = d.N;
+    const Exl3CompactWsLayout   el = exl3_compact_ws_layout(M, topk, E, I, cfg);
+    uint8_t* const              base = static_cast<uint8_t*>(ws) + w4_align256(base_bytes);
+    const __half* const         dsuh = static_cast<const __half*>(d.suh_f16);
+
+    W4MoeWs mw_c        = mw;
+    mw_c.off            = reinterpret_cast<uint32_t*>(base + el.off);
+    mw_c.toff           = reinterpret_cast<uint32_t*>(base + el.toff);
+    int32_t* const part = reinterpret_cast<int32_t*>(base + el.part);
+    const uint32_t SK   = exl3_compact_split_k(exl3_compact_max_items(P, E, cfg.chunk), K, cfg);
+
+    hipLaunchKernelGGL(k_exl3_w4a8_moe_compact_plan, dim3(1), dim3(256), 0, s, ids, mw_c, E, P, cfg);
+    w4_launch_moe_dedup_preq(s, x, ids, g, u, mw_c, P, topk, /*need_sum=*/g.codebook != 3u || !kW4ZeroSum<true>);
+
+    uint32_t gy = P;
+    if (((static_cast<uint64_t>(gy) * 2u * SK * 8u) & 2047ULL) == 0ULL) ++gy; // TheRock#8634: `x` bumps cannot leave
+    const uint32_t gx = avoid_2048_wave_stall(I >> 7, gy * 2u * SK, 256u);
+    w4_with_cb_kb2_moe(g.codebook, g.k_bits, u.k_bits, [&]<uint32_t KBG, uint32_t KBU, bool kMul24>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_compact_w13<KBG, KBU, kMul24>), dim3(gx, gy, 2u * SK),
+                           dim3(256), 0, s, static_cast<const uint32_t*>(g.trellis_i16),
+                           static_cast<const uint32_t*>(u.trellis_i16), mw_c, part, K, I, P, SK);
+    });
+    const uint32_t ge = avoid_2048_wave_stall((P * (I >> 7) + 7u) >> 3, 1u, 256u);
+    w4_with_codebook(g.codebook, [&]<bool kMul24>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_exl3_w4a8_moe_compact_epi<kMul24>), dim3(ge), dim3(256), 0, s, ids,
+                           static_cast<const __half*>(g.svh_f16), static_cast<const __half*>(u.svh_f16), dsuh, mw_c,
+                           static_cast<const int32_t*>(part), I, P, SK);
+    });
+    w4_with_cb_kb_moe(d.codebook, d.k_bits, [&]<uint32_t KB, bool kMul24>() {
+        w4_launch_moe_dedup_w2_wmma_t<KB, kMul24>(s, d, wts, mw_c, M, P, topk, i64);
+    });
+    w4_launch_moe_finalize(s, mw_c, y_out, M, N, out_is_f32, i64, E);
+    g_exl3_w4a8_moe_compact_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
 // [P15-W1] `launch_exl3_w4a8_shared_mlp` workspace: the larger of the two dense layouts the unfused fallback binds
 // (`(M, K, I)` gate+up, `(M, I, N)` down; the fused kernel uses the first one's `done[]` + `part`), followed by the
 // fused kernel's published down input `hr[M][I]` F32 and chunk amaxes `am[M][I / 128]` F32. Monotone in every argument,
@@ -20656,7 +20918,12 @@ void launch_exl3_w4a8_shared_gate_up(void* stream,
 
 uint64_t exl3_w4a8_moe_ws_bytes(uint32_t max_m, uint32_t topk, uint32_t E, uint32_t K, uint32_t I, uint32_t N) noexcept {
     const uint64_t P = static_cast<uint64_t>(max_m == 0u ? 1u : max_m) * (topk == 0u ? 1u : topk);
-    return w4_moe_layout(P, E, K, I, max_m == 0u ? 1u : max_m, N).total;
+    uint64_t total = w4_moe_layout(P, E, K, I, max_m == 0u ? 1u : max_m, N).total;
+    if (exl3_moe_verify_compact_enabled()) {
+        const uint64_t extra = exl3_compact_ws_layout(max_m, topk, E, I, Exl3CompactPlanConfig{}).total;
+        if (extra != 0u) total = w4_align256(total) + extra;
+    }
+    return total;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -22347,7 +22614,12 @@ static bool w4_launch_moe_forward_impl(void* stream,
     const bool     hdr_zero = (i64m == 1u) || (i64m == 2u && M > kW4MoeAccFixedRows);
     // [P28-W1] `MAGNETO_EXL3_W4A8_MOE_GUDN_P28`: decided BEFORE anything is launched, so the explicit launcher (`ext->gudn == 2`) launches
     // NOTHING when GUDN declines. Needs an `int64` single-pass mode (the header-zero contract its counters rely on).
-    const W4GudnPlan gudn = w4_gudn_plan(ext, gate_w, up_w, down_w, x_bf16, expert_ids_i32, expert_wts_f32, y_out_in, M, topk, i64, cfz);
+    // Opt-in compact verify route (default off). An explicit GUDN launcher call (`ext->gudn >= 2`) keeps GUDN.
+    const bool compact = exl3_moe_verify_compact_enabled() && !(ext != nullptr && ext->gudn >= 2u) &&
+                         exl3_compact_shape_ok(M, topk, E, K, I);
+    const W4GudnPlan gudn = compact ? W4GudnPlan{}
+                                    : w4_gudn_plan(ext, gate_w, up_w, down_w, x_bf16, expert_ids_i32, expert_wts_f32,
+                                                   y_out_in, M, topk, i64, cfz);
     if (ext != nullptr && ext->gudn >= 2u && !gudn.on) return false;
     // [P16-W7] `MAGNETO_EXL3_W4A8_MOE_NOATOMIC` (default 1): grouped prefill (`i64m >= 3` / default `M > 64`, past the
     // dedup / `M < wmma_min_m` SIMT paths, `kBM` = 64 / 128; explicit `MOE_I64=0` keeps legacy `int32` atomic+replay):
@@ -22377,6 +22649,11 @@ static bool w4_launch_moe_forward_impl(void* stream,
         if (gudn.shared) *ext->sh_done = true;
         if (ext->gudn_ran != nullptr) *ext->gudn_ran = true;
         w4_p15_count(Exl3W4A8P15Kernel::kMoeFinP18); // the finalize ran in-kernel (P18 protocol)
+        return false;
+    }
+    if (compact) {
+        w4_launch_moe_compact(s, static_cast<const uint16_t*>(x_bf16), ids, wts, gate_w, up_w, down_w, mw, ws, L.total,
+                              y_out, M, topk, out_is_f32, i64);
         return false;
     }
     // `done[]` is zero at entry in both `int64` modes (memset above, or reset by the previous call's last workgroups).
@@ -23280,6 +23557,10 @@ void exl3_w4a8_set_multi_override_for_test(int mode) noexcept { g_exl3_w4a8_mult
 void exl3_w4a8_moe_set_i64_override_for_test(int mode) noexcept { g_exl3_w4a8_moe_i64_override = mode; }
 
 void exl3_w4a8_moe_set_dedup_opt_override_for_test(int mode) noexcept { g_exl3_w4a8_dedup_opt_override = mode; }
+
+uint64_t exl3_w4a8_moe_compact_launch_count_for_test() noexcept {
+    return g_exl3_w4a8_moe_compact_launches.load(std::memory_order_relaxed);
+}
 
 uint64_t exl3_w4a8_multi_launch_count_for_test() noexcept {
     return g_exl3_w4a8_multi_launches.load(std::memory_order_relaxed);

@@ -22,6 +22,7 @@
 //   Every launcher below is a silent no-op (returns `void`, launches nothing) for an unsupported `k_bits` / `codebook`
 //   / shape combination, so callers must gate on the same predicates BEFORE calling.
 
+#include "exl3_compact_plan.hpp"
 #include "exl3_mul1_launchers.hpp"
 #include <cstdint>
 
@@ -172,6 +173,20 @@ void launch_exl3_w4a8_moe_forward(void* stream,
                                   uint32_t topk,
                                   bool out_is_f32,
                                   uint32_t wmma_min_m = 4u);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Compact 3-bucket verify MoE (`MAGNETO_EXL3_MOE_VERIFY_COMPACT=1`, default 0, latched once; `exl3_compact_plan.hpp`).
+// ---------------------------------------------------------------------------------------------------------------
+// When enabled, every `launch_exl3_w4a8_moe_*` call with `exl3_compact_shape_ok(M, topk, E, K, I)` (2 <= M <= 64,
+// K <= 2048) runs, instead of the dedup / SIMT / grouped routes:
+//   `moe_compact_plan` (one zero-atomic bucketing launch) -> `dedup_preq` -> `moe_compact_w13` (Split-K 4 / 2 / 1,
+//   XOR-swizzled LDS activations) -> `moe_compact_epi` -> `dedup_w2_wmma` -> finalize.
+// Same integer dots and FP32 epilogue expressions as the dedup WMMA chain. It takes precedence over the default
+// `MOE_GUDN_P28` route (not over an explicit GUDN launcher call) and does not co-dispatch the P22 / P23 shared
+// expert: `*out_shared_done` stays false and the caller runs the shared expert itself.
+// `exl3_w4a8_moe_ws_bytes` grows by `exl3_compact_ws_layout(..).total` while enabled.
+// Test override: `exl3_moe_verify_compact_override()` (set before sizing). Counter: compact forwards issued.
+uint64_t exl3_w4a8_moe_compact_launch_count_for_test() noexcept;
 
 // Test hook (`-1` = use env/default, `0` = disable BM=128, `>0` = force BM=128 for M >= min_m).
 void exl3_w4a8_moe_set_bm128_override_for_test(int min_m) noexcept;
