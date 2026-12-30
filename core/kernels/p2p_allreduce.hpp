@@ -883,6 +883,10 @@ const char*     p2p_hc_write_route_name(P2PHcWriteRoute r) noexcept;
 //   != the copy stream, and every chunk blob fits its quarter. Every input is identical on both ranks: decide BEFORE enqueuing.
 inline constexpr uint32_t kP2PPipeMhcChunks    = kP2PChunks;  // 4 (fixed: independent of MAGNETO_Q4_P2P_PIPE_CHUNKS)
 inline constexpr uint32_t kP2PPipeMhcMinTokens = 8192;        // T / 4 >= 2048: INT8 8K/16K saturation; skips 4K and FITQ 2048
+// [Q4-W10] MAGNETO_Q4_W10_P2P_PIPE_4K=1 (opt-in, default off: P21 raised the threshold 1024 -> 8192) lowers it to 4096.
+inline constexpr uint32_t kP2PPipeMhcMinTokens4K = 4096;
+uint32_t p2p_pipe_mhc_min_tokens() noexcept;                    // the threshold in effect
+void     set_p2p_pipe_mhc_4k_override(int mode) noexcept;       // -1 = env / default (off), 0 = off, other = on
 
 bool     p2p_pipe_mhc_p21_enabled() noexcept;
 void     set_p2p_pipe_mhc_p21_override(int mode) noexcept;  // -1 = env / default (on), 0 = off, other = on

@@ -4483,6 +4483,11 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
                                                              c0_cnt)) {
                         return k_p2p::launch_p2p_bulk_i8_out_pipe(
                             s, pipe_st, ba, [&](uint32_t /*q*/, uint32_t off, uint32_t cnt) {
+                                // [Q4-W10] below the P21 threshold (4K pipe) pick the higher-occupancy down variant.
+                                if (T < k_p2p::kP2PPipeMhcMinTokens && q4_w10_mhc_slice_tokens() != 0u) {
+                                    return launch_hc_write_read_f_tokens_w10(s, hw, h, pend.y, pend.y_dtype, *inj, x_out,
+                                                                             ws, T, off, cnt, eps);
+                                }
                                 return launch_hc_write_read_f_tokens_p21(s, hw, h, pend.y, pend.y_dtype, *inj, x_out,
                                                                          ws, T, off, cnt, eps);
                             });
@@ -4562,8 +4567,8 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
                     }
                 }
                 const DeviceView ws = w.hc_ws.slice(0, hc_class_f_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
-                return launch_hc_write_read_f(s, devices_[r]->blaslt(), hw, h, pend.y, pend.y_dtype, *inj, x_out, ws,
-                                              T, eps);
+                return launch_hc_write_read_f_w10(s, devices_[r]->blaslt(), hw, h, pend.y, pend.y_dtype, *inj, x_out, ws,
+                                                  T, eps);
             }
             Q4_TRY(launch_hc_write(s, h_w, pend.y, pend.y_dtype, inj_w, pend.T, H_, hc_));
         }
@@ -4638,8 +4643,7 @@ Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView
         }
         HipBlasLtContext& bl = devices_[r]->blaslt();
         const DeviceView  ws = w.hc_ws.slice(0, hc_class_f_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
-        return inj != nullptr ? launch_hc_read_f(s, bl, hw, h, x_out, *inj, ws, T, eps)
-                              : launch_hc_mixer_f(s, bl, hw, h, x_out, ws, T, eps);
+        return launch_hc_collapse_f_w10(s, bl, hw, h, x_out, inj, ws, T, eps);
     }
     const DeviceView ws = w.hc_ws.slice(0, hc_workspace_bytes(T, hw.hidden, hw.hc, hw.lowrank));
     return inj != nullptr ? launch_hc_read(s, hw, h, x_out, *inj, ws, T, eps) : launch_hc_mixer(s, hw, h, x_out, ws, T, eps);

@@ -12,6 +12,7 @@
 #include "qwen4/weights_qwen4.hpp"
 #include "armature/kv_quant.hpp"
 #include "../kernels/qwen4_gqa_internal.hpp"
+#include "../kernels/qwen4_mhc.hpp"  // [Q4-W10] pure C++20 slice plan
 #include "../kernels/qwen4_moe_internal.hpp"  // pure C++20 (no HIP headers)
 #include "../src/qwen4_dflash.hpp"
 #include "../src/qwen4_graph.hpp"
@@ -2365,6 +2366,31 @@ struct DfGateSim {
         ms_total = 0.0;
     }
 };
+// [Q4-W10] the mHC slice plan partitions [0, T) exactly: 64-aligned offsets, every slice >= 64 tokens once T > slice.
+void test_q4_w10_mhc_slice_plan() {
+    using namespace magneto::qwen4;
+    CHECK(q4_w10_mhc_norm_slice(0) == kQ4W10MhcSliceMin);
+    CHECK(q4_w10_mhc_norm_slice(1000) == 960u);
+    CHECK(q4_w10_mhc_norm_slice(1LL << 40) == kQ4W10MhcSliceMax);
+    for (const uint32_t slice : {512u, 1024u, 2048u}) {
+        for (uint32_t T = 1u; T <= 9000u; ++T) {
+            const uint32_t n    = q4_w10_mhc_num_slices(T, slice);
+            uint32_t       next = 0u;
+            bool           ok   = n >= 1u;
+            for (uint32_t i = 0u; i < n; ++i) {
+                uint32_t off = 0u, cnt = 0u;
+                q4_w10_mhc_slice_range(T, slice, i, &off, &cnt);
+                ok   = ok && off == next && (off % 64u) == 0u && (n == 1u || cnt >= 64u) && cnt < slice + 64u;
+                next = off + cnt;
+            }
+            if (!ok || next != T) {
+                CHECK(ok && next == T);
+                return;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 static void test_dflash_gate_v2_12_6() {
@@ -5510,6 +5536,7 @@ int main() {
     test_ple_cache_reuse();
     test_fitq_tp_slicing();
     test_moe_grid_avoid_stall();
+    test_q4_w10_mhc_slice_plan();
     test_config();
     test_ple();
     test_ple_padding_rows();

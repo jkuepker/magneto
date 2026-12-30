@@ -6543,6 +6543,24 @@ bool p2p_pipe_mhc_p21_enabled() noexcept {
     return on;
 }
 
+namespace {
+std::atomic<int> g_p2p_pipe_mhc_4k_override{-1};
+}  // namespace
+
+uint32_t p2p_pipe_mhc_min_tokens() noexcept {
+    const int ov = g_p2p_pipe_mhc_4k_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0 ? kP2PPipeMhcMinTokens4K : kP2PPipeMhcMinTokens;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_Q4_W10_P2P_PIPE_4K");
+        return e != nullptr && std::string_view(e) == "1";
+    }();
+    return on ? kP2PPipeMhcMinTokens4K : kP2PPipeMhcMinTokens;
+}
+
+void set_p2p_pipe_mhc_4k_override(int mode) noexcept {
+    g_p2p_pipe_mhc_4k_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
 void set_p2p_pipe_mhc_p21_override(int mode) noexcept {
     g_p2p_pipe_mhc_p21_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
@@ -6553,7 +6571,7 @@ void     reset_p2p_pipe_mhc_p21_launches() noexcept { g_p2p_pipe_mhc_p21_launche
 bool p2p_bulk_i8_pipe_supported(HipStream& stream, const P2PAllReduceState& s, uint32_t num_tokens, uint32_t hidden,
                                 bool wire_bf16) noexcept {
     if (!p2p_pipe_mhc_p21_enabled()) return false;
-    if (num_tokens < kP2PPipeMhcMinTokens || (num_tokens % kP2PPipeMhcChunks) != 0u) return false;
+    if (num_tokens < p2p_pipe_mhc_min_tokens() || (num_tokens % kP2PPipeMhcChunks) != 0u) return false;
     // knob W15, INT8 prefill mode (3 / 4 / 5), eager (not capturing), stream device, connected bulk channel, hidden % 64 == 0, sizes
     if (!p2p_bulk_i8_out_supported(stream, s, num_tokens, hidden, wire_bf16)) return false;
     if (!s.pipe_connected || !s.pipe_capable()) return false;  // symmetric pipe: copy stream + same-device events on both ranks

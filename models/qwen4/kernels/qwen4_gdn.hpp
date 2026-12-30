@@ -58,6 +58,13 @@
 
 namespace magneto::qwen4 {
 
+// [Q4-W10] MAGNETO_NO_Q4_W10_GDN_OPT=1 disables: the AUTO prefill slice is kQ4W10GdnSubchunk tokens for nv <= kQ4W10GdnMaxVHeads
+// (TP = 2) instead of 1024. Explicit MAGNETO_Q4_GDN_PREFILL_SUBCHUNK / P22 spans keep precedence.
+inline constexpr uint32_t kQ4W10GdnSubchunk  = 2048u;
+inline constexpr uint32_t kQ4W10GdnMaxVHeads = 16u;
+void     qwen4_gdn_set_w10_opt_override_for_test(int mode);  // -1 = env / default (on), 0 = off, other = on
+uint64_t qwen4_gdn_w10_engaged_for_test() noexcept;          // launches that used the W10 slice size
+
 inline constexpr uint32_t kQ4GdnP22MinSpan           = 1024u;        // never finer than the P19 default
 inline constexpr uint32_t kQ4GdnP22MaxSpan           = 65536u;       // > any T (check_batch caps T at 65535)
 inline constexpr uint64_t kQ4GdnP22SliceBudgetBytes  = 80ull << 20;  // W / U / P bytes of one slice (default policy)

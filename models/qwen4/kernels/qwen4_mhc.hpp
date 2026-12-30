@@ -1014,4 +1014,58 @@ int      qwen4_get_mhc_up_opt_p33_override_for_test() noexcept;
 uint64_t qwen4_mhc_up_opt_p33_launches_for_test() noexcept;
 void     qwen4_reset_mhc_up_opt_p33_launches_for_test() noexcept;
 
+// ---- [Q4-W10] token-sliced prefill Class F mHC ------------------------------------------------------------------------------------
+// MAGNETO_NO_Q4_W10_MHC_SLICE=1 disables (env read once). A Class F collapse of T > slice tokens on the W16 INT8 pair is enqueued
+// as down -> up per token slice, so the up pass re-reads only one slice of `h` (16 KiB / token) right behind the down pass.
+//   MAGNETO_Q4_W10_MHC_SLICE_T   slice tokens (default 2048; rounded down to a multiple of 64, clamped to [512, 65536])
+//   MAGNETO_Q4_W10_MHC_SLICE_BM  down tile of a slice: 32 (default; 64 WGs for a 2048 slice) or 64 (the unsliced call's variant)
+// Every slice runs the P21 token-sliced worker on the FULL-T views / workspace => h, inj, x_out, r_inv, d are 0-bit-diff vs the
+// unsliced call. Used by the graph only; launch_hc_{read,write_read,mixer}_f themselves are unchanged.
+inline constexpr uint32_t kQ4W10MhcSliceDefault = 2048u;
+inline constexpr uint32_t kQ4W10MhcSliceMin     = 512u;
+inline constexpr uint32_t kQ4W10MhcSliceMax     = 65536u;
+inline constexpr uint32_t kQ4W10MhcMinTail      = 64u;  // the W16 pair needs >= 64 tokens
+
+constexpr uint32_t q4_w10_mhc_norm_slice(long long v) noexcept {
+    if (v < static_cast<long long>(kQ4W10MhcSliceMin)) return kQ4W10MhcSliceMin;
+    if (v > static_cast<long long>(kQ4W10MhcSliceMax)) return kQ4W10MhcSliceMax;
+    return static_cast<uint32_t>(v) & ~63u;
+}
+// Slices of T tokens at (normalized) slice size `slice`; a tail below kQ4W10MhcMinTail is merged into the previous slice.
+constexpr uint32_t q4_w10_mhc_num_slices(uint32_t T, uint32_t slice) noexcept {
+    if (T == 0u) return 0u;
+    if (slice == 0u || T <= slice) return 1u;
+    const uint32_t n    = T / slice;
+    const uint32_t tail = T - n * slice;
+    return n + (tail >= kQ4W10MhcMinTail ? 1u : 0u);
+}
+constexpr void q4_w10_mhc_slice_range(uint32_t T, uint32_t slice, uint32_t i, uint32_t* off, uint32_t* cnt) noexcept {
+    const uint32_t n = q4_w10_mhc_num_slices(T, slice);
+    *off             = i < n ? i * slice : 0u;
+    *cnt             = i >= n ? 0u : (i + 1u == n ? T - i * slice : slice);
+}
+static_assert(q4_w10_mhc_num_slices(4096u, 2048u) == 2u && q4_w10_mhc_num_slices(2048u, 2048u) == 1u &&
+                  q4_w10_mhc_num_slices(4159u, 2048u) == 2u && q4_w10_mhc_num_slices(4160u, 2048u) == 3u,
+              "W10 mHC slice plan");
+
+uint32_t q4_w10_mhc_slice_tokens() noexcept;  // 0 = disabled; override / cached env
+// Test override: -1 = env / default, 0 = off, else the slice size (normalized). bm: -1 = env / default, 32 or 64.
+void     qwen4_set_w10_mhc_slice_override_for_test(int slice, int bm) noexcept;
+uint64_t qwen4_w10_mhc_slice_launches_for_test() noexcept;  // successful per-slice enqueues
+void     qwen4_reset_w10_mhc_slice_launches_for_test() noexcept;
+// Same arguments / results as launch_hc_write_read_f / launch_hc_read_f (inj_out != nullptr) / launch_hc_mixer_f (inj_out ==
+// nullptr); falls back to exactly that call when the knob is off, T <= slice, or the call is not the sliceable W16 pair.
+Status   launch_hc_write_read_f_w10(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                    const DeviceView& y, Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                                    const DeviceView& workspace, uint32_t num_tokens, float eps = kQ4RmsEps);
+Status   launch_hc_collapse_f_w10(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                  const DeviceView& x_out, const DeviceView* inj_out, const DeviceView& workspace,
+                                  uint32_t num_tokens, float eps = kQ4RmsEps);
+// launch_hc_write_read_f_tokens_p21 with the W10 down variant (BM = 32 unless MAGNETO_Q4_W10_MHC_SLICE_BM=64): the consumer of one
+// chunk of the 4K P2P pipe, where the full-T BM = 64 variant would put only 16 WGs on 64 CUs.
+Status   launch_hc_write_read_f_tokens_w10(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& y,
+                                           Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                                           const DeviceView& workspace, uint32_t full_tokens, uint32_t tok_offset,
+                                           uint32_t tok_count, float eps = kQ4RmsEps);
+
 } // namespace magneto::qwen4

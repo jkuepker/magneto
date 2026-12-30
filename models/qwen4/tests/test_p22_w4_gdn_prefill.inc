@@ -137,6 +137,7 @@ bool p22w4_same(const V& a, const V& b) {
     qwen4_gdn_set_scan_p22_override_for_test(-1);
     qwen4_gdn_set_subchunk_p19_override_for_test(-1);
     gdn_wmma_set_subchunk_override_for_test(-1);
+    qwen4_gdn_set_w10_opt_override_for_test(-1);
 }
 
 struct P22w4OverrideGuard {
@@ -349,6 +350,7 @@ struct P22w4Case {
             prepare();
             qwen4_gdn_set_scan_p22_override_for_test(p22);
             qwen4_gdn_set_subchunk_p19_override_for_test(p19);
+            qwen4_gdn_set_w10_opt_override_for_test(0);  // [Q4-W10] these cases assert the 1024-token AUTO slice plan
             gdn_wmma_set_subchunk_override_for_test(subov);
             qwen4_gdn_reset_p22_launches_for_test();
             const Status stt = launch(ws_bytes);

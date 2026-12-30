@@ -204,6 +204,8 @@ Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const 
                                  const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
                                  const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
                                  const Q4GdnFitq2PreqOut& preq) { hip_off("qwen4::launch_gdn_ab_mt_step_p18(fitq2)"); }
+void     qwen4_gdn_set_w10_opt_override_for_test(int) { hip_off("qwen4::qwen4_gdn_set_w10_opt_override_for_test"); }
+uint64_t qwen4_gdn_w10_engaged_for_test() noexcept { hip_off("qwen4::qwen4_gdn_w10_engaged_for_test"); }
 void     qwen4_gdn_set_w9_fitq2_fuse_override_for_test(int mode) { hip_off("qwen4::qwen4_gdn_set_w9_fitq2_fuse_override_for_test"); }
 bool     qwen4_gdn_w9_fitq2_fuse_enabled() noexcept { hip_off("qwen4::qwen4_gdn_w9_fitq2_fuse_enabled"); }
 uint64_t qwen4_gdn_w9_fitq2_fuse_launches_for_test() noexcept { hip_off("qwen4::qwen4_gdn_w9_fitq2_fuse_launches_for_test"); }
@@ -445,6 +447,21 @@ namespace magneto::qwen4 {
 bool   hc_write_read_f_tokens_p21_supported(const HcWeights& w, const DeviceView& h, const DeviceView& y, Q4DType y_dtype,
                                             const DeviceView& inj, const DeviceView& x_out, const DeviceView& workspace,
                                             uint32_t full_tokens, uint32_t tok_offset, uint32_t tok_count) noexcept { hip_off("qwen4::hc_write_read_f_tokens_p21_supported"); }
+uint32_t q4_w10_mhc_slice_tokens() noexcept { hip_off("qwen4::q4_w10_mhc_slice_tokens"); }
+void     qwen4_set_w10_mhc_slice_override_for_test(int, int) noexcept { hip_off("qwen4::qwen4_set_w10_mhc_slice_override_for_test"); }
+uint64_t qwen4_w10_mhc_slice_launches_for_test() noexcept { hip_off("qwen4::qwen4_w10_mhc_slice_launches_for_test"); }
+void     qwen4_reset_w10_mhc_slice_launches_for_test() noexcept { hip_off("qwen4::qwen4_reset_w10_mhc_slice_launches_for_test"); }
+Status   launch_hc_write_read_f_w10(HipStream&, HipBlasLtContext&, const HcWeights&, const DeviceView&, const DeviceView&, Q4DType,
+                                    const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, float) {
+    hip_off("qwen4::launch_hc_write_read_f_w10");
+}
+Status   launch_hc_collapse_f_w10(HipStream&, HipBlasLtContext&, const HcWeights&, const DeviceView&, const DeviceView&,
+                                  const DeviceView*, const DeviceView&, uint32_t, float) {
+    hip_off("qwen4::launch_hc_collapse_f_w10");
+}
+Status   launch_hc_write_read_f_tokens_w10(HipStream&, const HcWeights&, const DeviceView&, const DeviceView&, Q4DType,
+                                           const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, uint32_t, uint32_t,
+                                           float) { hip_off("qwen4::launch_hc_write_read_f_tokens_w10"); }
 Status launch_hc_write_read_f_tokens_p21(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& y,
                                          Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
                                          const DeviceView& workspace, uint32_t full_tokens, uint32_t tok_offset,

@@ -1779,6 +1779,8 @@ bool p2p_hc_write_norm_uses_1wg(uint32_t num_tokens) noexcept { hip_off("k_p2p::
 bool p2p_hc_write_norm_uses_1wg(const P2PAllReduceState& s, uint32_t num_tokens) noexcept { hip_off("k_p2p::p2p_hc_write_norm_uses_1wg"); }
 uint32_t p2p_spin_sleep() noexcept { hip_off("k_p2p::p2p_spin_sleep"); }
 int p2p_prefill_mode() noexcept { hip_off("k_p2p::p2p_prefill_mode"); }
+uint32_t p2p_pipe_mhc_min_tokens() noexcept { hip_off("k_p2p::p2p_pipe_mhc_min_tokens"); }
+void     set_p2p_pipe_mhc_4k_override(int) noexcept { hip_off("k_p2p::set_p2p_pipe_mhc_4k_override"); }
 bool p2p_bulk_i8_pipe_supported(HipStream& stream, const P2PAllReduceState& s, uint32_t num_tokens, uint32_t hidden,
                                 bool wire_bf16) noexcept { hip_off("k_p2p::p2p_bulk_i8_pipe_supported"); }
 Status launch_p2p_bulk_i8_pipe_prepare(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceBulkOutArgs& args,
