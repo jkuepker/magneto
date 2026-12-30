@@ -29,9 +29,9 @@
 namespace {
 
 // ---- 1. Stage-1 E4M3 + per-32 scale `inter` MoE ---------------------------------------------------------------------
-void ncw10_moe_e4m3_case(Gpu& g, Rng& rng, uint32_t T, uint32_t lat, uint32_t I, bool hdr) {
-    const uint32_t E = 8u, k = 4u;
-    const float    clamp = 16.0f;
+void ncw10_moe_e4m3_case(Gpu& g, Rng& rng, uint32_t T, uint32_t lat, uint32_t I, bool hdr, uint32_t E = 8u,
+                         uint32_t k = 4u) {
+    const float clamp = 16.0f;
     std::vector<uint8_t> w1b, w1s, w2b, w2s;
     mxfp4_quant(randn_f32(rng, size_t(E) * I * lat, 1.0 / std::sqrt(double(lat))), E * I, lat, &w1b, &w1s);
     mxfp4_quant(randn_f32(rng, size_t(E) * lat * I, 0.5 / std::sqrt(double(I))), E * lat, I, &w2b, &w2s);
@@ -47,13 +47,13 @@ void ncw10_moe_e4m3_case(Gpu& g, Rng& rng, uint32_t T, uint32_t lat, uint32_t I,
             }
         }
     }
-    const uint32_t kActive[6] = {0u, 1u, 2u, 3u, 4u, 7u};
+    const uint32_t n_active = std::min<uint32_t>(E, std::max<uint32_t>(k + 2u, 6u));
     std::vector<int32_t> ids(size_t(T) * k, 0);
+    std::vector<uint32_t> pick(k, 0u);
     for (uint32_t t = 0; t < T; ++t) {
-        uint32_t pick[4] = {};
         for (uint32_t j = 0; j < k; ++j) {
             for (;;) {
-                const uint32_t c   = (j == 0u && rng.uni() < 0.7) ? 0u : kActive[rng.next() % 6u];
+                const uint32_t c   = (j == 0u && rng.uni() < 0.7) ? 0u : uint32_t(rng.next() % n_active);
                 bool           dup = false;
                 for (uint32_t q = 0; q < j; ++q) dup = dup || pick[q] == c;
                 if (!dup) {
@@ -96,10 +96,30 @@ void ncw10_moe_e4m3_case(Gpu& g, Rng& rng, uint32_t T, uint32_t lat, uint32_t I,
     ST(g.st().download_sync(ws_ref.slice(part_off_ref, uint64_t(P) * lat * 4u), p_ref.data(), P * lat * 4u));
     ST(g.st().download_sync(ws_w10.slice(part_off_w10, uint64_t(P) * lat * 4u), p_w10.data(), P * lat * 4u));
     uint64_t dp_n = 0;
-    for (size_t i = 0; i < P * lat; ++i) dp_n += p_ref[i] != p_w10[i];
+    double   p_num = 0.0, p_den = 0.0;
+    uint32_t shown = 0;
+    for (size_t i = 0; i < P * lat; ++i) {
+        if (p_ref[i] != p_w10[i]) {
+            ++dp_n;
+            float fr = 0.0f, fw = 0.0f;
+            std::memcpy(&fr, &p_ref[i], 4);
+            std::memcpy(&fw, &p_w10[i], 4);
+            if (shown < 4u) {
+                std::printf("    diff part[p=%zu,c=%zu]: ref=%.6g (%08x) w10=%.6g (%08x)\n", i / lat, i % lat, fr,
+                            p_ref[i], fw, p_w10[i]);
+                ++shown;
+            }
+            const double d = double(fw) - double(fr);
+            p_num += d * d;
+        }
+        float fr = 0.0f;
+        std::memcpy(&fr, &p_ref[i], 4);
+        p_den += double(fr) * double(fr);
+    }
+    const double p_rel = p_den > 0.0 ? std::sqrt(p_num / p_den) : std::sqrt(p_num);
 
-    std::printf("  w10 moe e4m3_inter T=%u lat=%u I=%u%s: differing words vs f32-inter: y=%llu, part=%llu\n", T, lat, I,
-                hdr ? " (HDR)" : "", (unsigned long long)dy_n, (unsigned long long)dp_n);
+    std::printf("  w10 moe e4m3_inter T=%u lat=%u I=%u%s: differing words vs f32-inter: y=%llu, part=%llu (rel_l2=%.3e)\n",
+                T, lat, I, hdr ? " (HDR)" : "", (unsigned long long)dy_n, (unsigned long long)dp_n, p_rel);
     CHECK(dy_n == 0u && dp_n == 0u, "w10 moe e4m3_inter T=%u lat=%u I=%u: not 0-bit identical to f32-inter", T, lat, I);
 
     // HipGraph capture + replay
@@ -122,7 +142,8 @@ void ncw10_moe_e4m3(Gpu& g) {
     Rng rng(0x4E435731304Dull);
     ncw10_moe_e4m3_case(g, rng, 6u, 768u, 2048u, false);
     ncw10_moe_e4m3_case(g, rng, 64u, 768u, 2048u, true);
-    ncw10_moe_e4m3_case(g, rng, 128u, 384u, 384u, true);  // W4 fallback path
+    ncw10_moe_e4m3_case(g, rng, 128u, 384u, 384u, true);         // W4 fallback path
+    ncw10_moe_e4m3_case(g, rng, 256u, 768u, 2048u, true, 32u, 10u);  // production topk=10, multi-tile/expert
     (void)g.st().synchronize();
     g.keep.clear();
 }

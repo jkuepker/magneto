@@ -1696,32 +1696,23 @@ Status NemoChonkGraph::Impl::init_workspace() {
                                                                                          M * ctx * kF32))
                                     : 0u;
         auto moe_bytes_f32 = [&](uint64_t rows) -> uint64_t {
-            const uint64_t simt = mxfp4_moe_workspace_bytes(uint32_t(rows), uint32_t(K), uint32_t(il), uint32_t(lat));
-            const uint64_t grp  = moe_grouped ? mxfp4_moe_grouped_workspace_bytes(uint32_t(rows), uint32_t(K),
-                                                                                  uint32_t(il), uint32_t(lat),
-                                                                                  uint32_t(E))
-                                              : 0u;
-            return std::max(simt, grp);
+            return mxfp4_moe_chunk_workspace_bytes(uint32_t(rows), uint32_t(K), uint32_t(il), uint32_t(lat),
+                                                   uint32_t(E), moe_grouped, false);
         };
         auto moe_bytes_active = [&](uint64_t rows) -> uint64_t {
-            if (use_e4m3_moe) {
-                return mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(uint32_t(rows), uint32_t(K), uint32_t(il),
-                                                                  uint32_t(lat), uint32_t(E));
-            }
-            return moe_bytes_f32(rows);
+            return mxfp4_moe_chunk_workspace_bytes(uint32_t(rows), uint32_t(K), uint32_t(il), uint32_t(lat),
+                                                   uint32_t(E), moe_grouped, use_e4m3_moe);
         };
         uint64_t mr = 0, mr_f32 = 0, moe_alloc = 0;
         if (has_moe) {
-            mr = g.opts_.moe_workspace_bytes / std::max<uint64_t>(1u, moe_bytes_active(1u));
-            mr = std::clamp<uint64_t>(mr / 16u * 16u, 16u, std::max<uint64_t>(16u, M));
-            while (mr > 16u && moe_bytes_active(mr) > g.opts_.moe_workspace_bytes) mr -= 16u;
+            mr = mxfp4_moe_plan_chunk_rows(uint32_t(M), g.opts_.moe_workspace_bytes, uint32_t(K), uint32_t(il),
+                                           uint32_t(lat), uint32_t(E), moe_grouped, use_e4m3_moe);
             moe_alloc = moe_bytes_active(mr);
             // Guarantee SIMT / F32 fallback fits in moe_alloc (at least 16 rows for decode/verify).
             const uint64_t f32_min = moe_bytes_f32(std::min<uint64_t>(16u, std::max<uint64_t>(16u, M)));
             if (moe_alloc < f32_min) moe_alloc = f32_min;
-            mr_f32 = moe_alloc / std::max<uint64_t>(1u, moe_bytes_f32(1u));
-            mr_f32 = std::clamp<uint64_t>(mr_f32 / 16u * 16u, 16u, std::max<uint64_t>(16u, M));
-            while (mr_f32 > 16u && moe_bytes_f32(mr_f32) > moe_alloc) mr_f32 -= 16u;
+            mr_f32 = mxfp4_moe_plan_chunk_rows(uint32_t(M), moe_alloc, uint32_t(K), uint32_t(il), uint32_t(lat),
+                                               uint32_t(E), moe_grouped, false);
         }
         *moe_rows_out     = uint32_t(mr);
         *moe_rows_f32_out = uint32_t(mr_f32);
@@ -1735,7 +1726,9 @@ Status NemoChonkGraph::Impl::init_workspace() {
         *items = {
             {&Workspace::blob, blob},
             {&Workspace::streams, M * nres * dim * kBf16},
-            {&Workspace::xn, M * dim * kBf16},  // w.xf aliases w.xn (mixer and FFN never overlap)
+            // Always-on disjoint arena aliasing: `w.xf` aliases `w.xn` (mixer and FFN never execute concurrently) and
+            // `scratch_slab` shares strictly disjoint phase temporaries (GDP / embed / DSA / dense / MoE / MTP).
+            {&Workspace::xn, M * dim * kBf16},
             {&Workspace::sc, has_moe ? M * dim * kBf16 : 0u},
             {&Workspace::mixmoe, M * (dim + lat) * kBf16},
             {&Workspace::scratch_slab, scratch_slab_bytes(M)},
@@ -1786,6 +1779,9 @@ Status NemoChonkGraph::Impl::init_workspace() {
                      "nemochonk_graph: max_tokens (prefill chunk) lowered %u -> %u to fit the %llu MiB workspace budget\n",
                      req_tokens, mp, static_cast<unsigned long long>(g.opts_.workspace_budget_bytes >> 20));
     }
+    std::fprintf(stderr,
+                 "nemochonk_graph: workspace %.1f MiB/rank (prefill_chunk=%u, moe_rows=%u/%u, e4m3_inter=%d)\n",
+                 double(total) / double(1ULL << 20), mp, moe_rows, moe_rows_f32, use_e4m3_moe ? 1 : 0);
 
     off_tok   = 0;
     off_pos   = off_tok + mp;

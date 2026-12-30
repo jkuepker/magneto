@@ -18980,6 +18980,8 @@ uint32_t q4_w10_mhc_slice_tokens() noexcept {
     static const uint32_t env = []() -> uint32_t {
         const char* off = std::getenv("MAGNETO_NO_Q4_W10_MHC_SLICE");
         if (off != nullptr && std::string_view(off) == "1") return 0u;
+        const char* on = std::getenv("MAGNETO_Q4_W10_MHC_SLICE");
+        if (on == nullptr || std::string_view(on) != "1") return 0u;
         return q4_w10_mhc_norm_slice(q4_w10_env_ll("MAGNETO_Q4_W10_MHC_SLICE_T", kQ4W10MhcSliceDefault));
     }();
     return env;

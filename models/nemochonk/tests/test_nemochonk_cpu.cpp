@@ -2346,13 +2346,78 @@ void test_w9_morph_spec_integration_cpu() {
 #include "nemochonk_wide_gdp.hpp"
 
 void test_w10_prefill_roofline_cpu() {
-    // 1. Stage-1 E4M3 + per-32 F32 scale `inter` workspace math: full 4096-row MoE chunk fits inside 224 MiB!
-    const uint64_t ws_4k_e4m3 = mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
-    const uint64_t ws_4k_f32  = mxfp4_moe_grouped_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
-    const uint64_t ws_2k_f32  = mxfp4_moe_grouped_workspace_bytes(2048u, 10u, 2048u, 768u, 512u);
-    CHECK(ws_4k_e4m3 <= (224ULL << 20));
+    // 1. Stage-1 E4M3 + per-32 F32 scale `inter` workspace math + exact chunk-row planner regression & property tests.
+    //    Regression for the `budget / bytes(1)` fixed-overhead overcharge bug that under-planned 4096 rows to 3968!
+    const uint64_t budget_224m = 224ULL << 20;
+    const uint64_t ws_4k_e4m3  = mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
+    const uint64_t ws_4k_f32   = mxfp4_moe_grouped_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
+    const uint64_t ws_2k_f32   = mxfp4_moe_grouped_workspace_bytes(2048u, 10u, 2048u, 768u, 512u);
+    CHECK(ws_4k_e4m3 <= budget_224m);
     CHECK(ws_4k_e4m3 < ws_4k_f32 / 2u);
     CHECK(ws_4k_e4m3 < ws_2k_f32);  // 4096 rows E4M3-inter (210.33 MiB) < 2048 rows F32-inter (220.17 MiB)!
+
+    // Production NemoChonk-95B TP=2 exact chunk planning:
+    const uint32_t mr_e4m3_4k = mxfp4_moe_plan_chunk_rows(4096u, budget_224m, 10u, 2048u, 768u, 512u, true, true);
+    CHECK(mr_e4m3_4k == 4096u);  // single-pass 4096-row MoE sweep (NOT 3968 + 128!)
+    const uint32_t mr_f32_in_e4m3_alloc =
+        mxfp4_moe_plan_chunk_rows(4096u, ws_4k_e4m3, 10u, 2048u, 768u, 512u, true, false);
+    CHECK(mr_f32_in_e4m3_alloc == 1952u);
+    CHECK(mxfp4_moe_chunk_workspace_bytes(mr_f32_in_e4m3_alloc, 10u, 2048u, 768u, 512u, true, false) <= ws_4k_e4m3);
+    CHECK(mxfp4_moe_chunk_workspace_bytes(mr_f32_in_e4m3_alloc + 16u, 10u, 2048u, 768u, 512u, true, false) > ws_4k_e4m3);
+    const uint32_t mr_f32_2k = mxfp4_moe_plan_chunk_rows(2048u, budget_224m, 10u, 2048u, 768u, 512u, true, false);
+    CHECK(mr_f32_2k == 2048u);
+    const uint32_t mr_f32_4k = mxfp4_moe_plan_chunk_rows(4096u, budget_224m, 10u, 2048u, 768u, 512u, true, false);
+    CHECK(mr_f32_4k == 2080u);
+
+    // Randomized property test over 256 (max_tokens, budget, dims, mode) combinations:
+    // proves exactness, feasibility, and maximality of `mxfp4_moe_plan_chunk_rows`.
+    {
+        uint64_t rng = 0x573130504C414EULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return uint32_t(rng);
+        };
+        const uint32_t kCaps[]  = {16u, 25u, 64u, 256u, 1024u, 2048u, 4096u, 8192u};
+        const uint32_t kDims[]  = {128u, 384u, 768u, 1024u, 2048u, 4096u};
+        const uint32_t kExps[]  = {8u, 64u, 256u, 512u};
+        const uint32_t kTopks[] = {1u, 2u, 4u, 8u, 10u};
+        for (uint32_t trial = 0; trial < 256u; ++trial) {
+            const uint32_t max_t    = kCaps[next_u32() % 8u];
+            const uint32_t k_in     = kDims[next_u32() % 6u];
+            const uint32_t n_inter  = kDims[next_u32() % 6u];
+            const uint32_t E        = kExps[next_u32() % 4u];
+            const uint32_t topk     = kTopks[next_u32() % 5u];
+            const bool     grouped  = (next_u32() & 1u) != 0u;
+            const bool     e4m3     = grouped && ((next_u32() & 1u) != 0u);
+            const uint32_t cap      = std::max<uint32_t>(16u, max_t);
+            const uint64_t b_cap    = mxfp4_moe_chunk_workspace_bytes(cap, topk, n_inter, k_in, E, grouped, e4m3);
+            const uint64_t b_16     = mxfp4_moe_chunk_workspace_bytes(16u, topk, n_inter, k_in, E, grouped, e4m3);
+            // Pick budgets spanning tiny (< b_16), exact boundary (b_cap - 1, b_cap), and random interior points.
+            uint64_t budget = 0u;
+            switch (trial % 5u) {
+                case 0u: budget = b_16 > 0u ? b_16 - 1u : 0u; break;
+                case 1u: budget = b_cap; break;
+                case 2u: budget = b_cap > 0u ? b_cap - 1u : 0u; break;
+                case 3u: budget = b_cap + (next_u32() % 65536u); break;
+                default: budget = b_16 + (uint64_t(next_u32()) % std::max<uint64_t>(1u, b_cap - b_16 + 1u)); break;
+            }
+            const uint32_t r = mxfp4_moe_plan_chunk_rows(max_t, budget, topk, n_inter, k_in, E, grouped, e4m3);
+            CHECK(r >= 16u && r <= cap);
+            if (b_cap <= budget) {
+                CHECK(r == cap);
+            } else {
+                CHECK((r % 16u) == 0u);
+                if (r > 16u) {
+                    CHECK(mxfp4_moe_chunk_workspace_bytes(r, topk, n_inter, k_in, E, grouped, e4m3) <= budget);
+                }
+                if (r + 16u <= cap) {
+                    CHECK(mxfp4_moe_chunk_workspace_bytes(r + 16u, topk, n_inter, k_in, E, grouped, e4m3) > budget);
+                }
+            }
+        }
+    }
 
     // 2. GDP V-split heuristic: 96 WGs (8 splits) when nh * 4 * seqs < 64 (TP=2 single-seq), else 4 splits.
     nc_set_w10_gdp_vsplit_override_for_test(1);

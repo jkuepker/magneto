@@ -6903,8 +6903,10 @@ bool q4_w10_gdn_opt_enabled() noexcept {
     const int ov = g_q4_w10_gdn_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool on = []() {
-        const char* e = std::getenv("MAGNETO_NO_Q4_W10_GDN_OPT");
-        return !(e != nullptr && std::string_view(e) == "1");
+        const char* off = std::getenv("MAGNETO_NO_Q4_W10_GDN_OPT");
+        if (off != nullptr && std::string_view(off) == "1") return false;
+        const char* e = std::getenv("MAGNETO_Q4_W10_GDN_OPT");
+        return e != nullptr && std::string_view(e) == "1";
     }();
     return on;
 }

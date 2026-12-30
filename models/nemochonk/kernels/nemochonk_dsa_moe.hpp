@@ -83,6 +83,47 @@ inline constexpr uint64_t mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(uint32_t nu
            nc_moe_align256(16u) + nc_moe_align256(mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
 }
 
+// Exact workspace bytes required for a single MoE chunk of `num_tokens` rows:
+//   * e4m3_inter == true : `mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(...)`
+//   * e4m3_inter == false: max(SIMT `mxfp4_moe_workspace_bytes`, grouped `mxfp4_moe_grouped_workspace_bytes` if grouped)
+inline constexpr uint64_t mxfp4_moe_chunk_workspace_bytes(uint32_t num_tokens, uint32_t topk, uint32_t n_inter_local,
+                                                          uint32_t k_in, uint32_t num_experts, bool grouped,
+                                                          bool e4m3_inter) noexcept {
+    if (e4m3_inter) {
+        return mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(num_tokens, topk, n_inter_local, k_in, num_experts);
+    }
+    const uint64_t simt = mxfp4_moe_workspace_bytes(num_tokens, topk, n_inter_local, k_in);
+    const uint64_t grp =
+        grouped ? mxfp4_moe_grouped_workspace_bytes(num_tokens, topk, n_inter_local, k_in, num_experts) : 0u;
+    return simt > grp ? simt : grp;
+}
+
+// Exact maximum MoE chunk row count `r` (either `cap = max(16, max_tokens)` when `cap` fits outright, or the largest
+// multiple of 16 in `[16, cap]`) such that `mxfp4_moe_chunk_workspace_bytes(r, ...) <= budget_bytes` (floor 16).
+// Monotone binary search avoids the `budget / bytes(1)` fixed-overhead overcharge that under-planned 4096 rows to 3968.
+inline constexpr uint32_t mxfp4_moe_plan_chunk_rows(uint32_t max_tokens, uint64_t budget_bytes, uint32_t topk,
+                                                    uint32_t n_inter_local, uint32_t k_in, uint32_t num_experts,
+                                                    bool grouped, bool e4m3_inter) noexcept {
+    const uint32_t cap = max_tokens > 16u ? max_tokens : 16u;
+    if (mxfp4_moe_chunk_workspace_bytes(cap, topk, n_inter_local, k_in, num_experts, grouped, e4m3_inter) <=
+        budget_bytes) {
+        return cap;
+    }
+    uint32_t lo = 1u;
+    uint32_t hi = cap / 16u;
+    if (hi < 1u) hi = 1u;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo + 1u) / 2u;
+        if (mxfp4_moe_chunk_workspace_bytes(mid * 16u, topk, n_inter_local, k_in, num_experts, grouped, e4m3_inter) <=
+            budget_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    return lo * 16u;
+}
+
 // [NC-W10] Stage-1 E4M3 + per-32 F32 scale `inter` rollback knob (default ON; MAGNETO_NO_NC_W10_MOE_E4M3_INTER=1 disables).
 bool nc_w10_moe_e4m3_inter_enabled() noexcept;
 void nc_set_w10_moe_e4m3_inter_override_for_test(int mode) noexcept;

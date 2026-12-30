@@ -367,7 +367,8 @@ struct NemoChonkGraphOptions {
     uint64_t workspace_budget_bytes = 768ULL << 20;
     uint64_t indexer_scores_bytes   = 64ULL << 20;  // F32 [rows, max_model_len] indexer scratch (>= 1 row)
     // MoE scratch: SIMT F32 [rows * topk, I_local + latent] or the grouped-WMMA layout (the larger of the two per row;
-    // >= 16 rows). 224 MiB holds a whole 2048-token prefill chunk at TP = 2 (one expert-weight pass per MoE layer).
+    // >= 16 rows). 224 MiB holds a full 4096-token prefill chunk with [NC-W10] E4M3 `inter` (210.33 MiB at TP = 2) or
+    // a 2048-token chunk with F32 `inter` (220.17 MiB) -- one expert-weight pass per MoE layer.
     uint64_t moe_workspace_bytes    = 224ULL << 20;
 
     // ---- Phase 2 Wave 1 fast paths (every knob also has an env override read at create(), see nemochonk_graph.cpp) --
