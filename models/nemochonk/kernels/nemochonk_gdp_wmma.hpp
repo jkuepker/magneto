@@ -102,6 +102,7 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
 
 inline constexpr uint32_t kNcGdpW5ChunkTokens = 16u;    // tokens per chunk (48 sub-steps)
 inline constexpr uint32_t kNcGdpW5VSplits     = 4u;     // pass-2 blocks per (seq, head), 16 state rows each
+inline constexpr uint32_t kNcGdpW10VSplits    = 8u;     // [NC-W10] 8-V-row split (nh*8 = 96 WGs on 64 CUs)
 inline constexpr uint64_t kNcGdpW5RecordBytes = 9600u;  // per (chunk slot, head): 9 x 1024 B tiles + 320 B gates, 64 B aligned
 
 inline constexpr bool nc_gdp_wmma_w5_supported(uint32_t num_householder, uint32_t dk, uint32_t dv) noexcept {
@@ -127,6 +128,13 @@ static_assert(nc_gdp_wy_w5_workspace_bytes(2048u, 24u, 1u) == 29491200u);
 bool nc_gdp_wmma_w5_enabled() noexcept;
 // Test override: < 0 = environment / default, 0 = off, > 0 = on.
 void nc_set_gdp_wmma_w5_override_for_test(int mode) noexcept;
+
+// [NC-W10] 96-WG 8-V-row split + 2-WG/CU occupancy + B1..B2 `rec` prefetch for k_nc_gdp_wy_scan (0-bit identical).
+// Default ON; MAGNETO_NO_NC_W10_GDP_VSPLIT=1 rolls back to the original 48-WG k_nc_gdp_wy_scan.
+bool nc_w10_gdp_vsplit_enabled() noexcept;
+void nc_set_w10_gdp_vsplit_override_for_test(int mode) noexcept;
+// Selects 4 or 8 V-splits when W10 V-split is enabled (8 when nh * 4 * num_seqs < 64, else 4; MAGNETO_NC_W10_GDP_VSPLITS=4|8 overrides).
+uint32_t nc_w10_gdp_vsplits(uint32_t num_heads, uint32_t num_seqs) noexcept;
 
 // Same tensors, layouts and state contract as launch_gdp_householder_step, plus a 16 B aligned workspace of at least
 // nc_gdp_wy_w5_workspace_bytes(num_tokens, num_heads, num_seqs) bytes that overlaps no other argument. Enqueues both passes

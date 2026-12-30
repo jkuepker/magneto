@@ -2417,6 +2417,7 @@ void test_mtp(Gpu& g0, Gpu* g1) {
 #include "test_nc_w6_headscreen_4b.inc" // FILE scope: includes nemochonk_head_screen_4b.hpp, then reopens anonymous namespace
 #include "test_nc_w6_prefill_wmma.inc"  // FILE scope: includes nemochonk_trunk_w6_wmma.hpp, then reopens anonymous namespace
 #include "test_nc_w6_research.inc"      // FILE scope: Sparse-W2, Early-Reject lm_head, Short-Chat snapshot guard
+#include "test_nc_w10_prefill.inc"     // FILE scope: Wave 10 prefill roofline surge oracle tests
 
 int main() {
     Gpu    g0;
@@ -2467,6 +2468,7 @@ int main() {
         {"nc_dsa_cutoff", [&] { test_nc_dsa_cutoff(g0); }},
         {"nc_w6_research", [&] { test_nc_w6_research(g0, g1p); }},
         {"nc_w9_fusion", [&] { test_nc_w9_fusion(g0, g1p); }},
+        {"nc_w10_prefill", [&] { test_nc_w10_prefill(g0); }},
     };
     for (const Case& c : cases) {
         (void)g0.dev->set_current();

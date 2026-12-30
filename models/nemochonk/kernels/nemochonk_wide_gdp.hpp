@@ -64,11 +64,20 @@ struct NcWideRead {
     // Second read only: out = bf16( (y * 1/sqrtf(mean(y^2) + eps)) * norm_w ) with y = the FIRST read's BF16 output
     // (a chained RMSNorm, e.g. the MTP input mtp_norm_h(final_norm(readout))), computed in the same pass.
     bool       chain_prev = false;
+    // [NC-W10] First read only (optional): emit per-row OCP E4M3FN `fp8_q [T, D]` (16 B aligned) + `fp8_scale [T]` F32
+    // (4 B aligned) directly from the BF16 `out` in registers (0-bit identical to launch_nc_fp8_quantize_rows, zero
+    // extra BF16 read/write). Requires vectorized path (`D % 16 == 0 && D <= 4096`, all pointers 16 B aligned).
+    DeviceView fp8_q{};
+    DeviceView fp8_scale{};
 };
 inline constexpr uint32_t kNcWideMaxReads = 2u;
 Status launch_wide_residual_fused(HipStream& stream, DeviceView streams_bf16, const NcWideWrite* write,
                                   const NcWideRead* reads, uint32_t num_reads, uint32_t num_tokens, uint32_t num_streams,
                                   uint32_t hidden_size, float eps);
+
+// [NC-W10] Fused wide-residual + FP8 row quantization rollback knob (default ON; MAGNETO_NO_NC_W10_WIDE_FP8=1 disables).
+bool nc_w10_wide_fp8_enabled() noexcept;
+void nc_set_w10_wide_fp8_override_for_test(int mode) noexcept;
 
 // Replicate embed[T, D] BF16 -> streams[T, S, D] BF16 (streams[t, s, d] = embed[t, d]). Bit-exact copy.
 Status launch_wide_residual_init(HipStream& stream, DeviceView embed_bf16, DeviceView streams_bf16, uint32_t num_tokens,

@@ -367,7 +367,8 @@ struct NemoChonkGraphOptions {
     uint64_t workspace_budget_bytes = 768ULL << 20;
     uint64_t indexer_scores_bytes   = 64ULL << 20;  // F32 [rows, max_model_len] indexer scratch (>= 1 row)
     // MoE scratch: SIMT F32 [rows * topk, I_local + latent] or the grouped-WMMA layout (the larger of the two per row;
-    // >= 16 rows). 224 MiB holds a whole 2048-token prefill chunk at TP = 2 (one expert-weight pass per MoE layer).
+    // >= 16 rows). 224 MiB holds a full 4096-token prefill chunk with [NC-W10] E4M3 `inter` (210.33 MiB at TP = 2) or
+    // a 2048-token chunk with F32 `inter` (220.17 MiB) -- one expert-weight pass per MoE layer.
     uint64_t moe_workspace_bytes    = 224ULL << 20;
 
     // ---- Phase 2 Wave 1 fast paths (every knob also has an env override read at create(), see nemochonk_graph.cpp) --
@@ -407,6 +408,8 @@ bool nc_w9_p2p_mixmoe_enabled() noexcept;   // default ON; MAGNETO_NO_NC_W9_P2P_
 bool nc_w9_mtp_p2p3_enabled() noexcept;     // default ON; MAGNETO_NO_NC_W9_MTP_P2P3=1 disables
 bool nc_w9_sparse_ffn_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_SPARSE_FFN=1 enables (NO_* overrides)
 bool nc_w9_morph_spec_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_MORPH_SPEC=1 enables (NO_* overrides)
+// Wave 10 prefill roofline latched rollback flag (default ON; MAGNETO_NO_NC_W10_CHUNK4K=1 keeps 2048 default chunk).
+bool nc_w10_chunk4k_enabled() noexcept;
 
 // Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are
