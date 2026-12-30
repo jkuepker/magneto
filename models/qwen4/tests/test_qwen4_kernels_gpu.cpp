@@ -11017,42 +11017,80 @@ void test_qwen4_wht_q4_kv_gpu() {
             std::copy_n(h_gt.begin() + ptrdiff_t(src), size_t(nq) * hd, h_gr.begin() + ptrdiff_t(size_t(r) * nq * hd));
         }
 
-        // FP32 CPU reference on unquantized BF16 K/V for all 16 query rows.
+        // FP32 CPU references on (a) unquantized BF16 K/V and (b) exact dequantized WhtKvCodec(K8V4) K/V.
+        const armature::cache::WhtKvCodec codec_attn(armature::cache::WhtKvFormat::K8V4);
+        std::vector<float> dq_k(size_t(L) * nkv * hd), dq_v(size_t(L) * nkv * hd);
+        for (uint32_t j = 0; j < L; ++j) {
+            const uint32_t pg = static_cast<uint32_t>(pt[j / page_tokens]);
+            for (uint32_t kvh = 0; kvh < nkv; ++kvh) {
+                const uint64_t ri  = uint64_t(j % page_tokens) * nkv + kvh;
+                const uint64_t off = (uint64_t(pg) * kv_bf.page_stride_bytes) / 2u + ri * hd;
+                std::vector<float> kf(hd), vf(hd);
+                for (uint32_t d = 0; d < hd; ++d) {
+                    kf[d] = b2f(h_bk[off + d]);
+                    vf[d] = b2f(h_bv[off + d]);
+                }
+                std::vector<uint8_t> rk(codec_attn.key_row_bytes(hd)), rv(codec_attn.value_row_bytes(hd));
+                CHECK_OK(codec_attn.encode_key(kf, rk));
+                CHECK_OK(codec_attn.encode_value(vf, rv));
+                const size_t dst_off = (size_t(j) * nkv + kvh) * hd;
+                CHECK_OK(codec_attn.decode_key(rk, std::span<float>(dq_k.data() + dst_off, hd)));
+                CHECK_OK(codec_attn.decode_value(rv, std::span<float>(dq_v.data() + dst_off, hd)));
+            }
+        }
         std::vector<float> cpu_ref(size_t(R) * nq * hd, 0.0f);
+        std::vector<float> cpu_qref(size_t(R) * nq * hd, 0.0f);
         const uint32_t     ratio = nq / nkv;
         for (uint32_t r = 0; r < R; ++r) {
             const uint32_t pos = static_cast<uint32_t>(qpos[r]);
             for (uint32_t hq = 0; hq < nq; ++hq) {
-                const uint32_t kvh = hq / ratio;
-                const uint16_t* qp = h_qr.data() + (size_t(r) * nq + hq) * hd;
-                const uint16_t* gp = h_gr.data() + (size_t(r) * nq + hq) * hd;
-                std::vector<float> sc(pos + 1u, 0.0f);
-                float              mx = -std::numeric_limits<float>::infinity();
+                const uint32_t  kvh = hq / ratio;
+                const uint16_t* qp  = h_qr.data() + (size_t(r) * nq + hq) * hd;
+                const uint16_t* gp  = h_gr.data() + (size_t(r) * nq + hq) * hd;
+                std::vector<float> sc(pos + 1u, 0.0f), sc_q(pos + 1u, 0.0f);
+                float              mx   = -std::numeric_limits<float>::infinity();
+                float              mx_q = -std::numeric_limits<float>::infinity();
                 for (uint32_t j = 0; j <= pos; ++j) {
                     const uint32_t pg  = static_cast<uint32_t>(pt[j / page_tokens]);
                     const uint64_t ri  = uint64_t(j % page_tokens) * nkv + kvh;
                     const uint64_t off = (uint64_t(pg) * kv_bf.page_stride_bytes) / 2u + ri * hd;
-                    float          dot = 0.0f;
-                    for (uint32_t d = 0; d < hd; ++d) dot += b2f(qp[d]) * b2f(h_bk[off + d]);
-                    sc[j] = dot * 0.0625f;
-                    mx    = std::max(mx, sc[j]);
+                    const size_t   qof = (size_t(j) * nkv + kvh) * hd;
+                    float          dot = 0.0f, dot_q = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        const float qf = b2f(qp[d]);
+                        dot   += qf * b2f(h_bk[off + d]);
+                        dot_q += qf * dq_k[qof + d];
+                    }
+                    sc[j]   = dot * 0.0625f;
+                    sc_q[j] = dot_q * 0.0625f;
+                    mx      = std::max(mx, sc[j]);
+                    mx_q    = std::max(mx_q, sc_q[j]);
                 }
-                float sum = 0.0f;
+                float sum = 0.0f, sum_q = 0.0f;
                 for (uint32_t j = 0; j <= pos; ++j) {
-                    sc[j] = std::exp(sc[j] - mx);
-                    sum += sc[j];
+                    sc[j]   = std::exp(sc[j] - mx);
+                    sc_q[j] = std::exp(sc_q[j] - mx_q);
+                    sum   += sc[j];
+                    sum_q += sc_q[j];
                 }
-                float* dst = cpu_ref.data() + (size_t(r) * nq + hq) * hd;
+                float* dst  = cpu_ref.data() + (size_t(r) * nq + hq) * hd;
+                float* dstq = cpu_qref.data() + (size_t(r) * nq + hq) * hd;
                 for (uint32_t j = 0; j <= pos; ++j) {
                     const float    w   = sc[j] / sum;
+                    const float    wq  = sc_q[j] / sum_q;
                     const uint32_t pg  = static_cast<uint32_t>(pt[j / page_tokens]);
                     const uint64_t ri  = uint64_t(j % page_tokens) * nkv + kvh;
                     const uint64_t off = (uint64_t(pg) * kv_bf.page_stride_bytes) / 2u + ri * hd;
-                    for (uint32_t d = 0; d < hd; ++d) dst[d] += w * b2f(h_bv[off + d]);
+                    const size_t   qof = (size_t(j) * nkv + kvh) * hd;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        dst[d]  += w * b2f(h_bv[off + d]);
+                        dstq[d] += wq * dq_v[qof + d];
+                    }
                 }
                 for (uint32_t d = 0; d < hd; ++d) {
-                    const float g = b2f(gp[d]);
-                    dst[d] *= 1.0f / (1.0f + std::exp(-g));
+                    const float g = 1.0f / (1.0f + std::exp(-b2f(gp[d])));
+                    dst[d]  *= g;
+                    dstq[d] *= g;
                 }
             }
         }
@@ -11126,7 +11164,7 @@ void test_qwen4_wht_q4_kv_gpu() {
             }
         }
 
-        // Non-finite check + rel_l2 vs FP32 unquantized BF16 reference (< 3e-2).
+        // Non-finite check + exact quantized WhtKvCodec oracle (< 4e-3) + unquantized 4-bit Gaussian bound (< 1.2e-1).
         uint64_t           nonfinite = 0u;
         std::vector<float> f_r16(o_r16.size()), f_ref(o_ref.size());
         for (size_t i = 0; i < o_r16.size(); ++i) {
@@ -11134,16 +11172,20 @@ void test_qwen4_wht_q4_kv_gpu() {
             f_ref[i] = b2f(o_ref[i]);
             if (!std::isfinite(f_r16[i]) || !std::isfinite(f_ref[i])) ++nonfinite;
         }
-        const double err_split = rel_l2(f_r16.data(), cpu_ref.data(), cpu_ref.size());
-        const double err_ref   = rel_l2(f_ref.data(), cpu_ref.data(), cpu_ref.size());
-        const double err_sr    = rel_l2(f_r16.data(), f_ref.data(), f_ref.size());
+        const double err_qsplit = rel_l2(f_r16.data(), cpu_qref.data(), cpu_qref.size());
+        const double err_qref   = rel_l2(f_ref.data(), cpu_qref.data(), cpu_qref.size());
+        const double err_split  = rel_l2(f_r16.data(), cpu_ref.data(), cpu_ref.size());
+        const double err_ref    = rel_l2(f_ref.data(), cpu_ref.data(), cpu_ref.size());
+        const double err_sr     = rel_l2(f_r16.data(), f_ref.data(), f_ref.size());
         CHECK(nonfinite == 0u);
-        CHECK(err_split < 3.0e-2);
-        CHECK(err_ref < 3.0e-2);
+        CHECK(err_qsplit < 4.0e-3);
+        CHECK(err_qref < 4.0e-3);
+        CHECK(err_split < 1.2e-1);
+        CHECK(err_ref < 1.2e-1);
         CHECK(err_sr < 2.0e-3);
-        std::printf("  ok   WHT-128 K8/V4 attn rel_l2(split vs fp32)=%.4e rel_l2(ref vs fp32)=%.4e "
-                    "rel_l2(split vs ref)=%.4e nonfinite=%llu R=1==R=16 0-bit PASS\n",
-                    err_split, err_ref, err_sr, (unsigned long long)nonfinite);
+        std::printf("  ok   WHT-128 K8/V4 attn vs WhtKvCodec(split=%.4e ref=%.4e) vs unquant(%.4e) "
+                    "split~ref=%.4e nonfinite=%llu R=1==R=16 0-bit PASS\n",
+                    err_qsplit, err_qref, err_split, err_sr, (unsigned long long)nonfinite);
     }
 }
 
