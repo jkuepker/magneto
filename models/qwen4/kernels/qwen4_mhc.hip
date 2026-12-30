@@ -22702,7 +22702,7 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_inject_rinv_sp2(
 // Planar INT8 WMMA down (+ exact F32 inj when kWithInj): BM = 32, BN = 256, BK = 128, 256 threads (8 waves).
 // Reads h_planar[s * plane_stride + r * 2176 + d] directly (MALL-hot), zero spills, LDS-only barriers.
 template <bool kWithInj>
-__global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
+__global__ __launch_bounds__(kThreads, 1) void k_hc_planar_down_wmma_i8_sp2(
     const uint16_t* __restrict__ h_planar, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
     const float* __restrict__ w_down_s, [[maybe_unused]] const uint16_t* __restrict__ w_inj,
     const float* __restrict__ r_inv, float* __restrict__ d_out, [[maybe_unused]] float* __restrict__ inj_out,
