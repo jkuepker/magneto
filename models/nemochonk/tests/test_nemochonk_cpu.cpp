@@ -14,6 +14,8 @@
 #include "../src/nemochonk_prefix_cache.hpp"
 #include "../src/nemochonk_spec_helpers.hpp"
 
+#include "armature/morph_spec.hpp"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -2228,6 +2230,115 @@ void test_w8_embed_host_chain_cpu() {
     CHECK(!moved.valid());
 }
 
+void test_w9_rollback_knobs_cpu() {
+    auto check_default_on = [](const char* no_env, bool (*fn)()) {
+        const char* prev    = std::getenv(no_env);
+        std::string saved   = prev ? prev : "";
+        const bool  had_env = prev != nullptr;
+
+        ::unsetenv(no_env);
+        CHECK(fn());
+        ::setenv(no_env, "1", 1);
+        CHECK(!fn());
+        ::setenv(no_env, "0", 1);
+        CHECK(fn());
+
+        if (had_env) ::setenv(no_env, saved.c_str(), 1);
+        else ::unsetenv(no_env);
+    };
+    auto check_opt_in = [](const char* on_env, const char* no_env, bool (*fn)()) {
+        const char* p_on = std::getenv(on_env);
+        const char* p_no = std::getenv(no_env);
+        const std::string s_on = p_on ? p_on : "";
+        const std::string s_no = p_no ? p_no : "";
+        const bool h_on = p_on != nullptr;
+        const bool h_no = p_no != nullptr;
+
+        ::unsetenv(on_env);
+        ::unsetenv(no_env);
+        CHECK(!fn()); // default OFF
+        ::setenv(on_env, "1", 1);
+        CHECK(fn());  // opt-in ON
+        ::setenv(no_env, "1", 1);
+        CHECK(!fn()); // NO_* override forces OFF
+        ::setenv(no_env, "0", 1);
+        CHECK(fn());
+        ::setenv(on_env, "0", 1);
+        CHECK(!fn());
+
+        if (h_on) ::setenv(on_env, s_on.c_str(), 1);
+        else ::unsetenv(on_env);
+        if (h_no) ::setenv(no_env, s_no.c_str(), 1);
+        else ::unsetenv(no_env);
+    };
+    check_default_on("MAGNETO_NO_NC_W9_P2P_MIXMOE", nc_w9_p2p_mixmoe_enabled);
+    check_default_on("MAGNETO_NO_NC_W9_MTP_P2P3", nc_w9_mtp_p2p3_enabled);
+    check_opt_in("MAGNETO_NC_W9_SPARSE_FFN", "MAGNETO_NO_NC_W9_SPARSE_FFN", nc_w9_sparse_ffn_enabled);
+    check_default_on("MAGNETO_NO_NC_W9_MORPH_SPEC", nc_w9_morph_spec_enabled);
+}
+
+void test_w9_morph_spec_integration_cpu() {
+    // End-to-end CPU test of the NemoChonkEngine MorphSpecDrafter wiring:
+    // TekkenTokenizer::armature_tokenizer() -> MorphVocabTable -> shared MorphSessionCorpus ->
+    // per-slot MorphSpecDrafter(compact_slot_preset()): ingest_prompt -> propose_chain (k >= 2) ->
+    // observe_verify_greedy (with early-reject mask) -> ingest_committed -> record_outcome ->
+    // publish_sequence -> cross-request L2 hit on a fresh slot + O(1) reset.
+    std::unique_ptr<TekkenTokenizer> tok;
+    CHECK_OK(TekkenTokenizer::from_parts(tiny_parts(), &tok));
+    if (!tok) return;
+
+    const std::array<int32_t, 1> eos = {kTokEos};
+    auto vocab = armature::cache::MorphVocabTable::from_tokenizer(tok->armature_tokenizer(), eos);
+    CHECK(vocab != nullptr && vocab->vocab_size() == tok->vocab_size());
+    CHECK(vocab->kind(kTokEos) == armature::cache::MorphTokenKind::Stop);
+
+    auto corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+        armature::cache::MorphSpecConfig::default_preset(), vocab);
+    const armature::cache::MorphSpecConfig slot_cfg = armature::cache::MorphSpecConfig::compact_slot_preset();
+
+    armature::cache::MorphSpecDrafter slot0(slot_cfg, eos, vocab, corpus);
+    armature::cache::MorphSpecDrafter slot1(slot_cfg, eos, vocab, corpus);
+
+    // Repeating prompt pattern (non-stop tokens) triggers confident k >= 2 chain proposal.
+    std::vector<int32_t> prompt;
+    const std::array<int32_t, 8> pat = {bpe(256), bpe(258), bpe(261), bpe(262), bpe('a'), bpe('b'), bpe('c'), bpe('d')};
+    for (int rep = 0; rep < 3; ++rep) prompt.insert(prompt.end(), pat.begin(), pat.end());
+    // End on a 4-token prefix of `pat` so continuation is {a, b, c} (k == 3 >= 2).
+    prompt.insert(prompt.end(), pat.begin(), pat.begin() + 4);
+
+    slot0.reset();
+    slot0.set_stop_ids(eos);
+    slot0.ingest_prompt(prompt);
+
+    std::array<int32_t, kNcMtpMaxDepth> drafts{};
+    double                              exp_acc = 0.0;
+    const uint32_t                      k       = slot0.propose_chain(drafts, &exp_acc);
+    CHECK(k >= 2u && k <= kNcMtpMaxDepth);
+    CHECK(drafts[0] == pat[4] && drafts[1] == pat[5]);
+
+    // Simulate greedy verify with early-reject mask (only rows 0..a-1 valid, a=2 => 1 draft accepted + mismatch).
+    const std::array<int32_t, 4> target_g = {pat[4], pat[6], /*masked garbage*/ 99999, /*masked*/ 99999};
+    const uint32_t               a        = 2u;
+    const uint64_t               vmask    = (1ULL << a) - 1ULL;
+    slot0.observe_verify_greedy(std::span<const int32_t>(drafts.data(), k),
+                                std::span<const int32_t>(target_g.data(), k + 1u), a - 1u, vmask);
+    slot0.record_outcome(k, a - 1u);
+    slot0.ingest_committed(std::span<const int32_t>(target_g.data(), a));
+    CHECK(slot0.stats().verify_rows_learned == a);
+
+    // Publish completed sequence to L2 corpus and verify fresh slot1 sees L2 without re-ingesting full prompt.
+    prompt.insert(prompt.end(), pat.begin() + 4, pat.end());
+    corpus->publish_sequence(prompt);
+    CHECK(corpus->published_sequences() == 1u && corpus->published_tokens() == prompt.size());
+
+    slot1.reset();
+    slot1.set_stop_ids(eos);
+    slot1.ingest_prompt(std::span<const int32_t>(pat.data(), 4u));
+    std::array<int32_t, kNcMtpMaxDepth> l2_drafts{};
+    const uint32_t                      l2_k = slot1.propose_chain(l2_drafts);
+    CHECK(l2_k >= 2u && l2_drafts[0] == pat[4] && l2_drafts[1] == pat[5]);
+}
+
 int main() {
     const fs::path root = fs::temp_directory_path() / ("nemochonk_cpu_" + std::to_string(::getpid()));
     fs::create_directories(root);
@@ -2247,6 +2358,8 @@ int main() {
     test_short_chat_min_unpinned_tokens_property(root);
     test_think_guard_speculation_parity();
     test_w8_embed_host_chain_cpu();
+    test_w9_rollback_knobs_cpu();
+    test_w9_morph_spec_integration_cpu();
 
     std::error_code ec;
     fs::remove_all(root, ec);

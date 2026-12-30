@@ -184,6 +184,30 @@ Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const 
                                  const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
                                  const Q4GdnPreqOut& preq) { hip_off("qwen4::launch_gdn_ab_mt_step_p18"); }
 bool     qwen4_gdn_mt_preq_p29_enabled() noexcept { hip_off("qwen4::qwen4_gdn_mt_preq_p29_enabled"); }
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out,
+                                const Q4GdnFitq2PreqOut& preq) { hip_off("qwen4::launch_gdn_fused_t1_step(fitq2)"); }
+Status launch_gdn_ab_t1_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq) { hip_off("qwen4::launch_gdn_ab_t1_step_p18(fitq2)"); }
+Status launch_gdn_fused_mt_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out, const DeviceView& workspace,
+                                const Q4GdnFitq2PreqOut& preq) { hip_off("qwen4::launch_gdn_fused_mt_step(fitq2)"); }
+Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq) { hip_off("qwen4::launch_gdn_ab_mt_step_p18(fitq2)"); }
+void     qwen4_gdn_set_w9_fitq2_fuse_override_for_test(int mode) { hip_off("qwen4::qwen4_gdn_set_w9_fitq2_fuse_override_for_test"); }
+bool     qwen4_gdn_w9_fitq2_fuse_enabled() noexcept { hip_off("qwen4::qwen4_gdn_w9_fitq2_fuse_enabled"); }
+uint64_t qwen4_gdn_w9_fitq2_fuse_launches_for_test() noexcept { hip_off("qwen4::qwen4_gdn_w9_fitq2_fuse_launches_for_test"); }
+void     qwen4_gdn_reset_w9_fitq2_fuse_launches_for_test() noexcept { hip_off("qwen4::qwen4_gdn_reset_w9_fitq2_fuse_launches_for_test"); }
 } // namespace magneto::qwen4
 
 namespace magneto::qwen4 {

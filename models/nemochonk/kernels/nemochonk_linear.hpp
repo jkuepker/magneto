@@ -60,6 +60,15 @@ struct NcGemvSeg {
 Status launch_nc_gemv(HipStream& stream, DeviceView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
                       uint32_t nseg, DeviceView active_rows_u32 = {});
 
+// ---- [W9] Fused clamped_relu2 + 0-bit activation-sparse decode GEMV (M <= 16, K % 16 == 0) -------------------------
+// Computes out_bf16[m, n] = bf16_rne(sum_k W[n, k] * bf16(clamped_relu2(x_raw[m, k], clamp)) (* scale[n] if fp8)).
+// Stages exact BF16 clamped_relu2(x_raw) in LDS, builds a per-16-chunk non-zero bitmask across active rows, and skips
+// HBM weight loads for all-zero chunks (0-bit identical to launch_clamped_relu2_bf16 + launch_nc_gemv for all finite
+// weights). Requires 1 <= M <= 16, K > 0, K % 16 == 0, N > 0, clamp > 0 finite; x_raw / w 16 B aligned, out 2 B
+// aligned, scale 4 B aligned (when fp8).
+Status launch_nc_gemv_relu2_sparse(HipStream& stream, DeviceView x_raw_bf16, uint32_t M, uint32_t K, DeviceView w,
+                                   DeviceView scale_f32, DeviceView out_bf16, uint32_t N, bool fp8, float clamp);
+
 // ---- Residual adds (single-stream MTP layer) ------------------------------------------------------------------------
 // out[i] = bf16_rne(f32(a[i]) + (f32(b[i]) + f32(c[i])))   (c invalid: out[i] = bf16_rne(f32(a[i]) + f32(b[i])))
 // FP32, IEEE-strict, element-wise (out may alias a). uint4 path when n % 8 == 0 and every pointer is 16 B aligned.

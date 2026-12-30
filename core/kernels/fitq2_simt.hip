@@ -1314,6 +1314,7 @@ struct Fitq2MultiTargetDev {
     uint32_t        nb_off;
     float           unit;
     uint32_t        out_is_f32;
+    uint32_t        rot_out;
 };
 
 struct Fitq2MultiTargetsPack {
@@ -1461,9 +1462,10 @@ void k_fitq2_dense_multi_a8_simt(const int8_t* __restrict__ a_i8,
         lds_barrier();
 
         if (wave < mr) {
-            wave32_hadamard_lds_128_strict(s_y[wave], lane, rot_out);
+            const uint32_t t_rot = (tgt.rot_out != 0u) ? tgt.rot_out : rot_out;
+            wave32_hadamard_lds_128_strict(s_y[wave], lane, t_rot);
             store_dense_epilogue_row(s_y[wave], tgt.os, tgt.y, nullptr,
-                                     m0 + wave, row0, N, rot_out, tgt.out_is_f32 != 0u, 0u, 0u, lane);
+                                     m0 + wave, row0, N, t_rot, tgt.out_is_f32 != 0u, 0u, 0u, lane);
         }
         lds_barrier();
     }
@@ -1719,9 +1721,10 @@ void k_fitq2_dense_multi_a8_simt_fused_sk(const int8_t* __restrict__ a_i8,
                 y_buf[col4 + i] = 0.0f;
             }
         }
-        wave32_hadamard_lds_128_strict(y_buf, lane, rot_out);
+        const uint32_t t_rot = (tgt.rot_out != 0u) ? tgt.rot_out : rot_out;
+        wave32_hadamard_lds_128_strict(y_buf, lane, t_rot);
         store_dense_epilogue_row(y_buf, tgt.os, tgt.y, nullptr,
-                                 m, row0, N, rot_out, tgt.out_is_f32 != 0u, 0u, 0u, lane);
+                                 m, row0, N, t_rot, tgt.out_is_f32 != 0u, 0u, 0u, lane);
     }
 }
 
@@ -4937,11 +4940,13 @@ bool launch_fitq2_dense_multi_a8_simt(void* stream,
     pack.num_targets = num_targets;
     uint32_t nb_acc  = 0u;
     for (uint32_t i = 0u; i < num_targets; ++i) {
-        const Fitq2DenseMultiTarget& src = targets[i];
+        const Fitq2DenseMultiTarget& src   = targets[i];
+        const uint32_t               t_rot = (src.rot_out != 0u) ? src.rot_out : rot_out;
         if (src.w_payload == nullptr || src.s_row_f32 == nullptr || src.y_out == nullptr) return false;
         if (src.N == 0u || src.N > 8192u) return false;
         if (kind == FitqStorageKind::Packed && (src.N & 15u) != 0u) return false;
-        if (rot_out > 1u && src.out_signs_u32 == nullptr) return false;
+        if (t_rot == 0u || t_rot > rot_out || (t_rot & (t_rot - 1u)) != 0u) return false;
+        if (t_rot > 1u && src.out_signs_u32 == nullptr) return false;
         pack.t[i].w          = src.w_payload;
         pack.t[i].sr         = static_cast<const float*>(src.s_row_f32);
         pack.t[i].os         = static_cast<const uint32_t*>(src.out_signs_u32);
@@ -4950,6 +4955,7 @@ bool launch_fitq2_dense_multi_a8_simt(void* stream,
         pack.t[i].nb_off     = nb_acc;
         pack.t[i].unit       = src.unit;
         pack.t[i].out_is_f32 = src.out_is_f32 ? 1u : 0u;
+        pack.t[i].rot_out    = t_rot;
         nb_acc += (src.N + 127u) / 128u;
     }
     if (nb_acc == 0u) return false;

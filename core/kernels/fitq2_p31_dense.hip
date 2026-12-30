@@ -901,6 +901,7 @@ struct Fq2P31MultiTargetDev {
     uint32_t        nb_off;
     float           unit;
     uint32_t        out_is_f32;
+    uint32_t        rot_out;
 };
 
 struct Fq2P31MultiPack {
@@ -997,20 +998,21 @@ void k_fitq2_p31_dense_multi_dec(const int8_t* __restrict__ a_i8,
     const uint32_t             N        = tgt.n;
     if (n0 >= N) return;
 
-    const bool out_is_f32 = (tgt.out_is_f32 != 0u);
+    const bool     out_is_f32 = (tgt.out_is_f32 != 0u);
+    const uint32_t t_rot_out  = (tgt.rot_out != 0u) ? tgt.rot_out : rot_out;
     if constexpr (kMode == 0) {
         (void)M;
         fq2_p31_simt_m1_body<CT, IS_PLAIN8, kNW, kKW, kTPW, kRot>(
             a_i8, scale_blk_f32, wsuma_f32, tgt.w, tgt.sr, tgt.os,
-            tgt.y, nullptr, n0, N, K, rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
+            tgt.y, nullptr, n0, N, K, t_rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
     } else if constexpr (kMode == 1) {
         fq2_p31_simt_sm_body<CT, IS_PLAIN8, kNW, kKW, kTPW, kRot>(
             a_i8, scale_blk_f32, wsuma_f32, tgt.w, tgt.sr, tgt.os,
-            tgt.y, nullptr, M, n0, N, K, rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
+            tgt.y, nullptr, M, n0, N, K, t_rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
     } else {
         fq2_p31_wmma_body<CT, IS_PLAIN8, kNW, kKW, kTPW, kRot>(
             a_i8, scale_blk_f32, wsuma_f32, tgt.w, tgt.sr, tgt.os,
-            tgt.y, nullptr, M, n0, N, K, rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
+            tgt.y, nullptr, M, n0, N, K, t_rot_out, b_a8, tgt.unit, out_is_f32, 0u, 0u, sh.red);
     }
 }
 
@@ -1217,9 +1219,11 @@ bool fitq2_p31_dense_multi_dec_eligible(const Fitq2DenseMultiTarget* targets,
     if (!fq2_p31_rot_ok(rot_out)) return false;
 
     for (uint32_t i = 0u; i < num_targets; ++i) {
-        const Fitq2DenseMultiTarget& t = targets[i];
+        const Fitq2DenseMultiTarget& t     = targets[i];
+        const uint32_t               t_rot = (t.rot_out != 0u) ? t.rot_out : rot_out;
         if (t.N == 0u || t.N > kFitq2P31DecMaxN) return false;
         if (kind == FitqStorageKind::Packed && (t.N & 15u) != 0u) return false;
+        if (!fq2_p31_rot_ok(t_rot) || t_rot > rot_out) return false;
     }
     return true;
 }
@@ -1326,9 +1330,10 @@ bool launch_fitq2_p31_dense_multi_dec(void* stream,
     pack.num_targets = num_targets;
     uint32_t nb_acc  = 0u;
     for (uint32_t i = 0u; i < num_targets; ++i) {
-        const Fitq2DenseMultiTarget& src = targets[i];
+        const Fitq2DenseMultiTarget& src   = targets[i];
+        const uint32_t               t_rot = (src.rot_out != 0u) ? src.rot_out : rot_out;
         if (src.w_payload == nullptr || src.s_row_f32 == nullptr || src.y_out == nullptr) return false;
-        if (rot_out > 1u && src.out_signs_u32 == nullptr) return false;
+        if (t_rot > 1u && src.out_signs_u32 == nullptr) return false;
         if (!fq2_p31_is_aligned(src.w_payload, w_align)) return false;
         pack.t[i].w          = src.w_payload;
         pack.t[i].sr         = static_cast<const float*>(src.s_row_f32);
@@ -1338,6 +1343,7 @@ bool launch_fitq2_p31_dense_multi_dec(void* stream,
         pack.t[i].nb_off     = nb_acc;
         pack.t[i].unit       = src.unit;
         pack.t[i].out_is_f32 = src.out_is_f32 ? 1u : 0u;
+        pack.t[i].rot_out    = t_rot;
         nb_acc += (src.N + bn - 1u) / bn;
     }
     if (nb_acc == 0u) return false;

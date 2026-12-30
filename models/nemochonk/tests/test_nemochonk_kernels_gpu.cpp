@@ -2412,6 +2412,7 @@ void test_mtp(Gpu& g0, Gpu* g1) {
 } // namespace
 
 #include "test_nc_w4_gemv_p2p.inc"     // FILE scope: includes its headers, then reopens the anonymous namespace
+#include "test_nc_w9_fusion.inc"       // FILE scope: Wave 9 P2P mixmoe + MTP + sparse FFN oracle tests
 #include "test_nc_w5_trunk_fp8.inc"    // FILE scope: includes nemochonk_trunk_wmma.hpp, then reopens anonymous namespace
 #include "test_nc_w6_headscreen_4b.inc" // FILE scope: includes nemochonk_head_screen_4b.hpp, then reopens anonymous namespace
 #include "test_nc_w6_prefill_wmma.inc"  // FILE scope: includes nemochonk_trunk_w6_wmma.hpp, then reopens anonymous namespace
@@ -2465,6 +2466,7 @@ int main() {
         {"nc_w6_prefill_wmma", [&] { test_nc_w6_prefill_wmma(g0); }},
         {"nc_dsa_cutoff", [&] { test_nc_dsa_cutoff(g0); }},
         {"nc_w6_research", [&] { test_nc_w6_research(g0, g1p); }},
+        {"nc_w9_fusion", [&] { test_nc_w9_fusion(g0, g1p); }},
     };
     for (const Case& c : cases) {
         (void)g0.dev->set_current();

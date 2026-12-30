@@ -185,6 +185,10 @@ Status launch_nc_fp8_dequant_bf16(HipStream&, DeviceView, DeviceView, DeviceView
 Status launch_nc_gemv(HipStream&, DeviceView, uint32_t, uint32_t, const NcGemvSeg*, uint32_t, DeviceView) {
     return no_hip("launch_nc_gemv");
 }
+Status launch_nc_gemv_relu2_sparse(HipStream&, DeviceView, uint32_t, uint32_t, DeviceView, DeviceView, DeviceView,
+                                   uint32_t, bool, float) {
+    return no_hip("launch_nc_gemv_relu2_sparse");
+}
 Status launch_nc_add_bf16(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint64_t) {
     return no_hip("launch_nc_add_bf16");
 }
@@ -245,6 +249,23 @@ bool nc_p2p_wide_fused_supported(const k_p2p::P2PAllReduceState&, uint32_t, uint
 Status launch_nc_p2p_allreduce_wide_fused(HipStream&, k_p2p::P2PAllReduceState&, DeviceView, const NcWideWrite&,
                                           const NcWideRead*, uint32_t, uint32_t, uint32_t, uint32_t, float) {
     return no_hip("launch_nc_p2p_allreduce_wide_fused");
+}
+bool nc_p2p_mixmoe_wide_norm_supported(const k_p2p::P2PAllReduceState&, uint32_t, uint32_t, uint32_t, uint32_t,
+                                       uint32_t) noexcept {
+    return false;
+}
+Status launch_nc_p2p_mixmoe_wide_norm_fused(HipStream&, k_p2p::P2PAllReduceState&, DeviceView, const NcWideWrite&,
+                                            const NcWideRead*, uint32_t, DeviceView, DeviceView, DeviceView, uint32_t,
+                                            uint32_t, uint32_t, uint32_t, float) {
+    return no_hip("launch_nc_p2p_mixmoe_wide_norm_fused");
+}
+bool nc_p2p_mixmoe_mtp_norm_supported(const k_p2p::P2PAllReduceState&, uint32_t, uint32_t, uint32_t) noexcept {
+    return false;
+}
+Status launch_nc_p2p_mixmoe_mtp_norm_fused(HipStream&, k_p2p::P2PAllReduceState&, DeviceView, DeviceView, DeviceView,
+                                           DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t,
+                                           uint32_t, uint32_t, float) {
+    return no_hip("launch_nc_p2p_mixmoe_mtp_norm_fused");
 }
 bool nc_p2p_bulk_bf16_supported(HipStream&, const k_p2p::P2PAllReduceState&, uint32_t, uint32_t) noexcept {
     return false;

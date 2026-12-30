@@ -597,6 +597,180 @@ __global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4(const NcGemvDevParams
 }
 
 // =====================================================================================================================
+// 2a. [W9] Fused clamped_relu2 + 0-bit activation-sparse decode GEMV (kLds = true for all M = 1..16).
+//     Exact BF16 clamped_relu2 (same expression & RNE rounding as nemochonk_dsa_moe.hip::k_nc_clamped_relu2) is fused
+//     into s_gv LDS staging while building a double-buffered per-16-chunk non-zero bitmask s_nz[2][32] across active
+//     rows. Lanes skip wp[r][c] HBM weight loads for chunks whose staged activations are all exact +0.0f across active
+//     rows (and skip per-word FMAs when a row's 4-element word is exact +0.0f). Strictly 0-bit identical to
+//     launch_clamped_relu2_bf16 + launch_nc_gemv for all finite weights. PRIV = 0, VSP = 0, SSP = 0.
+// =====================================================================================================================
+__device__ __forceinline__ float nc_clamped_relu2_f32(float v, float c) {
+    const float y = fmaxf(0.0f, c * tanhf(v / c));
+    return y * y;
+}
+
+__device__ __forceinline__ uint4 nc_clamped_relu2_u4(uint4 raw, float c) {
+    uint4 o;
+    o.x = nc_pack_bf16x2(nc_clamped_relu2_f32(nc_bf16_lo(raw.x), c), nc_clamped_relu2_f32(nc_bf16_hi(raw.x), c));
+    o.y = nc_pack_bf16x2(nc_clamped_relu2_f32(nc_bf16_lo(raw.y), c), nc_clamped_relu2_f32(nc_bf16_hi(raw.y), c));
+    o.z = nc_pack_bf16x2(nc_clamped_relu2_f32(nc_bf16_lo(raw.z), c), nc_clamped_relu2_f32(nc_bf16_hi(raw.z), c));
+    o.w = nc_pack_bf16x2(nc_clamped_relu2_f32(nc_bf16_lo(raw.w), c), nc_clamped_relu2_f32(nc_bf16_hi(raw.w), c));
+    return o;
+}
+
+template <uint32_t kM, uint32_t kRW, bool kFp8>
+__global__ __launch_bounds__(kGvThreads) void k_nc_gemv_w4_relu2_sparse(
+    const uint16_t* __restrict__ x_raw, const void* __restrict__ w_ptr, const float* __restrict__ scale,
+    uint16_t* __restrict__ out, uint32_t M, uint32_t K, uint32_t N, uint32_t lpr, uint32_t rpb, uint32_t total_blocks,
+    float clamp) {
+    extern __shared__ uint4 s_gv[];
+    __shared__ uint32_t     s_nz[2][32];  // 256 B; covers up to kGvLdsElems / 16 = 1024 16-element chunks / window
+    const uint32_t          b = blockIdx.x;
+    if (b >= total_blocks) return;  // block-uniform padding (2048-wave stall avoidance), before any barrier
+
+    if (threadIdx.x < 32u) s_nz[0][threadIdx.x] = 0u;
+    nc_lds_barrier();
+
+    constexpr uint32_t kU4 = kFp8 ? 1u : 2u;
+    const uint32_t     wid  = threadIdx.x >> 5;
+    const uint32_t     lane = nc_lane();
+    const uint32_t     q    = lane / lpr;
+    const uint32_t     g    = lane - q * lpr;
+    const uint32_t     rpw  = (kWave / lpr) * kRW;
+    const uint32_t     row0 = b * rpb + wid * rpw + q * kRW;
+
+    const uint4* wp[kRW];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = (row0 + r < N) ? row0 + r : N - 1u;
+        wp[r] = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w_ptr) + uint64_t(row) * K * (kFp8 ? 1u : 2u));
+    }
+
+    float acc[kRW][kM];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) acc[r][m] = 0.0f;
+    }
+
+    const uint32_t KC  = K < kGvLdsElems / kM ? K : kGvLdsElems / kM;
+    const uint32_t kc8 = KC / 8u;
+    for (uint32_t kc0 = 0u, par = 0u; kc0 < K; kc0 += KC, par ^= 1u) {
+        const uint32_t len = K - kc0 < KC ? K - kc0 : KC;
+        const uint32_t l8  = len / 8u;
+        const uint32_t l16 = len / 16u;
+        if (kc0 != 0u) nc_lds_barrier();
+        if (kc0 + KC < K && threadIdx.x < 32u) s_nz[par ^ 1u][threadIdx.x] = 0u;
+        for (uint32_t i = threadIdx.x; i < M * l8; i += kGvThreads) {
+            const uint32_t m   = i / l8;
+            const uint32_t c8  = i - m * l8;
+            const uint4    raw = *reinterpret_cast<const uint4*>(x_raw + uint64_t(m) * K + kc0 + 8u * c8);
+            const uint4    act = nc_clamped_relu2_u4(raw, clamp);
+            s_gv[m * kc8 + c8] = act;
+            if ((act.x | act.y | act.z | act.w) != 0u) {
+                const uint32_t c16 = c8 >> 1;
+                atomicOr(&s_nz[par][c16 >> 5], 1u << (c16 & 31u));
+            }
+        }
+        nc_lds_barrier();
+
+        const uint32_t cb = kc0 / 16u;
+        uint32_t       cl = g;
+        while (cl < l16 && (((s_nz[par][cl >> 5] >> (cl & 31u)) & 1u) == 0u)) cl += lpr;
+        if (cl < l16) {
+            uint4          cur[kRW][kU4];
+            const uint32_t c0 = cb + cl;
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                for (uint32_t u = 0u; u < kU4; ++u) cur[r][u] = wp[r][uint64_t(c0) * kU4 + u];
+            }
+            for (;;) {
+                uint32_t cl_nxt = cl + lpr;
+                while (cl_nxt < l16 && (((s_nz[par][cl_nxt >> 5] >> (cl_nxt & 31u)) & 1u) == 0u)) cl_nxt += lpr;
+                uint4 nxt[kRW][kU4];
+#pragma unroll
+                for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                    for (uint32_t u = 0u; u < kU4; ++u) nxt[r][u] = cur[r][u];
+                }
+                if (cl_nxt < l16) {
+                    const uint32_t cn = cb + cl_nxt;
+#pragma unroll
+                    for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                        for (uint32_t u = 0u; u < kU4; ++u) nxt[r][u] = wp[r][uint64_t(cn) * kU4 + u];
+                    }
+                }
+
+                const uint2* xl = reinterpret_cast<const uint2*>(s_gv) + uint64_t(cl) * 4u;
+#pragma unroll
+                for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+                    float w[kRW][4];
+#pragma unroll
+                    for (uint32_t r = 0u; r < kRW; ++r) {
+                        if constexpr (kFp8) {
+                            const uint4    u  = cur[r][0];
+                            const uint32_t wq = q4 == 0u ? u.x : q4 == 1u ? u.y : q4 == 2u ? u.z : u.w;
+                            nc_fp8x4(wq, w[r][0], w[r][1], w[r][2], w[r][3]);
+                        } else {
+                            const uint4    u  = cur[r][q4 >> 1];
+                            const uint32_t a  = (q4 & 1u) == 0u ? u.x : u.z;
+                            const uint32_t b2 = (q4 & 1u) == 0u ? u.y : u.w;
+                            w[r][0] = nc_bf16_lo(a);
+                            w[r][1] = nc_bf16_hi(a);
+                            w[r][2] = nc_bf16_lo(b2);
+                            w[r][3] = nc_bf16_hi(b2);
+                        }
+                    }
+#pragma unroll
+                    for (uint32_t m = 0u; m < kM; ++m) {
+                        if (m >= M) continue;
+                        const uint2 v = xl[uint64_t(m) * (2u * kc8) + q4];
+                        if ((v.x | v.y) == 0u) continue;
+                        const float x0 = nc_bf16_lo(v.x), x1 = nc_bf16_hi(v.x);
+                        const float x2 = nc_bf16_lo(v.y), x3 = nc_bf16_hi(v.y);
+#pragma unroll
+                        for (uint32_t r = 0u; r < kRW; ++r) {
+                            float s = acc[r][m];
+                            s = fmaf(w[r][0], x0, s);
+                            s = fmaf(w[r][1], x1, s);
+                            s = fmaf(w[r][2], x2, s);
+                            s = fmaf(w[r][3], x3, s);
+                            acc[r][m] = s;
+                        }
+                    }
+                }
+
+                if (cl_nxt >= l16) break;
+                cl = cl_nxt;
+#pragma unroll
+                for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                    for (uint32_t u = 0u; u < kU4; ++u) cur[r][u] = nxt[r][u];
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = row0 + r;
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            if (m < M) {
+                float v = acc[r][m];
+                for (uint32_t msk = lpr >> 1; msk >= 1u; msk >>= 1u) v += nc_xor_f(v, msk);
+                if (g == ((r * kM + m) & (lpr - 1u)) && row < N) {
+                    const float y = kFp8 ? v * scale[row] : v;
+                    out[uint64_t(m) * N + row] = static_cast<uint16_t>(nc_f2bf16(y));
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
 // 2b. Residual adds: out = bf16(a + (b + c)) element-wise (grid-stride; 8 / thread when vectorized).
 // =====================================================================================================================
 __device__ __forceinline__ float nc_add3(float a, float b, float c, bool has_c) { return has_c ? a + (b + c) : a + b; }
@@ -1536,6 +1710,40 @@ Status nc_launch_gemv_w4_m(uint32_t rw, bool all_fp8, hipStream_t st, uint32_t g
     return nc_launch_gemv_w4_f<kM, kGvFmtMixed>(rw, st, gx, max_k, prm);
 }
 
+template <uint32_t kM, uint32_t kRW, bool kFp8>
+Status nc_launch_gemv_relu2_t(hipStream_t st, uint32_t gx, const uint16_t* x_raw, const void* w, const float* scale,
+                              uint16_t* out, uint32_t M, uint32_t K, uint32_t N, uint32_t lpr, uint32_t rpb,
+                              uint32_t total_blocks, float clamp) {
+    const size_t lds = size_t(kM) * std::min<uint32_t>(K, kGvLdsElems / kM) * 2u;
+    hipLaunchKernelGGL((k_nc_gemv_w4_relu2_sparse<kM, kRW, kFp8>), dim3(gx), dim3(kGvThreads), lds, st, x_raw, w, scale,
+                       out, M, K, N, lpr, rpb, total_blocks, clamp);
+    return nc_hip(hipGetLastError(), "launch_nc_gemv_relu2_sparse");
+}
+
+template <uint32_t kM, bool kFp8>
+Status nc_launch_gemv_relu2_f(uint32_t rw, hipStream_t st, uint32_t gx, const uint16_t* x_raw, const void* w,
+                              const float* scale, uint16_t* out, uint32_t M, uint32_t K, uint32_t N, uint32_t lpr,
+                              uint32_t rpb, uint32_t total_blocks, float clamp) {
+    if constexpr (kM < 16u || kFp8) {
+        if (rw >= 2u) {
+            return nc_launch_gemv_relu2_t<kM, 2u, kFp8>(st, gx, x_raw, w, scale, out, M, K, N, lpr, rpb, total_blocks,
+                                                        clamp);
+        }
+    }
+    return nc_launch_gemv_relu2_t<kM, 1u, kFp8>(st, gx, x_raw, w, scale, out, M, K, N, lpr, rpb, total_blocks, clamp);
+}
+
+template <uint32_t kM>
+Status nc_launch_gemv_relu2_m(uint32_t rw, bool fp8, hipStream_t st, uint32_t gx, const uint16_t* x_raw, const void* w,
+                              const float* scale, uint16_t* out, uint32_t M, uint32_t K, uint32_t N, uint32_t lpr,
+                              uint32_t rpb, uint32_t total_blocks, float clamp) {
+    if (fp8) {
+        return nc_launch_gemv_relu2_f<kM, true>(rw, st, gx, x_raw, w, scale, out, M, K, N, lpr, rpb, total_blocks,
+                                                clamp);
+    }
+    return nc_launch_gemv_relu2_f<kM, false>(rw, st, gx, x_raw, w, scale, out, M, K, N, lpr, rpb, total_blocks, clamp);
+}
+
 } // namespace
 
 // ---- [W4] public knobs (declared in nemochonk_p2p.hpp) ---------------------------------------------------------------
@@ -1695,6 +1903,47 @@ Status launch_nc_gemv(HipStream& stream, DeviceView x_bf16, uint32_t M, uint32_t
         case 4u: return nc_launch_gemv_m<4u>(rw, st, gx, max_k, prm);
         case 8u: return nc_launch_gemv_m<8u>(rw, st, gx, max_k, prm);
         default: return nc_launch_gemv_m<16u>(rw, st, gx, max_k, prm);
+    }
+}
+
+Status launch_nc_gemv_relu2_sparse(HipStream& stream, DeviceView x_raw_bf16, uint32_t M, uint32_t K, DeviceView w,
+                                   DeviceView scale_f32, DeviceView out_bf16, uint32_t N, bool fp8, float clamp) {
+    constexpr const char* fn = "launch_nc_gemv_relu2_sparse";
+    if (M == 0u || N == 0u) return Status::Ok();
+    if (M > kNcGemvMaxRows) return nc_bad(fn, "M must be <= 16");
+    if (K == 0u || K % 16u != 0u) return nc_bad(fn, "K must be a non-zero multiple of 16");
+    if (!(clamp > 0.0f) || !(clamp == clamp && clamp - clamp == 0.0f)) return nc_bad(fn, "clamp must be finite and > 0");
+    if (!nc_holds(x_raw_bf16, uint64_t(M) * K * 2u) || !nc_aligned(x_raw_bf16, 16u)) {
+        return nc_bad(fn, "x_raw_bf16 too small / not 16 B aligned");
+    }
+    if (!nc_holds(w, uint64_t(N) * K * (fp8 ? 1u : 2u)) || !nc_aligned(w, 16u)) {
+        return nc_bad(fn, "w too small / not 16 B aligned");
+    }
+    if (fp8 && (!nc_holds(scale_f32, uint64_t(N) * 4u) || !nc_aligned(scale_f32, 4u))) {
+        return nc_bad(fn, "scale_f32 too small / not 4 B aligned");
+    }
+    if (!nc_holds(out_bf16, uint64_t(M) * N * 2u) || !nc_aligned(out_bf16, 2u)) {
+        return nc_bad(fn, "out_bf16 too small / not 2 B aligned");
+    }
+    const uint32_t kM  = M <= 1u ? 1u : M <= 2u ? 2u : M <= 4u ? 4u : M <= 8u ? 8u : 16u;
+    uint32_t       rw  = N >= 2048u ? 2u : 1u;
+    if (kM == 16u && !fp8) rw = 1u;
+    const uint32_t lpr = nc_gemv_lpr(K);
+    const uint32_t rpb = kGvWaves * (kWave / lpr) * rw;
+    const uint64_t blks = (uint64_t(N) + rpb - 1u) / rpb;
+    if (blks > kMaxGridX - 4096u) return nc_bad(fn, "grid too large");
+    const uint32_t    total_blocks = static_cast<uint32_t>(blks);
+    const uint32_t    gx           = nc_avoid_2048(total_blocks, kGvWaves);
+    const hipStream_t st           = nc_stream(stream);
+    const auto*       xp           = static_cast<const uint16_t*>(x_raw_bf16.dev_ptr);
+    const auto*       sp           = fp8 ? static_cast<const float*>(scale_f32.dev_ptr) : nullptr;
+    auto*             op           = static_cast<uint16_t*>(out_bf16.dev_ptr);
+    switch (kM) {
+        case 1u: return nc_launch_gemv_relu2_m<1u>(rw, fp8, st, gx, xp, w.dev_ptr, sp, op, M, K, N, lpr, rpb, total_blocks, clamp);
+        case 2u: return nc_launch_gemv_relu2_m<2u>(rw, fp8, st, gx, xp, w.dev_ptr, sp, op, M, K, N, lpr, rpb, total_blocks, clamp);
+        case 4u: return nc_launch_gemv_relu2_m<4u>(rw, fp8, st, gx, xp, w.dev_ptr, sp, op, M, K, N, lpr, rpb, total_blocks, clamp);
+        case 8u: return nc_launch_gemv_relu2_m<8u>(rw, fp8, st, gx, xp, w.dev_ptr, sp, op, M, K, N, lpr, rpb, total_blocks, clamp);
+        default: return nc_launch_gemv_relu2_m<16u>(rw, fp8, st, gx, xp, w.dev_ptr, sp, op, M, K, N, lpr, rpb, total_blocks, clamp);
     }
 }
 

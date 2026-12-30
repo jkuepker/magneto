@@ -71,6 +71,33 @@ Status launch_nc_p2p_allreduce_wide_fused(HipStream& stream, k_p2p::P2PAllReduce
                                           const NcWideWrite& write, const NcWideRead* reads, uint32_t num_reads,
                                           uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_size, float eps);
 
+// ---- (a2) [W9] fused 1-WG P2P AllReduce of [mix_out | moe_y] + wide residual write + read_rmsnorm + moe_y RMSNorm ---
+// Eliminates the 3-launch serialization (`allreduce_shaped([moe_y|mix_out])` + `launch_wide_residual_fused` +
+// `launch_rmsnorm_bf16(moe_y -> moe_yn)`) on all 28 NemoChonk Shortcut-MoE trunk blocks when `T <= 16` and
+// `(hidden_size + latent_dim) * 2 <= kP2P1wgTokenBytes` (e.g. `3072 + 768 = 3840 BF16 = 7680 B <= 8192 B`).
+// 0-bit identical to the 3-launch reference on `mix_out` (in-place), `moe_y` (in-place), `moe_yn`, `streams`, and
+// `reads[0..num_reads-1]` (exact `k_nc_rmsnorm` reduction order for both `latent_dim <= 256` and `latent_dim > 256`).
+// Falls back to the exact reference sequence when `!nc_p2p_mixmoe_wide_norm_supported(...)`.
+inline constexpr uint32_t kNcP2PMixMoeMaxLat = 2048u;  // 1 uint4 / thread x 256 threads; 4 KiB LDS staging
+bool nc_p2p_mixmoe_wide_norm_supported(const k_p2p::P2PAllReduceState& ar, uint32_t num_tokens, uint32_t num_streams,
+                                       uint32_t hidden_size, uint32_t latent_dim, uint32_t num_reads) noexcept;
+Status launch_nc_p2p_mixmoe_wide_norm_fused(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView streams_bf16,
+                                            const NcWideWrite& write, const NcWideRead* reads, uint32_t num_reads,
+                                            DeviceView moe_y_bf16, DeviceView moe_norm_w_bf16, DeviceView moe_yn_bf16,
+                                            uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_size,
+                                            uint32_t latent_dim, float eps);
+
+// ---- (a3) [W9] fused 1-WG P2P AllReduce of [mix_out | moe_y] + MTP single-stream residual add + xf & moe_yn norms ---
+// Collapses MTP `allreduce(mix_out)` + `add(mtp_x0, mix_out -> mtp_h1)` + `rmsnorm(mtp_h1 -> xf)` + `allreduce(moe_y)`
+// + `rmsnorm(moe_y -> moe_yn)` into ONE 1-WG P2P kernel launch (0-bit identical on every output buffer).
+bool nc_p2p_mixmoe_mtp_norm_supported(const k_p2p::P2PAllReduceState& ar, uint32_t num_tokens, uint32_t hidden_size,
+                                      uint32_t latent_dim) noexcept;
+Status launch_nc_p2p_mixmoe_mtp_norm_fused(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView mtp_x0_bf16,
+                                           DeviceView mix_out_bf16, DeviceView mtp_h1_bf16, DeviceView ffn_norm_w_bf16,
+                                           DeviceView xf_bf16, DeviceView moe_y_bf16, DeviceView moe_norm_w_bf16,
+                                           DeviceView moe_yn_bf16, uint32_t num_tokens, uint32_t hidden_size,
+                                           uint32_t latent_dim, float eps);
+
 // ---- (b) eager prefill BF16 AllReduce over the copy-engine bulk channel ----------------------------------------------
 // out = bf16_rne(f32(in_rank0) + f32(in_rank1)) element-wise (== launch_p2p_allreduce BF16 -> BF16, bit for bit, on both
 // ranks). Sequence on `stream` (+ the state's PRIVATE `copy_stream` when the pipe is connected), the core mode-2 / 3

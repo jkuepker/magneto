@@ -533,4 +533,50 @@ bool     qwen4_gdn_mt_p29w5_enabled() noexcept;
 uint64_t qwen4_gdn_mt_p29w5_launches_for_test() noexcept;
 void     qwen4_gdn_reset_mt_p29w5_launches_for_test() noexcept;
 
+// =================================================================================================================================
+// [W9] MAGNETO_NO_Q4_W9_GDN_FITQ2_FUSE (default ON; `=1` disables = plain GDN + launch_q4_gdn_gated_rmsnorm_fitq2_quant)
+//
+// Fused FITQ 2.0 GDN epilogue (`o * sigmoid(z) -> rmsnorm_128 -> BF16 RNE -> sign_in * FWHT-128 -> per-head block-128
+// dynamic A8 quant + scale_blk + wsuma`, 0-bit identical to `launch_q4_gdn_gated_rmsnorm_fitq2_quant`) directly inside
+// `k_gdn_t1_step_fitq2_w9` (decode `T == num_seqs`) and `k_gdn_mt_step_fitq2_w9` (multi-token decode/verify `1 <= T <= 16`,
+// any `num_seqs >= 1`). Uses the zero-`global_inv` self-resetting last-arriver ticket (`ticket[0..T-1]`) + coherent
+// agent-scope loads of `o_out`. Eliminates 48 launches + 48 `o [T, 2048]` HBM round-trips per step on TP=2 FITQ2.
+// =================================================================================================================================
+struct Q4GdnFitq2PreqOut {
+    DeviceView z;              // BF16 [T, nv * 128]
+    DeviceView norm_w;         // BF16 [128]
+    DeviceView sign_in_u32;    // U32 [nv * 4] (rot_in == 128)
+    DeviceView a_i8_out;       // I8 [T, nv * 128]
+    DeviceView scale_blk_out;  // F32 [T, nv]
+    DeviceView wsuma_out;      // F32 [T]
+    float      eps = 1e-6f;
+    DeviceView ticket;         // U32 [T] self-resetting arrival counters (zero-initialized once)
+    bool       valid() const noexcept { return a_i8_out.dev_ptr != nullptr; }
+};
+
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out, const Q4GdnFitq2PreqOut& preq);
+Status launch_gdn_ab_t1_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq);
+Status launch_gdn_fused_mt_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out, const DeviceView& workspace,
+                                const Q4GdnFitq2PreqOut& preq);
+Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq);
+
+void     qwen4_gdn_set_w9_fitq2_fuse_override_for_test(int mode);
+bool     qwen4_gdn_w9_fitq2_fuse_enabled() noexcept;
+uint64_t qwen4_gdn_w9_fitq2_fuse_launches_for_test() noexcept;
+void     qwen4_gdn_reset_w9_fitq2_fuse_launches_for_test() noexcept;
+
 } // namespace magneto::qwen4

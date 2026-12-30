@@ -755,6 +755,13 @@ Status bind_rank_views_from_weights(const NemoChonkDims& dims, const NemoChonkDe
 
 bool nc_adaptive_mtp_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_ADAPTIVE_MTP", false); }
 bool nc_w8_embed_host_chain_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN", false); }
+bool nc_w9_p2p_mixmoe_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_W9_P2P_MIXMOE", false); }
+bool nc_w9_mtp_p2p3_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_W9_MTP_P2P3", false); }
+bool nc_w9_sparse_ffn_enabled() noexcept {
+    if (env_flag("MAGNETO_NO_NC_W9_SPARSE_FFN", false)) return false;
+    return env_flag("MAGNETO_NC_W9_SPARSE_FFN", false);
+}
+bool nc_w9_morph_spec_enabled() noexcept { return !env_flag("MAGNETO_NO_NC_W9_MORPH_SPEC", false); }
 
 NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) {
     NemoChonkGraphOptions o;
@@ -1101,6 +1108,10 @@ struct NemoChonkGraph::Impl {
     bool trunk_fp8_w6      = true;  // MAGNETO_NC_TRUNK_FP8_W6: 24 KiB XOR-swizzled LDS + 4x4 super-tile FP8 WMMA trunk
     bool head_screen_4b_w6 = false; // MAGNETO_NC_HEAD_SCREEN_4B_W6 (opt-in): rigorous 4-bit (INT4 g128) FP8 HeadScreen (pruned: 16-23% real overflow -> -5.3%/-12.8% decode)
     bool hs4_stats         = false; // MAGNETO_NC_HEAD_SCREEN_4B_STATS=1: log rank-0 overflow/candidate counts
+    // ---- Phase 2 Wave 9 knobs (latched ONCE at create(); MAGNETO_NO_NC_W9_*=1 rolls back individually) ----
+    bool p2p_mixmoe_w9     = true;  // !MAGNETO_NO_NC_W9_P2P_MIXMOE: fused 1-WG P2P [mix_out|moe_y] + wide write + norms
+    bool mtp_p2p3_w9       = true;  // !MAGNETO_NO_NC_W9_MTP_P2P3: collapse mtp_body 4 -> 3 P2P AllReduces
+    bool sparse_ffn_w9     = true;  // !MAGNETO_NO_NC_W9_SPARSE_FFN: fused clamped_relu2 + activation-sparse W2 GEMV
     uint64_t hs4_stat_steps = 0, hs4_stat_rows = 0, hs4_stat_ovf = 0, hs4_stat_cands = 0;
     bool hs_active_step    = false; // current forward() step uses HeadScreen inside run_body (writes am, skips logits)
     bool hs_used_last      = false; // last forward() deferred full w.logits via HeadScreen / Early-Reject
@@ -1160,6 +1171,20 @@ struct NemoChonkGraph::Impl {
                 if (segs[i].x.valid()) c[i].x = tail(segs[i].x, uint64_t(m0) * ks * kBf16);
             }
             NC_TRY(launch_nc_gemv(s, x.valid() ? tail(x, uint64_t(m0) * K * kBf16) : DeviceView{}, m, K, c.data(), n));
+        }
+        return Status::Ok();
+    }
+
+    // [W9] Fused clamped_relu2 + 0-bit activation-sparse GEMV in 16-row passes (row-invariant across any T).
+    Status gemv_relu2_sparse(HipStream& s, const DeviceView& x_raw, const NcLinW& lw, const DeviceView& out, uint32_t T,
+                             uint32_t N, uint32_t K, float clamp) {
+        const bool       fp8 = lw.q.valid();
+        const DeviceView w   = fp8 ? lw.q.q : lw.w;
+        const DeviceView sc  = fp8 ? lw.q.scale : DeviceView{};
+        for (uint32_t m0 = 0; m0 < T; m0 += kNcGemvMaxRows) {
+            const uint32_t m = std::min<uint32_t>(kNcGemvMaxRows, T - m0);
+            NC_TRY(launch_nc_gemv_relu2_sparse(s, tail(x_raw, uint64_t(m0) * K * kBf16), m, K, w, sc,
+                                               tail(out, uint64_t(m0) * N * kBf16), N, fp8, clamp));
         }
         return Status::Ok();
     }
@@ -1456,7 +1481,8 @@ struct NemoChonkGraph::Impl {
     Status   dsa_mixer(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd, uint32_t T,
                        const NcGemvSeg* extra, uint32_t n_extra);
     Status   moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done, const DeviceView& my);
-    Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my);
+    Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my,
+                           bool moe_yn_done = false);
     Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows, bool dev_host_embed = false);
     Status   mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts);
     Status   mtp_forward_chain(const NcMtpRequest& req, uint32_t chain_depth, std::span<int32_t> out_drafts_col_major);
@@ -2096,33 +2122,65 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
         NC_TRY(each([&](uint32_t r) { return moe_routed(r, V(r), T, /*gemv_done=*/sm, moe_y_at(r, T)); }));
     }
 
-    // ---- 3. MoE blocks: mixer AllReduce (fused with the routed latent [moe_y | mix_out]) ----
-    // (Dense / no-FFN blocks: the mix_out AllReduce directly feeds the step-4 write, see wide_write_ar.)
-    if (b.is_moe() && fuse_mix_moe) {
-        std::array<DeviceView, kNcMaxTpRanks> v{};
-        for (uint32_t r = 0; r < t; ++r) v[r] = mixmoe_at(r, T);
-        NC_TRY(allreduce_shaped(v, T, lat + dim));
-    } else if (b.is_moe()) {
-        NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
-        std::array<DeviceView, kNcMaxTpRanks> v{};
-        for (uint32_t r = 0; r < t; ++r) v[r] = moe_y_at(r, T);
-        NC_TRY(allreduce_shaped(v, T, lat));
+    // ---- 3 & 4. MoE blocks: [W9] 1-WG fused P2P [mix_out|moe_y] + wide write + xf & moe_yn norms when eligible ----
+    bool mixmoe_fused_done = false;
+    if (b.is_moe() && fuse_mix_moe && p2p_mixmoe_w9 && p2p_wide_w4 && t == 2u) {
+        std::array<NcWideWrite, kNcMaxTpRanks> wr{};
+        std::array<NcWideRead, kNcMaxTpRanks>  rd{};
+        bool                                   ok = true;
+        for (uint32_t r = 0; r < t; ++r) {
+            Workspace&          w  = ws[r];
+            const NcBlockViews& v  = V(r);
+            const DeviceView    my = moe_y_at(r, T);
+            wr[r]                  = NcWideWrite{w.mix_out, DeviceView{}, v.attn_wr.write_logits,
+                                v.attn_wr.retention_logits, mf};
+            rd[r]                  = NcWideRead{v.ffn_wr.read_logits, v.ffn_norm, w.xf};
+            ok                     = ok && nc_p2p_mixmoe_wide_norm_supported(w.ar, T, D.num_residuals, dim, lat, 1u) &&
+                 aligned16(w.streams) && aligned16(wr[r].update) && aligned16(my) && aligned16(rd[r].norm_w) &&
+                 aligned16(rd[r].out);
+        }
+        if (ok) {
+            ++ar_calls;
+            NC_TRY(each([&](uint32_t r) {
+                Workspace&          w = ws[r];
+                const NcBlockViews& v = V(r);
+                return launch_nc_p2p_mixmoe_wide_norm_fused(stream(r), w.ar, w.streams, wr[r], &rd[r], 1u,
+                                                            moe_y_at(r, T), v.moe_expert_norm, w.moe_yn, T,
+                                                            D.num_residuals, dim, lat, eps);
+            }));
+            mixmoe_fused_done = true;
+        }
     }
 
-    // ---- 4. mixer write, fused with the FFN read (or, without an FFN, with the next consumer's reads); for
-    //      non-MoE blocks preceded by the mix_out AllReduce (TP = 2 decode: one fused P2P launch) ----
-    NC_TRY(wide_write_ar(b.is_moe() ? nullptr : &Workspace::mix_out, T,
-                         [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
-                             Workspace&          w = ws[r];
-                             const NcBlockViews& v = V(r);
-                             *wr = NcWideWrite{w.mix_out, DeviceView{}, v.attn_wr.write_logits,
-                                               v.attn_wr.retention_logits, mf};
-                             if (b.has_ffn()) {
-                                 rd[0] = NcWideRead{v.ffn_wr.read_logits, v.ffn_norm, w.xf};
-                                 return 1u;
-                             }
-                             return next_reads(r, next, head_read, rd);
-                         }));
+    if (!mixmoe_fused_done) {
+        // ---- 3. MoE blocks: mixer AllReduce (fused with the routed latent [moe_y | mix_out]) ----
+        // (Dense / no-FFN blocks: the mix_out AllReduce directly feeds the step-4 write, see wide_write_ar.)
+        if (b.is_moe() && fuse_mix_moe) {
+            std::array<DeviceView, kNcMaxTpRanks> v{};
+            for (uint32_t r = 0; r < t; ++r) v[r] = mixmoe_at(r, T);
+            NC_TRY(allreduce_shaped(v, T, lat + dim));
+        } else if (b.is_moe()) {
+            NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
+            std::array<DeviceView, kNcMaxTpRanks> v{};
+            for (uint32_t r = 0; r < t; ++r) v[r] = moe_y_at(r, T);
+            NC_TRY(allreduce_shaped(v, T, lat));
+        }
+
+        // ---- 4. mixer write, fused with the FFN read (or, without an FFN, with the next consumer's reads); for
+        //      non-MoE blocks preceded by the mix_out AllReduce (TP = 2 decode: one fused P2P launch) ----
+        NC_TRY(wide_write_ar(b.is_moe() ? nullptr : &Workspace::mix_out, T,
+                             [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
+                                 Workspace&          w = ws[r];
+                                 const NcBlockViews& v = V(r);
+                                 *wr = NcWideWrite{w.mix_out, DeviceView{}, v.attn_wr.write_logits,
+                                                   v.attn_wr.retention_logits, mf};
+                                 if (b.has_ffn()) {
+                                     rd[0] = NcWideRead{v.ffn_wr.read_logits, v.ffn_norm, w.xf};
+                                     return 1u;
+                                 }
+                                 return next_reads(r, next, head_read, rd);
+                             }));
+    }
     if (!b.has_ffn()) return Status::Ok();
 
     // ---- 5. FFN ----
@@ -2133,12 +2191,17 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             const NcBlockViews& v = V(r);
             HipStream&          s = stream(r);
             NC_TRY(mm(r, w.xf, NcLinW{v.ffn_w1, v.q[kNcLinFfnW1]}, w.ffn_h, T, hl, dim, false));
+            const NcLinW     l2{v.ffn_w2, v.q[kNcLinFfnW2]};
+            const DeviceView w2v = l2.q.valid() ? l2.q.q : l2.w;
+            if (sm && sparse_ffn_w9 && (hl % 16u == 0u) && D.tanh_clamp > 0.0f && aligned16(w.ffn_h) && aligned16(w2v)) {
+                return gemv_relu2_sparse(s, w.ffn_h, l2, w.ffn_out, T, dim, hl, D.tanh_clamp);
+            }
             NC_TRY(nck::clamped_relu2(s, w.ffn_h, w.ffn_a, uint64_t(T) * hl, D.tanh_clamp));
-            return mm(r, w.ffn_a, NcLinW{v.ffn_w2, v.q[kNcLinFfnW2]}, w.ffn_out, T, dim, hl, false);
+            return mm(r, w.ffn_a, l2, w.ffn_out, T, dim, hl, false);
         }));
     } else {
         // routed up-projection (replicated) + shared expert on the POST-mixer streams (xf).
-        NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, V(r), T, moe_y_at(r, T)); }));
+        NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, V(r), T, moe_y_at(r, T), mixmoe_fused_done); }));
     }
 
     // ---- 6. FFN AllReduce (dense: ffn_out; MoE: the shared-expert partial -- `routed` is replicated) + FFN write,
@@ -2313,13 +2376,14 @@ Status NemoChonkGraph::Impl::moe_routed(uint32_t r, const NcBlockViews& v, uint3
 }
 
 // Routed up-projection (my -> rmsnorm -> routed) + shared expert over xf -> shared_out (pre-AllReduce partial).
-Status NemoChonkGraph::Impl::moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my) {
+Status NemoChonkGraph::Impl::moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my,
+                                           bool moe_yn_done) {
     const NemoChonkDims& D   = d();
     const uint32_t       dim = D.dim, lat = D.expert_latent_dim, sl = D.shared_hidden_local(tp());
     Workspace&           w   = ws[r];
     HipStream&           s   = stream(r);
     const NcLinW         lu{v.moe_up_proj, v.q[kNcLinMoeUp]}, l1{v.shared_w1, v.q[kNcLinSharedW1]};
-    NC_TRY(nck::rmsnorm_bf16(s, my, v.moe_expert_norm, w.moe_yn, T, lat, D.rms_eps));
+    if (!moe_yn_done) NC_TRY(nck::rmsnorm_bf16(s, my, v.moe_expert_norm, w.moe_yn, T, lat, D.rms_eps));
     if (small(T)) {
         // ONE GEMV launch: up-projection (x = moe_yn, K = latent) + shared w1 (x = xf, K = dim).
         std::array<NcGemvSeg, 2> sg{nc_seg(lu, w.routed, dim), nc_seg(l1, w.ffn_h, sl)};
@@ -2330,8 +2394,13 @@ Status NemoChonkGraph::Impl::moe_up_shared(uint32_t r, const NcBlockViews& v, ui
         NC_TRY(mm(r, w.moe_yn, lu, w.routed, T, dim, lat, false));
         NC_TRY(mm(r, w.xf, l1, w.ffn_h, T, sl, dim, false));
     }
+    const NcLinW     l2{v.shared_w2, v.q[kNcLinSharedW2]};
+    const DeviceView w2v = l2.q.valid() ? l2.q.q : l2.w;
+    if (small(T) && sparse_ffn_w9 && (sl % 16u == 0u) && D.tanh_clamp > 0.0f && aligned16(w.ffn_h) && aligned16(w2v)) {
+        return gemv_relu2_sparse(s, w.ffn_h, l2, w.shared_out, T, dim, sl, D.tanh_clamp);
+    }
     NC_TRY(nck::clamped_relu2(s, w.ffn_h, w.ffn_a, uint64_t(T) * sl, D.tanh_clamp));
-    return mm(r, w.ffn_a, NcLinW{v.shared_w2, v.q[kNcLinSharedW2]}, w.shared_out, T, dim, sl, false);
+    return mm(r, w.ffn_a, l2, w.shared_out, T, dim, sl, false);
 }
 
 // =====================================================================================================================
@@ -2478,30 +2547,89 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
     }));
     NC_TRY(allreduce_shaped(&Workspace::mtp_x0, T, dim));
     // 3. h1 = x0 + DSA(rmsnorm(x0, attention_norm)); shortcut MoE input from x0 (default) or h1.
-    NC_TRY(each([&](uint32_t r) {
-        Workspace&          w = ws[r];
-        const NcBlockViews& v = M(r).blk;
-        NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
-        if (!mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
-        return dsa_mixer(r, v, mtp_layer, dsc[r], T, nullptr, 0u);
-    }));
-    NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
-    NC_TRY(each([&](uint32_t r) {
-        Workspace&          w = ws[r];
-        const NcBlockViews& v = M(r).blk;
-        HipStream&          s = stream(r);
-        NC_TRY(launch_nc_add_bf16(s, w.mtp_x0, w.mix_out, DeviceView{}, w.mtp_h1, uint64_t(T) * dim));
-        if (mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.moe_pre_norm, w.sc, T, dim, eps));
-        NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.ffn_norm, w.xf, T, dim, eps));
-        return moe_routed(r, v, T, /*gemv_done=*/false, moe_y_at(r, T));
-    }));
-    {
-        std::array<DeviceView, kNcMaxTpRanks> yv{};
-        for (uint32_t r = 0; r < t; ++r) yv[r] = moe_y_at(r, T);
-        NC_TRY(allreduce_shaped(yv, T, lat));
+    //    [W9] When !mtp_moe_post_attn && mtp_p2p3_w9: sc depends ONLY on x0 (not mix_out), so piggyback
+    //    moe_gemv_segs onto dsa_mixer, run moe_routed BEFORE the mixer AllReduce, and collapse [moe_y | mix_out]
+    //    into ONE P2P AllReduce (using k_nc_p2p_mixmoe_mtp_norm_fused on TP=2 T <= 16 when eligible!).
+    bool moe_yn_done = false;
+    if (!mtp_moe_post_attn && mtp_p2p3_w9 && D.num_moe_layers() > 0u) {
+        const bool sm = small(T);
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&               w = ws[r];
+            const NcBlockViews&      v = M(r).blk;
+            std::array<NcGemvSeg, 2> extra{};
+            NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
+            NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
+            const uint32_t ne = sm ? moe_gemv_segs(r, v, extra.data()) : 0u;
+            NC_TRY(dsa_mixer(r, v, mtp_layer, dsc[r], T, extra.data(), ne));
+            return moe_routed(r, v, T, /*gemv_done=*/sm, moe_y_at(r, T));
+        }));
+        bool mtp_fused_done = false;
+        if (fuse_mix_moe && p2p_mixmoe_w9 && p2p_wide_w4 && t == 2u) {
+            bool ok = true;
+            for (uint32_t r = 0; r < t; ++r) {
+                const Workspace& w  = ws[r];
+                const DeviceView my = moe_y_at(r, T);
+                ok = ok && nc_p2p_mixmoe_mtp_norm_supported(w.ar, T, dim, lat) && aligned16(w.mtp_x0) &&
+                     aligned16(w.mix_out) && aligned16(w.mtp_h1) && aligned16(my);
+            }
+            if (ok) {
+                ++ar_calls;
+                NC_TRY(each([&](uint32_t r) {
+                    Workspace&          w = ws[r];
+                    const NcBlockViews& v = M(r).blk;
+                    return launch_nc_p2p_mixmoe_mtp_norm_fused(stream(r), w.ar, w.mtp_x0, w.mix_out, w.mtp_h1,
+                                                               v.ffn_norm, w.xf, moe_y_at(r, T), v.moe_expert_norm,
+                                                               w.moe_yn, T, dim, lat, eps);
+                }));
+                mtp_fused_done = true;
+                moe_yn_done    = true;
+            }
+        }
+        if (!mtp_fused_done) {
+            if (fuse_mix_moe) {
+                std::array<DeviceView, kNcMaxTpRanks> v{};
+                for (uint32_t r = 0; r < t; ++r) v[r] = mixmoe_at(r, T);
+                NC_TRY(allreduce_shaped(v, T, lat + dim));
+            } else {
+                NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
+                std::array<DeviceView, kNcMaxTpRanks> yv{};
+                for (uint32_t r = 0; r < t; ++r) yv[r] = moe_y_at(r, T);
+                NC_TRY(allreduce_shaped(yv, T, lat));
+            }
+            NC_TRY(each([&](uint32_t r) {
+                Workspace&          w = ws[r];
+                const NcBlockViews& v = M(r).blk;
+                HipStream&          s = stream(r);
+                NC_TRY(launch_nc_add_bf16(s, w.mtp_x0, w.mix_out, DeviceView{}, w.mtp_h1, uint64_t(T) * dim));
+                return nck::rmsnorm_bf16(s, w.mtp_h1, v.ffn_norm, w.xf, T, dim, eps);
+            }));
+        }
+    } else {
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = M(r).blk;
+            NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
+            if (!mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
+            return dsa_mixer(r, v, mtp_layer, dsc[r], T, nullptr, 0u);
+        }));
+        NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = M(r).blk;
+            HipStream&          s = stream(r);
+            NC_TRY(launch_nc_add_bf16(s, w.mtp_x0, w.mix_out, DeviceView{}, w.mtp_h1, uint64_t(T) * dim));
+            if (mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.moe_pre_norm, w.sc, T, dim, eps));
+            NC_TRY(nck::rmsnorm_bf16(s, w.mtp_h1, v.ffn_norm, w.xf, T, dim, eps));
+            return moe_routed(r, v, T, /*gemv_done=*/false, moe_y_at(r, T));
+        }));
+        {
+            std::array<DeviceView, kNcMaxTpRanks> yv{};
+            for (uint32_t r = 0; r < t; ++r) yv[r] = moe_y_at(r, T);
+            NC_TRY(allreduce_shaped(yv, T, lat));
+        }
     }
     // 4. h2 = h1 + (routed + shared); draft head input and next-depth h.
-    NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, M(r).blk, T, moe_y_at(r, T)); }));
+    NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, M(r).blk, T, moe_y_at(r, T), moe_yn_done); }));
     NC_TRY(allreduce_shaped(&Workspace::shared_out, T, dim));
     return each([&](uint32_t r) {
         Workspace& w = ws[r];
@@ -3403,6 +3531,10 @@ Status NemoChonkGraph::init() {
     impl_->trunk_fp8_w6      = nc_trunk_fp8_w6_enabled();
     impl_->head_screen_4b_w6 = nc_head_screen_4b_w6_enabled();
     impl_->hs4_stats         = env_flag("MAGNETO_NC_HEAD_SCREEN_4B_STATS", false);
+    // Phase 2 Wave 9 fast paths (latched ONCE at create(); MAGNETO_NO_NC_W9_*=1 rolls back individually).
+    impl_->p2p_mixmoe_w9     = nc_w9_p2p_mixmoe_enabled();
+    impl_->mtp_p2p3_w9       = nc_w9_mtp_p2p3_enabled();
+    impl_->sparse_ffn_w9     = nc_w9_sparse_ffn_enabled();
     impl_->gemv_on             = opts_.use_gemv;
     impl_->embed_host          = has_host_embed;
     impl_->embed_host_chain_on = nc_w8_embed_host_chain_enabled();

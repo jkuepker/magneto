@@ -47,6 +47,7 @@
 #include "magneto/model.hpp"
 #include "magneto/types.hpp"
 
+#include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 
 #include <algorithm>
@@ -248,9 +249,10 @@ struct Seq {
     // --spec mtp: anchor + K pending drafts (verify input; ndraft == 0 => plain one-token decode).
     std::array<int32_t, 1u + kNcMtpMaxDepth> vin{};
     uint32_t          ndraft          = 0;
-    bool              draft_from_copy = false;
+    bool              draft_from_copy     = false;
     bool              draft_from_recycler = false;
-    bool              window_armed    = false;
+    bool              draft_from_morph    = false;
+    bool              window_armed        = false;
     armature::cache::MtpAcceptanceEma        mtp_ema;   // drafts proposed / accepted of this request (any drafter)
     std::array<NcSparseDist, kNcMtpMaxDepth> draft_dists{};
     std::optional<NcContextCopy>             context_copy;
@@ -298,6 +300,7 @@ public:
         min_cache_tokens_     = nc_min_cache_tokens_from_env();
         depth_planner_        = NcMtpDepthPlanner(nc_adaptive_mtp_enabled());
         recycler_on_          = env_on("MAGNETO_NC_TOKEN_RECYCLER", false);
+        morph_spec_on_        = nc_w9_morph_spec_enabled();
         {
             const std::unique_ptr<TekkenTokenizer> tok = load_tekken(probe.root);
             eos_ = default_eos_ids(probe.root, tok.get());
@@ -305,9 +308,24 @@ public:
                 think_open_id_  = tok->special_id("[THINK]");
                 think_close_id_ = tok->special_id("[/THINK]");
             }
+            if (morph_spec_on_ && spec_k_ > 0u) {
+                if (tok) {
+                    morph_vocab_ = armature::cache::MorphVocabTable::from_tokenizer(tok->armature_tokenizer(), eos_);
+                }
+                morph_corpus_ = std::make_shared<armature::cache::MorphSessionCorpus>(
+                    armature::cache::MorphSpecConfig::default_preset(), morph_vocab_);
+            }
         }
         seqs_.resize(graph_->options().max_slots);
         slot_view_.resize(seqs_.size());
+        if (morph_spec_on_ && spec_k_ > 0u) {
+            morph_slots_.resize(seqs_.size());
+            const armature::cache::MorphSpecConfig mcfg = armature::cache::MorphSpecConfig::compact_slot_preset();
+            for (auto& slot_drafter : morph_slots_) {
+                slot_drafter = std::make_unique<armature::cache::MorphSpecDrafter>(
+                    mcfg, eos_, morph_vocab_, morph_corpus_);
+            }
+        }
         logits_buf_.resize(graph_->vocab_size());
 
         const NemoChonkStateMetrics sm = graph_->state_pool().metrics();
@@ -594,7 +612,13 @@ private:
             },
             cap,
             [&] { capture_prefix(s); },
-            [&] { graph_->state_pool().free_slot(s.slot); });
+            [&] {
+                if (morph_spec_on_ && morph_corpus_ &&
+                    (r == FinishReason::Stop || r == FinishReason::Length) && s.hist.size() >= 16u) {
+                    morph_corpus_->publish_sequence(s.hist);
+                }
+                graph_->state_pool().free_slot(s.slot);
+            });
     }
 
     void publish_slots() {
@@ -681,18 +705,28 @@ private:
             const uint64_t raw_seed = s.req.sampling.has_seed ? s.req.sampling.seed : s.req.request_id ^ 0xC0FFEEULL;
             s.rng                   = splitmix_seed(raw_seed);
             s.draft_rng             = splitmix_seed(raw_seed ^ 0x85EBCA6BULL);
-            if (context_copy_on_ && spec_k_ > 0u) {
-                s.context_copy.emplace(s.req.prompt_tokens, std::min<uint32_t>(spec_k_, NcContextCopy::kShortest));
+            if (morph_spec_on_ && spec_k_ > 0u && slot < morph_slots_.size() && morph_slots_[slot]) {
+                auto& ms = *morph_slots_[slot];
+                ms.reset();
+                std::vector<int32_t> stops;
+                if (!s.req.sampling.ignore_eos) stops.insert(stops.end(), eos_.begin(), eos_.end());
+                stops.insert(stops.end(), s.req.sampling.stop_token_ids.begin(), s.req.sampling.stop_token_ids.end());
+                ms.set_stop_ids(stops);
+                ms.ingest_prompt(s.req.prompt_tokens);
+            } else {
+                if (context_copy_on_ && spec_k_ > 0u) {
+                    s.context_copy.emplace(s.req.prompt_tokens, std::min<uint32_t>(spec_k_, NcContextCopy::kShortest));
+                }
+                if (recycler_on_ && spec_k_ > 0u) {
+                    armature::cache::HybridRecyclerConfig rc;
+                    rc.recycler.min_edge_weight = kRecyclerMinEdgeWeight;
+                    s.recycler = std::make_unique<armature::cache::HybridRecyclerDrafter>(rc, eos_);
+                    s.recycler->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+                }
             }
             if (sampled_mtp_on_ && spec_k_ > 0u && s.req.sampling.temperature > 0.0f &&
                 s.req.sampling.logit_bias.empty()) {
                 s.sampled_window.emplace(spec_k_);
-            }
-            if (recycler_on_ && spec_k_ > 0u) {
-                armature::cache::HybridRecyclerConfig rc;
-                rc.recycler.min_edge_weight = kRecyclerMinEdgeWeight;
-                s.recycler = std::make_unique<armature::cache::HybridRecyclerDrafter>(rc, eos_);
-                s.recycler->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
             }
             if (s.req.sampling.has_thinking_budget) {
                 s.think.start(think_open_id_, think_close_id_, s.req.sampling.thinking_budget,
@@ -761,12 +795,40 @@ private:
         return true;
     }
 
+    // Opt-in Wave 9 MorphSpec drafter (`MAGNETO_NC_W9_MORPH_SPEC=1`): bypasses 3-step GPU MTP forward when
+    // confident `k >= 2` tokens are proposed; verified by the exact same rows-exact trunk path (0-bit T=0 parity).
+    bool try_morph_spec(Seq& s, uint32_t depth) {
+        if (!morph_spec_on_ || s.slot >= morph_slots_.size() || !morph_slots_[s.slot] || !spec_active(s)) return false;
+        const uint32_t cur_len = graph_->state_pool().seq_len(s.slot);
+        if (cur_len + 1u >= cfg_.max_model_len) return false;
+        const uint32_t max_k = std::min<uint32_t>({depth, cfg_.max_model_len - cur_len - 1u, kNcMtpMaxDepth});
+        if (max_k < 2u) return false;
+        std::array<int32_t, kNcMtpMaxDepth> out{};
+        double                              expected_acc = 0.0;
+        const uint32_t k = morph_slots_[s.slot]->propose_chain(std::span<int32_t>(out.data(), max_k), &expected_acc);
+        if (k < 2u) return false;
+        const uint32_t vocab = graph_->vocab_size();
+        for (uint32_t j = 0; j < k; ++j) {
+            if (out[j] < 0 || uint32_t(out[j]) >= vocab) return false;
+        }
+        for (uint32_t j = 0; j < k; ++j) {
+            s.vin[1u + j] = out[j];
+            if (spec_sampled(s)) s.draft_dists[j] = NcSparseDist::deterministic(out[j]);
+        }
+        s.ndraft           = k;
+        s.draft_from_morph = true;
+        s.window_armed     = false;
+        return true;
+    }
+
     // True when the next draft must come from MTP. No drafts at all while the think guard is biasing (such a step
-    // samples one biased token) or when no speculative records are free; otherwise ContextCopy, then the recycler, may
-    // supply them. The records are leased BEFORE drafting, so a draft that exists can always be verified.
+    // samples one biased token) or when no speculative records are free; otherwise MorphSpec (if opt-in enabled),
+    // or ContextCopy then the recycler, may supply them. The records are leased BEFORE drafting, so a draft that
+    // exists can always be verified.
     bool needs_mtp_draft(Seq& s, uint32_t depth) {
         if (depth == 0u || s.think.bias() > 0.0f) return false;
         if (!graph_->state_pool().acquire_spec(s.slot)) return false;
+        if (morph_spec_on_) return !try_morph_spec(s, depth);
         return !try_context_copy(s, depth) && !try_recycler(s, depth);
     }
 
@@ -792,6 +854,7 @@ private:
         s.ndraft              = 0u;
         s.draft_from_copy     = false;
         s.draft_from_recycler = false;
+        s.draft_from_morph    = false;
         s.window_armed        = false;
     }
 
@@ -1149,7 +1212,9 @@ private:
                         s.m.spec_proposed += K;
                         s.m.spec_accepted += a - 1u;
                         s.mtp_ema.observe(K, a - 1u);
-                        if (s.draft_from_copy && s.context_copy) {
+                        if (s.draft_from_morph && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
+                            morph_slots_[s.slot]->record_outcome(K, a - 1u);
+                        } else if (s.draft_from_copy && s.context_copy) {
                             s.context_copy->observe(a - 1u);
                         } else if (s.draft_from_recycler && s.recycler) {
                             s.recycler->record_outcome(K, a - 1u);
@@ -1174,15 +1239,35 @@ private:
                             s.m.spec_proposed += R - 1u;
                             s.m.spec_accepted += a - 1u;
                             s.mtp_ema.observe(R - 1u, a - 1u);
+                            if (morph_spec_on_ && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
+                                // Early-reject lm_head only activates when S == 1 and may skip rows >= a.
+                                const uint64_t valid_mask =
+                                    (in.size() == 1u) ? ((1ULL << a) - 1ULL) : ((1ULL << R) - 1ULL);
+                                morph_slots_[s.slot]->observe_verify_greedy(
+                                    std::span<const int32_t>(s.vin.data() + 1u, R - 1u),
+                                    std::span<const int32_t>(g.data(), R), a - 1u, valid_mask);
+                                if (s.draft_from_morph) morph_slots_[s.slot]->record_outcome(R - 1u, a - 1u);
+                            }
                             if (s.draft_from_copy && s.context_copy) s.context_copy->observe(a - 1u);
                             if (s.draft_from_recycler && s.recycler) s.recycler->record_outcome(R - 1u, a - 1u);
-                        } else if (s.window_armed && s.sampled_window) {
-                            const double elapsed_s = std::chrono::duration<double>(t_verify_end - s.t_round_start).count();
-                            s.sampled_window->observe(0u, elapsed_s);
+                        } else {
+                            if (morph_spec_on_ && spec_greedy(s) && s.slot < morph_slots_.size() &&
+                                morph_slots_[s.slot]) {
+                                morph_slots_[s.slot]->observe_verify_greedy(
+                                    {}, std::span<const int32_t>(g.data(), 1u), 0u, 1ULL);
+                            }
+                            if (s.window_armed && s.sampled_window) {
+                                const double elapsed_s =
+                                    std::chrono::duration<double>(t_verify_end - s.t_round_start).count();
+                                s.sampled_window->observe(0u, elapsed_s);
+                            }
                         }
                     }
                     clear_drafts(s);
                     s.hist.insert(s.hist.end(), g.begin(), g.begin() + a);
+                    if (morph_spec_on_ && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
+                        morph_slots_[s.slot]->ingest_committed(std::span<const int32_t>(g.data(), a));
+                    }
                     if (s.context_copy) {
                         for (uint32_t j = 0; j < a; ++j) s.context_copy->push(g[j]);
                     }
@@ -1240,6 +1325,10 @@ private:
             pf->prefilling = false;
             if (!pick(*pf, 0u, greedy_only, &first)) return Status::Ok();
             pf->hist.push_back(first);
+            if (morph_spec_on_ && pf->slot < morph_slots_.size() && morph_slots_[pf->slot]) {
+                const int32_t tok_arr[1] = {first};
+                morph_slots_[pf->slot]->ingest_committed(tok_arr);
+            }
             if (pf->context_copy) pf->context_copy->push(first);
             if (pf->recycler) pf->recycler->ingest(&first, 1u);
             pf->think.observe(first);
@@ -1357,6 +1446,10 @@ private:
     bool                            mtp_chain_w4_         = true; // MAGNETO_NC_MTP_CHAIN_W4 (read once in init)
     bool                            context_copy_on_      = true; // MAGNETO_NC_CONTEXT_COPY (default 1)
     bool                            recycler_on_          = false; // MAGNETO_NC_TOKEN_RECYCLER (default 0)
+    bool                            morph_spec_on_        = false; // MAGNETO_NC_W9_MORPH_SPEC (default 0)
+    std::shared_ptr<const armature::cache::MorphVocabTable>          morph_vocab_;
+    std::shared_ptr<armature::cache::MorphSessionCorpus>             morph_corpus_;
+    std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>>  morph_slots_;
     int32_t                         think_open_id_        = -1;    // [THINK]; -1 = think guard off
     int32_t                         think_close_id_       = -1;    // [/THINK]
     bool                            sampled_mtp_on_       = true; // MAGNETO_NC_SAMPLED_MTP (default 1)

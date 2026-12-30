@@ -1308,6 +1308,20 @@ struct GdnPreqDev {
     float           eps     = 0.0f;
 };
 
+// [W9] Device descriptor of the fused FITQ 2.0 GDN epilogue (hpw == 0: no epilogue).
+struct GdnFitq2PreqDev {
+    const uint16_t* z         = nullptr;  // BF16 [T, nv * 128]
+    const uint16_t* w         = nullptr;  // BF16 [128]
+    const uint32_t* sign_in   = nullptr;  // U32 [nv * 4]
+    int8_t*         a_i8      = nullptr;  // I8 [T, nv * 128]
+    float*          scale_blk = nullptr;  // F32 [T, nv]
+    float*          wsuma     = nullptr;  // F32 [T]
+    uint32_t*       ticket    = nullptr;  // U32 [T] self-resetting arrival counters
+    uint32_t        T         = 0u;
+    uint32_t        hpw       = 0u;       // nv / 8 in {2, 4}; 0 = no epilogue
+    float           eps       = 0.0f;
+};
+
 // BF16 element `i` of a buffer written by OTHER workgroups of this launch: agent-scope relaxed 32-bit atomic load (served by L2,
 // never a stale per-WGP L0 line) instead of an acquire fence (global_inv = 0). `p` must be 4 B aligned.
 __device__ __forceinline__ float gdn_p28_ld_bf16_coh(const uint16_t* p, uint64_t i) {
@@ -1468,33 +1482,179 @@ __device__ __forceinline__ void gdn_p28_preq_row(const uint16_t* __restrict__ x,
     if (on && tid == 0u) pq.a_scale[m] = sc;
 }
 
-template <bool kVec8, bool kAb>
-__global__ __launch_bounds__(256)
-void k_gdn_t1_step_p28(const uint16_t* __restrict__ qkv_raw,
-                       [[maybe_unused]] const uint16_t* __restrict__ a_raw,
-                       [[maybe_unused]] const uint16_t* __restrict__ b_raw,
-                       const uint16_t* __restrict__ conv_w,
-                       const uint16_t* __restrict__ A_log,
-                       const uint16_t* __restrict__ dt_bias,
-                       uint16_t* __restrict__ conv_state,
-                       uint64_t conv_rec_elems,
-                       float* __restrict__ gdn_state,
-                       uint64_t rec_f32,
-                       const int32_t* __restrict__ cu_seqlens,
-                       const int32_t* __restrict__ seq_in,
-                       const int32_t* __restrict__ tok_out,
-                       uint16_t* __restrict__ o,
-                       uint32_t nk,
-                       uint32_t nv,
-                       [[maybe_unused]] const uint16_t* __restrict__ ab_x,
-                       [[maybe_unused]] const uint16_t* __restrict__ ab_wa,
-                       [[maybe_unused]] const uint16_t* __restrict__ ab_wb,
-                       const GdnPreqDev pq) {
+// [W9] k_gdn_gated_rms_fitq2_quant's per-row body verbatim (qwen4_rmsnorm.hip), 0-bit identical:
+// gated RMSNorm (per 128-head) -> BF16 RNE -> register wave32 transpose -> sign_in -> FWHT-128 -> * (1 / sqrtf(128)) ->
+// per-head block-128 dynamic A8 quant + scale_blk + wsuma. Zero hr[4] register tile (each head is quantized directly
+// inside the c loop -> lower VGPR pressure than EXL3's gdn_p28_preq_row!).
+// s_wsuma must hold 32 floats (kDual == false) or 64 floats (kDual == true: half 0 -> [0..31], half 1 -> [32..63]).
+template <bool kDual = false>
+__device__ __forceinline__ void gdn_w9_fitq2_preq_row(const uint16_t* __restrict__ x, const GdnFitq2PreqDev& fpq,
+                                                      uint32_t m, float* s_wsuma, [[maybe_unused]] bool act = true) {
+    const uint32_t tid      = kDual ? (threadIdx.x & 255u) : threadIdx.x;
+    const uint32_t wave     = tid >> 5;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t wbase    = kDual ? ((threadIdx.x >> 8) * 32u) : 0u;
+    const bool     on       = kDual ? act : true;
+    const uint32_t nv       = fpq.hpw * 8u;
+    const uint32_t K        = nv * 128u;
+    const float    inv_s128 = 1.0f / sqrtf(128.0f);
+
+    float wv[4];
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) wv[k] = bf2f(fpq.w[lane + k * 32u]);
+
+    int8_t* const ar     = fpq.a_i8 + static_cast<uint64_t>(m) * K;
+    float* const  sc_row = fpq.scale_blk + static_cast<uint64_t>(m) * nv;
+
+#pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        if (on && c < fpq.hpw) {
+            const uint32_t h    = wave + c * 8u;
+            const uint64_t base = (static_cast<uint64_t>(m) * nv + h) * 128u;
+
+            // 1. Exact k_gdn_gated_rms_fitq2_quant gated RMSNorm (coherent loads of o written by peer WGs).
+            float xs[4];
+            float ss = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                xs[k] = gdn_p28_ld_bf16_coh(x, base + lane + k * 32u);
+                ss    = fmaf(xs[k], xs[k], ss);
+            }
+            ss            = wave32_sum(ss);
+            const float r = 1.0f / sqrtf(ss / 128.0f + fpq.eps);
+
+            uint16_t yb[4];
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t col = lane + k * 32u;
+                const float    zz  = bf2f(fpq.z[base + col]);
+                const float    sg  = 1.0f / (1.0f + expf(-zz));
+                const float    yv  = ((xs[k] * r) * wv[k]) * sg;
+                yb[k]              = static_cast<uint16_t>(f2bf_rne(yv));
+            }
+
+            // 2. Exact wave32 register transpose {lane, lane+32, lane+64, lane+96} -> {4*lane + 0..3} (0 LDS).
+            const uint32_t p01  = static_cast<uint32_t>(yb[0]) | (static_cast<uint32_t>(yb[1]) << 16);
+            const uint32_t p23  = static_cast<uint32_t>(yb[2]) | (static_cast<uint32_t>(yb[3]) << 16);
+            const int      sb   = static_cast<int>((lane & 7u) * 4u);
+            const uint32_t a0   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 0, 32));
+            const uint32_t a1   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 1, 32));
+            const uint32_t a2   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 2, 32));
+            const uint32_t a3   = static_cast<uint32_t>(__shfl(static_cast<int>(p01), sb + 3, 32));
+            const uint32_t b0   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 0, 32));
+            const uint32_t b1   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 1, 32));
+            const uint32_t b2   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 2, 32));
+            const uint32_t b3   = static_cast<uint32_t>(__shfl(static_cast<int>(p23), sb + 3, 32));
+            const bool     hi_q = (lane & 16u) != 0u;
+            const uint32_t sh   = (lane & 8u) ? 16u : 0u;
+            float          v0   = bf2f(static_cast<uint16_t>(((hi_q ? b0 : a0) >> sh) & 0xFFFFu));
+            float          v1   = bf2f(static_cast<uint16_t>(((hi_q ? b1 : a1) >> sh) & 0xFFFFu));
+            float          v2   = bf2f(static_cast<uint16_t>(((hi_q ? b2 : a2) >> sh) & 0xFFFFu));
+            float          v3   = bf2f(static_cast<uint16_t>(((hi_q ? b3 : a3) >> sh) & 0xFFFFu));
+
+            // 3. Exact sign_in + FWHT-128 + per-head block-128 dynamic A8 quant (k_gdn_gated_rms_fitq2_quant verbatim).
+            const uint32_t sw = fpq.sign_in[h * 4u + (lane >> 3)] >> ((lane & 7u) << 2);
+            if (sw & 1u) v0 = -v0;
+            if (sw & 2u) v1 = -v1;
+            if (sw & 4u) v2 = -v2;
+            if (sw & 8u) v3 = -v3;
+
+            {
+                const float t0 = v0 + v1, t1 = v0 - v1;
+                const float t2 = v2 + v3, t3 = v2 - v3;
+                v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+            }
+            {
+                const float t0 = v0 + v2, t2 = v0 - v2;
+                const float t1 = v1 + v3, t3 = v1 - v3;
+                v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+            }
+#pragma unroll
+            for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+                const bool  hi = (lane & mask) != 0u;
+                const float q0 = __shfl_xor(v0, static_cast<int>(mask));
+                const float q1 = __shfl_xor(v1, static_cast<int>(mask));
+                const float q2 = __shfl_xor(v2, static_cast<int>(mask));
+                const float q3 = __shfl_xor(v3, static_cast<int>(mask));
+                v0 = hi ? (q0 - v0) : (v0 + q0);
+                v1 = hi ? (q1 - v1) : (v1 + q1);
+                v2 = hi ? (q2 - v2) : (v2 + q2);
+                v3 = hi ? (q3 - v3) : (v3 + q3);
+            }
+
+            v0 *= inv_s128;
+            v1 *= inv_s128;
+            v2 *= inv_s128;
+            v3 *= inv_s128;
+
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax       = fmaxf(amax, 1e-8f);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+
+            const float s_inv = 127.0f / amax;
+            const float sc    = amax / 127.0f;
+
+            int32_t q0 = static_cast<int32_t>(rintf(v0 * s_inv));
+            int32_t q1 = static_cast<int32_t>(rintf(v1 * s_inv));
+            int32_t q2 = static_cast<int32_t>(rintf(v2 * s_inv));
+            int32_t q3 = static_cast<int32_t>(rintf(v3 * s_inv));
+            if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+            if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+            if (q2 > 127) q2 = 127; else if (q2 < -127) q2 = -127;
+            if (q3 > 127) q3 = 127; else if (q3 < -127) q3 = -127;
+
+            const uint32_t packed = (static_cast<uint32_t>(q0 & 0xFF)) |
+                                    (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                                    (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                                    (static_cast<uint32_t>(q3 & 0xFF) << 24);
+            reinterpret_cast<uint32_t*>(ar + h * 128u)[lane] = packed;
+
+            int32_t lsum = q0 + q1 + q2 + q3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off);
+            if (lane == 0u) {
+                sc_row[h]          = sc;
+                s_wsuma[wbase + h] = sc * static_cast<float>(lsum);
+            }
+        }
+    }
+    q4_lds_barrier();
+
+    if (on && tid == 0u) {
+        float wsuma = 0.0f;
+        for (uint32_t h = 0u; h < nv; ++h) wsuma += s_wsuma[wbase + h];
+        fpq.wsuma[m] = wsuma;
+    }
+}
+
+template <bool kVec8, bool kAb, bool kFitq2>
+__device__ __forceinline__ void gdn_t1_step_p28_body(const uint16_t* __restrict__ qkv_raw,
+                                                     [[maybe_unused]] const uint16_t* __restrict__ a_raw,
+                                                     [[maybe_unused]] const uint16_t* __restrict__ b_raw,
+                                                     const uint16_t* __restrict__ conv_w,
+                                                     const uint16_t* __restrict__ A_log,
+                                                     const uint16_t* __restrict__ dt_bias,
+                                                     uint16_t* __restrict__ conv_state,
+                                                     uint64_t conv_rec_elems,
+                                                     float* __restrict__ gdn_state,
+                                                     uint64_t rec_f32,
+                                                     const int32_t* __restrict__ cu_seqlens,
+                                                     const int32_t* __restrict__ seq_in,
+                                                     const int32_t* __restrict__ tok_out,
+                                                     uint16_t* __restrict__ o,
+                                                     uint32_t nk,
+                                                     uint32_t nv,
+                                                     [[maybe_unused]] const uint16_t* __restrict__ ab_x,
+                                                     [[maybe_unused]] const uint16_t* __restrict__ ab_wa,
+                                                     [[maybe_unused]] const uint16_t* __restrict__ ab_wb,
+                                                     [[maybe_unused]] const GdnPreqDev& pq,
+                                                     [[maybe_unused]] const GdnFitq2PreqDev& fpq) {
     alignas(16) __shared__ float qs[kD];
     alignas(16) __shared__ float ks[kD];
     alignas(16) __shared__ float vs[kGdnT1P28MaxRatio][kD];
     [[maybe_unused]] __shared__ float ab_s[kGdnT1AbMaxRatio][2];
-    __shared__ float    s_wmax[8];
+    [[maybe_unused]] __shared__ float s_wmax[8];
     __shared__ uint32_t s_flag;
 
     const uint32_t hk = blockIdx.x;
@@ -1672,9 +1832,71 @@ void k_gdn_t1_step_p28(const uint16_t* __restrict__ qkv_raw,
     }
 
     // ---------------- Epilogue: fused gated RMSNorm + WHT-128 + INT8 of token row t0 (last of its nk workgroups) ----------------
-    if (pq.hpw != 0u) {  // kernel-argument uniform; every wave of the block reaches it (no early exit in Phase C)
-        if (gdn_p28_ticket_last(pq.ticket + uint32_t(t0), nk, &s_flag)) gdn_p28_preq_row(o, pq, uint32_t(t0), s_wmax);
+    if constexpr (kFitq2) {
+        if (fpq.hpw != 0u) {
+            if (gdn_p28_ticket_last(fpq.ticket + uint32_t(t0), nk, &s_flag)) {
+                gdn_w9_fitq2_preq_row<false>(o, fpq, uint32_t(t0), qs);
+            }
+        }
+    } else {
+        if (pq.hpw != 0u) {  // kernel-argument uniform; every wave of the block reaches it (no early exit in Phase C)
+            if (gdn_p28_ticket_last(pq.ticket + uint32_t(t0), nk, &s_flag)) gdn_p28_preq_row(o, pq, uint32_t(t0), s_wmax);
+        }
     }
+}
+
+template <bool kVec8, bool kAb>
+__global__ __launch_bounds__(256)
+void k_gdn_t1_step_p28(const uint16_t* __restrict__ qkv_raw,
+                       const uint16_t* __restrict__ a_raw,
+                       const uint16_t* __restrict__ b_raw,
+                       const uint16_t* __restrict__ conv_w,
+                       const uint16_t* __restrict__ A_log,
+                       const uint16_t* __restrict__ dt_bias,
+                       uint16_t* __restrict__ conv_state,
+                       uint64_t conv_rec_elems,
+                       float* __restrict__ gdn_state,
+                       uint64_t rec_f32,
+                       const int32_t* __restrict__ cu_seqlens,
+                       const int32_t* __restrict__ seq_in,
+                       const int32_t* __restrict__ tok_out,
+                       uint16_t* __restrict__ o,
+                       uint32_t nk,
+                       uint32_t nv,
+                       const uint16_t* __restrict__ ab_x,
+                       const uint16_t* __restrict__ ab_wa,
+                       const uint16_t* __restrict__ ab_wb,
+                       const GdnPreqDev pq) {
+    gdn_t1_step_p28_body<kVec8, kAb, false>(qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state, conv_rec_elems,
+                                            gdn_state, rec_f32, cu_seqlens, seq_in, tok_out, o, nk, nv, ab_x, ab_wa,
+                                            ab_wb, pq, GdnFitq2PreqDev{});
+}
+
+template <bool kVec8, bool kAb>
+__global__ __launch_bounds__(256)
+void k_gdn_t1_step_fitq2_w9(const uint16_t* __restrict__ qkv_raw,
+                            const uint16_t* __restrict__ a_raw,
+                            const uint16_t* __restrict__ b_raw,
+                            const uint16_t* __restrict__ conv_w,
+                            const uint16_t* __restrict__ A_log,
+                            const uint16_t* __restrict__ dt_bias,
+                            uint16_t* __restrict__ conv_state,
+                            uint64_t conv_rec_elems,
+                            float* __restrict__ gdn_state,
+                            uint64_t rec_f32,
+                            const int32_t* __restrict__ cu_seqlens,
+                            const int32_t* __restrict__ seq_in,
+                            const int32_t* __restrict__ tok_out,
+                            uint16_t* __restrict__ o,
+                            uint32_t nk,
+                            uint32_t nv,
+                            const uint16_t* __restrict__ ab_x,
+                            const uint16_t* __restrict__ ab_wa,
+                            const uint16_t* __restrict__ ab_wb,
+                            const GdnFitq2PreqDev fpq) {
+    gdn_t1_step_p28_body<kVec8, kAb, true>(qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state, conv_rec_elems,
+                                           gdn_state, rec_f32, cu_seqlens, seq_in, tok_out, o, nk, nv, ab_x, ab_wa,
+                                           ab_wb, GdnPreqDev{}, fpq);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1764,7 +1986,7 @@ __device__ __forceinline__ void gdn_st4_bf16(uint16_t* __restrict__ p, uint2 v) 
 // its o stores at agent scope and draws ticket[t0 + t] (thread t: sanitize >= nk, relaxed agent fetch-add, the last arriver resets
 // it to 0); the last arriver of each row re-reads the row's BF16 o through agent-scope atomic loads (no acquire fence ->
 // global_inv = 0) and quantizes it, two rows per pass (waves 0-7 / 8-15). kPreq == false generates exactly the previous code.
-template <bool kVec8, uint32_t kMaxT, bool kAb, bool kTree = false, bool kPreq = false>
+template <bool kVec8, uint32_t kMaxT, bool kAb, bool kTree = false, bool kPreq = false, bool kFitq2 = false>
 __device__ __forceinline__ void gdn_mt_step_body(const uint16_t* __restrict__ qkv_raw,
                          [[maybe_unused]] const uint16_t* __restrict__ a_raw,
                          [[maybe_unused]] const uint16_t* __restrict__ b_raw,
@@ -1785,11 +2007,14 @@ __device__ __forceinline__ void gdn_mt_step_body(const uint16_t* __restrict__ qk
                          [[maybe_unused]] const uint16_t* __restrict__ ab_wa,
                          [[maybe_unused]] const uint16_t* __restrict__ ab_wb,
                          [[maybe_unused]] const int32_t* __restrict__ tree_parent = nullptr,
-                         [[maybe_unused]] const GdnPreqDev& pq = GdnPreqDev{}) {
+                         [[maybe_unused]] const GdnPreqDev& pq = GdnPreqDev{},
+                         [[maybe_unused]] const GdnFitq2PreqDev& fpq = GdnFitq2PreqDev{}) {
     static_assert(kMaxT >= 1u && kMaxT <= kGdnMtMaxT, "k_gdn_fused_mt_step: kMaxT in [1, 16]");
     static_assert(kGdnMtMaxRatio * kMaxT <= 32u, "beta / e^g: one (head, token) entry per lane of wave 4");
-    static_assert(!(kTree && kPreq), "P29: the fused preq epilogue is non-tree only");
-    static_assert(!kPreq || (kMaxT <= 16u && kGdnMtThreads == 512u), "P29: <= 16 ticket rows (one per thread), 2 x 8-wave halves");
+    static_assert(!(kTree && (kPreq || kFitq2)), "fused preq epilogue is non-tree only");
+    static_assert(!(kPreq && kFitq2), "epilogue is EXL3 or FITQ2");
+    static_assert(!(kPreq || kFitq2) || (kMaxT <= 16u && kGdnMtThreads == 512u),
+                  "epilogue: <= 16 ticket rows (one per thread), 2 x 8-wave halves");
     alignas(16) __shared__ float qs[kMaxT][kD];                  // kMaxT * 512 B ( 8 KiB at kMaxT = 16)
     alignas(16) __shared__ float ks[kMaxT][kD];                  // kMaxT * 512 B ( 8 KiB)
     alignas(16) __shared__ float vs[kGdnMtMaxRatio][kMaxT][kD];  // kMaxT * 1 KiB (16 KiB)
@@ -1925,13 +2150,14 @@ __device__ __forceinline__ void gdn_mt_step_body(const uint16_t* __restrict__ qk
     q4_lds_barrier();
 
     // ---------------- Phase C: k_gdn_recurrent_256wg's per-token body, one wave per (head, v tile) ----------------
-    const uint32_t r = wave >> 3;
-    if constexpr (!kPreq) {
+    const uint32_t     r       = wave >> 3;
+    constexpr bool     kHasEpi = kPreq || kFitq2;
+    if constexpr (!kHasEpi) {
         if (r >= ratio) return;  // wave-uniform; no barrier follows
     }
-    // [P29] kPreq: waves r >= ratio (ratio == 1) must reach the epilogue barriers, so they skip Phase C (no state load, zero token
-    // iterations, no store) instead of exiting. kPreq == false: pc is the constant true (the code above already returned).
-    const bool     pc     = kPreq ? (r < ratio) : true;  // wave-uniform
+    // [P29/W9] kHasEpi: waves r >= ratio (ratio == 1) must reach the epilogue barriers, so they skip Phase C (no state load,
+    // zero token iterations, no store) instead of exiting. kHasEpi == false: pc is the constant true.
+    const bool     pc     = kHasEpi ? (r < ratio) : true;  // wave-uniform
     const uint32_t nt_c   = pc ? nt : 0u;
     const uint32_t hv     = hk * ratio + r;
     const uint32_t v_tile = wave & 7u;
@@ -2111,6 +2337,48 @@ __device__ __forceinline__ void gdn_mt_step_body(const uint16_t* __restrict__ qk
             }
         }
     }
+
+    // ---------------- [W9] Epilogue: fused FITQ 2.0 gated RMSNorm + sign_in + FWHT-128 + block-128 A8 quant ----------------
+    if constexpr (kFitq2) {
+        __shared__ uint32_t s_last[kMaxT];
+        if (fpq.hpw != 0u) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            q4_lds_barrier();
+            if (tid < nt) {
+                const uint32_t row  = uint32_t(t0) + tid;
+                bool           last = false;
+                if (row < fpq.T) {
+                    uint32_t* const tk = fpq.ticket + row;
+                    const uint32_t  v  = __hip_atomic_load(tk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    if (v >= nk) (void)atomicCAS(tk, v, 0u);
+                    last = __hip_atomic_fetch_add(tk, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (nk - 1u);
+                    if (last) __hip_atomic_store(tk, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                s_last[tid] = last ? 1u : 0u;
+            }
+            q4_lds_barrier();
+            uint32_t mask = 0u;
+#pragma unroll
+            for (uint32_t t = 0u; t < kMaxT; ++t) {
+                if (t < nt && s_last[t] != 0u) mask |= 1u << t;
+            }
+#if defined(__HIP_DEVICE_COMPILE__)
+            mask = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(mask)));
+#endif
+            // Two rows per pass reusing dead qs[0][0..63] as s_wsuma[2][32] (0 extra LDS bytes!).
+            const bool hi = (tid >> 8) != 0u;
+#pragma unroll 1
+            while (mask != 0u) {
+                const uint32_t ta = static_cast<uint32_t>(__builtin_ctz(mask));
+                mask &= mask - 1u;
+                const bool     has_b = mask != 0u;
+                const uint32_t tb    = has_b ? static_cast<uint32_t>(__builtin_ctz(mask)) : ta;
+                if (has_b) mask &= mask - 1u;
+                gdn_w9_fitq2_preq_row<true>(o, fpq, uint32_t(t0) + (hi ? tb : ta), &qs[0][0], !hi || has_b);
+                if (mask != 0u) q4_lds_barrier();
+            }
+        }
+    }
 }
 
 // [P15-W2 / P16-W12] The unfused-ab kernel: a_raw / b_raw come from k_q4_gdn_ab_bf16. Thin wrapper over gdn_mt_step_body<.., false>.
@@ -2187,6 +2455,35 @@ void k_gdn_mt_step_preq_p29(const uint16_t* __restrict__ qkv_raw,
     gdn_mt_step_body<kVec8, kMaxT, kAb, false, true>(qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state, conv_rec_elems,
                                                      gdn_state, rec_f32, cu_seqlens, seq_in, tok_out, o, nk, nv, x, w_a, w_b,
                                                      nullptr, pq);
+}
+
+// [W9] k_gdn_mt_step_fitq2_w9: k_gdn_fused_mt_step (kAb == false) or k_q4_gdn_ab_mt_step_p18 (kAb == true) + fused
+// FITQ 2.0 gated RMSNorm + sign_in + FWHT-128 + block-128 A8 quant epilogue (supports any num_seqs >= 1, 1 <= T <= 16).
+template <bool kVec8, uint32_t kMaxT, bool kAb>
+__global__ __launch_bounds__(kGdnMtThreads, (kMaxT <= 8u) ? 2 : 1)
+void k_gdn_mt_step_fitq2_w9(const uint16_t* __restrict__ qkv_raw,
+                            const uint16_t* __restrict__ a_raw,
+                            const uint16_t* __restrict__ b_raw,
+                            const uint16_t* __restrict__ x,
+                            const uint16_t* __restrict__ w_a,
+                            const uint16_t* __restrict__ w_b,
+                            const uint16_t* __restrict__ conv_w,
+                            const uint16_t* __restrict__ A_log,
+                            const uint16_t* __restrict__ dt_bias,
+                            uint16_t* __restrict__ conv_state,
+                            uint64_t conv_rec_elems,
+                            float* __restrict__ gdn_state,
+                            uint64_t rec_f32,
+                            const int32_t* __restrict__ cu_seqlens,
+                            const int32_t* __restrict__ seq_in,
+                            const int32_t* __restrict__ tok_out,
+                            uint16_t* __restrict__ o,
+                            uint32_t nk,
+                            uint32_t nv,
+                            const GdnFitq2PreqDev fpq) {
+    gdn_mt_step_body<kVec8, kMaxT, kAb, false, false, true>(qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state,
+                                                            conv_rec_elems, gdn_state, rec_f32, cu_seqlens, seq_in,
+                                                            tok_out, o, nk, nv, x, w_a, w_b, nullptr, GdnPreqDev{}, fpq);
 }
 
 // [P25] Tree-mode wrapper (see gdn_mt_step_body kTree): kAb selects the fused a / b projections (x / w_a / w_b) exactly like
@@ -4314,6 +4611,325 @@ Status launch_gdn_chunk64_prefill_ref(HipStream& stream, const Q4Batch& batch, c
                        static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
                        static_cast<uint16_t*>(o_out.dev_ptr), nv);
     return hip_err(hipGetLastError(), "launch_gdn_chunk64_prefill_ref");
+}
+
+// =====================================================================================================================
+// [W9] Fused FITQ 2.0 GDN epilogue host launchers & rollback knob (MAGNETO_NO_Q4_W9_GDN_FITQ2_FUSE=1 disables)
+// =====================================================================================================================
+namespace {
+std::atomic<int>      g_gdn_w9_fitq2_fuse_override{-1};
+std::atomic<uint64_t> g_gdn_w9_fitq2_fuse_launches{0u};
+
+bool gdn_w9_fitq2_preq_dev(const Q4GdnFitq2PreqOut& p, uint32_t T, uint32_t nv, const DeviceView& o_out,
+                           GdnFitq2PreqDev* out) {
+    if (T == 0u || (nv != 16u && nv != 32u) || !(p.eps > 0.0f)) return false;
+    const uint64_t K          = uint64_t(nv) * kD;
+    const uint64_t bf16_bytes = uint64_t(T) * K * 2u;
+    if (!fits(p.z, bf16_bytes) || !fits(p.norm_w, uint64_t(kD) * 2u) ||
+        !fits(p.sign_in_u32, uint64_t(K / 32u) * 4u) || !fits(p.a_i8_out, uint64_t(T) * K) ||
+        !fits(p.scale_blk_out, uint64_t(T) * nv * 4u) || !fits(p.wsuma_out, uint64_t(T) * 4u) ||
+        !fits(p.ticket, uint64_t(T) * 4u)) {
+        return false;
+    }
+    auto mis = [](const DeviceView& v, uintptr_t a) { return (reinterpret_cast<uintptr_t>(v.dev_ptr) & (a - 1u)) != 0u; };
+    if (mis(o_out, 16u) || mis(p.z, 16u) || mis(p.norm_w, 16u) || mis(p.a_i8_out, 16u) ||
+        mis(p.sign_in_u32, 4u) || mis(p.scale_blk_out, 4u) || mis(p.wsuma_out, 4u) || mis(p.ticket, 4u)) {
+        return false;
+    }
+    out->z         = static_cast<const uint16_t*>(p.z.dev_ptr);
+    out->w         = static_cast<const uint16_t*>(p.norm_w.dev_ptr);
+    out->sign_in   = static_cast<const uint32_t*>(p.sign_in_u32.dev_ptr);
+    out->a_i8      = static_cast<int8_t*>(p.a_i8_out.dev_ptr);
+    out->scale_blk = static_cast<float*>(p.scale_blk_out.dev_ptr);
+    out->wsuma     = static_cast<float*>(p.wsuma_out.dev_ptr);
+    out->ticket    = static_cast<uint32_t*>(p.ticket.dev_ptr);
+    out->T         = T;
+    out->hpw       = nv / 8u;
+    out->eps       = p.eps;
+    return true;
+}
+
+Status gdn_w9_fitq2_preq_unfused(HipStream& stream, const Q4GdnFitq2PreqOut& p, const DeviceView& o_out, uint32_t T,
+                                 uint32_t nv) {
+    return launch_q4_gdn_gated_rmsnorm_fitq2_quant(stream, o_out, p.z, p.norm_w, p.sign_in_u32, p.a_i8_out,
+                                                   p.scale_blk_out, p.wsuma_out, T, nv, p.eps);
+}
+
+template <bool kAb>
+void gdn_launch_t1_fitq2_w9(hipStream_t st, bool vec8, uint32_t gx, const Q4Batch& batch, const GdnDims& dims,
+                            const DeviceView& qkv_raw, const DeviceView& a_raw, const DeviceView& b_raw,
+                            const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                            const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                            const uint16_t* ab_x, const uint16_t* ab_wa, const uint16_t* ab_wb,
+                            const GdnFitq2PreqDev& fpq) {
+#define MAGNETO_Q4_GDN_T1_FITQ2_W9(VEC)                                                                                        \
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_gdn_t1_step_fitq2_w9<VEC, kAb>), dim3(gx, batch.num_seqs), dim3(256), 0, st,          \
+                       static_cast<const uint16_t*>(qkv_raw.dev_ptr), static_cast<const uint16_t*>(a_raw.dev_ptr),             \
+                       static_cast<const uint16_t*>(b_raw.dev_ptr), static_cast<const uint16_t*>(conv_w.dev_ptr),              \
+                       static_cast<const uint16_t*>(A_log.dev_ptr), static_cast<const uint16_t*>(dt_bias.dev_ptr),             \
+                       static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,                          \
+                       static_cast<float*>(state.base.dev_ptr), state.stride_bytes / 4u,                                       \
+                       static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),                                                  \
+                       static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),                                                \
+                       static_cast<const int32_t*>(batch.tok_state_out.dev_ptr), static_cast<uint16_t*>(o_out.dev_ptr),        \
+                       dims.num_k_heads, dims.num_v_heads, ab_x, ab_wa, ab_wb, fpq)
+    if (vec8) {
+        MAGNETO_Q4_GDN_T1_FITQ2_W9(true);
+    } else {
+        MAGNETO_Q4_GDN_T1_FITQ2_W9(false);
+    }
+#undef MAGNETO_Q4_GDN_T1_FITQ2_W9
+    g_gdn_w9_fitq2_fuse_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+template <bool kAb>
+void gdn_launch_mt_fitq2_w9(hipStream_t st, bool vec8, uint32_t gx, uint32_t maxt, const Q4Batch& batch,
+                            const GdnDims& dims, const DeviceView& qkv_raw, const DeviceView& a_raw,
+                            const DeviceView& b_raw, const uint16_t* ab_x, const uint16_t* ab_wa, const uint16_t* ab_wb,
+                            const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                            const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                            const GdnFitq2PreqDev& fpq) {
+    auto go = [&](auto vec_tag, auto maxt_tag) {
+        constexpr bool     kV = decltype(vec_tag)::value;
+        constexpr uint32_t kT = decltype(maxt_tag)::value;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_gdn_mt_step_fitq2_w9<kV, kT, kAb>), dim3(gx, batch.num_seqs),
+                           dim3(kGdnMtThreads), 0, st, static_cast<const uint16_t*>(qkv_raw.dev_ptr),
+                           static_cast<const uint16_t*>(a_raw.dev_ptr), static_cast<const uint16_t*>(b_raw.dev_ptr),
+                           ab_x, ab_wa, ab_wb, static_cast<const uint16_t*>(conv_w.dev_ptr),
+                           static_cast<const uint16_t*>(A_log.dev_ptr), static_cast<const uint16_t*>(dt_bias.dev_ptr),
+                           static_cast<uint16_t*>(conv_state.base.dev_ptr), conv_state.stride_bytes / 2u,
+                           static_cast<float*>(state.base.dev_ptr), state.stride_bytes / 4u,
+                           static_cast<const int32_t*>(batch.cu_seqlens.dev_ptr),
+                           static_cast<const int32_t*>(batch.seq_state_in.dev_ptr),
+                           static_cast<const int32_t*>(batch.tok_state_out.dev_ptr),
+                           static_cast<uint16_t*>(o_out.dev_ptr), dims.num_k_heads, dims.num_v_heads, fpq);
+    };
+    auto go_t = [&](auto vec_tag) {
+        if (maxt <= 4u) go(vec_tag, std::integral_constant<uint32_t, 4u>{});
+        else if (maxt <= 8u) go(vec_tag, std::integral_constant<uint32_t, 8u>{});
+        else go(vec_tag, std::integral_constant<uint32_t, 16u>{});
+    };
+    if (vec8) go_t(std::true_type{});
+    else go_t(std::false_type{});
+    g_gdn_w9_fitq2_fuse_launches.fetch_add(1u, std::memory_order_relaxed);
+}
+} // namespace
+
+void qwen4_gdn_set_w9_fitq2_fuse_override_for_test(int mode) {
+    g_gdn_w9_fitq2_fuse_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool qwen4_gdn_w9_fitq2_fuse_enabled() noexcept {
+    const int ov = g_gdn_w9_fitq2_fuse_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_NO_Q4_W9_GDN_FITQ2_FUSE");
+        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                  std::string_view(e) == "on" || std::string_view(e) == "TRUE" ||
+                                  std::string_view(e) == "ON"));
+    }();
+    return enabled;
+}
+
+uint64_t qwen4_gdn_w9_fitq2_fuse_launches_for_test() noexcept {
+    return g_gdn_w9_fitq2_fuse_launches.load(std::memory_order_relaxed);
+}
+
+void qwen4_gdn_reset_w9_fitq2_fuse_launches_for_test() noexcept {
+    g_gdn_w9_fitq2_fuse_launches.store(0u, std::memory_order_relaxed);
+}
+
+Status launch_gdn_fused_t1_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out, const Q4GdnFitq2PreqOut& preq) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    if (!preq.valid() || !qwen4_gdn_w9_fitq2_fuse_enabled() || !qwen4_gdn_p28_enabled()) {
+        Status s = launch_gdn_fused_t1_step(stream, batch, dims, qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias,
+                                            conv_state, state, o_out);
+        if (!s.ok() || !preq.valid()) return s;
+        return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, batch.num_tokens, dims.num_v_heads);
+    }
+    if (batch.num_tokens != batch.num_seqs) return bad("launch_gdn_fused_t1_step(fitq2): requires num_tokens == num_seqs");
+    Status s = check_dims(dims);
+    if (!s.ok()) return s;
+    s = check_batch(batch);
+    if (!s.ok()) return s;
+    const uint32_t C  = dims.conv_channels();
+    const uint32_t nk = dims.num_k_heads;
+    const uint32_t nv = dims.num_v_heads;
+    const uint64_t T  = batch.num_tokens;
+    if (!fits(qkv_raw, T * C * 2u)) return bad("qkv_raw too small");
+    if (!fits(a_raw, T * nv * 2u) || !fits(b_raw, T * nv * 2u)) return bad("a_raw/b_raw too small");
+    if (!fits(conv_w, uint64_t(C) * kQ4GdnConvK * 2u)) return bad("conv_w too small");
+    if (!fits(A_log, uint64_t(nv) * 2u) || !fits(dt_bias, uint64_t(nv) * 2u)) return bad("A_log/dt_bias too small");
+    s = check_state(conv_state, uint64_t(kQ4GdnConvHistory) * C * 2u);
+    if (!s.ok()) return s;
+    s = check_state(state, uint64_t(nv) * kD * kD * 4u);
+    if (!s.ok()) return s;
+    if (!fits(o_out, T * dims.v_dim() * 2u)) return bad("o_out too small");
+
+    GdnFitq2PreqDev fpq{};
+    if (nv / nk <= kGdnT1P28MaxRatio && gdn_w9_fitq2_preq_dev(preq, uint32_t(T), nv, o_out, &fpq)) {
+        const bool vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) && aligned16(conv_state.base) &&
+                          (conv_state.stride_bytes & 15u) == 0u;
+        const auto     st = static_cast<hipStream_t>(stream.native_handle());
+        const uint32_t gx = detail::moe_grid_avoid_stall(batch.num_seqs, nk, 8u);
+        gdn_launch_t1_fitq2_w9<false>(st, vec8, gx, batch, dims, qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias,
+                                      conv_state, state, o_out, nullptr, nullptr, nullptr, fpq);
+        return hip_err(hipGetLastError(), "launch_gdn_fused_t1_step(fitq2_w9)");
+    }
+    s = launch_gdn_fused_t1_step(stream, batch, dims, qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state, state,
+                                 o_out);
+    if (!s.ok()) return s;
+    return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, uint32_t(T), nv);
+}
+
+Status launch_gdn_ab_t1_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    if (!preq.valid() || !qwen4_gdn_w9_fitq2_fuse_enabled() || !qwen4_gdn_p28_enabled()) {
+        Status s = launch_gdn_ab_t1_step_p18(stream, batch, dims, x, w_a, w_b, hidden, qkv_raw, conv_w, A_log, dt_bias,
+                                             conv_state, state, o_out);
+        if (!s.ok() || !preq.valid()) return s;
+        return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, batch.num_tokens, dims.num_v_heads);
+    }
+    if (!gdn_ab_t1_step_p18_supported(batch, dims, x, w_a, w_b, hidden)) {
+        return bad("launch_gdn_ab_t1_step_p18(fitq2): unsupported shape / alignment");
+    }
+    Status s = check_batch(batch);
+    if (!s.ok()) return s;
+    const uint32_t C  = dims.conv_channels();
+    const uint32_t nk = dims.num_k_heads;
+    const uint32_t nv = dims.num_v_heads;
+    const uint64_t T  = batch.num_tokens;
+    if (!fits(qkv_raw, T * C * 2u)) return bad("qkv_raw too small");
+    if (!fits(conv_w, uint64_t(C) * kQ4GdnConvK * 2u)) return bad("conv_w too small");
+    if (!fits(A_log, uint64_t(nv) * 2u) || !fits(dt_bias, uint64_t(nv) * 2u)) return bad("A_log/dt_bias too small");
+    s = check_state(conv_state, uint64_t(kQ4GdnConvHistory) * C * 2u);
+    if (!s.ok()) return s;
+    s = check_state(state, uint64_t(nv) * kD * kD * 4u);
+    if (!s.ok()) return s;
+    if (!fits(o_out, T * dims.v_dim() * 2u)) return bad("o_out too small");
+
+    GdnFitq2PreqDev fpq{};
+    if (nv / nk <= kGdnT1AbMaxRatio && gdn_w9_fitq2_preq_dev(preq, uint32_t(T), nv, o_out, &fpq)) {
+        const bool vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) && aligned16(conv_state.base) &&
+                          (conv_state.stride_bytes & 15u) == 0u;
+        const auto     st = static_cast<hipStream_t>(stream.native_handle());
+        const uint32_t gx = detail::moe_grid_avoid_stall(batch.num_seqs, nk, 8u);
+        gdn_launch_t1_fitq2_w9<true>(st, vec8, gx, batch, dims, qkv_raw, DeviceView{}, DeviceView{}, conv_w, A_log,
+                                     dt_bias, conv_state, state, o_out, static_cast<const uint16_t*>(x.dev_ptr),
+                                     static_cast<const uint16_t*>(w_a.dev_ptr),
+                                     static_cast<const uint16_t*>(w_b.dev_ptr), fpq);
+        s = hip_err(hipGetLastError(), "launch_gdn_ab_t1_step_p18(fitq2_w9)");
+        if (s.ok()) g_gdn_ab_mt_p18_launches.fetch_add(1u, std::memory_order_relaxed);
+        return s;
+    }
+    s = launch_gdn_ab_t1_step_p18(stream, batch, dims, x, w_a, w_b, hidden, qkv_raw, conv_w, A_log, dt_bias, conv_state,
+                                  state, o_out);
+    if (!s.ok()) return s;
+    return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, uint32_t(T), nv);
+}
+
+Status launch_gdn_fused_mt_step(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& qkv_raw,
+                                const DeviceView& a_raw, const DeviceView& b_raw, const DeviceView& conv_w,
+                                const DeviceView& A_log, const DeviceView& dt_bias, const SlotStateView& conv_state,
+                                const SlotStateView& state, const DeviceView& o_out, const DeviceView& workspace,
+                                const Q4GdnFitq2PreqOut& preq) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    if (!preq.valid() || !qwen4_gdn_w9_fitq2_fuse_enabled() ||
+        !(q4_gdn_fuse_conv_mt_enabled() && gdn_fused_mt_step_supported(batch, dims))) {
+        Status s = launch_gdn_fused_mt_step(stream, batch, dims, qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias,
+                                            conv_state, state, o_out, workspace);
+        if (!s.ok() || !preq.valid()) return s;
+        return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, batch.num_tokens, dims.num_v_heads);
+    }
+    Status s = check_batch(batch);
+    if (!s.ok()) return s;
+    const uint32_t C  = dims.conv_channels();
+    const uint32_t nk = dims.num_k_heads;
+    const uint32_t nv = dims.num_v_heads;
+    const uint64_t T  = batch.num_tokens;
+    if (!fits(qkv_raw, T * C * 2u)) return bad("qkv_raw too small");
+    if (!fits(a_raw, T * nv * 2u) || !fits(b_raw, T * nv * 2u)) return bad("a_raw/b_raw too small");
+    if (!fits(conv_w, uint64_t(C) * kQ4GdnConvK * 2u)) return bad("conv_w too small");
+    if (!fits(A_log, uint64_t(nv) * 2u) || !fits(dt_bias, uint64_t(nv) * 2u)) return bad("A_log/dt_bias too small");
+    s = check_state(conv_state, uint64_t(kQ4GdnConvHistory) * C * 2u);
+    if (!s.ok()) return s;
+    s = check_state(state, uint64_t(nv) * kD * kD * 4u);
+    if (!s.ok()) return s;
+    if (!fits(o_out, T * dims.v_dim() * 2u)) return bad("o_out too small");
+
+    GdnFitq2PreqDev fpq{};
+    if (gdn_w9_fitq2_preq_dev(preq, uint32_t(T), nv, o_out, &fpq)) {
+        const bool vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) && aligned16(conv_state.base) &&
+                          (conv_state.stride_bytes & 15u) == 0u;
+        const auto     st   = static_cast<hipStream_t>(stream.native_handle());
+        const uint32_t gx   = detail::moe_grid_avoid_stall(batch.num_seqs, nk, kGdnMtThreads / 32u);
+        const uint32_t maxt = (T <= 4u) ? 4u : (T <= 8u ? 8u : 16u);
+        gdn_launch_mt_fitq2_w9<false>(st, vec8, gx, maxt, batch, dims, qkv_raw, a_raw, b_raw, nullptr, nullptr, nullptr,
+                                      conv_w, A_log, dt_bias, conv_state, state, o_out, fpq);
+        return hip_err(hipGetLastError(), "launch_gdn_fused_mt_step(fitq2_w9)");
+    }
+    s = launch_gdn_fused_mt_step(stream, batch, dims, qkv_raw, a_raw, b_raw, conv_w, A_log, dt_bias, conv_state, state,
+                                 o_out, workspace);
+    if (!s.ok()) return s;
+    return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, uint32_t(T), nv);
+}
+
+Status launch_gdn_ab_mt_step_p18(HipStream& stream, const Q4Batch& batch, const GdnDims& dims, const DeviceView& x,
+                                 const DeviceView& w_a, const DeviceView& w_b, uint32_t hidden, const DeviceView& qkv_raw,
+                                 const DeviceView& conv_w, const DeviceView& A_log, const DeviceView& dt_bias,
+                                 const SlotStateView& conv_state, const SlotStateView& state, const DeviceView& o_out,
+                                 const Q4GdnFitq2PreqOut& preq) {
+    if (batch.num_tokens == 0u) return Status::Ok();
+    if (!preq.valid() || !qwen4_gdn_w9_fitq2_fuse_enabled()) {
+        Status s = launch_gdn_ab_mt_step_p18(stream, batch, dims, x, w_a, w_b, hidden, qkv_raw, conv_w, A_log, dt_bias,
+                                             conv_state, state, o_out);
+        if (!s.ok() || !preq.valid()) return s;
+        return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, batch.num_tokens, dims.num_v_heads);
+    }
+    if (!gdn_ab_mt_step_p18_supported(batch, dims, x, w_a, w_b, hidden)) {
+        return bad("launch_gdn_ab_mt_step_p18(fitq2): unsupported shape / alignment");
+    }
+    Status s = check_batch(batch);
+    if (!s.ok()) return s;
+    const uint32_t C  = dims.conv_channels();
+    const uint32_t nk = dims.num_k_heads;
+    const uint32_t nv = dims.num_v_heads;
+    const uint64_t T  = batch.num_tokens;
+    if (!fits(qkv_raw, T * C * 2u)) return bad("qkv_raw too small");
+    if (!fits(conv_w, uint64_t(C) * kQ4GdnConvK * 2u)) return bad("conv_w too small");
+    if (!fits(A_log, uint64_t(nv) * 2u) || !fits(dt_bias, uint64_t(nv) * 2u)) return bad("A_log/dt_bias too small");
+    s = check_state(conv_state, uint64_t(kQ4GdnConvHistory) * C * 2u);
+    if (!s.ok()) return s;
+    s = check_state(state, uint64_t(nv) * kD * kD * 4u);
+    if (!s.ok()) return s;
+    if (!fits(o_out, T * dims.v_dim() * 2u)) return bad("o_out too small");
+
+    GdnFitq2PreqDev fpq{};
+    if (gdn_w9_fitq2_preq_dev(preq, uint32_t(T), nv, o_out, &fpq)) {
+        const bool vec8 = (C & 7u) == 0u && aligned16(qkv_raw) && aligned16(conv_w) && aligned16(conv_state.base) &&
+                          (conv_state.stride_bytes & 15u) == 0u;
+        const auto     st   = static_cast<hipStream_t>(stream.native_handle());
+        const uint32_t gx   = detail::moe_grid_avoid_stall(batch.num_seqs, nk, kGdnMtThreads / 32u);
+        const uint32_t maxt = (T <= 4u) ? 4u : (T <= 8u ? 8u : 16u);
+        gdn_launch_mt_fitq2_w9<true>(st, vec8, gx, maxt, batch, dims, qkv_raw, DeviceView{}, DeviceView{},
+                                     static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(w_a.dev_ptr),
+                                     static_cast<const uint16_t*>(w_b.dev_ptr), conv_w, A_log, dt_bias, conv_state,
+                                     state, o_out, fpq);
+        s = hip_err(hipGetLastError(), "launch_gdn_ab_mt_step_p18(fitq2_w9)");
+        if (s.ok()) g_gdn_ab_mt_p18_launches.fetch_add(1u, std::memory_order_relaxed);
+        return s;
+    }
+    s = launch_gdn_ab_mt_step_p18(stream, batch, dims, x, w_a, w_b, hidden, qkv_raw, conv_w, A_log, dt_bias, conv_state,
+                                  state, o_out);
+    if (!s.ok()) return s;
+    return gdn_w9_fitq2_preq_unfused(stream, preq, o_out, uint32_t(T), nv);
 }
 
 } // namespace magneto::qwen4

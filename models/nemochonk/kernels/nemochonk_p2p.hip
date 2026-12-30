@@ -13,6 +13,7 @@
 #include "nemochonk_p2p.hpp"
 
 #include "common.cuh"
+#include "nemochonk_linear.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -52,6 +53,7 @@ constexpr uint32_t kBulkThreads  = 256u;
 constexpr uint32_t kBulkBlocks   = 240u;  // 1920 waves: outside every 2048 k +- 64 stall band (== core bulk grids)
 constexpr uint32_t kArgmaxMaxThr = 512u;  // num_blocks == 1 states launch one 512-thread block (core rule)
 static_assert(kNcP2PWideMaxHidden == kWideThreads * 8u * kWideChunks, "wide fused: 2 uint4 chunks / thread");
+static_assert(kNcP2PMixMoeMaxLat == kWideThreads * 8u, "mixmoe fused: 1 uint4 / thread for moe_y");
 static_assert(uint64_t(kNcP2PWideMaxHidden) * 2u <= kP2P1wgTokenBytes, "wide fused: a BF16 token fits one 1wg region");
 static_assert(kNcP2PWideMaxTokens <= kP2P1wgMaxIndices, "wide fused: one 1wg index per token");
 static_assert(kNcP2PArgmaxMaxRows <= 256u, "argmax: rows must fit one 256-thread block");
@@ -197,6 +199,47 @@ __device__ __forceinline__ uint32_t nc_wide_write2(uint32_t sw, float2 u, float 
 __device__ __forceinline__ void nc_unpack8(const uint4& u, float (&x)[8]) {
     x[0] = bf_lo(u.x), x[1] = bf_hi(u.x), x[2] = bf_lo(u.y), x[3] = bf_hi(u.y);
     x[4] = bf_lo(u.z), x[5] = bf_hi(u.z), x[6] = bf_lo(u.w), x[7] = bf_hi(u.w);
+}
+
+// Element-wise BF16 add of 8 packed BF16s (== k_nc_add_bf16<true> with c == nullptr, 0-bit identical).
+__device__ __forceinline__ uint32_t nc_bf16_add2(uint32_t a, uint32_t b) {
+    return bf_pack2(bf_lo(a) + bf_lo(b), bf_hi(a) + bf_hi(b));
+}
+
+__device__ __forceinline__ uint4 nc_bf16_add8(uint4 a, uint4 b) {
+    return make_uint4(nc_bf16_add2(a.x, b.x), nc_bf16_add2(a.y, b.y), nc_bf16_add2(a.z, b.z), nc_bf16_add2(a.w, b.w));
+}
+
+// Exact k_nc_rmsnorm<true> (D > 256) / k_nc_rmsnorm<false> (D <= 256) from an LDS-staged BF16 row.
+__device__ __forceinline__ void nc_p2p_rmsnorm_from_lds(const uint16_t* s_x, const uint16_t* w, uint16_t* y,
+                                                        uint32_t D, float eps, float* red) {
+    const uint32_t tid = threadIdx.x;
+    if (D > 256u) {
+        float ss = 0.0f;
+        for (uint32_t d = tid; d < D; d += 256u) {
+            const float v = kernels::bf2f(s_x[d]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss            = nc_block256_sum(ss, red);
+        const float r = 1.0f / sqrtf(ss / float(D) + eps);
+        for (uint32_t d = tid; d < D; d += 256u) {
+            const float v = kernels::bf2f(s_x[d]);
+            y[d]          = kernels::f2bf_rne((v * r) * kernels::bf2f(w[d]));
+        }
+    } else if ((tid >> 5) == 0u) {
+        const uint32_t lane = tid & 31u;
+        float          ss   = 0.0f;
+        for (uint32_t d = lane; d < D; d += 32u) {
+            const float v = kernels::bf2f(s_x[d]);
+            ss            = fmaf(v, v, ss);
+        }
+        ss            = wave32_sum(ss);
+        const float r = 1.0f / sqrtf(ss / float(D) + eps);
+        for (uint32_t d = lane; d < D; d += 32u) {
+            const float v = kernels::bf2f(s_x[d]);
+            y[d]          = kernels::f2bf_rne((v * r) * kernels::bf2f(w[d]));
+        }
+    }
 }
 
 // =====================================================================================================================
@@ -393,6 +436,322 @@ __global__ __launch_bounds__(kWideThreads) void k_nc_p2p_wide_fused(NcWideP2PPar
             }
         }
     }
+}
+
+// =====================================================================================================================
+// (a2) [W9] Fused 1wg P2P AllReduce of [mix_out (D) | moe_y (lat)] + wide residual write + 0..2 read_rmsnorm +
+//      exact moe_y RMSNorm -> moe_yn. Eliminates 3 serialized launches on all 28 Shortcut-MoE trunk blocks.
+//      1wg region layout for token t: [0, n8_D) = mix_out[t], [n8_D, n8_D + n8_lat) = moe_y[t] (total <= 8 KiB).
+// =====================================================================================================================
+struct NcMixMoeWideP2PParams {
+    uint8_t*        peer_recv;
+    const uint8_t*  local_recv;
+    uint64_t*       peer_flags;
+    uint64_t*       local_flags;
+    uint64_t*       seq;
+    uint32_t*       err;
+    uint64_t        spin_limit;
+    uint32_t        spin_sleep;
+    uint32_t        rank;
+    uint16_t*       streams;      // [T, S, D]
+    uint16_t*       upd;          // [T, D] mix_out partial in, reduced out
+    const float*    wl;           // write_logit [S]
+    const float*    rl;           // retention_logit [S]
+    float           max_forget;
+    const float*    rd0;
+    const uint16_t* nw0;
+    uint16_t*       out0;
+    const float*    rd1;
+    const uint16_t* nw1;
+    uint16_t*       out1;
+    uint16_t*       moe_y;        // [T, lat] partial in, reduced out
+    const uint16_t* moe_nw;       // [lat]
+    uint16_t*       moe_yn;       // [T, lat]
+    uint32_t        T;
+    uint32_t        D;
+    uint32_t        lat;
+    float           eps;
+    uint32_t        chain1;
+};
+
+template <uint32_t kNR, uint32_t kS>
+__global__ __launch_bounds__(kWideThreads) void k_nc_p2p_mixmoe_wide_norm_fused(NcMixMoeWideP2PParams p) {
+    static_assert(kS >= 1u && kS <= 8u, "mixmoe wide fused: 1..8 streams");
+    __shared__ float    s_r[kS];
+    __shared__ float    s_w[kS];
+    __shared__ float    s_a[2][kS];
+    __shared__ float    red[8];
+    __shared__ uint32_t s_ok;
+    alignas(16) __shared__ uint4 s_moe_y[kWideThreads];  // 4 KiB (holds up to 2048 BF16)
+
+    const uint32_t t = blockIdx.x;
+    if (t >= p.T) return;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint64_t epoch  = p.seq[t] + 1u;
+    const uint64_t parity = epoch & 1u;
+    const uint32_t n8     = p.D >> 3;
+    const uint32_t n8_lat = p.lat >> 3;
+    const uint64_t ub     = uint64_t(t) * p.D;
+    const uint64_t ub_lat = uint64_t(t) * p.lat;
+
+    // ---- 0. logits -> LDS ----
+    if (tid < kS) {
+        s_r[tid] = 1.0f - p.max_forget * nc_sigmoid_f32(-p.rl[tid]);
+        s_w[tid] = 2.0f * nc_sigmoid_f32(p.wl[tid]);
+        if constexpr (kNR >= 1u) s_a[0][tid] = nc_sigmoid_f32(p.rd0[tid]);
+        if constexpr (kNR >= 2u) s_a[1][tid] = p.chain1 != 0u ? 0.0f : nc_sigmoid_f32(p.rd1[tid]);
+    }
+
+    // ---- 1. push [mix_out | moe_y] -> peer 1wg region t of parity p; prefetch streams during PCIe flight ----
+    const uint4* const lup = reinterpret_cast<const uint4*>(p.upd + ub);
+    uint4* const       dst =
+        reinterpret_cast<uint4*>(p.peer_recv + parity * kP2P1wgSlotBytes + uint64_t(t) * kP2P1wgTokenBytes);
+    uint16_t* const row = p.streams + uint64_t(t) * kS * p.D;
+    uint4           lx[kWideChunks];
+    uint4           sv[kWideChunks][kS];
+#pragma unroll
+    for (uint32_t j = 0u; j < kWideChunks; ++j) {
+        const uint32_t i = tid + kWideThreads * j;
+        lx[j]            = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (uint32_t s = 0u; s < kS; ++s) sv[j][s] = make_uint4(0u, 0u, 0u, 0u);
+        if (i < n8) {
+            lx[j]  = lup[i];
+            dst[i] = lx[j];
+#pragma unroll
+            for (uint32_t s = 0u; s < kS; ++s) sv[j][s] = reinterpret_cast<const uint4*>(row + uint64_t(s) * p.D)[i];
+        }
+    }
+    uint4 lmy = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < n8_lat) {
+        lmy          = reinterpret_cast<const uint4*>(p.moe_y + ub_lat)[tid];
+        dst[n8 + tid] = lmy;
+    }
+
+    // ---- 2. release + LDS-only barrier ----
+    nc_pin_epoch(epoch);
+    nc_release_system_then_lds_barrier();
+
+    // ---- 3. signal + advance seq1wg[t]; 4. thread 0 polls local flag ----
+    uint64_t* const lflag = p.local_flags + (parity * kP2P1wgMaxIndices + t) * kP2PFlagStrideU64;
+    if (tid == 0u) {
+        uint64_t* const pflag = p.peer_flags + (parity * kP2P1wgMaxIndices + t) * kP2PFlagStrideU64;
+        __hip_atomic_store(pflag, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[t] = epoch;
+        s_ok     = nc_spin_flag(lflag, epoch, p.spin_limit, p.spin_sleep, p.err) ? 1u : 0u;
+    }
+    nc_lds_barrier();
+    if (s_ok == 0u) return;
+    nc_acquire_observed_flag(lflag, epoch, wave);
+
+    const bool         r0    = p.rank == 0u;
+    const uint4* const recvl =
+        reinterpret_cast<const uint4*>(p.local_recv + parity * kP2P1wgSlotBytes + uint64_t(t) * kP2P1wgTokenBytes);
+
+    // ---- 5a. reduce moe_y -> in-place + LDS -> exact k_nc_rmsnorm(moe_y) -> moe_yn ----
+    if (tid < n8_lat) {
+        const uint4 myv                                        = nc_ar_add8(r0, lmy, recvl[n8 + tid]);
+        reinterpret_cast<uint4*>(p.moe_y + ub_lat)[tid]        = myv;
+        s_moe_y[tid]                                           = myv;
+    }
+    nc_lds_barrier();
+    nc_p2p_rmsnorm_from_lds(reinterpret_cast<const uint16_t*>(s_moe_y), p.moe_nw, p.moe_yn + ub_lat, p.lat, p.eps, red);
+
+    // ---- 5b. reduce mix_out + wide write + 0..2 read_rmsnorm (exact k_nc_p2p_wide_fused) ----
+    uint4 yv[kWideChunks];
+#pragma unroll
+    for (uint32_t j = 0u; j < kWideChunks; ++j) {
+        const uint32_t i = tid + kWideThreads * j;
+        yv[j]            = make_uint4(0u, 0u, 0u, 0u);
+        if (i < n8) {
+            yv[j]                                   = nc_ar_add8(r0, lx[j], recvl[i]);
+            reinterpret_cast<uint4*>(p.upd + ub)[i] = yv[j];
+        }
+    }
+
+    constexpr uint32_t kR = kNR > 0u ? kNR : 1u;
+    float              mix[kR][kWideChunks][8];
+#pragma unroll
+    for (uint32_t r = 0u; r < kR; ++r) {
+#pragma unroll
+        for (uint32_t j = 0u; j < kWideChunks; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) mix[r][j][e] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < kWideChunks; ++j) {
+        const uint32_t i = tid + kWideThreads * j;
+        if (i >= n8) continue;
+        const uint4  uv = yv[j];
+        const float2 u0 = make_float2(bf_lo(uv.x), bf_hi(uv.x));
+        const float2 u1 = make_float2(bf_lo(uv.y), bf_hi(uv.y));
+        const float2 u2 = make_float2(bf_lo(uv.z), bf_hi(uv.z));
+        const float2 u3 = make_float2(bf_lo(uv.w), bf_hi(uv.w));
+#pragma unroll
+        for (uint32_t s = 0u; s < kS; ++s) {
+            const float r = s_r[s];
+            const float w = s_w[s];
+            const uint4 nv = make_uint4(nc_wide_write2(sv[j][s].x, u0, r, w), nc_wide_write2(sv[j][s].y, u1, r, w),
+                                        nc_wide_write2(sv[j][s].z, u2, r, w), nc_wide_write2(sv[j][s].w, u3, r, w));
+            reinterpret_cast<uint4*>(row + uint64_t(s) * p.D)[i] = nv;
+            if constexpr (kNR > 0u) {
+                float x[8];
+                nc_unpack8(nv, x);
+#pragma unroll
+                for (uint32_t r2 = 0u; r2 < kNR; ++r2) {
+                    const float a = s_a[r2][s];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) mix[r2][j][e] = fmaf(a, x[e], mix[r2][j][e]);
+                }
+            }
+        }
+    }
+    if constexpr (kNR > 0u) {
+#pragma unroll
+        for (uint32_t r = 0u; r < kNR; ++r) {
+            float ss = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < kWideChunks; ++j) {
+                if (tid + kWideThreads * j < n8) {
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) ss = fmaf(mix[r][j][e], mix[r][j][e], ss);
+                }
+            }
+            ss                    = nc_block256_sum(ss, red);
+            const float     rn    = 1.0f / sqrtf(ss / float(p.D) + p.eps);
+            const uint16_t* nw    = r == 0u ? p.nw0 : p.nw1;
+            uint16_t*       o     = (r == 0u ? p.out0 : p.out1) + ub;
+#pragma unroll
+            for (uint32_t j = 0u; j < kWideChunks; ++j) {
+                const uint32_t i = tid + kWideThreads * j;
+                if (i >= n8) continue;
+                float w[8];
+                nc_unpack8(reinterpret_cast<const uint4*>(nw)[i], w);
+                float y[8];
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) y[e] = (mix[r][j][e] * rn) * w[e];
+                const uint4 ov =
+                    make_uint4(bf_pack2(y[0], y[1]), bf_pack2(y[2], y[3]), bf_pack2(y[4], y[5]), bf_pack2(y[6], y[7]));
+                reinterpret_cast<uint4*>(o)[i] = ov;
+                if constexpr (kNR >= 2u) {
+                    if (r == 0u && p.chain1 != 0u) nc_unpack8(ov, mix[1][j]);
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
+// (a3) [W9] Fused 1wg P2P AllReduce of [mix_out (D) | moe_y (lat)] + MTP single-stream add (x0 + mix_out -> h1) +
+//      exact rmsnorm(h1 -> xf) + exact rmsnorm(moe_y -> moe_yn).
+// =====================================================================================================================
+struct NcMixMoeMtpP2PParams {
+    uint8_t*        peer_recv;
+    const uint8_t*  local_recv;
+    uint64_t*       peer_flags;
+    uint64_t*       local_flags;
+    uint64_t*       seq;
+    uint32_t*       err;
+    uint64_t        spin_limit;
+    uint32_t        spin_sleep;
+    uint32_t        rank;
+    const uint16_t* mtp_x0;       // [T, D]
+    uint16_t*       mix_out;      // [T, D] partial in, reduced out
+    uint16_t*       mtp_h1;       // [T, D]
+    const uint16_t* ffn_nw;       // [D]
+    uint16_t*       xf;           // [T, D]
+    uint16_t*       moe_y;        // [T, lat] partial in, reduced out
+    const uint16_t* moe_nw;       // [lat]
+    uint16_t*       moe_yn;       // [T, lat]
+    uint32_t        T;
+    uint32_t        D;
+    uint32_t        lat;
+    float           eps;
+};
+
+__global__ __launch_bounds__(kWideThreads) void k_nc_p2p_mixmoe_mtp_norm_fused(NcMixMoeMtpP2PParams p) {
+    alignas(16) __shared__ uint4 s_buf[kWideThreads * kWideChunks];  // 8 KiB: [0..n8-1] = h1, [n8..n8+n8_lat-1] = moe_y
+    __shared__ float             red[8];
+    __shared__ uint32_t          s_ok;
+
+    const uint32_t t = blockIdx.x;
+    if (t >= p.T) return;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint64_t epoch  = p.seq[t] + 1u;
+    const uint64_t parity = epoch & 1u;
+    const uint32_t n8     = p.D >> 3;
+    const uint32_t n8_lat = p.lat >> 3;
+    const uint64_t ub     = uint64_t(t) * p.D;
+    const uint64_t ub_lat = uint64_t(t) * p.lat;
+
+    // ---- 1. push [mix_out | moe_y] -> peer 1wg region t of parity p; prefetch mtp_x0 ----
+    const uint4* const lmix = reinterpret_cast<const uint4*>(p.mix_out + ub);
+    const uint4* const lx0  = reinterpret_cast<const uint4*>(p.mtp_x0 + ub);
+    uint4* const       dst =
+        reinterpret_cast<uint4*>(p.peer_recv + parity * kP2P1wgSlotBytes + uint64_t(t) * kP2P1wgTokenBytes);
+    uint4 lx[kWideChunks];
+    uint4 x0v[kWideChunks];
+#pragma unroll
+    for (uint32_t j = 0u; j < kWideChunks; ++j) {
+        const uint32_t i = tid + kWideThreads * j;
+        lx[j]            = make_uint4(0u, 0u, 0u, 0u);
+        x0v[j]           = make_uint4(0u, 0u, 0u, 0u);
+        if (i < n8) {
+            lx[j]  = lmix[i];
+            dst[i] = lx[j];
+            x0v[j] = lx0[i];
+        }
+    }
+    uint4 lmy = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < n8_lat) {
+        lmy           = reinterpret_cast<const uint4*>(p.moe_y + ub_lat)[tid];
+        dst[n8 + tid] = lmy;
+    }
+
+    // ---- 2-4. release, signal, poll, acquire ----
+    nc_pin_epoch(epoch);
+    nc_release_system_then_lds_barrier();
+    uint64_t* const lflag = p.local_flags + (parity * kP2P1wgMaxIndices + t) * kP2PFlagStrideU64;
+    if (tid == 0u) {
+        uint64_t* const pflag = p.peer_flags + (parity * kP2P1wgMaxIndices + t) * kP2PFlagStrideU64;
+        __hip_atomic_store(pflag, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        p.seq[t] = epoch;
+        s_ok     = nc_spin_flag(lflag, epoch, p.spin_limit, p.spin_sleep, p.err) ? 1u : 0u;
+    }
+    nc_lds_barrier();
+    if (s_ok == 0u) return;
+    nc_acquire_observed_flag(lflag, epoch, wave);
+
+    const bool         r0    = p.rank == 0u;
+    const uint4* const recvl =
+        reinterpret_cast<const uint4*>(p.local_recv + parity * kP2P1wgSlotBytes + uint64_t(t) * kP2P1wgTokenBytes);
+
+    // ---- 5. reduce moe_y & mix_out, compute h1 = x0 + mix_out, stage both in s_buf ----
+    if (tid < n8_lat) {
+        const uint4 myv                                 = nc_ar_add8(r0, lmy, recvl[n8 + tid]);
+        reinterpret_cast<uint4*>(p.moe_y + ub_lat)[tid] = myv;
+        s_buf[n8 + tid]                                 = myv;
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < kWideChunks; ++j) {
+        const uint32_t i = tid + kWideThreads * j;
+        if (i < n8) {
+            const uint4 yv                              = nc_ar_add8(r0, lx[j], recvl[i]);
+            reinterpret_cast<uint4*>(p.mix_out + ub)[i] = yv;
+            const uint4 h1                              = nc_bf16_add8(x0v[j], yv);
+            reinterpret_cast<uint4*>(p.mtp_h1 + ub)[i]  = h1;
+            s_buf[i]                                    = h1;
+        }
+    }
+    nc_lds_barrier();
+
+    // ---- 6. exact RMSNorms from LDS (moe_yn and xf) ----
+    nc_p2p_rmsnorm_from_lds(reinterpret_cast<const uint16_t*>(s_buf + n8), p.moe_nw, p.moe_yn + ub_lat, p.lat, p.eps,
+                            red);
+    nc_p2p_rmsnorm_from_lds(reinterpret_cast<const uint16_t*>(s_buf), p.ffn_nw, p.xf + ub, p.D, p.eps, red);
 }
 
 // =====================================================================================================================
@@ -767,6 +1126,11 @@ void nc_launch_wide(hipStream_t st, uint32_t T, const NcWideP2PParams& prm) {
     hipLaunchKernelGGL((k_nc_p2p_wide_fused<kNR, kNcP2PWideStreams>), dim3(T), dim3(kWideThreads), 0, st, prm);
 }
 
+template <uint32_t kNR>
+void nc_launch_mixmoe_wide(hipStream_t st, uint32_t T, const NcMixMoeWideP2PParams& prm) {
+    hipLaunchKernelGGL((k_nc_p2p_mixmoe_wide_norm_fused<kNR, kNcP2PWideStreams>), dim3(T), dim3(kWideThreads), 0, st, prm);
+}
+
 } // namespace
 
 // =====================================================================================================================
@@ -857,6 +1221,219 @@ Status launch_nc_p2p_allreduce_wide_fused(HipStream& stream, k_p2p::P2PAllReduce
     } else {
         nc_launch_wide<2u>(st, num_tokens, prm);
     }
+    return nc_hip(hipGetLastError(), fn);
+}
+
+// =====================================================================================================================
+// (a2) [W9] mixmoe wide + norm fused
+// =====================================================================================================================
+bool nc_p2p_mixmoe_wide_norm_supported(const k_p2p::P2PAllReduceState& ar, uint32_t num_tokens, uint32_t num_streams,
+                                       uint32_t hidden_size, uint32_t latent_dim, uint32_t num_reads) noexcept {
+    return num_tokens >= 1u && num_tokens <= kNcP2PWideMaxTokens && num_streams == kNcP2PWideStreams &&
+           hidden_size >= 8u && hidden_size % 8u == 0u && latent_dim >= 8u && latent_dim % 8u == 0u &&
+           latent_dim <= kNcP2PMixMoeMaxLat && hidden_size + latent_dim <= kNcP2PWideMaxHidden &&
+           num_reads <= kNcWideMaxReads && nc_has_1wg_channel(ar);
+}
+
+Status launch_nc_p2p_mixmoe_wide_norm_fused(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView streams_bf16,
+                                            const NcWideWrite& write, const NcWideRead* reads, uint32_t num_reads,
+                                            DeviceView moe_y_bf16, DeviceView moe_norm_w_bf16, DeviceView moe_yn_bf16,
+                                            uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_size,
+                                            uint32_t latent_dim, float eps) {
+    constexpr const char* fn = "launch_nc_p2p_mixmoe_wide_norm_fused";
+    if (num_tokens == 0u) return Status::Ok();
+    if (Status s = nc_check_state(fn, stream, ar); !s.ok()) return s;
+    if (write.extra.dev_ptr != nullptr) return nc_bad(fn, "write.extra must be empty");
+    if (latent_dim == 0u) return nc_bad(fn, "latent_dim == 0");
+    if (!(eps > 0.0f) || !nc_finite(eps)) return nc_bad(fn, "eps must be finite and > 0");
+    if (Status s = nc_validate_wide(fn, streams_bf16, write, reads, num_reads, num_tokens, num_streams, hidden_size, eps);
+        !s.ok()) {
+        return s;
+    }
+    const uint64_t lat_bytes = uint64_t(num_tokens) * latent_dim * 2u;
+    const uint64_t row_bytes = uint64_t(num_tokens) * hidden_size * 2u;
+    if (!nc_fits(moe_y_bf16, lat_bytes) || !nc_fits(moe_norm_w_bf16, uint64_t(latent_dim) * 2u) ||
+        !nc_fits(moe_yn_bf16, lat_bytes)) {
+        return nc_bad(fn, "moe_y / moe_norm_w / moe_yn too small");
+    }
+    if (nc_overlap(moe_y_bf16.dev_ptr, lat_bytes, write.update.dev_ptr, row_bytes) ||
+        nc_overlap(moe_y_bf16.dev_ptr, lat_bytes, streams_bf16.dev_ptr, row_bytes * num_streams) ||
+        nc_overlap(moe_yn_bf16.dev_ptr, lat_bytes, moe_y_bf16.dev_ptr, lat_bytes) ||
+        nc_overlap(moe_yn_bf16.dev_ptr, lat_bytes, write.update.dev_ptr, row_bytes) ||
+        nc_overlap(moe_yn_bf16.dev_ptr, lat_bytes, streams_bf16.dev_ptr, row_bytes * num_streams)) {
+        return nc_bad(fn, "moe_y / moe_yn overlap update / streams");
+    }
+    for (uint32_t i = 0; i < num_reads; ++i) {
+        if (nc_overlap(reads[i].out.dev_ptr, row_bytes, moe_y_bf16.dev_ptr, lat_bytes) ||
+            nc_overlap(reads[i].out.dev_ptr, row_bytes, moe_yn_bf16.dev_ptr, lat_bytes)) {
+            return nc_bad(fn, "read out overlaps moe_y / moe_yn");
+        }
+    }
+
+    NcScopedDevice guard(ar.device_id);
+    if (!nc_p2p_mixmoe_wide_norm_supported(ar, num_tokens, num_streams, hidden_size, latent_dim, num_reads)) {
+        const uint64_t ne_d = uint64_t(num_tokens) * hidden_size;
+        const uint64_t ne_l = uint64_t(num_tokens) * latent_dim;
+        if (ne_d * 2u > ar.slot_bytes || ne_l * 2u > ar.slot_bytes) return nc_bad(fn, "payload exceeds slot_bytes");
+        if (!nc_a16(write.update.dev_ptr) || !nc_a16(moe_y_bf16.dev_ptr)) return nc_bad(fn, "16 B alignment required");
+        k_p2p::P2PAllReduceArgs a;
+        a.input     = write.update;
+        a.output    = write.update;
+        a.num_elems = ne_d;
+        a.in_dtype  = k_p2p::P2PDType::BF16;
+        a.out_dtype = k_p2p::P2PDType::BF16;
+        if (Status s = k_p2p::launch_p2p_allreduce(stream, ar, a); !s.ok()) return s;
+        a.input     = moe_y_bf16;
+        a.output    = moe_y_bf16;
+        a.num_elems = ne_l;
+        if (Status s = k_p2p::launch_p2p_allreduce(stream, ar, a); !s.ok()) return s;
+        if (Status s = launch_wide_residual_fused(stream, streams_bf16, &write, reads, num_reads, num_tokens, num_streams,
+                                                  hidden_size, eps);
+            !s.ok()) {
+            return s;
+        }
+        return launch_rmsnorm_bf16(stream, moe_y_bf16, moe_norm_w_bf16, moe_yn_bf16, num_tokens, latent_dim, eps);
+    }
+
+    bool al = nc_a16(streams_bf16.dev_ptr) && nc_a16(write.update.dev_ptr) && nc_a16(moe_y_bf16.dev_ptr) &&
+              nc_a4(write.write_logit.dev_ptr) && nc_a4(write.retention_logit.dev_ptr);
+    for (uint32_t i = 0; i < num_reads; ++i) {
+        al = al && nc_a16(reads[i].norm_w.dev_ptr) && nc_a16(reads[i].out.dev_ptr) &&
+             ((i == 1u && reads[1].chain_prev) || nc_a4(reads[i].read_logit.dev_ptr));
+    }
+    if (!al) return nc_bad(fn, "fused route needs 16 B aligned streams / update / moe_y / norm_w / out (4 B logits)");
+
+    const bool            chain1 = num_reads == 2u && reads[1].chain_prev;
+    const uint64_t        ch     = 2u * ar.slot_bytes;
+    auto* const           ctrl   = static_cast<uint8_t*>(ar.ctrl.dev_ptr());
+    NcMixMoeWideP2PParams prm{};
+    prm.peer_recv   = static_cast<uint8_t*>(ar.peer_recv.dev_ptr) + ch;
+    prm.local_recv  = static_cast<const uint8_t*>(ar.recv.dev_ptr()) + ch;
+    prm.peer_flags  = static_cast<uint64_t*>(ar.peer_flags.dev_ptr) + kP2P1wgFlagsOffsetU64;
+    prm.local_flags = static_cast<uint64_t*>(ar.flags.dev_ptr()) + kP2P1wgFlagsOffsetU64;
+    prm.seq         = reinterpret_cast<uint64_t*>(ctrl + kP2PCtrlSeq1wgOffset);
+    prm.err         = nc_err_word(ar);
+    prm.spin_limit  = ar.spin_limit;
+    prm.spin_sleep  = k_p2p::p2p_spin_sleep();
+    prm.rank        = static_cast<uint32_t>(ar.rank);
+    prm.streams     = static_cast<uint16_t*>(streams_bf16.dev_ptr);
+    prm.upd         = static_cast<uint16_t*>(write.update.dev_ptr);
+    prm.wl          = static_cast<const float*>(write.write_logit.dev_ptr);
+    prm.rl          = static_cast<const float*>(write.retention_logit.dev_ptr);
+    prm.max_forget  = write.max_forget;
+    prm.rd0         = num_reads > 0u ? static_cast<const float*>(reads[0].read_logit.dev_ptr) : nullptr;
+    prm.nw0         = num_reads > 0u ? static_cast<const uint16_t*>(reads[0].norm_w.dev_ptr) : nullptr;
+    prm.out0        = num_reads > 0u ? static_cast<uint16_t*>(reads[0].out.dev_ptr) : nullptr;
+    prm.rd1         = num_reads > 1u && !chain1 ? static_cast<const float*>(reads[1].read_logit.dev_ptr) : nullptr;
+    prm.nw1         = num_reads > 1u ? static_cast<const uint16_t*>(reads[1].norm_w.dev_ptr) : nullptr;
+    prm.out1        = num_reads > 1u ? static_cast<uint16_t*>(reads[1].out.dev_ptr) : nullptr;
+    prm.moe_y       = static_cast<uint16_t*>(moe_y_bf16.dev_ptr);
+    prm.moe_nw      = static_cast<const uint16_t*>(moe_norm_w_bf16.dev_ptr);
+    prm.moe_yn      = static_cast<uint16_t*>(moe_yn_bf16.dev_ptr);
+    prm.T           = num_tokens;
+    prm.D           = hidden_size;
+    prm.lat         = latent_dim;
+    prm.eps         = eps;
+    prm.chain1      = chain1 ? 1u : 0u;
+
+    const hipStream_t st = nc_native(stream);
+    if (num_reads == 0u) {
+        nc_launch_mixmoe_wide<0u>(st, num_tokens, prm);
+    } else if (num_reads == 1u) {
+        nc_launch_mixmoe_wide<1u>(st, num_tokens, prm);
+    } else {
+        nc_launch_mixmoe_wide<2u>(st, num_tokens, prm);
+    }
+    return nc_hip(hipGetLastError(), fn);
+}
+
+// =====================================================================================================================
+// (a3) [W9] mixmoe MTP single-stream add + norms fused
+// =====================================================================================================================
+bool nc_p2p_mixmoe_mtp_norm_supported(const k_p2p::P2PAllReduceState& ar, uint32_t num_tokens, uint32_t hidden_size,
+                                      uint32_t latent_dim) noexcept {
+    return num_tokens >= 1u && num_tokens <= kNcP2PWideMaxTokens && hidden_size >= 8u && hidden_size % 8u == 0u &&
+           latent_dim >= 8u && latent_dim % 8u == 0u && latent_dim <= kNcP2PMixMoeMaxLat &&
+           hidden_size + latent_dim <= kNcP2PWideMaxHidden && nc_has_1wg_channel(ar);
+}
+
+Status launch_nc_p2p_mixmoe_mtp_norm_fused(HipStream& stream, k_p2p::P2PAllReduceState& ar, DeviceView mtp_x0_bf16,
+                                           DeviceView mix_out_bf16, DeviceView mtp_h1_bf16, DeviceView ffn_norm_w_bf16,
+                                           DeviceView xf_bf16, DeviceView moe_y_bf16, DeviceView moe_norm_w_bf16,
+                                           DeviceView moe_yn_bf16, uint32_t num_tokens, uint32_t hidden_size,
+                                           uint32_t latent_dim, float eps) {
+    constexpr const char* fn = "launch_nc_p2p_mixmoe_mtp_norm_fused";
+    if (num_tokens == 0u) return Status::Ok();
+    if (Status s = nc_check_state(fn, stream, ar); !s.ok()) return s;
+    if (hidden_size == 0u || latent_dim == 0u) return nc_bad(fn, "hidden_size / latent_dim == 0");
+    if (!(eps > 0.0f) || !nc_finite(eps)) return nc_bad(fn, "eps must be finite and > 0");
+    const uint64_t d_bytes = uint64_t(num_tokens) * hidden_size * 2u;
+    const uint64_t l_bytes = uint64_t(num_tokens) * latent_dim * 2u;
+    if (!nc_fits(mtp_x0_bf16, d_bytes) || !nc_fits(mix_out_bf16, d_bytes) || !nc_fits(mtp_h1_bf16, d_bytes) ||
+        !nc_fits(ffn_norm_w_bf16, uint64_t(hidden_size) * 2u) || !nc_fits(xf_bf16, d_bytes) ||
+        !nc_fits(moe_y_bf16, l_bytes) || !nc_fits(moe_norm_w_bf16, uint64_t(latent_dim) * 2u) ||
+        !nc_fits(moe_yn_bf16, l_bytes)) {
+        return nc_bad(fn, "views too small");
+    }
+
+    NcScopedDevice guard(ar.device_id);
+    if (!nc_p2p_mixmoe_mtp_norm_supported(ar, num_tokens, hidden_size, latent_dim)) {
+        const uint64_t ne_d = uint64_t(num_tokens) * hidden_size;
+        const uint64_t ne_l = uint64_t(num_tokens) * latent_dim;
+        if (ne_d * 2u > ar.slot_bytes || ne_l * 2u > ar.slot_bytes) return nc_bad(fn, "payload exceeds slot_bytes");
+        if (!nc_a16(mix_out_bf16.dev_ptr) || !nc_a16(moe_y_bf16.dev_ptr)) return nc_bad(fn, "16 B alignment required");
+        k_p2p::P2PAllReduceArgs a;
+        a.input     = mix_out_bf16;
+        a.output    = mix_out_bf16;
+        a.num_elems = ne_d;
+        a.in_dtype  = k_p2p::P2PDType::BF16;
+        a.out_dtype = k_p2p::P2PDType::BF16;
+        if (Status s = k_p2p::launch_p2p_allreduce(stream, ar, a); !s.ok()) return s;
+        a.input     = moe_y_bf16;
+        a.output    = moe_y_bf16;
+        a.num_elems = ne_l;
+        if (Status s = k_p2p::launch_p2p_allreduce(stream, ar, a); !s.ok()) return s;
+        if (Status s = launch_nc_add_bf16(stream, mtp_x0_bf16, mix_out_bf16, DeviceView{}, mtp_h1_bf16, ne_d); !s.ok()) {
+            return s;
+        }
+        if (Status s = launch_rmsnorm_bf16(stream, mtp_h1_bf16, ffn_norm_w_bf16, xf_bf16, num_tokens, hidden_size, eps);
+            !s.ok()) {
+            return s;
+        }
+        return launch_rmsnorm_bf16(stream, moe_y_bf16, moe_norm_w_bf16, moe_yn_bf16, num_tokens, latent_dim, eps);
+    }
+
+    if (!nc_a16(mtp_x0_bf16.dev_ptr) || !nc_a16(mix_out_bf16.dev_ptr) || !nc_a16(mtp_h1_bf16.dev_ptr) ||
+        !nc_a16(moe_y_bf16.dev_ptr)) {
+        return nc_bad(fn, "fused route needs 16 B aligned mtp_x0 / mix_out / mtp_h1 / moe_y");
+    }
+
+    const uint64_t       ch   = 2u * ar.slot_bytes;
+    auto* const          ctrl = static_cast<uint8_t*>(ar.ctrl.dev_ptr());
+    NcMixMoeMtpP2PParams prm{};
+    prm.peer_recv   = static_cast<uint8_t*>(ar.peer_recv.dev_ptr) + ch;
+    prm.local_recv  = static_cast<const uint8_t*>(ar.recv.dev_ptr()) + ch;
+    prm.peer_flags  = static_cast<uint64_t*>(ar.peer_flags.dev_ptr) + kP2P1wgFlagsOffsetU64;
+    prm.local_flags = static_cast<uint64_t*>(ar.flags.dev_ptr()) + kP2P1wgFlagsOffsetU64;
+    prm.seq         = reinterpret_cast<uint64_t*>(ctrl + kP2PCtrlSeq1wgOffset);
+    prm.err         = nc_err_word(ar);
+    prm.spin_limit  = ar.spin_limit;
+    prm.spin_sleep  = k_p2p::p2p_spin_sleep();
+    prm.rank        = static_cast<uint32_t>(ar.rank);
+    prm.mtp_x0      = static_cast<const uint16_t*>(mtp_x0_bf16.dev_ptr);
+    prm.mix_out     = static_cast<uint16_t*>(mix_out_bf16.dev_ptr);
+    prm.mtp_h1      = static_cast<uint16_t*>(mtp_h1_bf16.dev_ptr);
+    prm.ffn_nw      = static_cast<const uint16_t*>(ffn_norm_w_bf16.dev_ptr);
+    prm.xf          = static_cast<uint16_t*>(xf_bf16.dev_ptr);
+    prm.moe_y       = static_cast<uint16_t*>(moe_y_bf16.dev_ptr);
+    prm.moe_nw      = static_cast<const uint16_t*>(moe_norm_w_bf16.dev_ptr);
+    prm.moe_yn      = static_cast<uint16_t*>(moe_yn_bf16.dev_ptr);
+    prm.T           = num_tokens;
+    prm.D           = hidden_size;
+    prm.lat         = latent_dim;
+    prm.eps         = eps;
+
+    hipLaunchKernelGGL(k_nc_p2p_mixmoe_mtp_norm_fused, dim3(num_tokens), dim3(kWideThreads), 0, nc_native(stream), prm);
     return nc_hip(hipGetLastError(), fn);
 }
 

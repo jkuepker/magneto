@@ -63,16 +63,18 @@ struct Fitq2MoeParams {
     bool              reuse_tiles   = false;
 };
 
-// One output target of a fused multi-projection FITQ 2.0 dense SIMT launch (all targets share `a_i8`, `K`, `rot_out`,
-// `a8_block_size`, `kind`, and `code`; e.g., `gdn_qkv + gdn_z` or `q + k + v + idx_qk`).
+// One output target of a fused multi-projection FITQ 2.0 dense launch (all targets share `a_i8`, `K`,
+// `a8_block_size`, `kind`, and `code`; e.g., `gdn_qkv + gdn_z + gdn_a + gdn_b` or `q + k + v + idx_qk`).
+// Each target may specify its own `rot_out` (0 => inherit launch `rot_out`; else power-of-2 in `[1, rot_out]`).
 struct Fitq2DenseMultiTarget {
     const void* w_payload     = nullptr;
     const void* s_row_f32     = nullptr;
-    const void* out_signs_u32 = nullptr; // nullptr if rot_out == 1
+    const void* out_signs_u32 = nullptr; // nullptr if effective rot_out == 1
     void*       y_out         = nullptr; // [M, N] bf16 (or fp32 if out_is_f32)
     uint32_t    N             = 0u;      // output features (multiple of 128 when rot_out == 128)
     float       unit          = 1.0f;
     bool        out_is_f32    = false;
+    uint32_t    rot_out       = 0u;      // 0 => inherit launch `rot_out`; else per-target power-of-2 in [1, rot_out]
 };
 
 // Fused 2-launch FITQ 2.0 shared-expert MLP (`Packed` any `fq*` code OR `Plain8`, `rot_in == 128`, `rot_out in {1, 128}`,

@@ -400,6 +400,13 @@ bool nc_adaptive_mtp_enabled() noexcept;
 // False when MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN=1: rolls back `mtp_forward_chain` under `embed_host` to the
 // per-depth host embedding gather fallback (`ErrorCode::Unsupported`) for clean 1-by-1 A/B on tatooine.
 bool nc_w8_embed_host_chain_enabled() noexcept;
+// Wave 9 latched flags:
+//   P2P_MIXMOE & MTP_P2P3: default ON (`MAGNETO_NO_NC_W9_*=1` rolls back individually).
+//   SPARSE_FFN & MORPH_SPEC: opt-in default OFF (`MAGNETO_NC_W9_*=1` enables; `MAGNETO_NO_NC_W9_*=1` forces OFF).
+bool nc_w9_p2p_mixmoe_enabled() noexcept;   // default ON; MAGNETO_NO_NC_W9_P2P_MIXMOE=1 disables
+bool nc_w9_mtp_p2p3_enabled() noexcept;     // default ON; MAGNETO_NO_NC_W9_MTP_P2P3=1 disables
+bool nc_w9_sparse_ffn_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_SPARSE_FFN=1 enables (NO_* overrides)
+bool nc_w9_morph_spec_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_MORPH_SPEC=1 enables (NO_* overrides)
 
 // Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are
