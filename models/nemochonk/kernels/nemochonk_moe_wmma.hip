@@ -921,21 +921,21 @@ __device__ __forceinline__ uint32_t nc_pack_fp8x1(float a) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t nc_max16_u32(uint32_t mb) {
+__device__ __forceinline__ uint32_t nc_max16_u32(uint32_t mb, uint32_t lane) {
     const uint32_t m1 = nc_xor1_u32(mb);
     mb                = m1 > mb ? m1 : mb;
     const uint32_t m2 = nc_xor2_u32(mb);
     mb                = m2 > mb ? m2 : mb;
-    const uint32_t m4 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mb), 4, 32));
+    const uint32_t m4 = nc_bperm(lane ^ 4u, mb);
     mb                = m4 > mb ? m4 : mb;
-    const uint32_t m8 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mb), 8, 32));
+    const uint32_t m8 = nc_bperm(lane ^ 8u, mb);
     mb                = m8 > mb ? m8 : mb;
     return mb;
 }
 
 // Quantize one 16-row subtile (`row_base` = 0 or 16) of Stage-1 `clamped_relu2` outputs in `y` across a 32-col wave
 // pair `(wave, wave ^ 1)` and store directly into `inter_q` (fragment K order) + `inter_s` (F32 block scale).
-__device__ __forceinline__ void nc_store_e4m3_subtile(const v8f32& y, const uint32_t (*s_hmax)[kBM],
+__device__ __forceinline__ void nc_store_e4m3_subtile(const float (&y)[8], const uint32_t (*s_hmax)[kBM],
                                                       const uint32_t* s_pair, uint8_t* __restrict__ inter_q,
                                                       float* __restrict__ inter_s, uint32_t n0, uint32_t N,
                                                       uint32_t wave, uint32_t l16, uint32_t h, uint32_t row_base,
@@ -969,24 +969,15 @@ __device__ __forceinline__ void nc_store_e4m3_subtile(const v8f32& y, const uint
     }
 }
 
-union W10SxLds16 {
-    __attribute__((aligned(16))) uint8_t  x[2u][kBM * kXS8];
-    __attribute__((aligned(16))) uint32_t hmax[16u][kBM];
-};
-
-union W10SxLds8 {
-    __attribute__((aligned(16))) uint8_t  x[2u][kBM * kXS8];
-    __attribute__((aligned(16))) uint32_t hmax[8u][kBM];
-};
-
 __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, const uint8_t* __restrict__ s,
     const uint32_t* __restrict__ cnt, const uint32_t* __restrict__ offs, const uint32_t* __restrict__ sorted,
     const uint2* __restrict__ tiles, const uint32_t* __restrict__ scal, uint8_t* __restrict__ inter_q,
     float* __restrict__ inter_s, uint32_t topk, uint32_t K, uint32_t N, float clamp_scale) {
-    __shared__ W10SxLds16 u_sx;
-    __shared__ __attribute__((aligned(16))) float s_xs[2u][kMxBlk][kBM];
-    __shared__ uint32_t                           s_pair[kBM];
+    __shared__ __attribute__((aligned(16))) uint8_t  s_x[2u][kBM * kXS8];
+    __shared__ __attribute__((aligned(16))) uint32_t s_hmax[16u][kBM];
+    __shared__ __attribute__((aligned(16))) float    s_xs[2u][kMxBlk][kBM];
+    __shared__ uint32_t                              s_pair[kBM];
 
     const uint32_t tile = blockIdx.y;
     if (tile >= scal[1]) return;  // block-uniform, before any barrier
@@ -1022,7 +1013,7 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
         nc_ld_act8<true>(ar, 0u, f);
         float       sc;
         const uint2 q = nc_quant8_fp8(f, sc);
-        *reinterpret_cast<uint2*>(&u_sx.x[0][so]) = q;
+        *reinterpret_cast<uint2*>(&s_x[0][so]) = q;
         if ((sub & 3u) == 0u) s_xs[0][sj][sr] = sc;
     }
     uint2 wc[kMxBlk];
@@ -1043,7 +1034,7 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
         for (uint32_t j = 0u; j < kMxBlk; ++j) wn[j] = wp[2u * (kMxBlk * kn + j)];
         const uint32_t scn = sp[kn];
 
-        const uint8_t* sx  = u_sx.x[kb & 1u];
+        const uint8_t* sx  = s_x[kb & 1u];
         const float*   sxs = &s_xs[kb & 1u][0][0];
 #pragma unroll
         for (uint32_t j = 0u; j < kMxBlk; ++j) {
@@ -1067,7 +1058,7 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
             const uint32_t st = (kb & 1u) ^ 1u;
             float          sc;
             const uint2    q = nc_quant8_fp8(fn, sc);
-            *reinterpret_cast<uint2*>(&u_sx.x[st][so]) = q;
+            *reinterpret_cast<uint2*>(&s_x[st][so]) = q;
             if ((sub & 3u) == 0u) s_xs[st][sj][sr] = sc;
             nc_lds_barrier();
         }
@@ -1076,25 +1067,27 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
         scw = scn;
     }
 
-    nc_lds_barrier();  // u_sx.x reads complete before u_sx.hmax writes
+    float y0[8], y1[8];
 #pragma unroll
     for (uint32_t v = 0u; v < 8u; ++v) {
-        acc0[v]           = nc_clamped_relu2(acc0[v], clamp_scale);
-        const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, acc0[v]) & 0x7FFFFFFFu);
-        if (l16 == 0u) u_sx.hmax[wave][8u * h + v] = hm;
+        const float yv    = nc_clamped_relu2(acc0[v], clamp_scale);
+        y0[v]             = yv;
+        const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, yv) & 0x7FFFFFFFu, lane);
+        if (l16 == 0u) s_hmax[wave][8u * h + v] = hm;
     }
     if (two) {
 #pragma unroll
         for (uint32_t v = 0u; v < 8u; ++v) {
-            acc1[v]           = nc_clamped_relu2(acc1[v], clamp_scale);
-            const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, acc1[v]) & 0x7FFFFFFFu);
-            if (l16 == 0u) u_sx.hmax[wave][16u + 8u * h + v] = hm;
+            const float yv    = nc_clamped_relu2(acc1[v], clamp_scale);
+            y1[v]             = yv;
+            const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, yv) & 0x7FFFFFFFu, lane);
+            if (l16 == 0u) s_hmax[wave][16u + 8u * h + v] = hm;
         }
     }
     nc_lds_barrier();
-    nc_store_e4m3_subtile(acc0, u_sx.hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 0u, rows);
+    nc_store_e4m3_subtile(y0, s_hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 0u, rows);
     if (two) {
-        nc_store_e4m3_subtile(acc1, u_sx.hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 16u, rows);
+        nc_store_e4m3_subtile(y1, s_hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 16u, rows);
     }
 }
 
@@ -1206,9 +1199,10 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
     const uint32_t* __restrict__ cnt, const uint32_t* __restrict__ offs, const uint32_t* __restrict__ sorted,
     const uint2* __restrict__ tiles, const uint32_t* __restrict__ scal, uint8_t* __restrict__ inter_q,
     float* __restrict__ inter_s, uint32_t topk, uint32_t K, uint32_t N, float clamp_scale) {
-    __shared__ W10SxLds8 u_sx;
-    __shared__ __attribute__((aligned(16))) float s_xs[2u][kMxBlk][kBM];
-    __shared__ uint32_t                           s_pair[kBM];
+    __shared__ __attribute__((aligned(16))) uint8_t  s_x[2u][kBM * kXS8];
+    __shared__ __attribute__((aligned(16))) uint32_t s_hmax[8u][kBM];
+    __shared__ __attribute__((aligned(16))) float    s_xs[2u][kMxBlk][kBM];
+    __shared__ uint32_t                              s_pair[kBM];
 
     const uint32_t tile = blockIdx.y;
     if (tile >= scal[1]) return;
@@ -1244,7 +1238,7 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
         nc_ld_act16<true>(ar, 0u, f);
         float       sc;
         const uint4 q = nc_quant16_fp8(f, sc);
-        *reinterpret_cast<uint4*>(&u_sx.x[0][so]) = q;
+        *reinterpret_cast<uint4*>(&s_x[0][so]) = q;
         if ((sub & 1u) == 0u) s_xs[0][sj][sr] = sc;
     }
     uint2 wc[kMxBlk];
@@ -1265,7 +1259,7 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
         for (uint32_t j = 0u; j < kMxBlk; ++j) wn[j] = wp[2u * (kMxBlk * kn + j)];
         const uint32_t scn = sp[kn];
 
-        const uint8_t* sx  = u_sx.x[kb & 1u];
+        const uint8_t* sx  = s_x[kb & 1u];
         const float*   sxs = &s_xs[kb & 1u][0][0];
 #pragma unroll
         for (uint32_t j = 0u; j < kMxBlk; ++j) {
@@ -1289,7 +1283,7 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
             const uint32_t st = (kb & 1u) ^ 1u;
             float          sc;
             const uint4    q = nc_quant16_fp8(fn, sc);
-            *reinterpret_cast<uint4*>(&u_sx.x[st][so]) = q;
+            *reinterpret_cast<uint4*>(&s_x[st][so]) = q;
             if ((sub & 1u) == 0u) s_xs[st][sj][sr] = sc;
             nc_lds_barrier();
         }
@@ -1298,25 +1292,27 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
         scw = scn;
     }
 
-    nc_lds_barrier();
+    float y0[8], y1[8];
 #pragma unroll
     for (uint32_t v = 0u; v < 8u; ++v) {
-        acc0[v]           = nc_clamped_relu2(acc0[v], clamp_scale);
-        const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, acc0[v]) & 0x7FFFFFFFu);
-        if (l16 == 0u) u_sx.hmax[wave][8u * h + v] = hm;
+        const float yv    = nc_clamped_relu2(acc0[v], clamp_scale);
+        y0[v]             = yv;
+        const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, yv) & 0x7FFFFFFFu, lane);
+        if (l16 == 0u) s_hmax[wave][8u * h + v] = hm;
     }
     if (two) {
 #pragma unroll
         for (uint32_t v = 0u; v < 8u; ++v) {
-            acc1[v]           = nc_clamped_relu2(acc1[v], clamp_scale);
-            const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, acc1[v]) & 0x7FFFFFFFu);
-            if (l16 == 0u) u_sx.hmax[wave][16u + 8u * h + v] = hm;
+            const float yv    = nc_clamped_relu2(acc1[v], clamp_scale);
+            y1[v]             = yv;
+            const uint32_t hm = nc_max16_u32(__builtin_bit_cast(uint32_t, yv) & 0x7FFFFFFFu, lane);
+            if (l16 == 0u) s_hmax[wave][16u + 8u * h + v] = hm;
         }
     }
     nc_lds_barrier();
-    nc_store_e4m3_subtile(acc0, u_sx.hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 0u, rows);
+    nc_store_e4m3_subtile(y0, s_hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 0u, rows);
     if (two) {
-        nc_store_e4m3_subtile(acc1, u_sx.hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 16u, rows);
+        nc_store_e4m3_subtile(y1, s_hmax, s_pair, inter_q, inter_s, n0, N, wave, l16, h, 16u, rows);
     }
 }
 

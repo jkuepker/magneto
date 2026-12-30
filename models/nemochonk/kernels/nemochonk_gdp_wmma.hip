@@ -1282,9 +1282,14 @@ bool nc_gdp_wmma_w5_env() noexcept {
 
 bool nc_w10_gdp_vsplit_env() noexcept {
     static const bool on = []() {
-        const char* e = std::getenv("MAGNETO_NO_NC_W10_GDP_VSPLIT");
-        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
-                                  std::string_view(e) == "on"));
+        const char* off = std::getenv("MAGNETO_NO_NC_W10_GDP_VSPLIT");
+        if (off != nullptr && (std::string_view(off) == "1" || std::string_view(off) == "true" ||
+                               std::string_view(off) == "on")) {
+            return false;
+        }
+        const char* e = std::getenv("MAGNETO_NC_W10_GDP_VSPLIT");
+        return e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                std::string_view(e) == "on");
     }();
     return on;
 }

@@ -170,7 +170,7 @@ bool nc_gdp_wmma_w5_enabled() noexcept { return g_gdp_wmma_w5.get("MAGNETO_NC_GD
 void nc_set_gdp_wmma_w5_override_for_test(int m) noexcept { g_gdp_wmma_w5.set(m); }
 bool nc_w10_gdp_vsplit_enabled() noexcept {
     const int v = g_w10_gdp_vsplit.ov.load(std::memory_order_relaxed);
-    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_GDP_VSPLIT");
+    return v >= 0 ? (v != 0) : (env_no_flag("MAGNETO_NO_NC_W10_GDP_VSPLIT") && !env_no_flag("MAGNETO_NC_W10_GDP_VSPLIT"));
 }
 void nc_set_w10_gdp_vsplit_override_for_test(int m) noexcept { g_w10_gdp_vsplit.set(m); }
 uint32_t nc_w10_gdp_vsplits(uint32_t num_heads, uint32_t num_seqs) noexcept {
@@ -246,7 +246,7 @@ Status launch_nc_fp8_head_screen_argmax(HipStream&, DeviceView, uint32_t, uint32
 // ---- nemochonk_mqa_wmma.hpp -----------------------------------------------------------------------------------------
 bool nc_w10_mqa_grouped_enabled() noexcept {
     const int v = g_w10_mqa_grouped.ov.load(std::memory_order_relaxed);
-    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_MQA_GROUPED");
+    return v >= 0 ? (v != 0) : (env_no_flag("MAGNETO_NO_NC_W10_MQA_GROUPED") && !env_no_flag("MAGNETO_NC_W10_MQA_GROUPED"));
 }
 void nc_set_w10_mqa_grouped_override_for_test(int m) noexcept { g_w10_mqa_grouped.set(m); }
 bool nc_w10_idx_wmma_enabled() noexcept {

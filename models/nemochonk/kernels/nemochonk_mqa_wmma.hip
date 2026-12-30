@@ -1062,9 +1062,14 @@ bool nc_w10_mqa_grouped_enabled() noexcept {
     const int ov = g_nc_w10_mqa_grouped_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool on = []() {
-        const char* e = std::getenv("MAGNETO_NO_NC_W10_MQA_GROUPED");
-        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
-                                  std::string_view(e) == "on"));
+        const char* off = std::getenv("MAGNETO_NO_NC_W10_MQA_GROUPED");
+        if (off != nullptr && (std::string_view(off) == "1" || std::string_view(off) == "true" ||
+                               std::string_view(off) == "on")) {
+            return false;
+        }
+        const char* e = std::getenv("MAGNETO_NC_W10_MQA_GROUPED");
+        return e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                std::string_view(e) == "on");
     }();
     return on;
 }
