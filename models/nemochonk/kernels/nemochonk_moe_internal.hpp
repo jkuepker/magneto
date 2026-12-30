@@ -24,7 +24,9 @@ struct NcMoeGroupedArgs {
     const uint32_t* sorted  = nullptr;  // [P] pair ids grouped by expert
     const void*     tiles   = nullptr;  // uint2 {expert, m0} [max_tiles]
     const uint32_t* scal    = nullptr;  // [0] = valid pairs, [1] = num_tiles
-    float*          inter   = nullptr;  // F32 [P, n_inter] (clamped_relu2 applied)
+    float*          inter   = nullptr;  // F32 [P, n_inter] (clamped_relu2 applied; F32-inter path)
+    uint8_t*        inter_q = nullptr;  // [NC-W10] U8 E4M3 [P, n_inter] in fragment K order (E4M3-inter path)
+    float*          inter_s = nullptr;  // [NC-W10] F32 [P, n_inter / 32] per-32 block scales (E4M3-inter path)
     float*          part    = nullptr;  // F32 [P, k_in] unweighted stage-2 rows
     uint32_t        topk = 0, k_in = 0, n_inter = 0, max_tiles = 0;
     float           clamp_scale = 16.0f;
@@ -40,5 +42,10 @@ Status nc_moe_grouped_wmma_run(const NcMoeGroupedArgs& a);
 // acc += blk * (sc_w * sc_x). Writes inter (clamped_relu2 applied, F32) and part (F32) exactly like the BF16 runner.
 // Used by launch_mxfp4_moe_forward_grouped_fp8 (nemochonk_moe_wmma.hip).
 Status nc_moe_grouped_fp8_wmma_run(const NcMoeGroupedArgs& a);
+
+// [NC-W10] Same FP8 WMMA math, 0-bit identical `part` / `out`, but Stage 1 quantizes `clamped_relu2` directly into
+// `a.inter_q` (E4M3FN in `{0,2,4,6,1,3,5,7}` order) + `a.inter_s` (F32 amax/448 per 32-elem block) and Stage 2 loads
+// `inter_q` / `inter_s` directly into LDS with zero Stage-2 quantization.
+Status nc_moe_grouped_fp8_e4m3_inter_wmma_run(const NcMoeGroupedArgs& a);
 
 } // namespace magneto::nemochonk::detail

@@ -50,15 +50,44 @@ inline constexpr bool dsa_mqa_prefill_wmma_supported(uint32_t num_q_heads_local,
            num_q_heads_local % kNcMqaWmmaHeadGroup == 0u && num_q_heads_local / kNcMqaWmmaHeadGroup <= 65535u;
 }
 
+// [NC-W10] Grouped union-merge sparse MQA rollback knob (default ON; MAGNETO_NO_NC_W10_MQA_GROUPED=1 disables).
+bool nc_w10_mqa_grouped_enabled() noexcept;
+void nc_set_w10_mqa_grouped_override_for_test(int mode) noexcept;
+
+// [NC-W10] BF16 WMMA DSA indexer scoring rollback knob (default ON; MAGNETO_NO_NC_W10_IDX_WMMA=1 disables).
+bool nc_w10_idx_wmma_enabled() noexcept;
+void nc_set_w10_idx_wmma_override_for_test(int mode) noexcept;
+
+// True iff launch_dsa_indexer_scores_wmma supports this indexer geometry (1 <= H <= 8, D % 16 == 0, 16 <= D <= 128).
+inline constexpr bool dsa_indexer_scores_wmma_supported(uint32_t idx_n_heads, uint32_t idx_head_dim) noexcept {
+    return idx_n_heads >= 1u && idx_n_heads <= 8u && idx_head_dim >= 16u && idx_head_dim <= 128u &&
+           (idx_head_dim % 16u) == 0u;
+}
+
 // Drop-in replacement for launch_dsa_sparse_mqa (same parameters and semantics; see above). q BF16
 // [T, num_q_heads_local * 256], out BF16 [T, num_q_heads_local * 256]; k_slab / v_slab [num_pages][page_tokens][256] BF16,
 // or U8 E4M3FN when k_scale_f32 / v_scale_f32 (F32 [num_pages * page_tokens]) are valid. Requires
 // dsa_mqa_prefill_wmma_supported(...) (else Unsupported), q / out / BF16 slabs 16 B aligned, FP8 slabs 8 B aligned.
+// When `topk_sorted_unique` is true (always true for `launch_dsa_indexer_topk` output) and `nc_w10_mqa_grouped_enabled()`,
+// dispatches the [NC-W10] 16-query union-merged grouped sparse kernel (`k_nc_mqa_sparse_wmma_grouped`).
 Status launch_dsa_mqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
                                    DeviceView page_table_i32, DeviceView tok_slot_i32, DeviceView tok_pos_i32,
                                    DeviceView topk_pos_i32, DeviceView out_bf16, uint32_t num_tokens,
                                    uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t num_q_heads_local,
                                    uint32_t kv_head_dim, uint32_t topk, float attn_scale, DeviceView k_scale_f32 = {},
-                                   DeviceView v_scale_f32 = {});
+                                   DeviceView v_scale_f32 = {}, bool topk_sorted_unique = false);
+
+// [NC-W10] Tiled BF16 WMMA Lightning Indexer scoring (Pass A only; follow with `launch_dsa_indexer_select`):
+//   score(t, j) = sum_{h=0..H-1} (w_idx[t, h] * weights_scale) * max(0, q_idx[t, h] . ik_slab[slot_t, j])
+// for every live sparse token (L = min(tok_pos[t] + 1, scores_stride) > topk) and 0 <= j < L (-inf on unmapped pages).
+// Stages K [64][D] once per 32-query x 64-key block (32x less IK traffic) and runs native BF16 WMMA (`16x16x16`) with
+// FP32 accumulation. Requires `dsa_indexer_scores_wmma_supported(idx_n_heads, idx_head_dim)`, q_idx 16 B aligned,
+// idx_k_slab 16 B (BF16) / 8 B (FP8) aligned. HipGraph-capturable.
+Status launch_dsa_indexer_scores_wmma(HipStream& stream, DeviceView q_idx_bf16, DeviceView w_idx_bf16,
+                                      DeviceView idx_k_slab, DeviceView page_table_i32, DeviceView tok_slot_i32,
+                                      DeviceView tok_pos_i32, DeviceView scores_scratch_f32, uint32_t scores_stride,
+                                      uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                                      uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk, float weights_scale,
+                                      DeviceView idx_k_scale_f32 = {});
 
 } // namespace magneto::nemochonk

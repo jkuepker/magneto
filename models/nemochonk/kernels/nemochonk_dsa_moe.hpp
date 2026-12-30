@@ -68,6 +68,25 @@ inline constexpr uint64_t mxfp4_moe_grouped_workspace_bytes(uint32_t num_tokens,
            nc_moe_align256(16u) + nc_moe_align256(mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
 }
 
+// Exact workspace of `launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter`, every region 256 B aligned:
+//   inter_q U8 [P, n_inter] | inter_s F32 [P, n_inter / 32] | part F32 [P, k_in] | sorted U32 [P] |
+//   pair_pos U32 [P] | cnt U32 [E] | offs U32 [E + 1] | scal U32 [4] | tiles uint2 [max_tiles]
+// Cutting F32 `inter` (4 B/elem) to E4M3 + per-32 F32 scale (1.125 B/elem) shrinks `inter` ~3.56x, fitting a full
+// 4096-row MoE pass (P=40960, I_local=2048, latent=768 -> 210.33 MiB) inside the existing 224 MiB MoE workspace.
+inline constexpr uint64_t mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(uint32_t num_tokens, uint32_t topk,
+                                                                     uint32_t n_inter_local, uint32_t k_in,
+                                                                     uint32_t num_experts) noexcept {
+    const uint64_t P = uint64_t(num_tokens) * topk;
+    return nc_moe_align256(P * n_inter_local) + nc_moe_align256(P * (n_inter_local / 32u) * 4u) +
+           nc_moe_align256(P * k_in * 4u) + 2u * nc_moe_align256(P * 4u) +
+           nc_moe_align256(uint64_t(num_experts) * 4u) + nc_moe_align256((uint64_t(num_experts) + 1u) * 4u) +
+           nc_moe_align256(16u) + nc_moe_align256(mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
+}
+
+// [NC-W10] Stage-1 E4M3 + per-32 F32 scale `inter` rollback knob (default ON; MAGNETO_NO_NC_W10_MOE_E4M3_INTER=1 disables).
+bool nc_w10_moe_e4m3_inter_enabled() noexcept;
+void nc_set_w10_moe_e4m3_inter_override_for_test(int mode) noexcept;
+
 // [NC-W5] Exact scratch bytes for Split-K DSA decode MQA (`launch_dsa_sparse_mqa_splitk`), every region 256 B aligned:
 //   partial_o F32 [T, Hq, S, hd] | partial_m F32 [T, Hq, S] | partial_l F32 [T, Hq, S]   (S = kNcMqaSplitkSplits = 16)
 // For T=16, Hq=8, S=16, hd=256: 2,097,152 + 8,192 + 8,192 = 2,113,536 B (~2.02 MiB).
@@ -191,6 +210,19 @@ Status launch_mxfp4_moe_forward_grouped_fp8(HipStream& stream, DeviceView x_bf16
                                             DeviceView workspace_u8, DeviceView out_bf16, uint32_t num_tokens,
                                             uint32_t num_experts, uint32_t topk, uint32_t k_in, uint32_t n_inter_local,
                                             float clamp_scale);
+
+// [NC-W10] FP8-WMMA grouped prefill MoE with E4M3 + per-32 F32 scale `inter` written directly in the Stage-1 epilogue
+// (in the exact `{0, 2, 4, 6, 1, 3, 5, 7}` fragment K order and IEEE amax/448 block scale that Stage 2's quantizer
+// computed -> 0-bit identical output & Stage-2 `part` vs `launch_mxfp4_moe_forward_grouped_fp8`, while cutting `inter`
+// VRAM & traffic ~3.56x and removing Stage-2 activation quantization). Requires `workspace_u8 >=
+// mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(T, topk, n_inter_local, k_in, E)` (256 B aligned).
+Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8,
+                                                       DeviceView w1_scale_u8, DeviceView w2_packed_u8,
+                                                       DeviceView w2_scale_u8, DeviceView topk_ids_i32,
+                                                       DeviceView topk_weights_f32, DeviceView workspace_u8,
+                                                       DeviceView out_bf16, uint32_t num_tokens, uint32_t num_experts,
+                                                       uint32_t topk, uint32_t k_in, uint32_t n_inter_local,
+                                                       float clamp_scale);
 
 // True iff launch_mxfp4_moe_forward_grouped (and launch_mxfp4_moe_forward_grouped_fp8) supports this geometry.
 inline constexpr bool mxfp4_moe_grouped_supported(uint32_t num_experts, uint32_t k_in, uint32_t n_inter_local) noexcept {

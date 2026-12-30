@@ -997,6 +997,225 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_scan(
     }
 }
 
+// =====================================================================================================================
+// [NC-W10] 2-WG/CU V-split GDP WY scan (`kVSplits` = 4 or 8, 16 or 8 state rows/block; 0-bit identical to
+// k_nc_gdp_wy_scan):
+//   * `kVSplits = 8` launches `nh * 8 = 96` blocks at TP=2 (`nh = 12`), filling all 64 gfx1201 CUs (was 48 blocks ->
+//     25% idle!) and running 2 WGs/CU (`__launch_bounds__(128, 2)`, LDS 30,272 B <= 32 KiB) to hide the 4 barriers
+//     and global memory latency per chunk.
+//   * Prefetches `rec` tiles (`tf[0..cj_n-1]`) right after B1 (when `xf`/`xa` = 64 VGPRs are dead) so global reads
+//     overlap the `sm.xp` reduction, `expf`, `split3(R)`, `sm.rs` stores, and B2.
+//   * Reuses the wave's `tok_out` load (`ro_lane`) via `__shfl` in the state-update loop (zero redundant global load).
+// =====================================================================================================================
+template <uint32_t kVSplits>
+__global__ __launch_bounds__(kThreads, 2) void k_nc_gdp_wy_scan_w10(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const float* __restrict__ ws, float* state, uint64_t rec_f32, const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ seq_in, const int32_t* __restrict__ tok_out, uint16_t* __restrict__ out, uint32_t nh) {
+    static_assert(kVSplits == 4u || kVSplits == 8u, "kVSplits must be 4 or 8");
+    constexpr uint32_t kVTile = kDv / kVSplits;
+    __shared__ W5ScanLds sm;
+    if (blockIdx.x >= nh * kVSplits) return;  // block-uniform stall-avoidance padding, before any barrier
+    const uint32_t h  = blockIdx.x / kVSplits;
+    const uint32_t v0 = (blockIdx.x - h * kVSplits) * kVTile;
+    const uint32_t sq = blockIdx.y;
+    const int32_t  t0 = cu_seqlens[sq];
+    const int32_t  t1 = cu_seqlens[sq + 1u];
+    if (t0 >= t1) return;  // block-uniform
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t w    = tid >> 5;
+    const uint32_t r16  = lane & 15u;
+    const uint32_t hh   = lane >> 4;
+    const bool     v_ok = (kVSplits == 4u) || (r16 < kVTile);
+    const uint32_t vcol = v0 + (v_ok ? r16 : 0u);
+    const uint32_t kc   = w * 32u + hh * 8u;
+    const uint32_t cj_n = w < 3u ? w + 1u : 3u;
+
+    uint32_t slot = 0u;
+    for (uint32_t s = 0u; s < sq; ++s) slot += w5_seq_chunks(cu_seqlens[s], cu_seqlens[s + 1u]);
+
+    const uint64_t soff = (uint64_t(h) * kDv + vcol) * kDk + kc;
+    const int32_t  rin  = seq_in[sq];
+    v8f32          sT[2];
+#pragma unroll
+    for (uint32_t kk = 0u; kk < 2u; ++kk) {
+        sT[kk] = zero8();
+        if (rin >= 0 && v_ok) sT[kk] = load8(state + uint64_t(rin) * rec_f32 + soff + kk * 16u);
+    }
+
+    const uint32_t tend = static_cast<uint32_t>(t1);
+    for (uint32_t c0 = static_cast<uint32_t>(t0); c0 < tend; c0 += kW5Ct, ++slot) {
+        const uint32_t n_tok = tend - c0 < kW5Ct ? tend - c0 : kW5Ct;
+        const uint32_t n_sub = n_tok * kW5Hr;
+        const float*   rec   = ws + (uint64_t(slot) * nh + h) * kW5RecF32;
+
+        gdp_lds_barrier();  // B0
+
+        const int32_t ro_lane = lane < n_tok ? tok_out[c0 + lane] : -1;
+        const bool    mark    = ro_lane >= 0;
+        uint4         xf[8];
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) {
+            const uint32_t i  = rt * 16u + r16;
+            const uint32_t tl = rt < 3u ? i / kW5Hr : r16;
+            xf[2u * rt]       = make_uint4(0u, 0u, 0u, 0u);
+            xf[2u * rt + 1u]  = make_uint4(0u, 0u, 0u, 0u);
+            if (tl < n_tok) {
+                const uint64_t  th  = uint64_t(c0 + tl) * nh + h;
+                const uint16_t* src = (rt < 3u ? k + (th * kW5Hr + (i - tl * kW5Hr)) * kDk : q + th * kDk) + kc;
+                xf[2u * rt]         = *reinterpret_cast<const uint4*>(src);
+                xf[2u * rt + 1u]    = *reinterpret_cast<const uint4*>(src + 16u);
+            }
+        }
+        float vr[8];
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t i  = w * 16u + hh * 8u + e;
+            const uint32_t tl = i / kW5Hr;
+            vr[e]             = 0.0f;
+            if (i < n_sub && v_ok) {
+                vr[e] = bf2f(v[((uint64_t(c0 + tl) * nh + h) * kW5Hr + (i - tl * kW5Hr)) * kDv + vcol]);
+            }
+        }
+        if (tid < kW5Ct) sm.gt[tid] = rec[kW5OffG + tid];
+        if (tid < kW5Rows) sm.rk[tid] = rec[kW5OffR + tid];
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 3u; ++rt) {
+            uint16_t* dst                       = sm.kr + (rt * 16u + r16) * kKS + kc;
+            *reinterpret_cast<uint4*>(dst)      = xf[2u * rt];
+            *reinterpret_cast<uint4*>(dst + 16) = xf[2u * rt + 1u];
+        }
+
+        v8f32 xa[4];
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) xa[rt] = zero8();
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 2u; ++kk) {
+            const U3 s = split3(sT[kk]);
+#pragma unroll
+            for (uint32_t rt = 0u; rt < 4u; ++rt) xa[rt] = wmma3_exact(xa[rt], u4_bf(xf[2u * rt + kk]), s);
+        }
+        v8f32 x = zero8();
+#pragma unroll
+        for (uint32_t rt = 0u; rt < 4u; ++rt) {
+            if (rt == w) {
+                x = xa[rt];
+            } else {
+                store8(sm.xp + w5_xp_slot(w, rt) * kW5TileF + lane * 8u, xa[rt]);
+            }
+        }
+        gdp_lds_barrier();  // B1
+
+        // Prefetch `rec` tiles while `xf`/`xa` are dead, overlapping global latency with `sm.xp` sum, `split3`, and B2.
+        v8f32 tf[3];
+#pragma unroll
+        for (uint32_t cj = 0u; cj < 3u; ++cj) {
+            if (cj < cj_n) {
+                tf[cj] = load8(rec + (w * (w + 1u) / 2u + cj) * kW5TileF + r16 * 16u + hh * 8u);
+            } else {
+                tf[cj] = zero8();
+            }
+        }
+
+#pragma unroll
+        for (uint32_t dw = 1u; dw < kWaves; ++dw) {
+            const v8f32 y = load8(sm.xp + w5_xp_slot((w + dw) & 3u, w) * kW5TileF + lane * 8u);
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) x[e] += y[e];
+        }
+        if (w < 3u) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = w * 16u + hh * 8u + e;
+                const float    r = vr[e] - expf(sm.gt[i / kW5Hr]) * sm.rk[i] * x[e];
+                x[e]             = i < n_sub ? r : 0.0f;
+            }
+            const U3 r3 = split3(x);
+            uint4*   rp = reinterpret_cast<uint4*>(sm.rs + (w * 32u + lane) * 12u);
+            rp[0]       = r3.hi;
+            rp[1]       = r3.mi;
+            rp[2]       = r3.lo;
+            x           = zero8();
+        } else {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t  = hh * 8u + e;
+                const float    sc = sm.rk[kW5M + t] * kInvSqrtDk * expf(sm.gt[t]);
+                x[e]              = t < n_tok ? x[e] * sc : 0.0f;
+            }
+        }
+        gdp_lds_barrier();  // B2
+
+#pragma unroll
+        for (uint32_t cj = 0u; cj < 3u; ++cj) {
+            if (cj < cj_n) {
+                const uint4* rp = reinterpret_cast<const uint4*>(sm.rs + (cj * 32u + lane) * 12u);
+                U3           r3;
+                r3.hi = rp[0];
+                r3.mi = rp[1];
+                r3.lo = rp[2];
+                x     = wmma6(x, split3(tf[cj]), r3);
+                reg_fence();
+            }
+        }
+        if (w < 3u) {
+            store8(sm.vp + w * kW5TileF + lane * 8u, x);
+        } else if (v_ok) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t = hh * 8u + e;
+                if (t < n_tok) out[(uint64_t(c0 + t) * nh + h) * kDv + vcol] = f2bf_rne(x[e]);
+            }
+        }
+        gdp_lds_barrier();  // B3
+
+        v8f32    sn[2] = {sT[0], sT[1]};
+        uint32_t todo  = (static_cast<uint32_t>(__ballot(mark)) & 0xFFFFu) | (1u << (n_tok - 1u));
+        for (; todo != 0u; todo &= todo - 1u) {
+            const uint32_t t    = static_cast<uint32_t>(__builtin_ctz(todo));
+            const float    gref = sm.gt[t];
+            const float    eg   = expf(gref);
+#pragma unroll
+            for (uint32_t kk = 0u; kk < 2u; ++kk) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) sn[kk][e] = sT[kk][e] * eg;
+            }
+#pragma unroll
+            for (uint32_t it = 0u; it < 3u; ++it) {
+                v8f32 b = load8(sm.vp + it * kW5TileF + lane * 8u);
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t i  = it * 16u + hh * 8u + e;
+                    const uint32_t tl = i / kW5Hr;
+                    const float    u  = expf(fminf(gref - sm.gt[tl], 0.0f)) * sm.rk[i];
+                    b[e]              = tl <= t ? b[e] * u : 0.0f;
+                }
+                const U3 b3 = split3(b);
+#pragma unroll
+                for (uint32_t kk = 0u; kk < 2u; ++kk) {
+                    uint32_t ka[8];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        ka[e] = sm.kr[(it * 16u + hh * 8u + e) * kKS + w * 32u + kk * 16u + r16];
+                    }
+                    sn[kk] = wmma3_exact(sn[kk], pack8(ka), b3);
+                }
+                reg_fence();
+            }
+            const int32_t ro = __shfl(ro_lane, static_cast<int>(t), 32);
+            if (ro >= 0 && v_ok) {
+                float* dp = state + uint64_t(ro) * rec_f32 + soff;
+                store8(dp, sn[0]);
+                store8(dp + 16, sn[1]);
+            }
+        }
+        sT[0] = sn[0];
+        sT[1] = sn[1];
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1049,8 +1268,9 @@ Status check_prefill_args(const char* fn, const DeviceView& q, const DeviceView&
     return Status::Ok();
 }
 
-// ---- [NC-W5] knob (same pattern as MAGNETO_NC_GEMV_W4) ----
+// ---- [NC-W5] & [NC-W10] knobs (same pattern as MAGNETO_NC_GEMV_W4) ----
 std::atomic<int> g_nc_gdp_wmma_w5_override{-1};  // -1 = env / default (on), 0 = off, 1 = on
+std::atomic<int> g_nc_w10_gdp_vsplit_override{-1};
 
 bool nc_gdp_wmma_w5_env() noexcept {
     static const bool on = []() {
@@ -1058,6 +1278,26 @@ bool nc_gdp_wmma_w5_env() noexcept {
         return !(e != nullptr && std::string_view(e) == "0");
     }();
     return on;
+}
+
+bool nc_w10_gdp_vsplit_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NO_NC_W10_GDP_VSPLIT");
+        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                  std::string_view(e) == "on"));
+    }();
+    return on;
+}
+
+uint32_t nc_w10_gdp_vsplits_env_override() noexcept {
+    static const uint32_t forced = []() -> uint32_t {
+        const char* e = std::getenv("MAGNETO_NC_W10_GDP_VSPLITS");
+        if (e == nullptr) return 0u;
+        if (std::string_view(e) == "4") return 4u;
+        if (std::string_view(e) == "8") return 8u;
+        return 0u;
+    }();
+    return forced;
 }
 
 } // namespace
@@ -1114,6 +1354,22 @@ void nc_set_gdp_wmma_w5_override_for_test(int mode) noexcept {
     g_nc_gdp_wmma_w5_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
+bool nc_w10_gdp_vsplit_enabled() noexcept {
+    const int ov = g_nc_w10_gdp_vsplit_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_w10_gdp_vsplit_env();
+}
+
+void nc_set_w10_gdp_vsplit_override_for_test(int mode) noexcept {
+    g_nc_w10_gdp_vsplit_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+uint32_t nc_w10_gdp_vsplits(uint32_t num_heads, uint32_t num_seqs) noexcept {
+    if (!nc_w10_gdp_vsplit_enabled()) return kNcGdpW5VSplits;
+    if (const uint32_t forced = nc_w10_gdp_vsplits_env_override(); forced != 0u) return forced;
+    return uint64_t(num_heads) * kNcGdpW5VSplits * num_seqs < 64u ? kNcGdpW10VSplits : kNcGdpW5VSplits;
+}
+
 Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, DeviceView k_bf16, DeviceView v_bf16,
                                      DeviceView decay_bf16, DeviceView beta_bf16, DeviceView a_log_f32,
                                      DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
@@ -1139,9 +1395,11 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
         !fits(workspace, nc_gdp_wy_w5_workspace_bytes(num_tokens, num_heads, num_seqs))) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(kFn) + ": workspace too small / unaligned");
     }
-    const uint32_t slots = static_cast<uint32_t>(nc_gdp_wy_w5_chunk_slots(num_tokens, num_seqs));  // < 2^28
-    const uint32_t gx1   = kernels::avoid_2048_wave_stall(slots, num_heads, kThreads);
-    const uint32_t gx2   = kernels::avoid_2048_wave_stall(num_heads * kNcGdpW5VSplits, num_seqs, kThreads);
+    const uint32_t slots   = static_cast<uint32_t>(nc_gdp_wy_w5_chunk_slots(num_tokens, num_seqs));  // < 2^28
+    const uint32_t gx1     = kernels::avoid_2048_wave_stall(slots, num_heads, kThreads);
+    const bool     use_w10 = nc_w10_gdp_vsplit_enabled();
+    const uint32_t vsplits = use_w10 ? nc_w10_gdp_vsplits(num_heads, num_seqs) : kNcGdpW5VSplits;
+    const uint32_t gx2     = kernels::avoid_2048_wave_stall(num_heads * vsplits, num_seqs, kThreads);
     if (uint64_t(gx1) * kThreads > uint64_t(UINT32_MAX)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(kFn) + ": num_tokens exceeds the pass-1 grid");
     }
@@ -1156,12 +1414,25 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
                        static_cast<const float*>(a_log_f32.dev_ptr), static_cast<const float*>(dt_bias_f32.dev_ptr), cu, ws,
                        num_seqs, num_heads, l2_eps);
     if (Status s = hip_err(hipGetLastError(), "launch_nc_gdp_prefill_wmma_w5 (prep)"); !s.ok()) return s;
-    hipLaunchKernelGGL(k_nc_gdp_wy_scan, dim3(gx2, num_seqs), dim3(kThreads), 0, st, q, k,
-                       static_cast<const uint16_t*>(v_bf16.dev_ptr), static_cast<const float*>(ws),
-                       static_cast<float*>(ssm_state.base.dev_ptr), ssm_state.stride_bytes / 4u, cu,
-                       static_cast<const int32_t*>(seq_state_in_i32.dev_ptr),
-                       static_cast<const int32_t*>(tok_state_out_i32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       num_heads);
+    const auto*    vp   = static_cast<const uint16_t*>(v_bf16.dev_ptr);
+    const auto*    wsp  = static_cast<const float*>(ws);
+    auto*          stp  = static_cast<float*>(ssm_state.base.dev_ptr);
+    const uint64_t sf32 = ssm_state.stride_bytes / 4u;
+    const auto*    sinp = static_cast<const int32_t*>(seq_state_in_i32.dev_ptr);
+    const auto*    top  = static_cast<const int32_t*>(tok_state_out_i32.dev_ptr);
+    auto*          outp = static_cast<uint16_t*>(out_bf16.dev_ptr);
+    if (use_w10) {
+        if (vsplits == kNcGdpW10VSplits) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_gdp_wy_scan_w10<kNcGdpW10VSplits>), dim3(gx2, num_seqs),
+                               dim3(kThreads), 0, st, q, k, vp, wsp, stp, sf32, cu, sinp, top, outp, num_heads);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_gdp_wy_scan_w10<kNcGdpW5VSplits>), dim3(gx2, num_seqs),
+                               dim3(kThreads), 0, st, q, k, vp, wsp, stp, sf32, cu, sinp, top, outp, num_heads);
+        }
+    } else {
+        hipLaunchKernelGGL(k_nc_gdp_wy_scan, dim3(gx2, num_seqs), dim3(kThreads), 0, st, q, k, vp, wsp, stp, sf32, cu,
+                           sinp, top, outp, num_heads);
+    }
     return hip_err(hipGetLastError(), "launch_nc_gdp_prefill_wmma_w5 (scan)");
 }
 

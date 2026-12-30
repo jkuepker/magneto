@@ -49,6 +49,11 @@ bool nc_trunk_fp8_w6_enabled() noexcept;
 // Test hook: -1 = follow the environment, 0 = force off, any other positive value = force on.
 void nc_set_trunk_fp8_w6_override_for_test(int mode) noexcept;
 
+// [NC-W10] BM=128 x BN=128 x BK=64 double-buffered 32 KiB LDS FP8 WMMA trunk kernel (0-bit identical to W6; 2x fewer
+// W passes, 0.75 LDS loads/WMMA vs 1.00, 2 WGs/CU). Default ON; MAGNETO_NO_NC_W10_TRUNK_OPT=1 disables.
+bool nc_w10_trunk_opt_enabled() noexcept;
+void nc_set_w10_trunk_opt_override_for_test(int mode) noexcept;
+
 // ---- (B) Grouped MoE FP8 stage kernel (launch_mxfp4_moe_forward_grouped_fp8) ----------------------------------------
 // W6 = 16-wave blocks of 256 output columns (each activation slice is quantized and staged once per 256 columns
 // instead of once per 128). Outputs are bit-identical to the W4 kernel; same workspace. A stage whose output width is

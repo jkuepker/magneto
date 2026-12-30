@@ -63,7 +63,20 @@ Knob g_gemv_w4;
 Knob g_trunk_fp8_w6;
 Knob g_moe_fp8_w6;
 Knob g_trunk_fp8_w5;
+Knob g_w10_moe_e4m3_inter;
+Knob g_w10_gdp_vsplit;
+Knob g_w10_mqa_grouped;
+Knob g_w10_idx_wmma;
+Knob g_w10_wide_fp8;
+Knob g_w10_trunk_opt;
 std::atomic<int> g_gemv_w4_rw{-1};
+
+bool env_no_flag(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return true;
+    const std::string_view v(e);
+    return !(v == "1" || v == "true" || v == "on" || v == "TRUE" || v == "ON");
+}
 
 } // namespace
 
@@ -117,6 +130,16 @@ Status launch_mxfp4_moe_forward_grouped_fp8(HipStream&, DeviceView, DeviceView, 
                                             uint32_t, uint32_t, uint32_t, float) {
     return no_hip("launch_mxfp4_moe_forward_grouped_fp8");
 }
+bool nc_w10_moe_e4m3_inter_enabled() noexcept {
+    const int v = g_w10_moe_e4m3_inter.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_MOE_E4M3_INTER");
+}
+void nc_set_w10_moe_e4m3_inter_override_for_test(int m) noexcept { g_w10_moe_e4m3_inter.set(m); }
+Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView,
+                                                       DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
+                                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) {
+    return no_hip("launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter");
+}
 Status launch_dsa_kv_cache_write(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                  DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                  DeviceView, DeviceView, DeviceView) {
@@ -145,6 +168,19 @@ Status launch_dsa_sparse_mqa_splitk(HipStream&, DeviceView, DeviceView, DeviceVi
 // ---- nemochonk_gdp_wmma.hpp -----------------------------------------------------------------------------------------
 bool nc_gdp_wmma_w5_enabled() noexcept { return g_gdp_wmma_w5.get("MAGNETO_NC_GDP_WMMA_W5", true); }
 void nc_set_gdp_wmma_w5_override_for_test(int m) noexcept { g_gdp_wmma_w5.set(m); }
+bool nc_w10_gdp_vsplit_enabled() noexcept {
+    const int v = g_w10_gdp_vsplit.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_GDP_VSPLIT");
+}
+void nc_set_w10_gdp_vsplit_override_for_test(int m) noexcept { g_w10_gdp_vsplit.set(m); }
+uint32_t nc_w10_gdp_vsplits(uint32_t num_heads, uint32_t num_seqs) noexcept {
+    if (!nc_w10_gdp_vsplit_enabled()) return kNcGdpW5VSplits;
+    if (const char* e = std::getenv("MAGNETO_NC_W10_GDP_VSPLITS"); e != nullptr) {
+        if (std::string_view(e) == "4") return 4u;
+        if (std::string_view(e) == "8") return 8u;
+    }
+    return uint64_t(num_heads) * kNcGdpW5VSplits * num_seqs < 64u ? kNcGdpW10VSplits : kNcGdpW5VSplits;
+}
 
 Status launch_gdp_householder_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                            DeviceView, DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView,
@@ -208,10 +244,25 @@ Status launch_nc_fp8_head_screen_argmax(HipStream&, DeviceView, uint32_t, uint32
 }
 
 // ---- nemochonk_mqa_wmma.hpp -----------------------------------------------------------------------------------------
+bool nc_w10_mqa_grouped_enabled() noexcept {
+    const int v = g_w10_mqa_grouped.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_MQA_GROUPED");
+}
+void nc_set_w10_mqa_grouped_override_for_test(int m) noexcept { g_w10_mqa_grouped.set(m); }
+bool nc_w10_idx_wmma_enabled() noexcept {
+    const int v = g_w10_idx_wmma.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_IDX_WMMA");
+}
+void nc_set_w10_idx_wmma_override_for_test(int m) noexcept { g_w10_idx_wmma.set(m); }
 Status launch_dsa_mqa_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                    DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                   float, DeviceView, DeviceView) {
+                                   float, DeviceView, DeviceView, bool) {
     return no_hip("launch_dsa_mqa_prefill_wmma");
+}
+Status launch_dsa_indexer_scores_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
+                                      DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                      uint32_t, uint32_t, float, DeviceView) {
+    return no_hip("launch_dsa_indexer_scores_wmma");
 }
 
 // ---- nemochonk_mtp_ops.hpp ------------------------------------------------------------------------------------------
@@ -285,6 +336,11 @@ Status launch_nc_p2p_early_reject_2rank(HipStream&, k_p2p::P2PAllReduceState&, D
 // ---- nemochonk_trunk_w6_wmma.hpp & nemochonk_trunk_wmma.hpp ---------------------------------------------------------
 bool nc_trunk_fp8_w6_enabled() noexcept { return g_trunk_fp8_w6.get("MAGNETO_NC_TRUNK_FP8_W6", true); }
 void nc_set_trunk_fp8_w6_override_for_test(int m) noexcept { g_trunk_fp8_w6.set(m); }
+bool nc_w10_trunk_opt_enabled() noexcept {
+    const int v = g_w10_trunk_opt.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_TRUNK_OPT");
+}
+void nc_set_w10_trunk_opt_override_for_test(int m) noexcept { g_w10_trunk_opt.set(m); }
 bool nc_moe_fp8_w6_enabled() noexcept { return g_moe_fp8_w6.get("MAGNETO_NC_MOE_FP8_W6", true); }
 void nc_set_moe_fp8_w6_override_for_test(int m) noexcept { g_moe_fp8_w6.set(m); }
 Status launch_nc_trunk_fp8_wmma_w6(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t,
@@ -300,6 +356,11 @@ Status launch_nc_trunk_fp8_wmma(HipStream&, DeviceView, DeviceView, DeviceView, 
 }
 
 // ---- nemochonk_wide_gdp.hpp -----------------------------------------------------------------------------------------
+bool nc_w10_wide_fp8_enabled() noexcept {
+    const int v = g_w10_wide_fp8.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_WIDE_FP8");
+}
+void nc_set_w10_wide_fp8_override_for_test(int m) noexcept { g_w10_wide_fp8.set(m); }
 Status launch_wide_residual_fused(HipStream&, DeviceView, const NcWideWrite*, const NcWideRead*, uint32_t, uint32_t,
                                   uint32_t, uint32_t, float) {
     return no_hip("launch_wide_residual_fused");

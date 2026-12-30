@@ -2339,6 +2339,103 @@ void test_w9_morph_spec_integration_cpu() {
     CHECK(l2_k >= 2u && l2_drafts[0] == pat[4] && l2_drafts[1] == pat[5]);
 }
 
+#include "nemochonk_dsa_moe.hpp"
+#include "nemochonk_gdp_wmma.hpp"
+#include "nemochonk_mqa_wmma.hpp"
+#include "nemochonk_trunk_w6_wmma.hpp"
+#include "nemochonk_wide_gdp.hpp"
+
+void test_w10_prefill_roofline_cpu() {
+    // 1. Stage-1 E4M3 + per-32 F32 scale `inter` workspace math: full 4096-row MoE chunk fits inside 224 MiB!
+    const uint64_t ws_4k_e4m3 = mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
+    const uint64_t ws_4k_f32  = mxfp4_moe_grouped_workspace_bytes(4096u, 10u, 2048u, 768u, 512u);
+    const uint64_t ws_2k_f32  = mxfp4_moe_grouped_workspace_bytes(2048u, 10u, 2048u, 768u, 512u);
+    CHECK(ws_4k_e4m3 <= (224ULL << 20));
+    CHECK(ws_4k_e4m3 < ws_4k_f32 / 2u);
+    CHECK(ws_4k_e4m3 < ws_2k_f32);  // 4096 rows E4M3-inter (210.33 MiB) < 2048 rows F32-inter (220.17 MiB)!
+
+    // 2. GDP V-split heuristic: 96 WGs (8 splits) when nh * 4 * seqs < 64 (TP=2 single-seq), else 4 splits.
+    nc_set_w10_gdp_vsplit_override_for_test(1);
+    CHECK(nc_w10_gdp_vsplits(12u, 1u) == 8u);
+    CHECK(nc_w10_gdp_vsplits(24u, 1u) == 4u);
+    CHECK(nc_w10_gdp_vsplits(12u, 2u) == 4u);
+    nc_set_w10_gdp_vsplit_override_for_test(0);
+    CHECK(nc_w10_gdp_vsplits(12u, 1u) == 4u);
+    nc_set_w10_gdp_vsplit_override_for_test(-1);
+
+    // 3. WMMA indexer geometry predicate.
+    CHECK(dsa_indexer_scores_wmma_supported(4u, 128u));
+    CHECK(dsa_indexer_scores_wmma_supported(8u, 16u));
+    CHECK(!dsa_indexer_scores_wmma_supported(0u, 128u));
+    CHECK(!dsa_indexer_scores_wmma_supported(9u, 128u));
+    CHECK(!dsa_indexer_scores_wmma_supported(4u, 8u));
+    CHECK(!dsa_indexer_scores_wmma_supported(4u, 256u));
+
+    // 4. All 7 Wave-10 rollback flags default ON and honor test overrides / MAGNETO_NO_NC_W10_*=1.
+    auto check_override = [](bool (*fn)() noexcept, void (*set)(int) noexcept) {
+        set(0);
+        CHECK(!fn());
+        set(1);
+        CHECK(fn());
+        set(-1);
+    };
+    check_override(nc_w10_moe_e4m3_inter_enabled, nc_set_w10_moe_e4m3_inter_override_for_test);
+    check_override(nc_w10_gdp_vsplit_enabled, nc_set_w10_gdp_vsplit_override_for_test);
+    check_override(nc_w10_mqa_grouped_enabled, nc_set_w10_mqa_grouped_override_for_test);
+    check_override(nc_w10_idx_wmma_enabled, nc_set_w10_idx_wmma_override_for_test);
+    check_override(nc_w10_wide_fp8_enabled, nc_set_w10_wide_fp8_override_for_test);
+    check_override(nc_w10_trunk_opt_enabled, nc_set_w10_trunk_opt_override_for_test);
+
+    // 5. from_engine 4K promotion + rollback via MAGNETO_NO_NC_W10_CHUNK4K / MAGNETO_NO_NC_W10_MOE_E4M3_INTER.
+    const char* prev_c4k = std::getenv("MAGNETO_NO_NC_W10_CHUNK4K");
+    const bool  had_c4k  = prev_c4k != nullptr;
+    const std::string saved_c4k = had_c4k ? std::string(prev_c4k) : std::string();
+    ::unsetenv("MAGNETO_NO_NC_W10_CHUNK4K");
+    nc_set_w10_moe_e4m3_inter_override_for_test(1);
+    {
+        EngineConfig ec;
+        ec.prefill_chunk = 2048u;
+        CHECK(NemoChonkGraphOptions::from_engine(ec).max_tokens == 4096u);
+        ec.strict_rows_exact = true;
+        CHECK(NemoChonkGraphOptions::from_engine(ec).max_tokens == 2048u);
+        ec.strict_rows_exact = false;
+        ec.prefill_chunk     = 1024u;  // explicit non-default honored
+        CHECK(NemoChonkGraphOptions::from_engine(ec).max_tokens == 1024u);
+    }
+    ::setenv("MAGNETO_NO_NC_W10_CHUNK4K", "1", 1);
+    CHECK(!nc_w10_chunk4k_enabled());
+    {
+        EngineConfig ec;
+        ec.prefill_chunk = 2048u;
+        CHECK(NemoChonkGraphOptions::from_engine(ec).max_tokens == 2048u);
+    }
+    ::unsetenv("MAGNETO_NO_NC_W10_CHUNK4K");
+    nc_set_w10_moe_e4m3_inter_override_for_test(0);
+    {
+        EngineConfig ec;
+        ec.prefill_chunk = 2048u;
+        CHECK(NemoChonkGraphOptions::from_engine(ec).max_tokens == 2048u);
+    }
+    nc_set_w10_moe_e4m3_inter_override_for_test(-1);
+    if (had_c4k) ::setenv("MAGNETO_NO_NC_W10_CHUNK4K", saved_c4k.c_str(), 1);
+    else ::unsetenv("MAGNETO_NO_NC_W10_CHUNK4K");
+
+    // 6. Property test: Stage-1 E4M3 fragment K-order `{0,2,4,6,1,3,5,7}` shuffle bijection on 16-lane half-wave.
+    for (uint32_t h = 0; h < 2u; ++h) {
+        uint8_t out[16] = {};
+        for (uint32_t l16 = 0; l16 < 4u; ++l16) {
+            const uint32_t base_l = (h << 4) | ((l16 & 2u) << 2) | (l16 & 1u);
+            CHECK(base_l + 6u < 32u);
+            out[l16 * 4u + 0u] = uint8_t((base_l + 0u) & 15u);
+            out[l16 * 4u + 1u] = uint8_t((base_l + 2u) & 15u);
+            out[l16 * 4u + 2u] = uint8_t((base_l + 4u) & 15u);
+            out[l16 * 4u + 3u] = uint8_t((base_l + 6u) & 15u);
+        }
+        const uint8_t expect[16] = {0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15};
+        for (uint32_t i = 0; i < 16u; ++i) CHECK(out[i] == expect[i]);
+    }
+}
+
 int main() {
     const fs::path root = fs::temp_directory_path() / ("nemochonk_cpu_" + std::to_string(::getpid()));
     fs::create_directories(root);
@@ -2360,6 +2457,7 @@ int main() {
     test_w8_embed_host_chain_cpu();
     test_w9_rollback_knobs_cpu();
     test_w9_morph_spec_integration_cpu();
+    test_w10_prefill_roofline_cpu();
 
     std::error_code ec;
     fs::remove_all(root, ec);

@@ -407,6 +407,8 @@ bool nc_w9_p2p_mixmoe_enabled() noexcept;   // default ON; MAGNETO_NO_NC_W9_P2P_
 bool nc_w9_mtp_p2p3_enabled() noexcept;     // default ON; MAGNETO_NO_NC_W9_MTP_P2P3=1 disables
 bool nc_w9_sparse_ffn_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_SPARSE_FFN=1 enables (NO_* overrides)
 bool nc_w9_morph_spec_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_MORPH_SPEC=1 enables (NO_* overrides)
+// Wave 10 prefill roofline latched rollback flag (default ON; MAGNETO_NO_NC_W10_CHUNK4K=1 keeps 2048 default chunk).
+bool nc_w10_chunk4k_enabled() noexcept;
 
 // Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are

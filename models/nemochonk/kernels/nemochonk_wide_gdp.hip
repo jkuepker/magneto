@@ -29,9 +29,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 
 namespace magneto::nemochonk {
 namespace {
@@ -81,6 +84,35 @@ __device__ __forceinline__ float block256_sum(float v, float* red) {
     for (uint32_t i = 1u; i < 8u; ++i) s += red[i];
     nc_lds_barrier();
     return s;
+}
+
+__device__ __forceinline__ float block256_max(float v, float* red) {
+#pragma unroll
+    for (uint32_t m = 16u; m >= 1u; m >>= 1u) v = fmaxf(v, __shfl_xor(v, static_cast<int>(m), 32));
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wid  = threadIdx.x >> 5;
+    if (lane == 0u) red[wid] = v;
+    nc_lds_barrier();
+    float mx = red[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) mx = fmaxf(mx, red[i]);
+    nc_lds_barrier();
+    return mx;
+}
+
+__device__ __forceinline__ uint32_t wide_pack_fp8x4(float a, float b, float c, float d) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    const float ca = fminf(fmaxf(a, -448.0f), 448.0f);
+    const float cb = fminf(fmaxf(b, -448.0f), 448.0f);
+    const float cc = fminf(fmaxf(c, -448.0f), 448.0f);
+    const float cd = fminf(fmaxf(d, -448.0f), 448.0f);
+    int pk = __builtin_amdgcn_cvt_pk_fp8_f32(ca, cb, 0, false);
+    pk     = __builtin_amdgcn_cvt_pk_fp8_f32(cc, cd, pk, true);
+    return static_cast<uint32_t>(pk);
+#else
+    (void)a, (void)b, (void)c, (void)d;
+    return 0u;
+#endif
 }
 
 // Quad (4-lane) butterfly sum: identical bits in all 4 lanes.
@@ -239,7 +271,7 @@ __device__ __forceinline__ void unpack8(const uint4& u, float (&x)[8]) {
     x[4] = bf_lo(u.z), x[5] = bf_hi(u.z), x[6] = bf_lo(u.w), x[7] = bf_hi(u.w);
 }
 
-template <bool kWrite, uint32_t kNR>
+template <bool kWrite, uint32_t kNR, bool kFp8Out0 = false>
 __global__ __launch_bounds__(256) void k_nc_wide_fused(uint16_t* __restrict__ streams, const uint16_t* __restrict__ upd,
                                                        const uint16_t* __restrict__ extra,
                                                        const float* __restrict__ write_logit,
@@ -247,6 +279,7 @@ __global__ __launch_bounds__(256) void k_nc_wide_fused(uint16_t* __restrict__ st
                                                        const float* __restrict__ rd0, const uint16_t* __restrict__ nw0,
                                                        uint16_t* __restrict__ out0, const float* __restrict__ rd1,
                                                        const uint16_t* __restrict__ nw1, uint16_t* __restrict__ out1,
+                                                       uint8_t* __restrict__ fp8_q0, float* __restrict__ fp8_s0,
                                                        uint32_t T, uint32_t S, uint32_t D, float eps, uint32_t chain1) {
     __shared__ float s_r[kMaxStreams];
     __shared__ float s_w[kMaxStreams];
@@ -327,8 +360,9 @@ __global__ __launch_bounds__(256) void k_nc_wide_fused(uint16_t* __restrict__ st
             }
             ss                     = block256_sum(ss, red);
             const float      rn    = 1.0f / sqrtf(ss / float(D) + eps);
-            const uint16_t*  nw    = r == 0u ? nw0 : nw1;
-            uint16_t*        o     = (r == 0u ? out0 : out1) + ub;
+            const uint16_t*        nw    = r == 0u ? nw0 : nw1;
+            uint16_t*              o     = (r == 0u ? out0 : out1) + ub;
+            [[maybe_unused]] float amax  = 0.0f;
 #pragma unroll
             for (uint32_t j = 0u; j < kWideFusedChunks; ++j) {
                 const uint32_t i = tid + 256u * j;
@@ -341,9 +375,37 @@ __global__ __launch_bounds__(256) void k_nc_wide_fused(uint16_t* __restrict__ st
                 const uint4 ov =
                     make_uint4(bf_pack2(y[0], y[1]), bf_pack2(y[2], y[3]), bf_pack2(y[4], y[5]), bf_pack2(y[6], y[7]));
                 reinterpret_cast<uint4*>(o)[i] = ov;
+                if constexpr (kFp8Out0) {
+                    if (r == 0u) {
+                        // Exact BF16 values as stored -> 0-bit identical amax & E4M3 bytes vs k_nc_fp8_quant_rows.
+                        unpack8(ov, mix[0][j]);
+#pragma unroll
+                        for (uint32_t e = 0u; e < 8u; ++e) amax = fmaxf(amax, fabsf(mix[0][j][e]));
+                    }
+                }
                 if constexpr (kNR >= 2u) {
                     // Chained second read: its input is this read's BF16 output (as stored).
                     if (r == 0u && chain1 != 0u) unpack8(ov, mix[1][j]);
+                }
+            }
+            if constexpr (kFp8Out0) {
+                if (r == 0u) {
+                    amax            = block256_max(amax, red);
+                    const bool  ok  = amax > 0.0f && amax <= 3.4028234663852886e38f;
+                    const float inv = ok ? 448.0f / amax : 0.0f;
+                    if (tid == 0u) fp8_s0[t] = ok ? amax / 448.0f : 0.0f;
+                    uint2* const qr = reinterpret_cast<uint2*>(fp8_q0 + ub);
+#pragma unroll
+                    for (uint32_t j = 0u; j < kWideFusedChunks; ++j) {
+                        const uint32_t i = tid + 256u * j;
+                        if (i >= n8) continue;
+                        uint2 q8;
+                        q8.x  = wide_pack_fp8x4(mix[0][j][0] * inv, mix[0][j][1] * inv, mix[0][j][2] * inv,
+                                                mix[0][j][3] * inv);
+                        q8.y  = wide_pack_fp8x4(mix[0][j][4] * inv, mix[0][j][5] * inv, mix[0][j][6] * inv,
+                                                mix[0][j][7] * inv);
+                        qr[i] = q8;
+                    }
                 }
             }
         }
@@ -936,11 +998,11 @@ Status launch_wide_residual_read_rmsnorm(HipStream& stream, DeviceView streams_b
     uint32_t gx = 0u;
     if (!token_grid(num_tokens, gx)) return bad("wide_read: num_tokens exceeds grid");
     if (wide_vec_ok(hidden_size, {streams_bf16.dev_ptr, norm_w_bf16.dev_ptr, out_bf16.dev_ptr})) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_wide_fused<false, 1u>), dim3(gx), dim3(256), 0, native(stream),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_wide_fused<false, 1u, false>), dim3(gx), dim3(256), 0, native(stream),
                            static_cast<uint16_t*>(streams_bf16.dev_ptr), nullptr, nullptr, nullptr, nullptr, 0.0f,
                            static_cast<const float*>(read_logit_f32.dev_ptr),
                            static_cast<const uint16_t*>(norm_w_bf16.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
-                           nullptr, nullptr, nullptr, num_tokens, num_streams, hidden_size, eps, 0u);
+                           nullptr, nullptr, nullptr, nullptr, nullptr, num_tokens, num_streams, hidden_size, eps, 0u);
         return hip_err(hipGetLastError(), "launch_wide_residual_read_rmsnorm");
     }
     hipLaunchKernelGGL(k_nc_wide_read_rmsnorm, dim3(gx), dim3(256), 0, native(stream),
@@ -999,7 +1061,25 @@ Status launch_wide_residual_fused(HipStream& stream, DeviceView streams_bf16, co
     if (num_reads > kNcWideMaxReads || (num_reads > 0u && reads == nullptr)) return bad("wide_fused: 0..2 reads");
     if (write == nullptr && num_reads == 0u) return Status::Ok();
     if (num_reads > 0u && reads[0].chain_prev) return bad("wide_fused: only the second read can be chained");
-    const bool chain1 = num_reads == 2u && reads[1].chain_prev;
+    const bool chain1    = num_reads == 2u && reads[1].chain_prev;
+    const bool has_fp8_0 = num_reads > 0u && (reads[0].fp8_q.valid() || reads[0].fp8_scale.valid());
+    if (num_reads > 1u && (reads[1].fp8_q.valid() || reads[1].fp8_scale.valid())) {
+        return bad("wide_fused: only read 0 supports fused fp8_q / fp8_scale");
+    }
+    if (has_fp8_0) {
+        if (!reads[0].fp8_q.valid() || !reads[0].fp8_scale.valid()) {
+            return bad("wide_fused: fused FP8 output needs both fp8_q and fp8_scale");
+        }
+        if ((hidden_size & 15u) != 0u) return bad("wide_fused: fused FP8 output requires hidden_size % 16 == 0");
+        if (!fits(reads[0].fp8_q, uint64_t(num_tokens) * hidden_size) ||
+            !fits(reads[0].fp8_scale, uint64_t(num_tokens) * 4u)) {
+            return bad("wide_fused: fp8_q / fp8_scale too small");
+        }
+        if (!aligned16(reads[0].fp8_q.dev_ptr) ||
+            (reinterpret_cast<uintptr_t>(reads[0].fp8_scale.dev_ptr) & 3u) != 0u) {
+            return bad("wide_fused: fp8_q (16 B) / fp8_scale (4 B) alignment required");
+        }
+    }
     // Fallback (non-vectorizable shapes): the standalone kernels in sequence (identical results).
     bool vec = wide_vec_ok(hidden_size, {streams_bf16.dev_ptr}) && num_streams <= kMaxStreams;
     if (write != nullptr) {
@@ -1008,6 +1088,7 @@ Status launch_wide_residual_fused(HipStream& stream, DeviceView streams_bf16, co
     }
     for (uint32_t i = 0; i < num_reads; ++i) vec = vec && wide_vec_ok(hidden_size, {reads[i].norm_w.dev_ptr, reads[i].out.dev_ptr});
     if (!vec) {
+        if (has_fp8_0) return bad("wide_fused: fused FP8 output requires vectorized shape (hidden_size <= 4096, 16 B aligned)");
         if (write != nullptr) {
             Status s = launch_wide_residual_write(stream, streams_bf16, write->update, write->extra, write->write_logit,
                                                   write->retention_logit, write->max_forget, num_tokens, num_streams,
@@ -1072,25 +1153,62 @@ Status launch_wide_residual_fused(HipStream& stream, DeviceView streams_bf16, co
     const auto*  r1  = num_reads > 1u && !chain1 ? static_cast<const float*>(reads[1].read_logit.dev_ptr) : nullptr;
     const auto*  n1  = num_reads > 1u ? static_cast<const uint16_t*>(reads[1].norm_w.dev_ptr) : nullptr;
     auto*        o1  = num_reads > 1u ? static_cast<uint16_t*>(reads[1].out.dev_ptr) : nullptr;
+    auto*        fq0 = has_fp8_0 ? static_cast<uint8_t*>(reads[0].fp8_q.dev_ptr) : nullptr;
+    auto*        fs0 = has_fp8_0 ? static_cast<float*>(reads[0].fp8_scale.dev_ptr) : nullptr;
     const hipStream_t st = native(stream);
-#define NC_WF(W, R)                                                                                                    \
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_wide_fused<W, R>), dim3(gx), dim3(256), 0, st, sp, up, ep, wl, rl, mf, r0, \
-                       n0, o0, r1, n1, o1, num_tokens, num_streams, hidden_size, eps, chain1 ? 1u : 0u)
+#define NC_WF(W, R, F8)                                                                                                  \
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_wide_fused<W, R, F8>), dim3(gx), dim3(256), 0, st, sp, up, ep, wl, rl, mf,   \
+                       r0, n0, o0, r1, n1, o1, fq0, fs0, num_tokens, num_streams, hidden_size, eps, chain1 ? 1u : 0u)
     if (write != nullptr) {
         if (num_reads == 0u) {
-            NC_WF(true, 0u);
+            NC_WF(true, 0u, false);
         } else if (num_reads == 1u) {
-            NC_WF(true, 1u);
+            if (has_fp8_0) {
+                NC_WF(true, 1u, true);
+            } else {
+                NC_WF(true, 1u, false);
+            }
         } else {
-            NC_WF(true, 2u);
+            if (has_fp8_0) {
+                NC_WF(true, 2u, true);
+            } else {
+                NC_WF(true, 2u, false);
+            }
         }
     } else if (num_reads == 1u) {
-        NC_WF(false, 1u);
+        if (has_fp8_0) {
+            NC_WF(false, 1u, true);
+        } else {
+            NC_WF(false, 1u, false);
+        }
     } else {
-        NC_WF(false, 2u);
+        if (has_fp8_0) {
+            NC_WF(false, 2u, true);
+        } else {
+            NC_WF(false, 2u, false);
+        }
     }
 #undef NC_WF
     return hip_err(hipGetLastError(), "launch_wide_residual_fused");
+}
+
+namespace {
+std::atomic<int> g_nc_w10_wide_fp8_override{-1};
+} // namespace
+
+bool nc_w10_wide_fp8_enabled() noexcept {
+    const int ov = g_nc_w10_wide_fp8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NO_NC_W10_WIDE_FP8");
+        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                  std::string_view(e) == "on"));
+    }();
+    return on;
+}
+
+void nc_set_w10_wide_fp8_override_for_test(int mode) noexcept {
+    g_nc_w10_wide_fp8_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 // =====================================================================================================================
