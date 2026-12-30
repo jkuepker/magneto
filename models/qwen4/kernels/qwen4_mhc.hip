@@ -23102,7 +23102,7 @@ Status launch_hc_interleaved_to_planar_sp2(HipStream& stream, const DeviceView& 
         return bad("sp2 interleaved_to_planar: views too small");
     }
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    const uint32_t    gy = detail::moe_grid_avoid_stall(local_rows, kSp2HcCount, kThreads / 32u);
+    const uint32_t    gy = detail::moe_grid_avoid_stall(kSp2HcCount, local_rows, kThreads / 32u);
     hipLaunchKernelGGL(k_hc_interleaved_to_planar_sp2, dim3(kSp2HcCount, gy, 1u), dim3(kThreads), 0, st,
                        static_cast<const uint16_t*>(h_interleaved.dev_ptr), static_cast<uint16_t*>(h_planar.dev_ptr),
                        static_cast<float*>(r_inv.dev_ptr), local_rows, ps, eps);
@@ -23118,7 +23118,7 @@ Status launch_hc_planar_to_interleaved_sp2(HipStream& stream, const DeviceView& 
         return bad("sp2 planar_to_interleaved: views too small");
     }
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    const uint32_t    gy = detail::moe_grid_avoid_stall(local_rows, kSp2HcCount, kThreads / 32u);
+    const uint32_t    gy = detail::moe_grid_avoid_stall(kSp2HcCount, local_rows, kThreads / 32u);
     hipLaunchKernelGGL(k_hc_planar_to_interleaved_sp2, dim3(kSp2HcCount, gy, 1u), dim3(kThreads), 0, st,
                        static_cast<const uint16_t*>(h_planar.dev_ptr), static_cast<uint16_t*>(h_interleaved.dev_ptr),
                        local_rows, ps);
@@ -23140,7 +23140,7 @@ Status launch_hc_planar_inject_rinv_sp2(HipStream& stream, const DeviceView& h_p
         return bad("sp2 planar_inject_rinv: views too small");
     }
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    const uint32_t    gy = detail::moe_grid_avoid_stall(row_cnt, 1u, kThreads / 32u);
+    const uint32_t    gy = detail::moe_grid_avoid_stall(1u, row_cnt, kThreads / 32u);
     if (y_dtype == Q4DType::BF16) {
         hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<true>), dim3(1u, gy, 1u), dim3(kThreads), 0, st,
                            static_cast<uint16_t*>(h_planar.dev_ptr), y_local.dev_ptr,
