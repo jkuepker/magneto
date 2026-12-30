@@ -6896,6 +6896,19 @@ bool gdn_subchunk_is_auto() noexcept {
     return env_unset;
 }
 
+std::atomic<int>      g_q4_w10_gdn_override{-1};
+std::atomic<uint64_t> g_q4_w10_gdn_engaged{0u};
+
+bool q4_w10_gdn_opt_enabled() noexcept {
+    const int ov = g_q4_w10_gdn_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NO_Q4_W10_GDN_OPT");
+        return !(e != nullptr && std::string_view(e) == "1");
+    }();
+    return on;
+}
+
 uint32_t gdn_prefill_subchunk_tokens() noexcept {
     auto norm = [](long v) -> uint32_t {
         if (v <= 0) return 0u;
@@ -7446,6 +7459,11 @@ uint64_t qwen4_gdn_prep_p31w2_launches_for_test() noexcept { return g_gdn_prep_p
 void     qwen4_gdn_reset_prep_p31w2_launches_for_test() noexcept { g_gdn_prep_p31w2_launches.store(0u, std::memory_order_relaxed); }
 
 // Test hooks (declared in qwen4_gdn.hpp).
+void qwen4_gdn_set_w10_opt_override_for_test(int mode) {
+    g_q4_w10_gdn_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+uint64_t qwen4_gdn_w10_engaged_for_test() noexcept { return g_q4_w10_gdn_engaged.load(std::memory_order_relaxed); }
+
 void qwen4_gdn_set_scan_p22_override_for_test(int mode) {
     g_gdn_p22_override.store(mode < 0 ? -1 : gdn_p22_norm_mode(mode), std::memory_order_relaxed);
 }
@@ -7926,6 +7944,15 @@ Status launch_gdn_chunk64_prefill(HipStream& stream, const Q4Batch& batch, const
     // carry buffer, fall back to the pre-P19 512 default (never to the un-sliced path while 512 would still fit).
     if (!p22_engaged && sub == 1024u && gdn_subchunk_is_auto()) {
         if (workspace.size < slice_ws_bytes(sub) + carry_bytes) sub = 512u;
+    }
+    // [Q4-W10] TP = 2 (nv <= 16, ~20 KiB of F32 W / U / P per token): a 2048-token slice (~42 MiB) still fits the 64 MiB Infinity
+    // Cache and halves the prep + scan launches. Slice boundaries never change numerics. Yields to an explicit P19 test override.
+    if (!p22_engaged && sub == 1024u && gdn_subchunk_is_auto() && batch.num_seqs == 1u && q4_w10_gdn_opt_enabled() &&
+        g_gdn_subchunk_p19_override.load(std::memory_order_relaxed) < 0 && nv <= kQ4W10GdnMaxVHeads && batch.num_tokens > 1024u &&
+        (batch.num_tokens <= kQ4W10GdnSubchunk ||  // un-sliced: no carry buffer (full layout already checked above)
+         workspace.size >= slice_ws_bytes(kQ4W10GdnSubchunk) + carry_bytes)) {
+        sub = kQ4W10GdnSubchunk;
+        g_q4_w10_gdn_engaged.fetch_add(1u, std::memory_order_relaxed);
     }
     if (sub >= 64u && batch.num_seqs == 1u && batch.num_tokens > sub) {
         const uint64_t sub_ws_bytes = slice_ws_bytes(sub);

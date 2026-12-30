@@ -18858,7 +18858,7 @@ bool hc_tokens_p21_range_ok(uint32_t full, uint32_t off, uint32_t cnt) noexcept 
 // workspace keeps the full-T layout (r_inv at + 0, d at + q4_align256(full * 16)), and the BM variant is keyed on the full T.
 Status hc_tokens_p21_launch(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
                             const DeviceView* inj_out, const DeviceView& workspace, uint32_t full, uint32_t off, uint32_t cnt,
-                            float eps, const DeviceView* y, Q4DType y_dtype) {
+                            float eps, const DeviceView* y, Q4DType y_dtype, uint32_t variant = 0u) {
     const uint32_t  R    = w.lowrank;
     auto* const     hp   = static_cast<uint16_t*>(h.dev_ptr) + uint64_t(off) * kFK;
     auto* const     xo   = static_cast<uint16_t*>(x_out.dev_ptr) + uint64_t(off) * kFH;
@@ -18874,7 +18874,7 @@ Status hc_tokens_p21_launch(HipStream& stream, const HcWeights& w, const DeviceV
         const uint64_t eb = q4_dtype_bytes(y_dtype);
         y_s               = y->slice(uint64_t(off) * kFH * eb, uint64_t(cnt) * kFH * eb);
     }
-    const HcSpScope scope(full);  // BM = 32 / 64 / P21 down variant of the FULL launch
+    const HcSpScope scope(variant != 0u ? variant : full);  // down variant of the FULL launch unless [Q4-W10] picks one
     const auto      st = static_cast<hipStream_t>(stream.native_handle());
     Status s = hc_collapse_f_i8_w16(st, w, hp, nwp, xo, inj_out != nullptr ? &inj_s : nullptr, rinv, dws, cnt, R, eps,
                                     y != nullptr ? &y_s : nullptr, y_dtype);
@@ -18930,6 +18930,102 @@ Status launch_hc_read_f_tokens_p21(HipStream& stream, const HcWeights& w, const 
     }
     return hc_tokens_p21_launch(stream, w, h, x_out, inj_out, workspace, full_tokens, tok_offset, tok_count, eps, nullptr,
                                 Q4DType::BF16);
+}
+
+namespace {
+std::atomic<int>      g_q4_w10_mhc_slice_override{-1};
+std::atomic<int>      g_q4_w10_mhc_bm_override{-1};
+std::atomic<uint64_t> g_q4_w10_mhc_slice_launches{0u};
+
+long long q4_w10_env_ll(const char* name, long long dflt) noexcept {
+    const char* e = std::getenv(name);
+    if (e == nullptr || *e == '\0') return dflt;
+    char*           end = nullptr;
+    const long long v   = std::strtoll(e, &end, 10);
+    return end == e ? dflt : v;
+}
+
+// Variant key handed to HcSpScope: 1024 selects the BM = 32 down (hc_variant_tokens < 2048), 0 keeps the full-T selection.
+uint32_t q4_w10_mhc_variant() noexcept {
+    int bm = g_q4_w10_mhc_bm_override.load(std::memory_order_relaxed);
+    if (bm < 0) {
+        static const int env_bm = static_cast<int>(q4_w10_env_ll("MAGNETO_Q4_W10_MHC_SLICE_BM", 32));
+        bm = env_bm;
+    }
+    return bm == 64 ? 0u : 1024u;
+}
+
+// Enqueue the per-slice down -> up pairs. Caller has verified the unsliced call is the W16 pair on full-T views.
+Status q4_w10_mhc_enqueue_slices(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& x_out,
+                                 const DeviceView* inj_out, const DeviceView& workspace, uint32_t T, uint32_t slice,
+                                 float eps, const DeviceView* y, Q4DType y_dtype) {
+    const uint32_t variant = q4_w10_mhc_variant();
+    const uint32_t n       = q4_w10_mhc_num_slices(T, slice);
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t off = 0u, cnt = 0u;
+        q4_w10_mhc_slice_range(T, slice, i, &off, &cnt);
+        if (Status s = hc_tokens_p21_launch(stream, w, h, x_out, inj_out, workspace, T, off, cnt, eps, y, y_dtype, variant);
+            !s.ok()) {
+            return s;
+        }
+        g_q4_w10_mhc_slice_launches.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return Status::Ok();
+}
+}  // namespace
+
+uint32_t q4_w10_mhc_slice_tokens() noexcept {
+    const int ov = g_q4_w10_mhc_slice_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 0 ? 0u : q4_w10_mhc_norm_slice(ov);
+    static const uint32_t env = []() -> uint32_t {
+        const char* off = std::getenv("MAGNETO_NO_Q4_W10_MHC_SLICE");
+        if (off != nullptr && std::string_view(off) == "1") return 0u;
+        return q4_w10_mhc_norm_slice(q4_w10_env_ll("MAGNETO_Q4_W10_MHC_SLICE_T", kQ4W10MhcSliceDefault));
+    }();
+    return env;
+}
+
+void qwen4_set_w10_mhc_slice_override_for_test(int slice, int bm) noexcept {
+    g_q4_w10_mhc_slice_override.store(slice < 0 ? -1 : slice, std::memory_order_relaxed);
+    g_q4_w10_mhc_bm_override.store(bm < 0 ? -1 : bm, std::memory_order_relaxed);
+}
+uint64_t qwen4_w10_mhc_slice_launches_for_test() noexcept { return g_q4_w10_mhc_slice_launches.load(std::memory_order_relaxed); }
+void     qwen4_reset_w10_mhc_slice_launches_for_test() noexcept { g_q4_w10_mhc_slice_launches.store(0u, std::memory_order_relaxed); }
+
+Status launch_hc_write_read_f_w10(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                  const DeviceView& y, Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                                  const DeviceView& workspace, uint32_t num_tokens, float eps) {
+    const uint32_t slice = q4_w10_mhc_slice_tokens();
+    if (slice != 0u && num_tokens > slice &&
+        hc_write_read_f_tokens_p21_supported(w, h, y, y_dtype, inj, x_out, workspace, num_tokens, 0u, num_tokens)) {
+        return q4_w10_mhc_enqueue_slices(stream, w, h, x_out, &inj, workspace, num_tokens, slice, eps, &y, y_dtype);
+    }
+    return launch_hc_write_read_f(stream, blt, w, h, y, y_dtype, inj, x_out, workspace, num_tokens, eps);
+}
+
+Status launch_hc_collapse_f_w10(HipStream& stream, HipBlasLtContext& blt, const HcWeights& w, const DeviceView& h,
+                                const DeviceView& x_out, const DeviceView* inj_out, const DeviceView& workspace,
+                                uint32_t num_tokens, float eps) {
+    const uint32_t slice = q4_w10_mhc_slice_tokens();
+    if (slice != 0u && num_tokens > slice &&
+        hc_read_f_tokens_p21_supported(w, h, x_out, inj_out, workspace, num_tokens, 0u, num_tokens)) {
+        return q4_w10_mhc_enqueue_slices(stream, w, h, x_out, inj_out, workspace, num_tokens, slice, eps, nullptr,
+                                         Q4DType::BF16);
+    }
+    return inj_out != nullptr ? launch_hc_read_f(stream, blt, w, h, x_out, *inj_out, workspace, num_tokens, eps)
+                              : launch_hc_mixer_f(stream, blt, w, h, x_out, workspace, num_tokens, eps);
+}
+
+Status launch_hc_write_read_f_tokens_w10(HipStream& stream, const HcWeights& w, const DeviceView& h, const DeviceView& y,
+                                         Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
+                                         const DeviceView& workspace, uint32_t full_tokens, uint32_t tok_offset,
+                                         uint32_t tok_count, float eps) {
+    if (tok_count == 0u) return Status::Ok();
+    if (!hc_write_read_f_tokens_p21_supported(w, h, y, y_dtype, inj, x_out, workspace, full_tokens, tok_offset, tok_count)) {
+        return bad("write_read_f tokens_w10: unsupported slice");
+    }
+    return hc_tokens_p21_launch(stream, w, h, x_out, &inj, workspace, full_tokens, tok_offset, tok_count, eps, &y, y_dtype,
+                                q4_w10_mhc_variant());
 }
 
 uint64_t get_mhc_tokens_p21_launches() noexcept { return g_mhc_tokens_p21_launches.load(std::memory_order_relaxed); }
