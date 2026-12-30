@@ -110,4 +110,21 @@ bool     q4_router_dedup_fuse_p22_enabled() noexcept;
 uint64_t q4_router_dedup_fuse_p22_launches_for_test() noexcept;
 void     q4_router_reset_dedup_fuse_p22_launches_for_test() noexcept;
 
+// ---- [SubFrame] 1-Term FP16 WMMA 64x256x32 + DPP Top-8 Prefill Router (MAGNETO_Q4_PF_ROUTER_WMMA=1, opt-in default OFF) ----
+// Single-launch FP16 WMMA router + wave32 DPP top-k + softmax for prefill (bypassed when rows_exact / strict or m < 64).
+// 20 KiB XOR-swizzled LDS (2 WGs/CU on gfx1201), LDS-only barriers, zero spills, avoids 2048-wave dispatch stall band.
+inline constexpr uint32_t kQ4PfRouterWmmaMinM = 64u;
+
+bool     q4_pf_router_wmma_enabled() noexcept;
+void     qwen4_router_set_pf_wmma_override_for_test(int mode) noexcept;  // -1 = env / default (OFF), 0 = off, >0 = on
+int      qwen4_router_get_pf_wmma_override_for_test() noexcept;
+uint64_t q4_pf_router_wmma_launches_for_test() noexcept;
+void     q4_pf_router_wmma_reset_launches_for_test() noexcept;
+
+bool     q4_pf_router_wmma_supported(uint32_t m, uint32_t n, uint32_t k, uint32_t topk, bool rows_exact) noexcept;
+
+Status   launch_q4_pf_router_f16_wmma(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                      const DeviceView& ids, const DeviceView& wts, uint32_t m, uint32_t n, uint32_t k,
+                                      uint32_t topk, bool renorm);
+
 } // namespace magneto::qwen4

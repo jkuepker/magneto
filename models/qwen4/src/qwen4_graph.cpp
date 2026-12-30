@@ -603,10 +603,23 @@ struct HcSpState {
     bool        p30       = false;    // [P30] true when split was computed with q4_hc_sp_split_p30
 };
 
+// [SubFrame] Persistent Planar SP2 prefill runtime state (separate from legacy HcSpState P17/P30).
+struct HcSp2RuntimeState {
+    const void*                   owner          = nullptr;
+    bool                          active         = false;
+    bool                          has_pending_rs = false;
+    bool                          rs_from_moe    = false;
+    bool                          rs_round_bf16  = false;
+    uint32_t                      T              = 0u;
+    std::array<bool, 2>           mixed_ready{false, false};
+    std::array<Sp2Partition, 2>   plan{};
+};
+
 struct HcFuseTls {
     std::array<HcDeferredWrite, 2>             pend;
     const void*                                permit_owner = nullptr;  // run_body: this graph's current layer may defer its MLP write
     HcSpState                                  sp;
+    HcSp2RuntimeState                          sp2;
     const FitqFile*                            fitq_file_view  = nullptr;  // populated in init_weights_fitq around resolve_views
     const Fitq2Checkpoint*                     fitq2_ckpt_view = nullptr;  // populated in init_weights_fitq2 around resolve_views
     std::array<kernels::Fitq2P32W2P2PInput, 2> pending_w2_p32{};
@@ -654,6 +667,7 @@ HcDeferredWrite hc_take_deferred(const void* owner, uint32_t r) noexcept {
 void hc_drop_deferred(const void* owner) noexcept {
     for (uint32_t r = 0; r < tl_hc_fuse.pend.size(); ++r) (void)hc_take_deferred(owner, r);
     if (tl_hc_fuse.sp.owner == owner) tl_hc_fuse.sp = HcSpState{};
+    if (tl_hc_fuse.sp2.owner == owner) tl_hc_fuse.sp2 = HcSp2RuntimeState{};
 }
 
 // [12-8] Attaches the NATIVE int8_w32 mix weights of mHC module `p` (EXL3-INT8 layers 20..39 + the final mixer:
@@ -761,23 +775,16 @@ Status check_kernel_geometry(const Qwen4Config& c, uint32_t tp) {
 }
 
 HipGraphKey make_graph_key(GraphMode mode, uint32_t T, uint32_t S, uint16_t logit_mask, bool want_hc, bool recurrent,
-                           bool verify, bool greedy_hs, uint8_t kv_dtype = 0u, bool tree = false) {
+                           bool verify, bool greedy_hs, uint8_t kv_dtype = 0u, bool tree = false,
+                           uint32_t max_slots = 0u, bool verify_canon = false) {
     // Bit layout (Qwen4, D1): num_rows = T; split_k_bucket = logit-row mask (bit t = token row t has a
     // logits row); flags bit0 = verify; extra = {arch Qwen4, ep_rank 0, disc = S | want_hc << 8 | recurrent << 9}.
     // [P25] flags bit3 = tree verify (different kernels): MAGNETO_Q4_DF_TREE_P25=0 replays exactly the Phase 24 keys.
-    HipGraphKey k;
-    k.mode           = mode;
-    k.num_rows       = uint16_t(T);
-    k.split_k_bucket = logit_mask;
-    k.head_mode      = 0;
-    k.temp_zero      = 0;
-    k.kv_dtype       = kv_dtype;  // 0 = bf16, 4 = fp8_e4m3, 5 = q8
-    k.flags          = uint8_t((verify ? 1u : 0u) | (tree ? 8u : 0u));
-    // bit 10: the logits head is the HeadScreen (argmax ids only) rather than the full-logits GEMV.
-    const uint16_t disc = uint16_t(S | (want_hc ? 1u << 8 : 0u) | (recurrent ? 1u << 9 : 0u) |
-                                   (greedy_hs ? 1u << 10 : 0u));
-    k.extra = make_graph_key_extra(uint8_t(ModelArch::Qwen4), 0u, disc);
-    return k;
+    // [SubFrame] MAGNETO_Q4_VERIFY_KEY_CANON=1: when verify && !tree && S >= 3 && T > S, collapses S in [3..pad_S]
+    // while preserving exact T, logit_mask, kv_dtype, flags, want_hc, recurrent, greedy_hs, and d_exact (bit 11 tag).
+    return q4_make_canonical_graph_key(mode, T, S, logit_mask, want_hc, recurrent, verify, greedy_hs, kv_dtype, tree,
+                                       max_slots, verify_canon)
+        .key;
 }
 
 k_p2p::P2PAllReduceArgs ar_args(const DeviceView& in, const DeviceView& out, uint64_t n, k_p2p::P2PDType out_dt) {
@@ -1347,9 +1354,11 @@ Qwen4Graph::~Qwen4Graph() {
     stop_ple_pool();
     // A poisoned TP=2 graph may have an unmatched AllReduce spinning on one rank: never block on it.
     if (poisoned_) return;
-    for (HipDevice* d : devices_) {
+    for (uint32_t r = 0; r < devices_.size(); ++r) {
+        HipDevice* d = devices_[r];
         if (d == nullptr) continue;
         (void)d->set_current();
+        if (r < pf_aux_q_.size() && pf_aux_q_[r].stream != nullptr) (void)pf_aux_q_[r].stream->synchronize();
         (void)d->compute_stream().synchronize();
     }
 }
@@ -1528,6 +1537,7 @@ Status Qwen4Graph::create(const Qwen4GraphOptions& opts, std::span<HipDevice* co
     if (Status s = g->init_weights(); !s.ok()) return s;
     if (Status s = g->init_p2p(); !s.ok()) return s;
     if (Status s = g->init_workspaces(); !s.ok()) return s;
+    if (Status s = g->init_pf_aux_queues(); !s.ok()) return s;
     g->init_fitq_p31_blaslt();
     g->init_fitq2_pf_blaslt();
     if (Status s = g->init_state_pool(); !s.ok()) return s;  // last: KV auto-sizing sees the final free VRAM
@@ -3055,6 +3065,13 @@ Status Qwen4Graph::init_p2p() {
             return wrap(s, "p2p_allreduce_create_large(rank " + std::to_string(r) + ")");
         }
         ar_large_[r].spin_limit = spin_limit;
+        // [SubFrame] Ensure disjoint single-flag receive ring is allocated when SP2 or SINGLE_FLAG is enabled
+        // (covers both env vars and test overrides; non-fatal: symmetric `sf_connected` gates runtime dispatch).
+        if (q4_pf_sp2_enabled() || k_p2p::p2p_single_flag_enabled()) {
+            (void)k_p2p::p2p_allreduce_alloc_sf_channel(*devices_[r], ar_[r]);
+            (void)k_p2p::p2p_allreduce_alloc_sf_channel(*devices_[r], ar_tiny_[r]);
+            (void)k_p2p::p2p_allreduce_alloc_sf_channel(*devices_[r], ar_large_[r]);
+        }
     }
     if (Status s = k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]); !s.ok()) return wrap(s, "p2p_allreduce_connect");
     if (Status s = k_p2p::p2p_allreduce_connect(ar_tiny_[0], ar_tiny_[1]); !s.ok()) {
@@ -3188,6 +3205,14 @@ Status Qwen4Graph::carve_workspace(uint32_t r, DeviceView base, uint64_t* out_by
     w.tree_desc = base.valid() ? w.blob.slice(uint64_t(blob_tree_) * 4u, uint64_t(kQ4TreeDescInts) * 4u) : DeviceView{};  // [P25]
     w.am_ids    = take(LR * 4u);   // per-rank argmax (rank-local id) / value rows: HeadScreen or launch_q4_argmax_f32
     w.am_vals   = take(LR * 4u);
+    if (q4_pf_sp2_enabled() && opts_.tp == 2u) {
+        const uint64_t half_cap = (MT + 1u) >> 1u;
+        w.sp2_h_planar = take(sp2_planar_h_bytes(uint32_t(MT)));
+        w.sp2_rinv     = take(half_cap * hc_ * 4u);
+        w.sp2_inj      = take(half_cap * hc_ * 4u);
+        w.sp2_y_local  = take(half_cap * H * 4u);
+        w.sp2_q_local  = take(half_cap * H + (half_cap * H) / 32u);
+    }
     if (cfg_.is_fitq) {            // FITQ dense scratch: head_rank quantizes up to LR rows, phases up to MT rows
         const uint64_t rows = std::max(MT, LR);
         w.fitq_a_i8   = take(rows * fitq_max_k_);
@@ -3633,6 +3658,7 @@ Status Qwen4Graph::sync_all() {
     for (uint32_t r = 0; r < opts_.tp; ++r) {
         Status s = devices_[r]->set_current();
         if (s.ok()) s = stream(r).synchronize();
+        if (s.ok() && r < pf_aux_q_.size() && pf_aux_q_[r].stream != nullptr) s = pf_aux_q_[r].stream->synchronize();
         if (s.ok() && ple_pipe_inflight_ && ple_streams_[r] != nullptr) s = ple_streams_[r]->synchronize();  // [P16-W11] pipe H2D
         if (!s.ok() && first.ok()) first = s;
     }
@@ -3680,6 +3706,14 @@ Status Qwen4Graph::stage_batch(const Qwen4BatchDesc& d) {
     };
     put(blob_cu_, d.cu_seqlens);
     put(blob_in_, d.seq_state_in);
+    // [SubFrame] MAGNETO_Q4_VERIFY_KEY_CANON=1: pad trailing unused sequence metadata slots so a canonicalized
+    // verify HipGraph launched with `exec_num_seqs > S` safely sees empty segments (`t0 == t1 == T`, `seq_in == -1`).
+    if (q4_verify_key_canon_enabled() && S < opts_.max_seqs_per_step) {
+        for (uint32_t s = S; s < opts_.max_seqs_per_step; ++s) {
+            b0[blob_cu_ + s + 1u] = int32_t(T);
+            b0[blob_in_ + s]      = -1;
+        }
+    }
     put(blob_out_, d.tok_state_out);
     put(blob_pos_, d.tok_pos);
     put(blob_slot_, d.tok_slot);
@@ -3845,8 +3879,25 @@ Status Qwen4Graph::run_decoder_layer(bool mtp, uint32_t index, const Qwen4LayerE
     if (l0[index].ple_ordinal >= 0) s = sync_sp_h_inj(ex.num_tokens);
     if (s.ok() && l0[index].ple_ordinal >= 0 && ple_pipe_pending_ && !stream(0).is_capturing()) s = ple_pipe_flush();
     if (s.ok() && l0[index].ple_ordinal >= 0) s = for_each_rank([&](uint32_t r) { return phase_ple(r, lay(r), ex); });
+    // [SubFrame] SP2 activation boundary right after the final PLE layer.
+    if (s.ok() && !mtp && tl_hc_fuse.sp2.owner == this && !tl_hc_fuse.sp2.active &&
+        sp2_should_activate_after_ple(tl_hc_fuse.sp2.plan[0], index)) {
+        s = sp2_activate_chunk(ex.num_tokens, tl_hc_fuse.sp2.plan[0].ple_activate_after_layer);
+    }
+    // [SubFrame] SP2 persistent planar attn HC (RS pending MoE -> half-row planar HC -> AG mixed).
+    if (s.ok() && !mtp && tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active) {
+        s = sp2_rs_and_collapse(ex.num_tokens, lay(0).attn_hc, lay(1).attn_hc, tl_hc_fuse.sp2.has_pending_rs,
+                                tl_hc_fuse.sp2.rs_from_moe, tl_hc_fuse.sp2.rs_round_bf16, /*want_inj_out=*/true,
+                                /*do_ag=*/true);
+    }
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_compute(r, lay(r), ex); });
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_mixer_reduce(r, ex); });
+    // [SubFrame] SP2 persistent planar MoE HC (RS pending mixer -> half-row planar HC -> AG mixed).
+    if (s.ok() && !mtp && tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active) {
+        s = sp2_rs_and_collapse(ex.num_tokens, lay(0).mlp_hc, lay(1).mlp_hc, tl_hc_fuse.sp2.has_pending_rs,
+                                tl_hc_fuse.sp2.rs_from_moe, tl_hc_fuse.sp2.rs_round_bf16, /*want_inj_out=*/true,
+                                /*do_ag=*/true);
+    }
     if (s.ok()) s = for_each_rank([&](uint32_t r) { return phase_moe_compute(r, lay(r), ex); });
     if (s.ok() && !mtp && hessian_calib_ != nullptr && !ex.recurrent) {
         s = record_hessian_calib(index, ex);
@@ -4014,6 +4065,10 @@ Status Qwen4Graph::router_and_topk(uint32_t r, const DeviceView& x, const Device
         rows_exact && T >= 1u && T <= 16u && E == kQ4MoeMaxExperts && H_ == kQ4Hidden && K >= 1u && K <= 8u &&
         !q4_router_wmma_enabled() && !q4_router_fast_enabled()) {
         return launch_q4_router_topk_bf16_exact(stream(r), x, w, lg, ids, wt, T, E, H_, K, norm_topk_prob);
+    }
+    // [SubFrame] Opt-in 1-term FP16 WMMA 64x256x32 + wave32 DPP top-8 prefill router (bypassed when strict or T < 64).
+    if (aligned && q4_pf_router_wmma_supported(T, E, H_, K, rows_exact)) {
+        return launch_q4_pf_router_f16_wmma(stream(r), x, w, ids, wt, T, E, H_, K, norm_topk_prob);
     }
     Q4_TRY(router_bf16(r, x, w, lg, T, E, H_, rows_exact));
     return router_topk_softmax(stream(r), lg, ids, wt, T, E, K, norm_topk_prob);
@@ -4371,6 +4426,12 @@ Status Qwen4Graph::linear_fitq2(uint32_t r, const DeviceView& x, const Qwen4Fitq
 Status Qwen4Graph::hc_collapse(uint32_t r, const HcWeights& hw, const DeviceView& h, const DeviceView& x_out,
                                const DeviceView* inj, uint32_t T, float eps, bool rows_exact) {
     if (r >= devices_.size()) return bad("hc_collapse: rank out of range");
+    // [SubFrame] SP2 persistent planar collapse already computed and AllGathered `mixed` into `w.x` for this phase.
+    if (tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active && tl_hc_fuse.sp2.mixed_ready[r & 1u] &&
+        T == tl_hc_fuse.sp2.T && x_out.dev_ptr == rows_of(ws_[r].x, T, uint64_t(H_) * 2u).dev_ptr) {
+        tl_hc_fuse.sp2.mixed_ready[r & 1u] = false;
+        return Status::Ok();
+    }
     RankWs&    w = ws_[r];
     HipStream& s = stream(r);
     const bool class_f = !rows_exact && hc_class_f_supported(T, hw.hidden, hw.hc, hw.lowrank);
@@ -5723,6 +5784,15 @@ Status Qwen4Graph::phase_mixer_reduce(uint32_t r, const Qwen4LayerExec& ex) {
 
     // y = sum over ranks of the F32 partials (kept F32: no extra rounding before hc_write); h += inj * y.
     if (opts_.tp == 2u) {
+        // [SubFrame] SP2 persistent planar prefill: defer Reduce-Scatter into the next planar HC collapse.
+        if (tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active && T == tl_hc_fuse.sp2.T) {
+            if (r == 0u) {
+                tl_hc_fuse.sp2.has_pending_rs = true;
+                tl_hc_fuse.sp2.rs_from_moe    = false;
+                tl_hc_fuse.sp2.rs_round_bf16  = false;
+            }
+            return Status::Ok();
+        }
         const uint64_t ne = uint64_t(T) * H_;
         if ((H_ & 3u) == 0u) {
             const bool wire_bf16 = p2p_reduce_wire_bf16(ex.recurrent, T, H_);  // [P20-W4] + MAGNETO_Q4_P2P_DEC_WBF16_P20
@@ -7017,15 +7087,23 @@ Status Qwen4Graph::phase_moe_compute(uint32_t r, const Qwen4LayerViews& L, const
 
     const bool d_exact = qwen4_dense_rows_exact(ex.recurrent, T, ex.num_seqs);
     Q4_TRY(hc_collapse(r, L.mlp_hc, h, x, &inj, T, eps, d_exact));
-    // Replicated router (F32 logits): identical inputs on both ranks => identical top-k.
-    Q4_TRY(router_bf16(r, x, L.router_w, lg, T, E, H_, d_exact));
     const DeviceView rws = w.m_routed_ws.slice(0, moe_routed_workspace_bytes(T, K, moe_inter_local_, H_));
     // Small batches (decode / verify): router + bucketing in ONE launch; the routed launcher then skips its bucket.
     const bool fused_route = T <= kQ4MoeNSplitMaxTokens && K <= 8u && E <= kQ4MoeMaxExperts && (E % 32u) == 0u;
-    if (fused_route) {
-        Q4_TRY(launch_moe_topk_and_bucket(s, lg, ids, wt, rws, T, E, K, cfg_.norm_topk_prob));
+    const bool rt_aligned =
+        ((reinterpret_cast<uintptr_t>(x.dev_ptr) | reinterpret_cast<uintptr_t>(L.router_w.dev_ptr)) & 15u) == 0u &&
+        ((reinterpret_cast<uintptr_t>(ids.dev_ptr) | reinterpret_cast<uintptr_t>(wt.dev_ptr)) & 3u) == 0u;
+    if (!fused_route && rt_aligned && q4_pf_router_wmma_supported(T, E, H_, K, d_exact)) {
+        // [SubFrame] Opt-in 1-term FP16 WMMA 64x256x32 + wave32 DPP top-8 prefill router on FP8 MoE path.
+        Q4_TRY(launch_q4_pf_router_f16_wmma(s, x, L.router_w, ids, wt, T, E, H_, K, cfg_.norm_topk_prob));
     } else {
-        Q4_TRY(router_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
+        // Replicated router (F32 logits): identical inputs on both ranks => identical top-k.
+        Q4_TRY(router_bf16(r, x, L.router_w, lg, T, E, H_, d_exact));
+        if (fused_route) {
+            Q4_TRY(launch_moe_topk_and_bucket(s, lg, ids, wt, rws, T, E, K, cfg_.norm_topk_prob));
+        } else {
+            Q4_TRY(router_topk_softmax(s, lg, ids, wt, T, E, K, cfg_.norm_topk_prob));
+        }
     }
     // Class X (rows_exact SIMT) vs Class F (prefill BF16-WMMA / opt-in FP8-WMMA).
     Q4_TRY(launch_moe_fp8_routed(s, x, ids, wt, L.experts, rt, rws, T, K, ex.recurrent, fused_route));
@@ -7062,6 +7140,15 @@ Status Qwen4Graph::phase_moe_reduce(uint32_t r, const Qwen4LayerExec& ex) {
     const DeviceView rt  = rows_of(w.m_routed, T, uint64_t(H_) * 4u);
     const DeviceView y   = rows_of(w.y, T, H2);
     if (opts_.tp == 2u) {
+        // [SubFrame] SP2 persistent planar prefill: defer Reduce-Scatter into next layer's planar HC or final handoff.
+        if (tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active && T == tl_hc_fuse.sp2.T) {
+            if (r == 0u) {
+                tl_hc_fuse.sp2.has_pending_rs = true;
+                tl_hc_fuse.sp2.rs_from_moe    = true;
+                tl_hc_fuse.sp2.rs_round_bf16  = true;
+            }
+            return Status::Ok();
+        }
         // One AllReduce of the F32 partials, one RNE rounding to BF16 (+ fused h += inj * y).
         const uint64_t ne = uint64_t(T) * H_;
         if ((H_ & 3u) == 0u) {
@@ -8355,6 +8442,50 @@ Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logi
                                            : (opts_.tp == 2u && (H_ & 3u) == 0u &&
                                               (p2p_fuse_write_norm_enabled(T, H_, hc_) || tp2_defer_pre))) &&
                            !has_hook && !taps_read_h;
+    // [SubFrame] Persistent Planar Sequence-Parallel (SP2) prefill activation plan (opt-in MAGNETO_Q4_PF_SP2=1).
+    // Strictly bypassed when tp != 2, T < 128, recurrent/strict, capturing, hooks, any DFlash tap reading `h`
+    // (including AttnNext with a tap on the final layer `num_hidden_layers - 1`), disjoint sf_recv not connected,
+    // or ANY layer/rank lacks w_down_i8/w_up_i8 (e.g. EXL3 layers 20..39 under MAGNETO_Q4_HC_INT8_DIRECT=1).
+    const bool sp2_taps_read_h =
+        sp2_dflash_taps_read_h(opts_.dflash_num_taps, opts_.dflash_tap_layers.data(),
+                               opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnCur,
+                               opts_.dflash_tap_mode == Qwen4DFlashTapMode::AttnNext, cfg_.num_hidden_layers);
+    if (q4_pf_sp2_enabled() && opts_.tp == 2u && !bp.ex.recurrent && !d_exact && T >= kSp2MinRows &&
+        H_ == kSp2Hidden && hc_ == kSp2HcCount && lowrank_ == 256u && !has_hook && !sp2_taps_read_h &&
+        !stream(0).is_capturing() && ws_[0].sp2_h_planar.valid() && ws_[1].sp2_h_planar.valid() &&
+        ar_.size() == 2u && ar_tiny_.size() == 2u && ar_large_.size() == 2u &&
+        ar_[0].sf_connected && ar_[1].sf_connected && ar_tiny_[0].sf_connected && ar_tiny_[1].sf_connected &&
+        ar_large_[0].sf_connected && ar_large_[1].sf_connected &&
+        views_[0].layers.size() >= cfg_.num_hidden_layers && views_[1].layers.size() >= cfg_.num_hidden_layers) {
+        const uint32_t half_cap = (T + 1u) >> 1u;
+        bool           all_hc_ok = true;
+        uint32_t       last_ple  = kSp2NoPleLayer;
+        for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+            if (views_[0].layers[l].ple_ordinal >= 0) last_ple = l;
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                if (!hc_planar_sp2_supported(views_[r].layers[l].attn_hc, half_cap) ||
+                    !hc_planar_sp2_supported(views_[r].layers[l].mlp_hc, half_cap)) {
+                    all_hc_ok = false;
+                    break;
+                }
+            }
+            if (!all_hc_ok) break;
+        }
+        if (all_hc_ok) {
+            tl_hc_fuse.sp2         = HcSp2RuntimeState{};
+            tl_hc_fuse.sp2.owner   = this;
+            tl_hc_fuse.sp2.T       = T;
+            tl_hc_fuse.sp2.plan[0] = make_sp2_partition(T, opts_.tp, 0u, true, kSp2MinRows, last_ple);
+            tl_hc_fuse.sp2.plan[1] = make_sp2_partition(T, opts_.tp, 1u, true, kSp2MinRows, last_ple);
+            if (sp2_should_activate_before_layer(tl_hc_fuse.sp2.plan[0], 0u)) {
+                if (Status s = sp2_activate_chunk(T, last_ple); !s.ok()) {
+                    hc_drop_deferred(this);
+                    const Status e = wrap(s, "sp2_activate_chunk");
+                    return stream(0).is_capturing() ? e : mark_poisoned(e);
+                }
+            }
+        }
+    }
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const bool defer_mlp_write = fuse_next && l + 1u < cfg_.num_hidden_layers && l + 1u < views_[0].layers.size() &&
                                      views_[0].layers[l + 1u].ple_ordinal < 0;
@@ -8370,6 +8501,14 @@ Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logi
             if (!hs.ok()) return wrap(hs, "layer_hook(layer " + std::to_string(l) + ")");
         }
     }
+    if (tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active) {
+        if (Status s = sp2_materialize_for_head(T, logit_rows, bp.want_hc_states); !s.ok()) {
+            hc_drop_deferred(this);
+            const Status e = wrap(s, "sp2_materialize_for_head");
+            return stream(0).is_capturing() ? e : mark_poisoned(e);
+        }
+    }
+    if (tl_hc_fuse.sp2.owner == this) tl_hc_fuse.sp2 = HcSp2RuntimeState{};
     if (bp.want_hc_states) {
         const uint64_t bytes = uint64_t(T) * C_ * 2u;
         Status s = for_each_rank([&](uint32_t r) {
@@ -8400,10 +8539,12 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
 
     uint16_t mask = 0;
     for (uint32_t row : logit_rows) mask = uint16_t(mask | (1u << row));
-    const uint8_t     kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
-    const HipGraphKey key    = make_graph_key(mode, bp.ex.num_tokens, bp.ex.num_seqs, mask, bp.want_hc_states,
-                                              bp.ex.recurrent, mode == GraphMode::VerifyChain, bp.greedy_hs,
-                                              kv_key, bp.ex.tree);
+    const uint8_t              kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
+    const VerifyKeyCanonResult vcr =
+        q4_make_canonical_graph_key(mode, bp.ex.num_tokens, bp.ex.num_seqs, mask, bp.want_hc_states, bp.ex.recurrent,
+                                    mode == GraphMode::VerifyChain, bp.greedy_hs, kv_key, bp.ex.tree,
+                                    opts_.max_seqs_per_step, q4_verify_key_canon_enabled());
+    const HipGraphKey key = vcr.key;
 
     // Replay: g0 on s0 and g1 on s1 back-to-back, BEFORE either stream is synchronized (the AllReduce device
     // seq counters / SYSTEM-scope flags are the only cross-rank sync; zero cross-device hipEvent nodes).
@@ -8433,6 +8574,19 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
     BodyParams cbp = bp;
     cbp.allow_hook = false;
     cbp.hook       = nullptr;
+    // [SubFrame] When verify-key canonicalization collapses S -> exec_num_seqs, widen staged batch metadata views
+    // during capture so the captured grid covers [0, exec_num_seqs) while trailing padded slots stay empty on replay.
+    std::array<Q4Batch, kQ4MaxTpRanks> saved_batch{};
+    const bool widened_canon = vcr.canonicalized && vcr.exec_num_seqs != bp.ex.num_seqs;
+    if (widened_canon) {
+        cbp.ex.num_seqs = vcr.exec_num_seqs;
+        for (uint32_t r = 0; r < opts_.tp; ++r) {
+            saved_batch[r]              = ws_[r].batch;
+            ws_[r].batch.num_seqs       = vcr.exec_num_seqs;
+            ws_[r].batch.cu_seqlens     = ws_[r].blob.slice(uint64_t(blob_cu_) * 4u, uint64_t(vcr.exec_num_seqs + 1u) * 4u);
+            ws_[r].batch.seq_state_in   = ws_[r].blob.slice(uint64_t(blob_in_) * 4u, uint64_t(vcr.exec_num_seqs) * 4u);
+        }
+    }
     PairedGraph    pg;
     uint32_t       begun = 0;
     Status         cs    = Status::Ok();
@@ -8443,6 +8597,9 @@ Status Qwen4Graph::execute_sub_batch(const Qwen4ForwardRequest& req, const BodyP
         if (cs.ok()) ++begun;
     }
     if (cs.ok()) cs = run_body(cbp, logit_rows, logit_offset);
+    if (widened_canon) {
+        for (uint32_t r = 0; r < opts_.tp; ++r) ws_[r].batch = saved_batch[r];
+    }
     for (uint32_t r = 0; r < begun; ++r) {
         (void)devices_[r]->set_current();
         const Status es = stream(r).end_capture(&pg.g[r]);
@@ -8668,7 +8825,7 @@ Status Qwen4Graph::prewarm_graphs() {
         // captured graph (count == 0) and re-runs the shape for nothing under MAGNETO_Q4_KV_FP8 / _Q8.
         const uint8_t     kv_key = opts_.kv_wht_q4 ? uint8_t(3u) : (opts_.kv_q8 ? uint8_t(5u) : (opts_.kv_fp8 ? uint8_t(4u) : uint8_t(0u)));
         const HipGraphKey key    = make_graph_key(mode, T, S, mask, want_hc, bp.ex.recurrent, verify, bp.greedy_hs,
-                                                  kv_key, tree);
+                                                  kv_key, tree, opts_.max_seqs_per_step, q4_verify_key_canon_enabled());
         for (uint32_t i = 0; i < warm + 2u; ++i) {  // warmup eager step(s), capture (+ replay), then done
             if (graphs_.count(key) != 0u) break;
             if (auto it = graph_seen_.find(key); it != graph_seen_.end() && it->second == kGraphDisabled) break;
@@ -9442,6 +9599,312 @@ Status Qwen4Graph::dump_hessians(const std::string& out_dir) {
                      static_cast<unsigned long long>(sorted_cnt[E / 2u]),
                      static_cast<unsigned long long>(sorted_cnt.back()), path.c_str());
     }
+    return Status::Ok();
+}
+
+// ============================================================================
+// [SubFrame] Optional Eager Prefill Aux Queue (MAGNETO_Q4_PF_AUX_QUEUE=1)
+// & Persistent Planar SP2 Prefill Orchestration (MAGNETO_Q4_PF_SP2=1)
+// ============================================================================
+Status Qwen4Graph::init_pf_aux_queues() {
+    if (!q4_pf_aux_queue_enabled()) return Status::Ok();
+    for (uint32_t r = 0u; r < opts_.tp; ++r) {
+        auto aux = k_p2p::p2p_create_nonblocking_stream(devices_[r]->caps().device_id);
+        if (!aux) continue;  // best-effort (HIP-off or stream creation fallback stays on compute_stream)
+        std::unique_ptr<HipEvent> ev_r, ev_d;
+        if (!stream(r).create_event(false, &ev_r).ok() || !stream(r).create_event(false, &ev_d).ok()) continue;
+        pf_aux_q_[r].stream   = std::move(aux);
+        pf_aux_q_[r].ev_ready = std::move(ev_r);
+        pf_aux_q_[r].ev_done  = std::move(ev_d);
+    }
+    return Status::Ok();
+}
+
+bool Qwen4Graph::pf_aux_queue_active(uint32_t r, uint32_t M) const noexcept {
+    return r < pf_aux_q_.size() && pf_aux_q_[r].valid() &&
+           q4_pf_aux_queue_eligible(M, stream(r).is_capturing(), q4_pf_aux_queue_enabled());
+}
+
+Status Qwen4Graph::sp2_activate_chunk(uint32_t T, uint32_t last_ple_layer) {
+    if (opts_.tp != 2u || T < kSp2MinRows) return Status::Ok();
+    const uint64_t C2 = uint64_t(C_) * 2u;
+    const uint64_t I4 = uint64_t(hc_) * 4u;
+    const float    eps = float(cfg_.rms_norm_eps);
+    // Flush any pre-PLE deferred write before entering persistent planar mode.
+    Q4_TRY(for_each_rank([&](uint32_t r) { return hc_flush_deferred(this, r, stream(r), ws_[r].h, ws_[r].inj, H_, hc_); }));
+    Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+        const Sp2Partition p = make_sp2_partition(T, opts_.tp, r, true, kSp2MinRows, last_ple_layer);
+        tl_hc_fuse.sp2.plan[r] = p;
+        RankWs&    w = ws_[r];
+        DeviceView h_loc = w.h.slice(uint64_t(p.local_off) * C2, uint64_t(p.local_rows) * C2);
+        Q4_TRY(launch_hc_interleaved_to_planar_sp2(stream(r), h_loc, w.sp2_h_planar, w.sp2_rinv, p.local_rows,
+                                                   p.half_cap, eps));
+        const uint64_t inj_bytes = uint64_t(p.local_rows) * I4;
+        return stream(r).copy_d2d_async(w.inj.slice(uint64_t(p.local_off) * I4, inj_bytes),
+                                        w.sp2_inj.slice(0u, inj_bytes), inj_bytes);
+    }));
+    tl_hc_fuse.sp2.owner          = this;
+    tl_hc_fuse.sp2.active         = true;
+    tl_hc_fuse.sp2.has_pending_rs = false;
+    tl_hc_fuse.sp2.T              = T;
+    tl_hc_fuse.sp2.mixed_ready    = {false, false};
+    return Status::Ok();
+}
+
+Status Qwen4Graph::sp2_rs_and_collapse(uint32_t T, const HcWeights& hw_r0, const HcWeights& hw_r1, bool has_pending_rs,
+                                       bool rs_from_moe, bool round_bf16, bool want_inj_out, bool do_ag) {
+    const uint64_t H2  = uint64_t(H_) * 2u;
+    const uint64_t H4  = uint64_t(H_) * 4u;
+    const float    eps = float(cfg_.rms_norm_eps);
+    const auto&    p0  = tl_hc_fuse.sp2.plan[0];
+    const auto&    p1  = tl_hc_fuse.sp2.plan[1];
+    const uint64_t max_rs_elems = uint64_t(p0.half_cap) * H_;
+    const bool     use_i8_wire  = p2p_prefill_wire_bf16_enabled() && ((H_ & 63u) == 0u);
+    const k_p2p::P2PSfWire rs_wire = use_i8_wire ? k_p2p::P2PSfWire::INT8_G64 : k_p2p::P2PSfWire::BF16;
+
+    // 1. Reduce-Scatter of pending partial (half the wire volume of AllReduce).
+    if (has_pending_rs) {
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            RankWs&             w   = ws_[r];
+            const DeviceView    src = rs_from_moe ? rows_of(w.m_routed, T, H4) : rows_of(w.y_part, T, H4);
+            k_p2p::P2PSingleFlagPushArgs pa{};
+            pa.input      = src.slice(uint64_t(p.peer_off) * H4, uint64_t(p.peer_rows) * H4);
+            pa.num_elems  = uint64_t(p.peer_rows) * H_;
+            pa.wire       = rs_wire;
+            pa.in_is_bf16 = false;
+            return k_p2p::launch_p2p_sf_push_signal(stream(r), p2p_state(r, max_rs_elems), pa);
+        }));
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            RankWs&             w   = ws_[r];
+            const DeviceView    src = rs_from_moe ? rows_of(w.m_routed, T, H4) : rows_of(w.y_part, T, H4);
+            k_p2p::P2PSingleFlagReduceArgs ra{};
+            ra.local_in    = src.slice(uint64_t(p.local_off) * H4, uint64_t(p.local_rows) * H4);
+            ra.output      = w.sp2_y_local.slice(0u, uint64_t(p.local_rows) * (round_bf16 ? H2 : H4));
+            ra.num_elems   = uint64_t(p.local_rows) * H_;
+            ra.wire        = rs_wire;
+            ra.out_bf16    = round_bf16;
+            ra.local_is_q8 = false;
+            return k_p2p::launch_p2p_sf_wait_reduce(stream(r), p2p_state(r, max_rs_elems), ra);
+        }));
+    }
+
+    // 2. Half-row planar HC collapse on each rank's local rows in MALL-hot 2048-row stripes.
+    //    When MAGNETO_Q4_PF_AUX_QUEUE=1 && T >= 8192 && !capturing && >= 2 stripes, overlap stripe work on aux queue.
+    Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+        const Sp2Partition& p  = (r == 0u) ? p0 : p1;
+        const HcWeights&    hw = (r == 0u) ? hw_r0 : hw_r1;
+        RankWs&             w  = ws_[r];
+        const DeviceView    x_loc = w.x.slice(uint64_t(p.local_off) * H2, uint64_t(p.local_rows) * H2);
+        const DeviceView    d_ws  = w.hc_ws.slice(0u, uint64_t(p.half_cap) * 256u * sizeof(float));
+        const Q4DType       y_dt  = round_bf16 ? Q4DType::BF16 : Q4DType::F32;
+        const DeviceView*   y_ptr = has_pending_rs ? &w.sp2_y_local : nullptr;
+        const DeviceView*   ii    = has_pending_rs ? &w.sp2_inj : nullptr;
+        const DeviceView*   io    = want_inj_out ? &w.sp2_inj : nullptr;
+        const uint32_t      ns    = sp2_num_stripes(p.local_rows, kSp2StripeRows);
+
+        if (ns >= 2u && pf_aux_queue_active(r, T)) {
+            uint32_t off0 = 0u, cnt0 = 0u;
+            sp2_stripe_range(p.local_rows, 0u, &off0, &cnt0, kSp2StripeRows);
+            if (has_pending_rs) {
+                Q4_TRY(launch_hc_planar_inject_rinv_sp2(stream(r), w.sp2_h_planar, w.sp2_y_local, y_dt, w.sp2_inj,
+                                                        w.sp2_rinv, off0, cnt0, p.half_cap, eps));
+            }
+            Q4_TRY(stream(r).record_event(*pf_aux_q_[r].ev_ready));
+            Q4_TRY(pf_aux_q_[r].stream->wait_event(*pf_aux_q_[r].ev_ready));
+            // Stripe 0 planar collapse runs on aux stream while remaining stripes' inject + collapse run on compute stream.
+            Q4_TRY(launch_hc_planar_collapse_sp2(*pf_aux_q_[r].stream, hw, w.sp2_h_planar, w.sp2_rinv, nullptr, y_dt,
+                                                 nullptr, io, x_loc, d_ws, off0, cnt0, p.half_cap, eps));
+            Q4_TRY(pf_aux_q_[r].stream->record_event(*pf_aux_q_[r].ev_done));
+            for (uint32_t si = 1u; si < ns; ++si) {
+                uint32_t off = 0u, cnt = 0u;
+                sp2_stripe_range(p.local_rows, si, &off, &cnt, kSp2StripeRows);
+                Q4_TRY(launch_hc_planar_collapse_sp2(stream(r), hw, w.sp2_h_planar, w.sp2_rinv, y_ptr, y_dt, ii, io,
+                                                     x_loc, d_ws, off, cnt, p.half_cap, eps));
+            }
+            return stream(r).wait_event(*pf_aux_q_[r].ev_done);
+        }
+
+        for (uint32_t si = 0u; si < ns; ++si) {
+            uint32_t off = 0u, cnt = 0u;
+            sp2_stripe_range(p.local_rows, si, &off, &cnt, kSp2StripeRows);
+            Q4_TRY(launch_hc_planar_collapse_sp2(stream(r), hw, w.sp2_h_planar, w.sp2_rinv, y_ptr, y_dt, ii, io, x_loc,
+                                                 d_ws, off, cnt, p.half_cap, eps));
+        }
+        return Status::Ok();
+    }));
+
+    // 3. AllGather ONLY `mixed` (x[M, 2048] BF16) via single-flag bulk P2P.
+    if (do_ag) {
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p = (r == 0u) ? p0 : p1;
+            k_p2p::P2PSingleFlagPushArgs pa{};
+            pa.input      = ws_[r].x.slice(uint64_t(p.local_off) * H2, uint64_t(p.local_rows) * H2);
+            pa.num_elems  = uint64_t(p.local_rows) * H_;
+            pa.wire       = k_p2p::P2PSfWire::BF16;
+            pa.in_is_bf16 = true;
+            return k_p2p::launch_p2p_sf_push_signal(stream(r), p2p_state(r, max_rs_elems), pa);
+        }));
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p = (r == 0u) ? p0 : p1;
+            k_p2p::P2PSingleFlagUnpackArgs ua{};
+            ua.dst       = ws_[r].x.slice(uint64_t(p.peer_off) * H2, uint64_t(p.peer_rows) * H2);
+            ua.num_elems = uint64_t(p.peer_rows) * H_;
+            ua.wire      = k_p2p::P2PSfWire::BF16;
+            return k_p2p::launch_p2p_sf_wait_unpack(stream(r), p2p_state(r, max_rs_elems), ua);
+        }));
+    }
+
+    tl_hc_fuse.sp2.has_pending_rs = false;
+    tl_hc_fuse.sp2.mixed_ready    = {true, true};
+    return Status::Ok();
+}
+
+Status Qwen4Graph::sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> logit_rows, bool want_hc_states) {
+    const uint64_t H2   = uint64_t(H_) * 2u;
+    const uint64_t H4   = uint64_t(H_) * 4u;
+    const uint64_t C2   = uint64_t(C_) * 2u;
+    const float    eps  = float(cfg_.rms_norm_eps);
+    const auto&    p0   = tl_hc_fuse.sp2.plan[0];
+    const auto&    p1   = tl_hc_fuse.sp2.plan[1];
+    const bool     pend = tl_hc_fuse.sp2.has_pending_rs;
+    const bool     from_moe   = tl_hc_fuse.sp2.rs_from_moe;
+    const bool     round_bf16 = tl_hc_fuse.sp2.rs_round_bf16;
+
+    // Fast path: final single-row logits handoff (row M - 1 owned by rank 1) -> transfers only 16 KiB!
+    if (!logit_rows.empty() &&
+        sp2_can_use_final_1row_handoff(p0, uint32_t(logit_rows.size()), logit_rows[0], want_hc_states)) {
+        const uint32_t last_row = T - 1u;
+        const auto&    st0      = p2p_state(0u, uint64_t(C_));
+        const auto&    st1      = p2p_state(1u, uint64_t(C_));
+        if (pend) {
+            // Symmetric 1-row Reduce-Scatter on row M - 1 (rank 0 pushes row M-1 to rank 1; rank 1 pushes dummy row 0).
+            Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+                const DeviceView src = from_moe ? rows_of(ws_[r].m_routed, T, H4) : rows_of(ws_[r].y_part, T, H4);
+                const uint32_t   row = (r == 0u) ? last_row : 0u;
+                k_p2p::P2PSingleFlagPushArgs pa{};
+                pa.input      = src.slice(uint64_t(row) * H4, H4);
+                pa.num_elems  = H_;
+                pa.wire       = k_p2p::P2PSfWire::F32;
+                pa.in_is_bf16 = false;
+                return k_p2p::launch_p2p_sf_push_signal(stream(r), r == 0u ? st0 : st1, pa);
+            }));
+            Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+                const DeviceView src = from_moe ? rows_of(ws_[r].m_routed, T, H4) : rows_of(ws_[r].y_part, T, H4);
+                const uint32_t   row = (r == 1u) ? last_row : 0u;
+                k_p2p::P2PSingleFlagReduceArgs ra{};
+                ra.local_in  = src.slice(uint64_t(row) * H4, H4);
+                ra.output    = ws_[r].sp2_y_local.slice(0u, round_bf16 ? H2 : H4);
+                ra.num_elems = H_;
+                ra.wire      = k_p2p::P2PSfWire::F32;
+                ra.out_bf16  = round_bf16;
+                return k_p2p::launch_p2p_sf_wait_reduce(stream(r), r == 0u ? st0 : st1, ra);
+            }));
+        }
+        // Rank 1 extracts & injects last_row from planar h_planar -> interleaved ws_[1].h[last_row].
+        Q4_TRY(devices_[1]->set_current());
+        const DeviceView y1    = ws_[1].sp2_y_local.slice(0u, round_bf16 ? H2 : H4);
+        const DeviceView inj1  = ws_[1].sp2_inj.slice(uint64_t(p1.last_row_local) * hc_ * 4u, uint64_t(hc_) * 4u);
+        const DeviceView dst1  = ws_[1].h.slice(uint64_t(last_row) * C2, C2);
+        Q4_TRY(launch_hc_planar_1row_final_sp2(stream(1), ws_[1].sp2_h_planar, pend ? &y1 : nullptr,
+                                               round_bf16 ? Q4DType::BF16 : Q4DType::F32, pend ? &inj1 : nullptr, dst1,
+                                               p1.last_row_local, p1.half_cap));
+        // Symmetric 1-row [1, 4, H] BF16 handoff: rank 1 -> rank 0 (`ws_[0].h[last_row]`).
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            k_p2p::P2PSingleFlagPushArgs pa{};
+            pa.input      = (r == 1u) ? ws_[1].h.slice(uint64_t(last_row) * C2, C2) : ws_[0].h.slice(0u, C2);
+            pa.num_elems  = C_;
+            pa.wire       = k_p2p::P2PSfWire::BF16;
+            pa.in_is_bf16 = true;
+            return k_p2p::launch_p2p_sf_push_signal(stream(r), r == 0u ? st0 : st1, pa);
+        }));
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            k_p2p::P2PSingleFlagUnpackArgs ua{};
+            ua.dst       = (r == 0u) ? ws_[0].h.slice(uint64_t(last_row) * C2, C2) : ws_[1].h_gather.slice(0u, C2);
+            ua.num_elems = C_;
+            ua.wire      = k_p2p::P2PSfWire::BF16;
+            return k_p2p::launch_p2p_sf_wait_unpack(stream(r), r == 0u ? st0 : st1, ua);
+        }));
+        tl_hc_fuse.sp2.has_pending_rs = false;
+        return Status::Ok();
+    }
+
+    // Intermediate prefill chunk (no logits, no hc_states): skip final RS and materialization completely.
+    if (logit_rows.empty() && !want_hc_states) {
+        tl_hc_fuse.sp2.has_pending_rs = false;
+        return Status::Ok();
+    }
+
+    // General path (want_hc_states or multi-row logits): materialize full interleaved `h` on both ranks.
+    if (pend) {
+        const uint64_t max_rs_elems = uint64_t(p0.half_cap) * H_;
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            const DeviceView    src = from_moe ? rows_of(ws_[r].m_routed, T, H4) : rows_of(ws_[r].y_part, T, H4);
+            k_p2p::P2PSingleFlagPushArgs pa{};
+            pa.input      = src.slice(uint64_t(p.peer_off) * H4, uint64_t(p.peer_rows) * H4);
+            pa.num_elems  = uint64_t(p.peer_rows) * H_;
+            pa.wire       = k_p2p::P2PSfWire::BF16;
+            pa.in_is_bf16 = false;
+            return k_p2p::launch_p2p_sf_push_signal(stream(r), p2p_state(r, max_rs_elems), pa);
+        }));
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            const DeviceView    src = from_moe ? rows_of(ws_[r].m_routed, T, H4) : rows_of(ws_[r].y_part, T, H4);
+            k_p2p::P2PSingleFlagReduceArgs ra{};
+            ra.local_in  = src.slice(uint64_t(p.local_off) * H4, uint64_t(p.local_rows) * H4);
+            ra.output    = ws_[r].sp2_y_local.slice(0u, uint64_t(p.local_rows) * (round_bf16 ? H2 : H4));
+            ra.num_elems = uint64_t(p.local_rows) * H_;
+            ra.wire      = k_p2p::P2PSfWire::BF16;
+            ra.out_bf16  = round_bf16;
+            Q4_TRY(k_p2p::launch_p2p_sf_wait_reduce(stream(r), p2p_state(r, max_rs_elems), ra));
+            return launch_hc_planar_inject_rinv_sp2(stream(r), ws_[r].sp2_h_planar, ws_[r].sp2_y_local,
+                                                    round_bf16 ? Q4DType::BF16 : Q4DType::F32, ws_[r].sp2_inj,
+                                                    ws_[r].sp2_rinv, 0u, p.local_rows, p.half_cap, eps);
+        }));
+    }
+    // Convert local planar -> interleaved `ws_[r].h[local_off..]` and AllGather in slot-sized chunks.
+    Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+        const Sp2Partition& p = (r == 0u) ? p0 : p1;
+        return launch_hc_planar_to_interleaved_sp2(stream(r), ws_[r].sp2_h_planar,
+                                                   ws_[r].h.slice(uint64_t(p.local_off) * C2, uint64_t(p.local_rows) * C2),
+                                                   p.local_rows, p.half_cap);
+    }));
+    const auto&    st_ag    = p2p_state(0u, uint64_t(T) * H_);
+    const uint32_t max_rows = std::max<uint32_t>(1u, uint32_t(st_ag.slot_bytes / C2));
+    for (uint32_t off = 0u; off < p0.half_cap; off += max_rows) {
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            const uint32_t      cnt = (off < p.local_rows) ? std::min<uint32_t>(max_rows, p.local_rows - off) : 0u;
+            k_p2p::P2PSingleFlagPushArgs pa{};
+            pa.input      = ws_[r].h.slice(uint64_t(p.local_off + off) * C2, uint64_t(cnt) * C2);
+            pa.num_elems  = uint64_t(cnt) * C_;
+            pa.wire       = k_p2p::P2PSfWire::BF16;
+            pa.in_is_bf16 = true;
+            // Always push at least 1 dummy row if one rank has 1 fewer row (odd M) so epochs stay in lockstep.
+            if (cnt == 0u) {
+                pa.input     = ws_[r].h.slice(0u, C2);
+                pa.num_elems = C_;
+            }
+            return k_p2p::launch_p2p_sf_push_signal(stream(r), p2p_state(r, uint64_t(T) * H_), pa);
+        }));
+        Q4_TRY(for_each_rank([&](uint32_t r) -> Status {
+            const Sp2Partition& p   = (r == 0u) ? p0 : p1;
+            const uint32_t      cnt = (off < p.peer_rows) ? std::min<uint32_t>(max_rows, p.peer_rows - off) : 0u;
+            k_p2p::P2PSingleFlagUnpackArgs ua{};
+            if (cnt > 0u) {
+                ua.dst       = ws_[r].h.slice(uint64_t(p.peer_off + off) * C2, uint64_t(cnt) * C2);
+                ua.num_elems = uint64_t(cnt) * C_;
+            } else {
+                ua.dst       = ws_[r].h_gather.slice(0u, C2);
+                ua.num_elems = C_;
+            }
+            ua.wire = k_p2p::P2PSfWire::BF16;
+            return k_p2p::launch_p2p_sf_wait_unpack(stream(r), p2p_state(r, uint64_t(T) * H_), ua);
+        }));
+    }
+    tl_hc_fuse.sp2.has_pending_rs = false;
     return Status::Ok();
 }
 

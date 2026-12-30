@@ -60,6 +60,7 @@
 
 #include "qwen4_kernels.hpp"
 #include "qwen4_router.hpp"  // [P28] Q4RouterDedupP22Moe / q4_router_dedup_p22_layout (pure C++20)
+#include "qwen4_subframe_sp_plan.hpp"  // [SubFrame] pure C++20 SP2 planner & opt-in flag helpers
 
 #include <cstdint>
 
@@ -1067,5 +1068,50 @@ Status   launch_hc_write_read_f_tokens_w10(HipStream& stream, const HcWeights& w
                                            Q4DType y_dtype, const DeviceView& inj, const DeviceView& x_out,
                                            const DeviceView& workspace, uint32_t full_tokens, uint32_t tok_offset,
                                            uint32_t tok_count, float eps = kQ4RmsEps);
+
+// =====================================================================================================================================
+// [SubFrame] Persistent Planar Sequence-Parallel (SP2) Prefill HC (MAGNETO_Q4_PF_SP2=1, opt-in default OFF)
+// =====================================================================================================================================
+// Separate from legacy PF_HC_SP_P17 / PF_HC_SP_P30 (both remain 100% untouched).
+// Each rank owns ONLY its local half of planar h_planar[4, half_cap, 2176] BF16 (plane stride = half_cap * 2176 + 256) and
+// local inj[local_rows, 4] F32 across the entire chunk, runs Reduce-Scatter before HC, runs zero-spill planar HC on half the
+// rows (2x less HC compute & memory traffic — benefits BOTH FITQ2 and EXL3!), and AllGathers ONLY mixed[M, 2048].
+bool     q4_pf_sp2_enabled() noexcept;                         // override / cached env (default OFF; exact "1" enables)
+void     qwen4_set_pf_sp2_override_for_test(int mode) noexcept;  // -1 = env / default, 0 = off, >0 = on
+int      qwen4_get_pf_sp2_override_for_test() noexcept;
+uint64_t qwen4_pf_sp2_launches_for_test() noexcept;
+void     qwen4_reset_pf_sp2_launches_for_test() noexcept;
+
+bool     hc_planar_sp2_supported(const HcWeights& w, uint32_t local_rows) noexcept;
+
+// Interleaved h[0..local_rows, 4, 2048] BF16 -> planar h_planar[4, half_cap, 2176] BF16 + r_inv[local_rows, 4] F32.
+Status   launch_hc_interleaved_to_planar_sp2(HipStream& stream, const DeviceView& h_interleaved,
+                                             const DeviceView& h_planar, const DeviceView& r_inv, uint32_t local_rows,
+                                             uint32_t half_cap, float eps = kQ4RmsEps);
+
+// Planar h_planar[4, half_cap, 2176] BF16 -> interleaved h[0..local_rows, 4, 2048] BF16.
+Status   launch_hc_planar_to_interleaved_sp2(HipStream& stream, const DeviceView& h_planar,
+                                             const DeviceView& h_interleaved, uint32_t local_rows, uint32_t half_cap);
+
+// In-place planar residual inject (h_planar += inj * y) + recompute r_inv for local rows [row_off, row_off + row_cnt).
+Status   launch_hc_planar_inject_rinv_sp2(HipStream& stream, const DeviceView& h_planar, const DeviceView& y_local,
+                                          Q4DType y_dtype, const DeviceView& inj_local, const DeviceView& r_inv,
+                                          uint32_t row_off, uint32_t row_cnt, uint32_t half_cap,
+                                          float eps = kQ4RmsEps);
+
+// Planar SP2 HC collapse on local rows [row_off, row_off + row_cnt): optional inject+rinv (when y_local != nullptr &&
+// inj_in != nullptr) -> INT8 WMMA planar down (+ exact F32 inj_out if non-null) -> INT8 WMMA planar up+mix -> x_local_out.
+// Works for BOTH FITQ2 and EXL3 (reads HcWeights::{norm_w, w_down_i8, w_down_s, w_up_i8, w_up_s, w_inj}).
+Status   launch_hc_planar_collapse_sp2(HipStream& stream, const HcWeights& w, const DeviceView& h_planar,
+                                       const DeviceView& r_inv, const DeviceView* y_local, Q4DType y_dtype,
+                                       const DeviceView* inj_in, const DeviceView* inj_out,
+                                       const DeviceView& x_local_out, const DeviceView& workspace, uint32_t row_off,
+                                       uint32_t row_cnt, uint32_t half_cap, float eps = kQ4RmsEps);
+
+// Final-layer 1-row logits handoff on last_row_owner (rank 1): extracts local_row from h_planar, optionally injects
+// y_last[1, 2048] * inj_last[1, 4], and writes interleaved h_row_out[1, 4, 2048] BF16 for exact 1-row final_hc mixer.
+Status   launch_hc_planar_1row_final_sp2(HipStream& stream, const DeviceView& h_planar, const DeviceView* y_last,
+                                         Q4DType y_dtype, const DeviceView* inj_last, const DeviceView& h_row_out,
+                                         uint32_t local_row, uint32_t half_cap);
 
 } // namespace magneto::qwen4

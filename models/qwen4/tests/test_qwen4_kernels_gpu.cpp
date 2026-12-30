@@ -10796,6 +10796,7 @@ void test_hc_int8_w32_12_8_property() {
 #include "test_p33_fitq_moe_dec.inc"
 #include "test_q4_w9_fitq2_gdn.inc"
 #include "test_q4_w10_prefill.inc"
+#include "test_q4_subframe_sp_gpu.inc"
 
 // ============================================================================
 // [Wave 8] Qwen4 GPU WHT-128 K8/V4 KV cache oracle (`--kv-dtype wht-q4`)
@@ -11550,6 +11551,7 @@ int main() {
     CHECK(qwen4_p33_fitq_moe_dec_gpu_test());
     CHECK(qwen4_q4_w10_prefill_gpu_test());
     CHECK(qwen4_w9_fitq2_gdn_gpu_test());
+    CHECK(qwen4_subframe_sp_gpu_test());
 
     // Enigma-labz 1-pass sampled QSA block top-k cutoff (`k_qsa_select_cutoff`): 0-bit-diff vs `k_qsa_select` across
     // uniform, peaked, heavy ties, all-equal (fallback), adversarial anti-sample (fallback), and L<=2051 exact-dense.

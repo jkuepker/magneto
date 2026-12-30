@@ -50,6 +50,7 @@
 #include "qwen4_gdn.hpp"      // [P25] tree descriptor + tree-mode launchers (pure C++)
 #include "qwen4_kernels.hpp"
 #include "qwen4_state.hpp"
+#include "qwen4_subframe_sp_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -895,6 +896,8 @@ private:
         // persistent
         DeviceView x_embed, h, x, inj, hc_ws, dense_sk_ws, router_w15_ws, hc_router_p28_ws, hc_quant_p30w2_ws, gdn_p28_ticket, y_part, y,
                    hc_states, h_gather, x_final, logits;
+        // [SubFrame] Optional SP2 planar prefill buffers (carved ONLY when MAGNETO_Q4_PF_SP2=1 && tp == 2).
+        DeviceView sp2_h_planar, sp2_rinv, sp2_inj, sp2_y_local, sp2_q_local;
     DeviceView tok_ids;                                    // I32 [max_T] view into `blob` (token ids section)
     // exact NVFP4 lm_head HeadScreen (built at startup when eligible) + on-device argmax outputs
     DeviceView hs_nv, hs_scales, hs_gs, hs_beta, hs_abits, hs_ws;
@@ -1005,6 +1008,12 @@ private:
                          Qwen4LayerViews* out);
     Status bf16_view(uint32_t r, const std::string& name, uint64_t min_elems, DeviceView* out);
     Status init_p2p();
+    Status init_pf_aux_queues();
+    bool   pf_aux_queue_active(uint32_t r, uint32_t M) const noexcept;
+    Status sp2_activate_chunk(uint32_t T, uint32_t last_ple_layer);
+    Status sp2_rs_and_collapse(uint32_t T, const HcWeights& hw_r0, const HcWeights& hw_r1, bool has_pending_rs,
+                               bool rs_from_moe, bool round_bf16, bool want_inj_out, bool do_ag);
+    Status sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> logit_rows, bool want_hc_states);
     Status carve_workspace(uint32_t r, DeviceView base, uint64_t* out_bytes);
     Status init_workspaces();
     Status init_state_pool();
@@ -1183,6 +1192,14 @@ private:
     // [P16-W11] layer-overlapped PLE H2D (eager prefill only; never inside a HipGraph)
     std::array<HipStream*, kQ4MaxTpRanks>                ple_streams_{};  // == devices_[r]->transfer_stream()
     std::array<std::unique_ptr<HipEvent>, kQ4MaxTpRanks> ple_events_{};
+    // [SubFrame] Optional eager prefill aux queue (MAGNETO_Q4_PF_AUX_QUEUE=1, gated M >= 8192, never captured).
+    struct PrefillAuxQueue {
+        std::unique_ptr<HipStream> stream;
+        std::unique_ptr<HipEvent>  ev_ready;
+        std::unique_ptr<HipEvent>  ev_done;
+        bool valid() const noexcept { return stream != nullptr && ev_ready != nullptr && ev_done != nullptr; }
+    };
+    std::array<PrefillAuxQueue, kQ4MaxTpRanks>           pf_aux_q_{};
     bool                       ple_pipe_pending_  = false;  // stage_sub_batch deferred the PLE gather + H2D
     bool                       ple_pipe_inflight_ = false;  // a pipe H2D may still read pin_ple_all (until sync_all)
     uint32_t                   ple_pipe_T_        = 0u;

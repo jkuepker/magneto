@@ -249,7 +249,9 @@ inline constexpr uint64_t kP2P1wgShardFlagsOffsetU64 = kP2PBulkPipeFlagsOffsetU6
 // [P30] bank 6 = pull-SDMA flags [READY, ACK] (64 B words, +128 B), appended LAST so every older offset is unchanged (every
 // user of kP2PFlagsBytes compares with >=; the flags buffer just grows by two lines).
 inline constexpr uint64_t kP2PPullFlagsOffsetU64 = kP2P1wgShardFlagsOffsetU64 + 2ULL * kP2P1wgMaxIndices * kP2PFlagStrideU64;
-inline constexpr uint64_t kP2PFlagsBytes          = (kP2PPullFlagsOffsetU64 + 2ULL * kP2PFlagStrideU64) * sizeof(uint64_t);
+// [SubFrame] bank 7 = single-flag bulk P2P flags [parity 0, parity 1] (64 B words, +128 B).
+inline constexpr uint64_t kP2PSfFlagsOffsetU64   = kP2PPullFlagsOffsetU64 + 2ULL * kP2PFlagStrideU64;
+inline constexpr uint64_t kP2PFlagsBytes         = (kP2PSfFlagsOffsetU64 + 2ULL * kP2PFlagStrideU64) * sizeof(uint64_t);
 // ctrl: seq[kP2PMaxBlocks] (512 B) | error word (256 B line) | seq1wg[kP2P1wgMaxIndices] (256 B line) | bulk line (256 B: word 0 =
 // mode-2 / 3 call counter, [P16-W8] u32 block-arrival counter at byte kP2PBulkArriveOffset) | [P16-W6 / W7] pipe line (256 B: word 0 = mode-4 call counter, u32 arrive[kP2PChunks] at byte kP2PPipeArriveOffset).
 inline constexpr uint64_t kP2PCtrlSeqBytes     = kP2PMaxBlocks * sizeof(uint64_t);       // 512 B
@@ -263,6 +265,12 @@ inline constexpr uint64_t kP2PCtrlBytes        = kP2PCtrlSeq1wgShardOffset + kP2
 // 4 B and the only other user of the line). kP2PCtrlBytes is UNCHANGED (test_p18_w4 static_asserts its value).
 inline constexpr uint64_t kP2PCtrlPullP30Offset = kP2PCtrlSeqBytes + 128u;
 static_assert(kP2PCtrlPullP30Offset + sizeof(uint64_t) <= kP2PCtrlSeq1wgOffset, "pull counter must stay inside the error line");
+// [SubFrame] single-flag bulk P2P epoch (u64 @ +64 B) and WG completion counter (u32 @ +192 B), each on its own 64 B line
+// inside the unused cache lines of the error-word 256 B region. kP2PCtrlBytes is UNCHANGED.
+inline constexpr uint64_t kP2PCtrlSfEpochOffset = kP2PCtrlSeqBytes + 64u;
+inline constexpr uint64_t kP2PCtrlSfDoneOffset  = kP2PCtrlSeqBytes + 192u;
+static_assert(kP2PCtrlSfEpochOffset + sizeof(uint64_t) <= kP2PCtrlPullP30Offset, "sf epoch fits before pull counter");
+static_assert(kP2PCtrlSfDoneOffset + sizeof(uint32_t) <= kP2PCtrlSeq1wgOffset, "sf done counter fits inside error line");
 // [P16-W7] byte offset (inside the pipe line) of the per-chunk u32 block-arrival counters of the fused mode-4 kernels.
 inline constexpr uint64_t kP2PPipeArriveOffset = 64;
 // [P16-W8] byte offset (inside the bulk line) of the u32 block-arrival counter of the fused mode-3 reduce + ack kernel.
@@ -320,9 +328,17 @@ struct P2PAllReduceState {
     DeviceBuffer mwg;
     DeviceView   peer_mwg;          // peer.mwg (P2P pointer)
     bool         mwg_connected = false;
+    // [SubFrame] single-flag bulk P2P receive ring ([2 parity][slot_bytes] fine-grained VRAM), physically disjoint from
+    // main-channel `recv[0..2*slot_bytes)` and 1wg/bulk/mwg channels so single-flag calls interleave freely with every
+    // other channel with ZERO data-slot parity aliasing. Allocated ONLY when opted in (`MAGNETO_Q4_P2P_SINGLE_FLAG=1`,
+    // `MAGNETO_Q4_PF_SP2=1`, test override, or `p2p_allreduce_alloc_sf_channel`); `sf_connected` is symmetric.
+    DeviceBuffer sf_recv;
+    DeviceView   peer_sf_recv;      // peer.sf_recv (P2P pointer)
+    bool         sf_connected = false;
 
     bool created() const noexcept { return recv.valid() && flags.valid() && ctrl.valid() && num_blocks > 0; }
     bool connected() const noexcept { return created() && peer_recv.valid() && peer_flags.valid(); }
+    bool sf_capable() const noexcept { return sf_recv.valid() && sf_recv.size() >= 2ULL * slot_bytes; }
     // This rank allocated the mode-2 buffers (recv bulk region + local_send).
     bool bulk_capable() const noexcept {
         return local_send.valid() && local_send.size() >= slot_bytes &&
@@ -1153,5 +1169,66 @@ uint64_t p2p_dec_mwg_p31_launches_for_test() noexcept;
 void     p2p_reset_dec_mwg_p31_launches_for_test() noexcept;
 // Exact dispatch decision of launch_p2p_allreduce_hc_write_norm(s, T): true iff it launches the mwg kernel.
 bool     p2p_hc_write_norm_uses_mwg_p31(const P2PAllReduceState& s, uint32_t num_tokens) noexcept;
+
+// ---- [SubFrame] MAGNETO_Q4_P2P_SINGLE_FLAG (opt-in default 0; exact "1" enables) ------------------------------------------------
+// Multi-WG bulk P2P push/reduce where every WG executes an AGENT-scope release fence + device-scope atomicAdd(done_counter, 1),
+// and ONLY the single last finishing WG resets done_counter to 0, executes ONE SYSTEM-scope release fence, and publishes ONE
+// peer flag (flags bank 7, parity = epoch & 1). The receiver does a relaxed spin-wait + ONE SYSTEM-scope acquire fence.
+// Uses a physically DISJOINT fine-grained receive ring (`sf_recv[2][slot_bytes]`), bank-7 flags, and dedicated sf_epoch/sf_done
+// words in ctrl, so single-flag calls interleave freely with main-channel / 1wg / bulk / pipe / mwg calls with ZERO slot aliasing.
+// Note on standalone bandwidth: when MAGNETO_Q4_P2P_SINGLE_FLAG=1 intercepts launch_p2p_allreduce_hc_write at T >= 256, it sends
+// BF16 wire (4096 B/token at H=2048) vs default mode-3 copy-engine INT8 wire (2112 B/token); benchmark A/B before enabling standalone.
+enum class P2PSfWire : uint8_t {
+    F32      = 0,  // exact F32 elements (4 B/elem)
+    BF16     = 1,  // exact BF16 elements (2 B/elem)
+    INT8_G64 = 2,  // per-64 symmetric INT8 + FP16 scale blob ([ne int8][ne/64 fp16], 1.03125 B/elem)
+};
+
+struct P2PSingleFlagPushArgs {
+    DeviceView input;                // local input [num_elems] (F32 unless in_is_bf16 == true; 16 B aligned)
+    DeviceView local_q_copy;         // optional (INT8_G64 only): local copy of own quantized blob for bit-symmetric reduce
+    uint64_t   num_elems  = 0;       // element count to push (multiple of 8 for BF16/F32; multiple of 64 for INT8_G64)
+    P2PSfWire  wire       = P2PSfWire::BF16;
+    bool       in_is_bf16 = false;   // true when `input` is already BF16 (e.g. SP2 AllGather of mixed)
+};
+
+struct P2PSingleFlagReduceArgs {
+    DeviceView local_in;             // local partial [num_elems] (F32, or INT8_G64 blob when local_is_q8 == true)
+    DeviceView output;               // [num_elems] F32 or BF16 (out_bf16); may alias local_in only if F32 == !out_bf16 & !local_is_q8
+    DeviceView residual;             // optional [num_elems] of output dtype
+    uint64_t   num_elems   = 0;
+    P2PSfWire  wire        = P2PSfWire::BF16;
+    bool       out_bf16    = false;
+    bool       local_is_q8 = false;  // true: local_in holds this rank's INT8_G64 blob -> rank0 == rank1 bit-exact
+};
+
+struct P2PSingleFlagUnpackArgs {
+    DeviceView dst;                  // [num_elems] BF16 destination for peer's pushed rows (16 B aligned)
+    uint64_t   num_elems = 0;
+    P2PSfWire  wire      = P2PSfWire::BF16;
+};
+
+bool     p2p_single_flag_enabled() noexcept;
+void     p2p_set_single_flag_override_for_test(int mode) noexcept;  // -1 = env / default (OFF), 0 = off, >0 = on
+int      p2p_get_single_flag_override_for_test() noexcept;
+uint64_t p2p_single_flag_launches_for_test() noexcept;
+void     p2p_reset_single_flag_launches_for_test() noexcept;
+
+// Allocates the disjoint single-flag receive ring (`sf_recv[2][slot_bytes]`) on `s` before `p2p_allreduce_connect`
+// (idempotent; non-fatal if caller ignores error and relies on symmetric `sf_connected`).
+Status p2p_allreduce_alloc_sf_channel(HipDevice& dev, P2PAllReduceState& s);
+
+// Single-flag P2P primitives (HipGraph-capturable; parity & epoch live in device memory; require `s.sf_connected`).
+Status launch_p2p_sf_push_signal(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagPushArgs& args);
+Status launch_p2p_sf_wait_reduce(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagReduceArgs& args);
+Status launch_p2p_sf_wait_unpack(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagUnpackArgs& args);
+
+// Convenience full AllReduce / AllReduce+hc_write using single-flag bulk push + wait/reduce.
+Status launch_p2p_single_flag_allreduce(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceArgs& args);
+Status launch_p2p_single_flag_allreduce_hc_write(HipStream& stream, const P2PAllReduceState& s,
+                                                 const P2PAllReduceHcWriteArgs& args);
+
+// Creates an isolated non-blocking HipStream bound to `device_id` (used by eager prefill aux queue; nullptr on HIP-off).
+std::unique_ptr<HipStream> p2p_create_nonblocking_stream(int32_t device_id);
 
 } // namespace magneto::k_p2p

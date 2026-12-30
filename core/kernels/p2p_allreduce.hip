@@ -726,6 +726,22 @@ bool has_mwg_channel(const P2PAllReduceState& s) noexcept {
            s.peer_mwg.size >= kP2PMwgBytes;
 }
 
+// [SubFrame] disjoint single-flag bulk P2P receive ring on BOTH ranks (symmetric decision).
+bool has_sf_channel(const P2PAllReduceState& s) noexcept {
+    const uint64_t need = 2ULL * s.slot_bytes;
+    return s.sf_connected && has_chunk_channel(s) && s.sf_recv.valid() && s.sf_recv.size() >= need &&
+           s.peer_sf_recv.valid() && s.peer_sf_recv.size >= need;
+}
+
+bool p2p_sf_channel_requested() noexcept {
+    if (p2p_single_flag_enabled()) return true;
+    static const bool sp2_env = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_SP2");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return sp2_env;
+}
+
 Status zero_sync_state(HipStream& stream, P2PAllReduceState& s) {
     if (Status st = stream.memset_async(s.flags.view(), 0u, s.flags.size()); !st.ok()) return st;
     if (Status st = stream.memset_async(s.ctrl.view(), 0u, s.ctrl.size()); !st.ok()) return st;
@@ -5397,9 +5413,20 @@ Status p2p_allreduce_create(HipDevice& dev, int32_t rank, uint64_t max_payload_b
         s.mwg.reset();
         (void)hipGetLastError();
     }
+    // [SubFrame] disjoint single-flag receive ring ([2][slot_bytes] fine-grained). Allocated ONLY when opted in
+    // (`MAGNETO_Q4_P2P_SINGLE_FLAG=1`, `MAGNETO_Q4_PF_SP2=1`, or test override); non-fatal on allocation failure.
+    if (p2p_sf_channel_requested()) {
+        if (!dev.alloc_finegrained(2u * slot, &s.sf_recv).ok()) {
+            s.sf_recv.reset();
+            (void)hipGetLastError();
+        }
+    }
 
     HipStream& stream = dev.compute_stream();
     if (Status st = stream.memset_async(s.recv.view(), 0u, s.recv.size()); !st.ok()) return st;
+    if (s.sf_recv.valid()) {
+        if (Status st = stream.memset_async(s.sf_recv.view(), 0u, s.sf_recv.size()); !st.ok()) return st;
+    }
     if (Status st = zero_sync_state(stream, s); !st.ok()) return st;
     if (Status st = stream.synchronize(); !st.ok()) return st;
 
@@ -5451,6 +5478,11 @@ Status p2p_allreduce_connect(P2PAllReduceState& a, P2PAllReduceState& b) {
     a.peer_mwg        = mwg_ok ? b.mwg.view() : DeviceView{};
     b.peer_mwg        = mwg_ok ? a.mwg.view() : DeviceView{};
     a.mwg_connected = b.mwg_connected = mwg_ok;
+    // [SubFrame] single-flag disjoint receive ring on BOTH ranks (symmetric decision).
+    const bool sf_ok = a.sf_capable() && b.sf_capable();
+    a.peer_sf_recv   = sf_ok ? b.sf_recv.view() : DeviceView{};
+    b.peer_sf_recv   = sf_ok ? a.sf_recv.view() : DeviceView{};
+    a.sf_connected = b.sf_connected = sf_ok;
     return Status::Ok();
 }
 
@@ -5464,6 +5496,9 @@ Status p2p_allreduce_connect_loopback(P2PAllReduceState& s) {
     // [P31] mwg sub-channel: the peer is this rank itself.
     s.mwg_connected = s.mwg.valid() && s.mwg.size() >= kP2PMwgBytes;
     s.peer_mwg      = s.mwg_connected ? s.mwg.view() : DeviceView{};
+    // [SubFrame] single-flag disjoint receive ring: the peer is this rank itself.
+    s.sf_connected  = s.sf_capable();
+    s.peer_sf_recv  = s.sf_connected ? s.sf_recv.view() : DeviceView{};
     return Status::Ok();
 }
 
@@ -5615,6 +5650,10 @@ Status launch_p2p_allreduce_hc_write(HipStream& stream, const P2PAllReduceState&
     //   the bulk channel -> copy-engine exact F32; [P18-W4] MAGNETO_Q4_P2P_VEC8_CHUNK_P18 -> chunked vec8 (main channel, one epoch,
     //   chunk flag bank 2); else the legacy wbf16 / vec8 / scalar main-channel kernel.
     const bool            capturing = stream_capturing(stream);
+    if (p2p_single_flag_enabled() && !a.recurrent && !capturing && a.num_tokens >= kP2PPrefillMinTokens &&
+        (a.hidden & 7u) == 0u && has_sf_channel(s)) {
+        return launch_p2p_single_flag_allreduce_hc_write(stream, s, a);
+    }
     const P2PHcWriteRoute route     = hc_write_route_impl(stream, s, a, capturing);
     if ((route == P2PHcWriteRoute::BulkF32 || route == P2PHcWriteRoute::Vec8Chunked) && p32_route_active() &&
         hc_write_route_impl(stream, s, a, capturing, /*allow_p32=*/false) == P2PHcWriteRoute::Vec8) {
@@ -6918,6 +6957,651 @@ bool p2p_hc_write_norm_uses_mwg_p31(const P2PAllReduceState& s, uint32_t num_tok
     const bool use_shard = (wg_per_tok == 2u) && p2p_1wg_mode() == 2 && p2p_1wg_shard_p18();
     const bool use_wide  = !use_shard && (wg_per_tok == 1u || wg_per_tok == 2u) && p2p_1wg_wide_p20();
     return mwg_p31_selected(s, num_tokens, wg_per_tok, use_shard, use_wide, p2p_p25_1wg_selected(use_shard, use_wide));
+}
+
+// ============================================================================
+// [SubFrame] Single System-Scope Release P2P Bulk Push (MAGNETO_Q4_P2P_SINGLE_FLAG=1)
+// ============================================================================
+namespace {
+
+std::atomic<int>      g_p2p_single_flag_override{-1};
+std::atomic<uint64_t> g_p2p_single_flag_launches{0u};
+
+constexpr uint32_t kSfThreads   = 256u;  // 8 x wave32
+constexpr uint32_t kSfMaxBlocks = 64u;   // <= 64 CUs -> max 512 waves (well below 2048 stall band)
+
+// Per-WG AGENT-scope release fence + LDS-only barrier (NO system flush per WG!).
+__device__ __forceinline__ void sf_release_agent_then_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
+}
+
+// Single SYSTEM-scope release fence executed ONLY by the last finishing WG.
+__device__ __forceinline__ void sf_release_system() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#else
+    __threadfence_system();
+#endif
+}
+
+struct P2PSfPushParams {
+    const uint8_t* in;
+    uint8_t*       peer_recv;
+    uint8_t*       local_q_copy;  // optional for INT8_G64
+    uint64_t*      peer_sf_flags; // bank 7 [parity 0, parity 1] (stride kP2PFlagStrideU64)
+    uint64_t*      sf_epoch;      // ctrl + kP2PCtrlSfEpochOffset
+    uint32_t*      sf_done;       // ctrl + kP2PCtrlSfDoneOffset
+    uint64_t       slot_bytes;
+    uint64_t       num_elems;
+};
+
+// Shared last-WG completion tail: agent fence + device atomicAdd -> ONLY last WG resets counter,
+// issues ONE system-scope release fence, advances sf_epoch, and publishes ONE peer flag.
+__device__ __forceinline__ void sf_last_wg_publish(const P2PSfPushParams& p, uint64_t ep, uint64_t parity) {
+    sf_release_agent_then_lds_barrier();
+    if (threadIdx.x == 0u) {
+        const uint32_t old = __hip_atomic_fetch_add(p.sf_done, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (old == gridDim.x - 1u) {
+            __hip_atomic_store(p.sf_done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            sf_release_system();
+            __hip_atomic_store(p.sf_epoch, ep, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            uint64_t* pf = p.peer_sf_flags + parity * kP2PFlagStrideU64;
+            __hip_atomic_store(pf, ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+// Push kernel: kWire == 0 (F32, 4 B/elem), 1 (BF16, 2 B/elem), 2 (INT8_G64, ne + ne/32 B).
+template <uint32_t kWire, bool kInBf16>
+__global__ __launch_bounds__(kSfThreads) void k_p2p_sf_push_signal(P2PSfPushParams p) {
+    const uint64_t ep     = __hip_atomic_load(p.sf_epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    const uint64_t parity = ep & 1u;
+    uint8_t*       dst    = p.peer_recv + parity * p.slot_bytes;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t nb     = gridDim.x;
+    const uint32_t b      = blockIdx.x;
+
+    if constexpr (kWire == 0u) {
+        // Exact F32 (4 B/elem) -> 16 B uint4 stores (4 floats / vec)
+        const uint64_t n_vec = p.num_elems >> 2;
+        const uint64_t beg   = (n_vec * b) / nb;
+        const uint64_t end   = (n_vec * (b + 1u)) / nb;
+        const uint4*   src   = reinterpret_cast<const uint4*>(p.in);
+        uint4*         d4    = reinterpret_cast<uint4*>(dst);
+        for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
+            d4[v] = src[v];
+        }
+    } else if constexpr (kWire == 1u) {
+        // BF16 wire (2 B/elem) -> 16 B uint4 stores (8 BF16 / vec)
+        const uint64_t n_vec = p.num_elems >> 3;
+        const uint64_t beg   = (n_vec * b) / nb;
+        const uint64_t end   = (n_vec * (b + 1u)) / nb;
+        uint4*         d4    = reinterpret_cast<uint4*>(dst);
+        if constexpr (kInBf16) {
+            const uint4* src = reinterpret_cast<const uint4*>(p.in);
+            for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
+                d4[v] = src[v];
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(p.in);
+            for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
+                const uint4 u0 = src[2u * v];
+                const uint4 u1 = src[2u * v + 1u];
+                const float f0 = __uint_as_float(u0.x);
+                const float f1 = __uint_as_float(u0.y);
+                const float f2 = __uint_as_float(u0.z);
+                const float f3 = __uint_as_float(u0.w);
+                const float f4 = __uint_as_float(u1.x);
+                const float f5 = __uint_as_float(u1.y);
+                const float f6 = __uint_as_float(u1.z);
+                const float f7 = __uint_as_float(u1.w);
+                uint4 o;
+                o.x   = f32_to_bf16_bits_rne(f0) | (f32_to_bf16_bits_rne(f1) << 16);
+                o.y   = f32_to_bf16_bits_rne(f2) | (f32_to_bf16_bits_rne(f3) << 16);
+                o.z   = f32_to_bf16_bits_rne(f4) | (f32_to_bf16_bits_rne(f5) << 16);
+                o.w   = f32_to_bf16_bits_rne(f6) | (f32_to_bf16_bits_rne(f7) << 16);
+                d4[v] = o;
+            }
+        }
+    } else {
+        // INT8 per-64 F16 scale blob: [ne int8][ne / 64 fp16]
+        const uint64_t ne    = p.num_elems;
+        const uint64_t G     = ne >> 6;
+        const uint64_t g0    = (G * b) / nb;
+        const uint64_t g1    = (G * (b + 1u)) / nb;
+        const uint32_t lane8 = tid & 7u;
+        const uint32_t sub   = tid >> 3;
+        const uint32_t nsubs = blockDim.x >> 3;
+        const uint4*   inl   = reinterpret_cast<const uint4*>(p.in);
+        for (uint64_t g = g0 + sub; g < g1; g += nsubs) {
+            const uint64_t v  = g * 8u + lane8;
+            uint4          u0, u1;
+            if constexpr (kInBf16) {
+                const uint4 b4 = inl[v];
+                u0             = make_uint4((b4.x & 0xFFFFu) << 16, b4.x & 0xFFFF0000u,
+                                            (b4.y & 0xFFFFu) << 16, b4.y & 0xFFFF0000u);
+                u1             = make_uint4((b4.z & 0xFFFFu) << 16, b4.z & 0xFFFF0000u,
+                                            (b4.w & 0xFFFFu) << 16, b4.w & 0xFFFF0000u);
+            } else {
+                u0 = inl[2u * v];
+                u1 = inl[2u * v + 1u];
+            }
+            uint32_t    sb = 0u;
+            const uint2 qw = q8_quant8(u0, u1, sb);
+            *reinterpret_cast<uint2*>(dst + v * 8u) = qw;
+            if (p.local_q_copy != nullptr) *reinterpret_cast<uint2*>(p.local_q_copy + v * 8u) = qw;
+            if (lane8 == 0u) {
+                *reinterpret_cast<uint16_t*>(dst + ne + g * 2u) = static_cast<uint16_t>(sb);
+                if (p.local_q_copy != nullptr) {
+                    *reinterpret_cast<uint16_t*>(p.local_q_copy + ne + g * 2u) = static_cast<uint16_t>(sb);
+                }
+            }
+        }
+    }
+
+    sf_last_wg_publish(p, ep, parity);
+}
+
+struct P2PSfWaitReduceParams {
+    const uint8_t* local_in;
+    const uint8_t* local_recv;
+    uint8_t*       out;
+    const uint8_t* res;
+    uint64_t*      local_sf_flags;
+    const uint64_t* sf_epoch;
+    uint32_t*      err;
+    uint64_t       slot_bytes;
+    uint64_t       num_elems;
+    uint64_t       spin_limit;
+    uint32_t       spin_sleep;
+    uint32_t       rank;
+};
+
+// Receiver helper: thread 0 relaxed spin-wait + LDS broadcast + single SYSTEM acquire per wave.
+__device__ __forceinline__ bool sf_wait_flag_block(uint64_t* local_sf_flags, uint64_t ep, uint64_t spin_limit,
+                                                   uint32_t spin_sleep, uint32_t* err, uint32_t& s_ok) {
+    const uint64_t parity = ep & 1u;
+    uint64_t*      lflag  = local_sf_flags + parity * kP2PFlagStrideU64;
+    if (threadIdx.x == 0u) {
+        s_ok = p2p_spin_flag(lflag, ep, spin_limit, spin_sleep, err) ? 1u : 0u;
+    }
+    p2p_lds_barrier();
+    if (s_ok == 0u) return false;
+    p2p_acquire_observed_flag(lflag, ep, threadIdx.x >> 5);
+    return true;
+}
+
+template <uint32_t kWire, bool kOutBf16, bool kHasRes, bool kLocalIsQ8>
+__global__ __launch_bounds__(kSfThreads) void k_p2p_sf_wait_reduce(P2PSfWaitReduceParams p) {
+    __shared__ uint32_t s_ok;
+    const uint64_t ep = __hip_atomic_load(const_cast<uint64_t*>(p.sf_epoch), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (!sf_wait_flag_block(p.local_sf_flags, ep, p.spin_limit, p.spin_sleep, p.err, s_ok)) return;
+
+    const uint64_t parity = ep & 1u;
+    const uint8_t* recvl  = p.local_recv + parity * p.slot_bytes;
+    const bool     r0     = (p.rank == 0u);
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t nb     = gridDim.x;
+    const uint32_t b      = blockIdx.x;
+
+    if constexpr (kWire == 2u) {
+        // INT8_G64 wire
+        const uint64_t ne    = p.num_elems;
+        const uint64_t G     = ne >> 6;
+        const uint64_t g0    = (G * b) / nb;
+        const uint64_t g1    = (G * (b + 1u)) / nb;
+        const uint32_t lane8 = tid & 7u;
+        const uint32_t sub   = tid >> 3;
+        const uint32_t nsubs = blockDim.x >> 3;
+        for (uint64_t g = g0 + sub; g < g1; g += nsubs) {
+            const uint64_t v = g * 8u + lane8;
+            float          a[8], c[8], y[8];
+            if constexpr (kLocalIsQ8) {
+                q8_dequant8_g(p.local_in, ne, v, true, a);
+            } else {
+                load_f32<false, 8u>(p.local_in, v, a);
+            }
+            q8_dequant8_g(recvl, ne, v, true, c);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                y[j] = (r0 ? a[j] : c[j]) + (r0 ? c[j] : a[j]);
+            }
+            if constexpr (kHasRes) {
+                float rv[8];
+                load_f32<kOutBf16, 8u>(p.res, v, rv);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) y[j] += rv[j];
+            }
+            store_f32<kOutBf16, 8u>(p.out, v, y);
+        }
+    } else {
+        // F32 (kWire == 0) or BF16 (kWire == 1) wire, 8 elements per vector
+        constexpr bool kWireBf16 = (kWire == 1u);
+        const uint64_t n_vec     = p.num_elems >> 3;
+        const uint64_t beg       = (n_vec * b) / nb;
+        const uint64_t end       = (n_vec * (b + 1u)) / nb;
+        for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
+            float a[8], c[8], y[8];
+            load_f32<false, 8u>(p.local_in, v, a);
+            if constexpr (kWireBf16) {
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) a[j] = bf16_bits_to_f32(f32_to_bf16_bits_rne(a[j]));
+            }
+            load_f32<kWireBf16, 8u>(recvl, v, c);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                y[j] = (r0 ? a[j] : c[j]) + (r0 ? c[j] : a[j]);
+            }
+            if constexpr (kHasRes) {
+                float rv[8];
+                load_f32<kOutBf16, 8u>(p.res, v, rv);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) y[j] += rv[j];
+            }
+            store_f32<kOutBf16, 8u>(p.out, v, y);
+        }
+    }
+}
+
+template <uint32_t kWire>
+__global__ __launch_bounds__(kSfThreads) void k_p2p_sf_wait_unpack(P2PSfWaitReduceParams p) {
+    __shared__ uint32_t s_ok;
+    const uint64_t ep = __hip_atomic_load(const_cast<uint64_t*>(p.sf_epoch), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (!sf_wait_flag_block(p.local_sf_flags, ep, p.spin_limit, p.spin_sleep, p.err, s_ok)) return;
+
+    const uint64_t parity = ep & 1u;
+    const uint8_t* recvl  = p.local_recv + parity * p.slot_bytes;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t nb     = gridDim.x;
+    const uint32_t b      = blockIdx.x;
+
+    if constexpr (kWire == 2u) {
+        const uint64_t ne    = p.num_elems;
+        const uint64_t G     = ne >> 6;
+        const uint64_t g0    = (G * b) / nb;
+        const uint64_t g1    = (G * (b + 1u)) / nb;
+        const uint32_t lane8 = tid & 7u;
+        const uint32_t sub   = tid >> 3;
+        const uint32_t nsubs = blockDim.x >> 3;
+        for (uint64_t g = g0 + sub; g < g1; g += nsubs) {
+            const uint64_t v = g * 8u + lane8;
+            float          c[8];
+            q8_dequant8_g(recvl, ne, v, true, c);
+            store_f32<true, 8u>(p.out, v, c);
+        }
+    } else {
+        // Direct BF16 copy (16 B = 8 BF16 per vector)
+        const uint64_t n_vec = p.num_elems >> 3;
+        const uint64_t beg   = (n_vec * b) / nb;
+        const uint64_t end   = (n_vec * (b + 1u)) / nb;
+        const uint4*   s4    = reinterpret_cast<const uint4*>(recvl);
+        uint4*         d4    = reinterpret_cast<uint4*>(p.out);
+        for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
+            d4[v] = s4[v];
+        }
+    }
+}
+
+struct P2PSfHcWriteParams {
+    P2PHcWriteParams base;
+    uint64_t*        local_sf_flags;
+    const uint64_t*  sf_epoch;
+};
+
+template <bool kWireBf16, bool kRoundBf16, bool kHc4, bool kHidden2048>
+__global__ __launch_bounds__(kSfThreads) void k_p2p_sf_wait_hc_write(P2PSfHcWriteParams q) {
+    __shared__ uint32_t s_ok;
+    const P2PHcWriteParams& p  = q.base;
+    const uint64_t          ep = __hip_atomic_load(const_cast<uint64_t*>(q.sf_epoch), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (!sf_wait_flag_block(q.local_sf_flags, ep, p.spin_limit, p.spin_sleep, p.err, s_ok)) return;
+
+    const uint64_t parity = ep & 1u;
+    const uint8_t* recvl  = p.local_recv + parity * p.slot_bytes;
+    const bool     r0     = (p.rank == 0u);
+    const uint64_t n_vec2 = p.n_vec >> 1;  // 8 elements per vec
+    const uint64_t beg    = (n_vec2 * blockIdx.x) / gridDim.x;
+    const uint64_t end    = (n_vec2 * (blockIdx.x + 1u)) / gridDim.x;
+    for (uint64_t v = beg + threadIdx.x; v < end; v += blockDim.x) {
+        float a[8], c[8], y[8];
+        load_f32<false, 8u>(reinterpret_cast<const uint8_t*>(p.in), v, a);
+        if constexpr (kWireBf16) {
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) a[j] = bf16_bits_to_f32(f32_to_bf16_bits_rne(a[j]));
+        }
+        load_f32<kWireBf16, 8u>(recvl, v, c);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            y[j] = (r0 ? a[j] : c[j]) + (r0 ? c[j] : a[j]);
+            if constexpr (kRoundBf16) y[j] = bf16_bits_to_f32(f32_to_bf16_bits_rne(y[j]));
+        }
+        hcw_apply_y<kHc4, kHidden2048>(p, v, y);
+    }
+}
+
+uint32_t sf_grid_blocks(uint64_t work_items) noexcept {
+    if (work_items == 0u) return 1u;
+    const uint64_t want = (work_items + 255u) / 256u;
+    return want > kSfMaxBlocks ? kSfMaxBlocks : (want < 1u ? 1u : static_cast<uint32_t>(want));
+}
+
+}  // namespace
+
+bool p2p_single_flag_enabled() noexcept {
+    const int ov = g_p2p_single_flag_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_P2P_SINGLE_FLAG");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return enabled;
+}
+
+void p2p_set_single_flag_override_for_test(int mode) noexcept {
+    g_p2p_single_flag_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int p2p_get_single_flag_override_for_test() noexcept {
+    return g_p2p_single_flag_override.load(std::memory_order_relaxed);
+}
+
+uint64_t p2p_single_flag_launches_for_test() noexcept {
+    return g_p2p_single_flag_launches.load(std::memory_order_relaxed);
+}
+
+void p2p_reset_single_flag_launches_for_test() noexcept {
+    g_p2p_single_flag_launches.store(0u, std::memory_order_relaxed);
+}
+
+std::unique_ptr<HipStream> p2p_create_nonblocking_stream(int32_t device_id) {
+    return P2POwnedStream::create(device_id);
+}
+
+Status p2p_allreduce_alloc_sf_channel(HipDevice& dev, P2PAllReduceState& s) {
+    if (!s.created()) return bad("alloc_sf_channel: state must be created first");
+    if (dev.caps().device_id != s.device_id) return bad("alloc_sf_channel: device mismatch");
+    if (s.sf_capable()) return Status::Ok();
+    if (Status st = dev.alloc_finegrained(2u * s.slot_bytes, &s.sf_recv); !st.ok()) {
+        s.sf_recv.reset();
+        (void)hipGetLastError();
+        return st;
+    }
+    HipStream& stream = dev.compute_stream();
+    if (Status st = stream.memset_async(s.sf_recv.view(), 0u, s.sf_recv.size()); !st.ok()) return st;
+    return stream.synchronize();
+}
+
+Status launch_p2p_sf_push_signal(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagPushArgs& a) {
+    if (!s.connected()) return bad("sf_push_signal: state is not created + connected");
+    if (!has_sf_channel(s)) return bad("sf_push_signal: single-flag channel not connected (disjoint sf_recv required)");
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) {
+        return bad("sf_push_signal: stream device != state device");
+    }
+    if (a.num_elems == 0u) return Status::Ok();
+    const uint64_t in_elem_b = a.in_is_bf16 ? 2u : 4u;
+    const uint64_t in_bytes  = a.num_elems * in_elem_b;
+    uint64_t       wire_bytes = 0u;
+    if (a.wire == P2PSfWire::F32) {
+        if (a.in_is_bf16) return bad("sf_push_signal: F32 wire requires F32 input");
+        if ((a.num_elems & 3u) != 0u) return bad("sf_push_signal: F32 wire requires num_elems % 4 == 0");
+        wire_bytes = a.num_elems * 4u;
+    } else if (a.wire == P2PSfWire::BF16) {
+        if ((a.num_elems & 7u) != 0u) return bad("sf_push_signal: BF16 wire requires num_elems % 8 == 0");
+        wire_bytes = a.num_elems * 2u;
+    } else {
+        if ((a.num_elems & 63u) != 0u) return bad("sf_push_signal: INT8_G64 wire requires num_elems % 64 == 0");
+        wire_bytes = a.num_elems + (a.num_elems >> 5);
+        if (a.local_q_copy.valid() && (a.local_q_copy.size < wire_bytes || !aligned16(a.local_q_copy.dev_ptr))) {
+            return bad("sf_push_signal: local_q_copy too small or unaligned");
+        }
+    }
+    if (wire_bytes > s.slot_bytes) return bad("sf_push_signal: payload exceeds slot_bytes");
+    if (!a.input.valid() || a.input.size < in_bytes || !aligned16(a.input.dev_ptr)) {
+        return bad("sf_push_signal: input invalid, too small, or unaligned");
+    }
+
+    auto* const ctrl_b = static_cast<uint8_t*>(s.ctrl.dev_ptr());
+    P2PSfPushParams prm{};
+    prm.in            = static_cast<const uint8_t*>(a.input.dev_ptr);
+    prm.peer_recv     = static_cast<uint8_t*>(s.peer_sf_recv.dev_ptr);
+    prm.local_q_copy  = a.local_q_copy.valid() ? static_cast<uint8_t*>(a.local_q_copy.dev_ptr) : nullptr;
+    prm.peer_sf_flags = static_cast<uint64_t*>(s.peer_flags.dev_ptr) + kP2PSfFlagsOffsetU64;
+    prm.sf_epoch      = reinterpret_cast<uint64_t*>(ctrl_b + kP2PCtrlSfEpochOffset);
+    prm.sf_done       = reinterpret_cast<uint32_t*>(ctrl_b + kP2PCtrlSfDoneOffset);
+    prm.slot_bytes    = s.slot_bytes;
+    prm.num_elems     = a.num_elems;
+
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    nb = sf_grid_blocks(a.wire == P2PSfWire::F32 ? (a.num_elems >> 2) : (a.num_elems >> 3));
+    if (a.wire == P2PSfWire::F32) {
+        hipLaunchKernelGGL((k_p2p_sf_push_signal<0u, false>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+    } else if (a.wire == P2PSfWire::BF16) {
+        if (a.in_is_bf16) {
+            hipLaunchKernelGGL((k_p2p_sf_push_signal<1u, true>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        } else {
+            hipLaunchKernelGGL((k_p2p_sf_push_signal<1u, false>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        }
+    } else {
+        if (a.in_is_bf16) {
+            hipLaunchKernelGGL((k_p2p_sf_push_signal<2u, true>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        } else {
+            hipLaunchKernelGGL((k_p2p_sf_push_signal<2u, false>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        }
+    }
+    const Status st = hip_err(hipGetLastError(), "launch_p2p_sf_push_signal");
+    if (st.ok()) g_p2p_single_flag_launches.fetch_add(1u, std::memory_order_relaxed);
+    return st;
+}
+
+Status launch_p2p_sf_wait_reduce(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagReduceArgs& a) {
+    if (!s.connected()) return bad("sf_wait_reduce: state is not created + connected");
+    if (!has_sf_channel(s)) return bad("sf_wait_reduce: single-flag channel not connected (disjoint sf_recv required)");
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) {
+        return bad("sf_wait_reduce: stream device != state device");
+    }
+    if (a.num_elems == 0u) return Status::Ok();
+    const bool     use_i8   = (a.wire == P2PSfWire::INT8_G64);
+    const uint64_t out_b    = a.out_bf16 ? 2u : 4u;
+    const uint64_t out_sz   = a.num_elems * out_b;
+    const uint64_t wire_sz  = use_i8 ? (a.num_elems + (a.num_elems >> 5))
+                                     : (a.wire == P2PSfWire::BF16 ? a.num_elems * 2u : a.num_elems * 4u);
+    const uint64_t local_sz = (use_i8 && a.local_is_q8) ? wire_sz : (a.num_elems * 4u);
+    if (use_i8 ? ((a.num_elems & 63u) != 0u) : ((a.num_elems & 7u) != 0u)) {
+        return bad("sf_wait_reduce: num_elems alignment requirement failed");
+    }
+    if (wire_sz > s.slot_bytes) return bad("sf_wait_reduce: wire payload exceeds slot_bytes");
+    if (!a.local_in.valid() || a.local_in.size < local_sz || !aligned16(a.local_in.dev_ptr)) {
+        return bad("sf_wait_reduce: local_in invalid");
+    }
+    if (!a.output.valid() || a.output.size < out_sz || !aligned16(a.output.dev_ptr)) {
+        return bad("sf_wait_reduce: output invalid");
+    }
+    const bool has_res = a.residual.valid();
+    if (has_res && (a.residual.size < out_sz || !aligned16(a.residual.dev_ptr))) {
+        return bad("sf_wait_reduce: residual invalid");
+    }
+
+    auto* const ctrl_b = static_cast<uint8_t*>(s.ctrl.dev_ptr());
+    P2PSfWaitReduceParams prm{};
+    prm.local_in       = static_cast<const uint8_t*>(a.local_in.dev_ptr);
+    prm.local_recv     = static_cast<const uint8_t*>(s.sf_recv.dev_ptr());
+    prm.out            = static_cast<uint8_t*>(a.output.dev_ptr);
+    prm.res            = has_res ? static_cast<const uint8_t*>(a.residual.dev_ptr) : nullptr;
+    prm.local_sf_flags = static_cast<uint64_t*>(s.flags.dev_ptr()) + kP2PSfFlagsOffsetU64;
+    prm.sf_epoch       = reinterpret_cast<const uint64_t*>(ctrl_b + kP2PCtrlSfEpochOffset);
+    prm.err            = reinterpret_cast<uint32_t*>(ctrl_b + kP2PCtrlSeqBytes);
+    prm.slot_bytes     = s.slot_bytes;
+    prm.num_elems      = a.num_elems;
+    prm.spin_limit     = s.spin_limit;
+    prm.spin_sleep     = p2p_spin_sleep();
+    prm.rank           = static_cast<uint32_t>(s.rank);
+
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    nb = sf_grid_blocks(a.num_elems >> 3);
+    auto disp = [&]<uint32_t kW, bool kQ8>() {
+        if (a.out_bf16) {
+            if (has_res) hipLaunchKernelGGL((k_p2p_sf_wait_reduce<kW, true, true, kQ8>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+            else         hipLaunchKernelGGL((k_p2p_sf_wait_reduce<kW, true, false, kQ8>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        } else {
+            if (has_res) hipLaunchKernelGGL((k_p2p_sf_wait_reduce<kW, false, true, kQ8>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+            else         hipLaunchKernelGGL((k_p2p_sf_wait_reduce<kW, false, false, kQ8>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        }
+    };
+    if (a.wire == P2PSfWire::F32) {
+        disp.template operator()<0u, false>();
+    } else if (a.wire == P2PSfWire::BF16) {
+        disp.template operator()<1u, false>();
+    } else if (a.local_is_q8) {
+        disp.template operator()<2u, true>();
+    } else {
+        disp.template operator()<2u, false>();
+    }
+    return hip_err(hipGetLastError(), "launch_p2p_sf_wait_reduce");
+}
+
+Status launch_p2p_sf_wait_unpack(HipStream& stream, const P2PAllReduceState& s, const P2PSingleFlagUnpackArgs& a) {
+    if (!s.connected()) return bad("sf_wait_unpack: state is not created + connected");
+    if (!has_sf_channel(s)) return bad("sf_wait_unpack: single-flag channel not connected (disjoint sf_recv required)");
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) {
+        return bad("sf_wait_unpack: stream device != state device");
+    }
+    if (a.num_elems == 0u) return Status::Ok();
+    if (a.wire == P2PSfWire::F32) return bad("sf_wait_unpack: only BF16 or INT8_G64 wire supported");
+    const bool     use_i8  = (a.wire == P2PSfWire::INT8_G64);
+    const uint64_t wire_sz = use_i8 ? (a.num_elems + (a.num_elems >> 5)) : (a.num_elems * 2u);
+    const uint64_t dst_sz  = a.num_elems * 2u;
+    if (use_i8 ? ((a.num_elems & 63u) != 0u) : ((a.num_elems & 7u) != 0u)) {
+        return bad("sf_wait_unpack: num_elems alignment requirement failed");
+    }
+    if (wire_sz > s.slot_bytes) return bad("sf_wait_unpack: wire payload exceeds slot_bytes");
+    if (!a.dst.valid() || a.dst.size < dst_sz || !aligned16(a.dst.dev_ptr)) {
+        return bad("sf_wait_unpack: dst invalid, too small, or unaligned");
+    }
+
+    auto* const ctrl_b = static_cast<uint8_t*>(s.ctrl.dev_ptr());
+    P2PSfWaitReduceParams prm{};
+    prm.local_recv     = static_cast<const uint8_t*>(s.sf_recv.dev_ptr());
+    prm.out            = static_cast<uint8_t*>(a.dst.dev_ptr);
+    prm.local_sf_flags = static_cast<uint64_t*>(s.flags.dev_ptr()) + kP2PSfFlagsOffsetU64;
+    prm.sf_epoch       = reinterpret_cast<const uint64_t*>(ctrl_b + kP2PCtrlSfEpochOffset);
+    prm.err            = reinterpret_cast<uint32_t*>(ctrl_b + kP2PCtrlSeqBytes);
+    prm.slot_bytes     = s.slot_bytes;
+    prm.num_elems      = a.num_elems;
+    prm.spin_limit     = s.spin_limit;
+    prm.spin_sleep     = p2p_spin_sleep();
+    prm.rank           = static_cast<uint32_t>(s.rank);
+
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    nb = sf_grid_blocks(a.num_elems >> 3);
+    if (use_i8) {
+        hipLaunchKernelGGL((k_p2p_sf_wait_unpack<2u>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+    } else {
+        hipLaunchKernelGGL((k_p2p_sf_wait_unpack<1u>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+    }
+    return hip_err(hipGetLastError(), "launch_p2p_sf_wait_unpack");
+}
+
+Status launch_p2p_single_flag_allreduce(HipStream& stream, const P2PAllReduceState& s, const P2PAllReduceArgs& a) {
+    if (a.num_elems == 0u) return Status::Ok();
+    if (a.in_dtype != P2PDType::F32 || (a.num_elems & 7u) != 0u) {
+        return launch_p2p_allreduce(stream, s, a);
+    }
+    P2PSingleFlagPushArgs pa{};
+    pa.input      = a.input;
+    pa.num_elems  = a.num_elems;
+    pa.wire       = (a.out_dtype == P2PDType::BF16) ? P2PSfWire::BF16 : P2PSfWire::F32;
+    pa.in_is_bf16 = false;
+    if (Status st = launch_p2p_sf_push_signal(stream, s, pa); !st.ok()) return st;
+
+    P2PSingleFlagReduceArgs ra{};
+    ra.local_in    = a.input;
+    ra.output      = a.output;
+    ra.residual    = a.residual;
+    ra.num_elems   = a.num_elems;
+    ra.wire        = pa.wire;
+    ra.out_bf16    = (a.out_dtype == P2PDType::BF16);
+    ra.local_is_q8 = false;
+    return launch_p2p_sf_wait_reduce(stream, s, ra);
+}
+
+Status launch_p2p_single_flag_allreduce_hc_write(HipStream& stream, const P2PAllReduceState& s,
+                                                 const P2PAllReduceHcWriteArgs& a) {
+    if (!s.connected()) return bad("sf_hc_write: state is not created + connected");
+    if (!has_sf_channel(s)) return bad("sf_hc_write: single-flag channel not connected (disjoint sf_recv required)");
+    if (stream.device_id() >= 0 && stream.device_id() != s.device_id) {
+        return bad("sf_hc_write: stream device != state device");
+    }
+    if (a.num_tokens == 0u) return Status::Ok();
+    if (a.hidden == 0u || (a.hidden & 7u) != 0u || a.hc == 0u) {
+        return bad("sf_hc_write: hidden must be non-zero multiple of 8 and hc > 0");
+    }
+    const uint64_t ne        = uint64_t(a.num_tokens) * a.hidden;
+    const bool     use_bf16  = a.wire_bf16;
+    const uint64_t wire_b    = ne * (use_bf16 ? 2u : 4u);
+    if (wire_b > s.slot_bytes) return bad("sf_hc_write: payload exceeds slot_bytes");
+    if (!a.input.valid() || a.input.size < ne * 4u || !a.h.valid() || a.h.size < ne * a.hc * 2u ||
+        !a.inj.valid() || a.inj.size < uint64_t(a.num_tokens) * a.hc * 4u) {
+        return bad("sf_hc_write: view too small");
+    }
+    if (!aligned16(a.input.dev_ptr) || !aligned16(a.h.dev_ptr) || !aligned16(a.inj.dev_ptr)) {
+        return bad("sf_hc_write: views must be 16 B aligned");
+    }
+
+    P2PSingleFlagPushArgs pa{};
+    pa.input      = a.input;
+    pa.num_elems  = ne;
+    pa.wire       = use_bf16 ? P2PSfWire::BF16 : P2PSfWire::F32;
+    pa.in_is_bf16 = false;
+    if (Status st = launch_p2p_sf_push_signal(stream, s, pa); !st.ok()) return st;
+
+    auto* const ctrl_b = static_cast<uint8_t*>(s.ctrl.dev_ptr());
+    P2PSfHcWriteParams prm{};
+    prm.base.in          = static_cast<const float*>(a.input.dev_ptr);
+    prm.base.h           = static_cast<uint16_t*>(a.h.dev_ptr);
+    prm.base.inj         = static_cast<const float*>(a.inj.dev_ptr);
+    prm.base.peer_recv   = static_cast<uint8_t*>(s.peer_sf_recv.dev_ptr);
+    prm.base.local_recv  = static_cast<const uint8_t*>(s.sf_recv.dev_ptr());
+    prm.base.peer_flags  = static_cast<uint64_t*>(s.peer_flags.dev_ptr);
+    prm.base.local_flags = static_cast<uint64_t*>(s.flags.dev_ptr());
+    prm.base.seq         = static_cast<uint64_t*>(s.ctrl.dev_ptr());
+    prm.base.err         = reinterpret_cast<uint32_t*>(ctrl_b + kP2PCtrlSeqBytes);
+    prm.base.slot_bytes  = s.slot_bytes;
+    prm.base.n_vec       = ne / 4u;
+    prm.base.spin_limit  = s.spin_limit;
+    prm.base.spin_sleep  = p2p_spin_sleep();
+    prm.base.rank        = static_cast<uint32_t>(s.rank);
+    prm.base.hidden      = a.hidden;
+    prm.base.hc          = a.hc;
+    prm.local_sf_flags   = static_cast<uint64_t*>(s.flags.dev_ptr()) + kP2PSfFlagsOffsetU64;
+    prm.sf_epoch         = reinterpret_cast<const uint64_t*>(ctrl_b + kP2PCtrlSfEpochOffset);
+
+    ScopedDevice      dev_guard(s.device_id);
+    const hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    nb = sf_grid_blocks(ne >> 3);
+    auto disp = [&]<bool kW, bool kR>() {
+        if (a.hc == 4u && a.hidden == 2048u) {
+            hipLaunchKernelGGL((k_p2p_sf_wait_hc_write<kW, kR, true, true>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        } else if (a.hc == 4u) {
+            hipLaunchKernelGGL((k_p2p_sf_wait_hc_write<kW, kR, true, false>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        } else {
+            hipLaunchKernelGGL((k_p2p_sf_wait_hc_write<kW, kR, false, false>), dim3(nb), dim3(kSfThreads), 0, hs, prm);
+        }
+    };
+    if (use_bf16) {
+        if (a.round_bf16) disp.template operator()<true, true>();
+        else              disp.template operator()<true, false>();
+    } else {
+        if (a.round_bf16) disp.template operator()<false, true>();
+        else              disp.template operator()<false, false>();
+    }
+    return hip_err(hipGetLastError(), "launch_p2p_single_flag_allreduce_hc_write");
 }
 
 } // namespace magneto::k_p2p

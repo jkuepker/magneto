@@ -22611,4 +22611,625 @@ Status launch_hc_read_quant1_p30w2(HipStream& stream, const HcWeights& w, const 
     return Status::Ok();
 }
 
+// =====================================================================================================================================
+// [SubFrame] Persistent Planar Sequence-Parallel (SP2) Prefill HC (MAGNETO_Q4_PF_SP2=1, opt-in default OFF)
+// =====================================================================================================================================
+namespace {
+
+std::atomic<int>      g_pf_sp2_override{-1};
+std::atomic<uint64_t> g_pf_sp2_launches{0u};
+
+// Convert interleaved h_in[0..local_rows, 4, 2048] BF16 -> planar h_planar[4, half_cap, 2176] BF16 + r_inv[local_rows, 4] F32.
+__global__ __launch_bounds__(kThreads) void k_hc_interleaved_to_planar_sp2(
+    const uint16_t* __restrict__ h_in, uint16_t* __restrict__ h_planar, float* __restrict__ r_inv, uint32_t local_rows,
+    uint64_t plane_stride, float eps) {
+    __shared__ float s_wave[8];
+    const uint32_t s   = blockIdx.x;  // 0..3
+    const uint32_t r   = blockIdx.y;  // 0..local_rows-1
+    const uint32_t tid = threadIdx.x;
+    if (s >= kSp2HcCount || r >= local_rows) return;
+
+    const uint32_t d0 = tid * 8u;
+    const uint4    rh = *reinterpret_cast<const uint4*>(h_in + (uint64_t(r) * kSp2HcCount + s) * kFH + d0);
+    *reinterpret_cast<uint4*>(h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + d0) = rh;
+
+    float ss = hc_acc_ss8(rh, 0.0f);
+    ss       = wave32_sum(ss);
+    if ((tid & 31u) == 0u) s_wave[tid >> 5] = ss;
+    q4_lds_barrier();
+    if (tid == 0u) {
+        const float tot = (s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) +
+                          (s_wave[4] + s_wave[5] + s_wave[6] + s_wave[7]);
+        r_inv[uint64_t(r) * kSp2HcCount + s] = rsqrtf(tot * (1.0f / float(kFH)) + eps);
+    }
+}
+
+// Convert planar h_planar[4, half_cap, 2176] BF16 -> interleaved h_out[0..local_rows, 4, 2048] BF16.
+__global__ __launch_bounds__(kThreads) void k_hc_planar_to_interleaved_sp2(
+    const uint16_t* __restrict__ h_planar, uint16_t* __restrict__ h_out, uint32_t local_rows, uint64_t plane_stride) {
+    const uint32_t s   = blockIdx.x;
+    const uint32_t r   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (s >= kSp2HcCount || r >= local_rows) return;
+    const uint32_t d0 = tid * 8u;
+    const uint4    rh = *reinterpret_cast<const uint4*>(
+        h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + d0);
+    *reinterpret_cast<uint4*>(h_out + (uint64_t(r) * kSp2HcCount + s) * kFH + d0) = rh;
+}
+
+// In-place planar inject (h_planar += inj * y) + recompute r_inv for local rows [row_off, row_off + row_cnt).
+template <bool kYBf16>
+__global__ __launch_bounds__(kThreads) void k_hc_planar_inject_rinv_sp2(
+    uint16_t* __restrict__ h_planar, const void* __restrict__ y_local, const float* __restrict__ inj_local,
+    float* __restrict__ r_inv, uint32_t row_off, uint32_t row_cnt, uint64_t plane_stride, float eps) {
+    __shared__ float s_wave[4][8];
+    const uint32_t loc_r = blockIdx.y;
+    if (loc_r >= row_cnt) return;
+    const uint32_t r   = row_off + loc_r;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t d0  = tid * 8u;
+
+    float4 y0, y1;
+    if constexpr (kYBf16) {
+        const uint4 yv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y_local) + uint64_t(r) * kFH + d0);
+        y0             = make_float4(bf_lo(yv.x), bf_hi(yv.x), bf_lo(yv.y), bf_hi(yv.y));
+        y1             = make_float4(bf_lo(yv.z), bf_hi(yv.z), bf_lo(yv.w), bf_hi(yv.w));
+    } else {
+        const float4* yp = reinterpret_cast<const float4*>(static_cast<const float*>(y_local) + uint64_t(r) * kFH + d0);
+        y0               = yp[0];
+        y1               = yp[1];
+    }
+
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const float ws     = inj_local[uint64_t(r) * 4u + s];
+        uint16_t*   hp_row = h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + d0;
+        const uint4 hv     = *reinterpret_cast<const uint4*>(hp_row);
+        const uint4 nh     = hc_write8(hv, ws, y0, y1);
+        *reinterpret_cast<uint4*>(hp_row) = nh;
+        float ss = hc_acc_ss8(nh, 0.0f);
+        ss       = wave32_sum(ss);
+        if ((tid & 31u) == 0u) s_wave[s][tid >> 5] = ss;
+    }
+    q4_lds_barrier();
+    if (tid < 4u) {
+        const float tot = (s_wave[tid][0] + s_wave[tid][1] + s_wave[tid][2] + s_wave[tid][3]) +
+                          (s_wave[tid][4] + s_wave[tid][5] + s_wave[tid][6] + s_wave[tid][7]);
+        r_inv[uint64_t(r) * 4u + tid] = rsqrtf(tot * (1.0f / float(kFH)) + eps);
+    }
+}
+
+// Planar INT8 WMMA down (+ exact F32 inj when kWithInj): BM = 32, BN = 256, BK = 128, 256 threads (8 waves).
+// Reads h_planar[s * plane_stride + r * 2176 + d] directly (MALL-hot), zero spills, LDS-only barriers.
+template <bool kWithInj>
+__global__ __launch_bounds__(kThreads) void k_hc_planar_down_wmma_i8_sp2(
+    const uint16_t* __restrict__ h_planar, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_down_i8,
+    const float* __restrict__ w_down_s, [[maybe_unused]] const uint16_t* __restrict__ w_inj,
+    const float* __restrict__ r_inv, float* __restrict__ d_out, [[maybe_unused]] float* __restrict__ inj_out,
+    uint32_t row_off, uint32_t row_cnt, uint64_t plane_stride) {
+    constexpr uint32_t kBM = 32u;
+    constexpr uint32_t kNT = 2u;  // 32 / 16
+    __shared__ float s_rinv[kBM][4];     //   512 B
+    __shared__ uint2 s_q[2][kBM][17];    // 8,704 B (136 B rows, conflict-free 8 B reads)
+    __shared__ float s_hsc[2][kBM];      //   256 B
+    static_assert(sizeof(s_rinv) + sizeof(s_q) + sizeof(s_hsc) <= 16384u, "SP2 planar down LDS <= 16 KiB");
+
+    const uint32_t loc_t0 = blockIdx.x * kBM;
+    if (loc_t0 >= row_cnt) return;  // block-uniform before any barrier
+    const uint32_t m_valid = (row_cnt - loc_t0) < kBM ? (row_cnt - loc_t0) : kBM;
+    const uint32_t t0      = row_off + loc_t0;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wid     = tid >> 5;
+    const uint32_t gq      = tid & 15u;  // 0..15 (16 lanes per token row across 128 K chunk)
+    const uint32_t tr      = tid >> 4;   // 0..15
+    const uint32_t h_hlf   = lane >> 4;
+    const uint32_t l_idx   = lane & 15u;
+
+    if (tid < kBM * 4u) {
+        const uint32_t tm = tid >> 2;
+        const uint32_t s  = tid & 3u;
+        s_rinv[tm][s]     = tm < m_valid ? r_inv[uint64_t(t0 + tm) * 4u + s] : 0.0f;
+    }
+    q4_lds_barrier();
+
+    const uint4 z4   = make_uint4(0u, 0u, 0u, 0u);
+    const v8f32 z8   = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    // Each of the 8 waves owns 2 contiguous 16-row W_down tiles: rows [wid*32 .. wid*32+31].
+    const uint32_t r_t0 = wid * 32u;
+    const uint32_t r_t1 = r_t0 + 16u;
+    const int8_t*  wd0  = w_down_i8 + uint64_t(r_t0 + l_idx) * kFK + h_hlf * 64u;
+    const int8_t*  wd1  = w_down_i8 + uint64_t(r_t1 + l_idx) * kFK + h_hlf * 64u;
+
+    v8f32 acc0[kNT], acc1[kNT];
+#pragma unroll
+    for (uint32_t t = 0u; t < kNT; ++t) {
+        acc0[t] = z8;
+        acc1[t] = z8;
+    }
+    [[maybe_unused]] float ia0[kNT] = {0.0f, 0.0f};
+    [[maybe_unused]] float ia1[kNT] = {0.0f, 0.0f};
+    [[maybe_unused]] float ia2[kNT] = {0.0f, 0.0f};
+    [[maybe_unused]] float ia3[kNT] = {0.0f, 0.0f};
+
+    auto stage_chunk = [&](uint32_t buf, uint32_t kb) __attribute__((always_inline)) {
+        const uint32_t s     = kb >> 11;        // kb / 2048 -> 0..3
+        const uint32_t c_off = (kb & 2047u) + gq * 8u;
+        const uint4    nw    = *reinterpret_cast<const uint4*>(norm_w + uint64_t(s) * kFH + c_off);
+        const uint16_t* hs   = h_planar + uint64_t(s) * plane_stride + c_off;
+        [[maybe_unused]] uint4 wi0, wi1, wi2, wi3;
+        if constexpr (kWithInj) {
+            const uint16_t* wip = w_inj + kb + gq * 8u;
+            wi0 = *reinterpret_cast<const uint4*>(wip);
+            wi1 = *reinterpret_cast<const uint4*>(wip + uint64_t(kFK));
+            wi2 = *reinterpret_cast<const uint4*>(wip + 2ull * kFK);
+            wi3 = *reinterpret_cast<const uint4*>(wip + 3ull * kFK);
+        }
+#pragma unroll
+        for (uint32_t pp = 0u; pp < kNT; ++pp) {
+            const uint32_t tm = pp * 16u + tr;
+            const uint4    hv = tm < m_valid
+                                    ? *reinterpret_cast<const uint4*>(hs + uint64_t(t0 + tm) * kSp2PlanarRowStride)
+                                    : z4;
+            float4 x0, x1;
+            hc_hn8(hv, nw, s_rinv[tm][s], x0, x1);
+            if constexpr (kWithInj) {
+                auto dot8_f32 = [](uint4 wv, float4 a, float4 b, float acc) __attribute__((always_inline)) {
+                    acc = fmaf(bf_lo(wv.x), a.x, acc);
+                    acc = fmaf(bf_hi(wv.x), a.y, acc);
+                    acc = fmaf(bf_lo(wv.y), a.z, acc);
+                    acc = fmaf(bf_hi(wv.y), a.w, acc);
+                    acc = fmaf(bf_lo(wv.z), b.x, acc);
+                    acc = fmaf(bf_hi(wv.z), b.y, acc);
+                    acc = fmaf(bf_lo(wv.w), b.z, acc);
+                    acc = fmaf(bf_hi(wv.w), b.w, acc);
+                    return acc;
+                };
+                ia0[pp] = dot8_f32(wi0, x0, x1, ia0[pp]);
+                ia1[pp] = dot8_f32(wi1, x0, x1, ia1[pp]);
+                ia2[pp] = dot8_f32(wi2, x0, x1, ia2[pp]);
+                ia3[pp] = dot8_f32(wi3, x0, x1, ia3[pp]);
+            }
+            float mx = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
+            mx       = fmaxf(mx, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
+            mx       = group16_max_w16(mx);
+            const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+            const uint32_t q0 = pack_i8x4_w16(x0.x, x0.y, x0.z, x0.w, inv);
+            const uint32_t q1 = pack_i8x4_w16(x1.x, x1.y, x1.z, x1.w, inv);
+            s_q[buf][tm][gq]  = make_uint2(q0, q1);
+            if (gq == 0u) s_hsc[buf][tm] = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+        }
+    };
+
+    auto mma_chunk = [&](uint32_t buf, uint32_t kb) __attribute__((always_inline)) {
+        v8i32_w16 d0[kNT], d1[kNT];
+#pragma unroll
+        for (uint32_t t = 0u; t < kNT; ++t) {
+            d0[t] = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+            d1[t] = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+        const uint4* wp0 = reinterpret_cast<const uint4*>(wd0 + kb);
+        const uint4* wp1 = reinterpret_cast<const uint4*>(wd1 + kb);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint4 w0 = wp0[i];
+            const uint4 w1 = wp1[i];
+            const uint2 a00 = make_uint2(w0.x, w0.y), a01 = make_uint2(w0.z, w0.w);
+            const uint2 a10 = make_uint2(w1.x, w1.y), a11 = make_uint2(w1.z, w1.w);
+            const uint32_t qk0 = h_hlf * 8u + i * 2u;
+            const uint32_t qk1 = qk0 + 1u;
+#pragma unroll
+            for (uint32_t t = 0u; t < kNT; ++t) {
+                const uint32_t row = t * 16u + l_idx;
+                const uint2    b0  = s_q[buf][row][qk0];
+                const uint2    b1  = s_q[buf][row][qk1];
+                d0[t]              = wmma_iu8_w16(a00, b0, d0[t]);
+                d0[t]              = wmma_iu8_w16(a01, b1, d0[t]);
+                d1[t]              = wmma_iu8_w16(a10, b0, d1[t]);
+                d1[t]              = wmma_iu8_w16(a11, b1, d1[t]);
+            }
+        }
+#pragma unroll
+        for (uint32_t t = 0u; t < kNT; ++t) {
+            const float sc = s_hsc[buf][t * 16u + l_idx];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                acc0[t][e] = fmaf(static_cast<float>(d0[t][e]), sc, acc0[t][e]);
+                acc1[t][e] = fmaf(static_cast<float>(d1[t][e]), sc, acc1[t][e]);
+            }
+        }
+    };
+
+    stage_chunk(0u, 0u);
+    q4_lds_barrier();
+#pragma unroll 1
+    for (uint32_t kb = 0u; kb < kFK; kb += 128u) {
+        const uint32_t cur = (kb >> 7) & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        if (kb + 128u < kFK) stage_chunk(nxt, kb + 128u);
+        mma_chunk(cur, kb);
+        if (kb + 128u < kFK) q4_lds_barrier();
+    }
+
+    // Epilogue: apply per-row W_down scale (store_silu8 applies * 0.25f + silu) and store d_out[t0 + tm, 256].
+    const float4 ws0a = *reinterpret_cast<const float4*>(w_down_s + r_t0 + h_hlf * 8u);
+    const float4 ws0b = *reinterpret_cast<const float4*>(w_down_s + r_t0 + h_hlf * 8u + 4u);
+    const float4 ws1a = *reinterpret_cast<const float4*>(w_down_s + r_t1 + h_hlf * 8u);
+    const float4 ws1b = *reinterpret_cast<const float4*>(w_down_s + r_t1 + h_hlf * 8u + 4u);
+    auto scale_silu = [](v8f32 a, float4 sa, float4 sb, float* dst) __attribute__((always_inline)) {
+        a[0] *= sa.x; a[1] *= sa.y; a[2] *= sa.z; a[3] *= sa.w;
+        a[4] *= sb.x; a[5] *= sb.y; a[6] *= sb.z; a[7] *= sb.w;
+        store_silu8(dst, a);
+    };
+#pragma unroll
+    for (uint32_t t = 0u; t < kNT; ++t) {
+        const uint32_t tm = t * 16u + l_idx;
+        if (tm < m_valid) {
+            float* dp = d_out + uint64_t(t0 + tm) * kSp2HcCount * 64u;
+            scale_silu(acc0[t], ws0a, ws0b, dp + r_t0 + h_hlf * 8u);
+            scale_silu(acc1[t], ws1a, ws1b, dp + r_t1 + h_hlf * 8u);
+        }
+    }
+
+    if constexpr (kWithInj) {
+        if (inj_out != nullptr) {
+#pragma unroll
+            for (uint32_t pp = 0u; pp < kNT; ++pp) {
+                const uint32_t tm = pp * 16u + tr;
+                auto           g16_sum = [](float v) __attribute__((always_inline)) {
+                    v = group8_sum(v);
+                    return v + __shfl_xor(v, 8, 32);
+                };
+                const float s0 = g16_sum(ia0[pp]);
+                const float s1 = g16_sum(ia1[pp]);
+                const float s2 = g16_sum(ia2[pp]);
+                const float s3 = g16_sum(ia3[pp]);
+                if (gq == 0u && tm < m_valid) {
+                    float* ip = inj_out + uint64_t(t0 + tm) * 4u;
+                    ip[0]     = 2.0f * sigmoid_f32(s0 * 0.25f);
+                    ip[1]     = 2.0f * sigmoid_f32(s1 * 0.25f);
+                    ip[2]     = 2.0f * sigmoid_f32(s2 * 0.25f);
+                    ip[3]     = 2.0f * sigmoid_f32(s3 * 0.25f);
+                }
+            }
+        }
+    }
+}
+
+// Planar INT8 WMMA up + mix: BM = 64, BN = 128, 256 threads (8 waves), reads h_planar directly.
+__global__ __launch_bounds__(kThreads) void k_hc_planar_up_mix_wmma_i8_sp2(
+    const uint16_t* __restrict__ h_planar, const uint16_t* __restrict__ norm_w, const int8_t* __restrict__ w_up_i8,
+    const float* __restrict__ w_up_s, const float* __restrict__ r_inv, const float* __restrict__ d,
+    uint16_t* __restrict__ x_local_out, uint32_t row_off, uint32_t row_cnt, uint64_t plane_stride) {
+    __shared__ float s_rinv[kBM64][4];
+    __shared__ __attribute__((aligned(16))) uint32_t s_dq[kBM64][66];
+    __shared__ float s_dsc[kBM64];
+    static_assert(sizeof(s_rinv) + sizeof(s_dq) + sizeof(s_dsc) <= 32768u, "SP2 planar up LDS footprint");
+
+    const uint32_t loc_t0 = blockIdx.y * kBM64;
+    if (loc_t0 >= row_cnt) return;
+    const uint32_t m_valid = (row_cnt - loc_t0) < kBM64 ? (row_cnt - loc_t0) : kBM64;
+    const uint32_t t0      = row_off + loc_t0;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wid     = tid >> 5;
+
+    {
+        const uint32_t tmr = tid >> 2;
+        const uint32_t sr  = tid & 3u;
+        s_rinv[tmr][sr]    = tmr < m_valid ? r_inv[uint64_t(t0 + tmr) * 4u + sr] : 0.0f;
+    }
+    {
+        const uint32_t gq = tid & 15u;
+        const uint32_t tr = tid >> 4;
+#pragma unroll
+        for (uint32_t pp = 0u; pp < 4u; ++pp) {
+            const uint32_t tm = pp * 16u + tr;
+            const bool     ok = tm < m_valid;
+            float4         a[4];
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                a[i] = ok ? *reinterpret_cast<const float4*>(d + uint64_t(t0 + tm) * 256u + i * 64u + gq * 4u)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            float mx = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a[i].x), fabsf(a[i].y)), fmaxf(fabsf(a[i].z), fabsf(a[i].w))));
+            }
+            mx = group16_max_w16(mx);
+            const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) s_dq[tm][i * 16u + gq] = pack_i8x4_w16(a[i].x, a[i].y, a[i].z, a[i].w, inv);
+            if (gq == 0u) s_dsc[tm] = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+        }
+    }
+    q4_lds_barrier();
+
+    const uint32_t h_hlf  = lane >> 4;
+    const uint32_t l_idx  = lane & 15u;
+    const uint32_t c_base = blockIdx.x * kFBC + wid * 16u;
+    const v8f32    z8     = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint4    z4     = make_uint4(0u, 0u, 0u, 0u);
+    const bool     ok0    = l_idx < m_valid;
+    const bool     ok1    = (16u + l_idx) < m_valid;
+    const bool     ok2    = (32u + l_idx) < m_valid;
+    const bool     ok3    = (48u + l_idx) < m_valid;
+    const bool     two1   = 16u < m_valid;
+    const bool     two2   = 32u < m_valid;
+    const bool     two3   = 48u < m_valid;
+
+    const int8_t* wrow_base = w_up_i8 + uint64_t(c_base + l_idx) * 256u + h_hlf * 128u;
+    const float*  ws_base   = w_up_s + c_base + h_hlf * 8u;
+    v8f32         out0 = z8, out1 = z8, out2 = z8, out3 = z8;
+
+    auto run_tile = [&](const uint4 (&wv)[8], const float4& sa, const float4& sb, uint32_t t) __attribute__((always_inline)) {
+        const uint32_t row = t * 16u + l_idx;
+        v8i32_w16      c   = v8i32_w16{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            c = wmma_iu8_w16(make_uint2(wv[i].x, wv[i].y), *reinterpret_cast<const uint2*>(&s_dq[row][h_hlf * 32u + i * 4u]), c);
+            c = wmma_iu8_w16(make_uint2(wv[i].z, wv[i].w),
+                             *reinterpret_cast<const uint2*>(&s_dq[row][h_hlf * 32u + i * 4u + 2u]), c);
+        }
+        const float dsc = s_dsc[row];
+        v8f32       u;
+        u[0] = static_cast<float>(c[0]) * (dsc * sa.x);
+        u[1] = static_cast<float>(c[1]) * (dsc * sa.y);
+        u[2] = static_cast<float>(c[2]) * (dsc * sa.z);
+        u[3] = static_cast<float>(c[3]) * (dsc * sa.w);
+        u[4] = static_cast<float>(c[4]) * (dsc * sb.x);
+        u[5] = static_cast<float>(c[5]) * (dsc * sb.y);
+        u[6] = static_cast<float>(c[6]) * (dsc * sb.z);
+        u[7] = static_cast<float>(c[7]) * (dsc * sb.w);
+        return u;
+    };
+
+#pragma unroll 1
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const int8_t* wrow = wrow_base + uint64_t(s) * kFH * 256u;
+        uint4         wv[8];
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) wv[i] = *reinterpret_cast<const uint4*>(wrow + i * 16u);
+        const float4 sa = *reinterpret_cast<const float4*>(ws_base + uint64_t(s) * kFH);
+        const float4 sb = *reinterpret_cast<const float4*>(ws_base + uint64_t(s) * kFH + 4u);
+        v8f32        u0 = run_tile(wv, sa, sb, 0u);
+        v8f32        u1 = z8, u2 = z8, u3 = z8;
+        if (two1) u1 = run_tile(wv, sa, sb, 1u);
+        if (two2) u2 = run_tile(wv, sa, sb, 2u);
+        if (two3) u3 = run_tile(wv, sa, sb, 3u);
+        q4_compiler_fence();
+        const uint4     nw  = *reinterpret_cast<const uint4*>(norm_w + uint64_t(s) * kFH + c_base + h_hlf * 8u);
+        const uint16_t* hp  = h_planar + uint64_t(s) * plane_stride + uint64_t(t0 + l_idx) * kSp2PlanarRowStride +
+                              c_base + h_hlf * 8u;
+        const uint4 hv0 = ok0 ? *reinterpret_cast<const uint4*>(hp) : z4;
+        const uint4 hv1 = ok1 ? *reinterpret_cast<const uint4*>(hp + 16ull * kSp2PlanarRowStride) : z4;
+        const uint4 hv2 = ok2 ? *reinterpret_cast<const uint4*>(hp + 32ull * kSp2PlanarRowStride) : z4;
+        const uint4 hv3 = ok3 ? *reinterpret_cast<const uint4*>(hp + 48ull * kSp2PlanarRowStride) : z4;
+        fold_up8(out0, u0, hv0, nw, s_rinv[l_idx][s]);
+        if (two1) fold_up8(out1, u1, hv1, nw, s_rinv[16u + l_idx][s]);
+        if (two2) fold_up8(out2, u2, hv2, nw, s_rinv[32u + l_idx][s]);
+        if (two3) fold_up8(out3, u3, hv3, nw, s_rinv[48u + l_idx][s]);
+        q4_compiler_fence();
+    }
+
+    up64_w10_store(x_local_out, out0, t0 + l_idx, c_base, h_hlf, ok0);
+    up64_w10_store(x_local_out, out1, t0 + 16u + l_idx, c_base, h_hlf, ok1);
+    up64_w10_store(x_local_out, out2, t0 + 32u + l_idx, c_base, h_hlf, ok2);
+    up64_w10_store(x_local_out, out3, t0 + 48u + l_idx, c_base, h_hlf, ok3);
+}
+
+// Single-row final handoff: extracts `local_row` from h_planar, optionally injects y_last * inj_last,
+// and writes interleaved h_row_out[1, 4, 2048] BF16.
+template <bool kInject, bool kYBf16>
+__global__ __launch_bounds__(kThreads) void k_hc_planar_1row_final_sp2(
+    const uint16_t* __restrict__ h_planar, [[maybe_unused]] const void* __restrict__ y_last,
+    [[maybe_unused]] const float* __restrict__ inj_last, uint16_t* __restrict__ h_row_out, uint32_t local_row,
+    uint64_t plane_stride) {
+    const uint32_t s   = blockIdx.x;  // 0..3
+    const uint32_t tid = threadIdx.x;
+    if (s >= kSp2HcCount) return;
+    const uint32_t d0 = tid * 8u;
+    const uint4    hv = *reinterpret_cast<const uint4*>(
+        h_planar + uint64_t(s) * plane_stride + uint64_t(local_row) * kSp2PlanarRowStride + d0);
+    uint4 out_v = hv;
+    if constexpr (kInject) {
+        float4 y0, y1;
+        if constexpr (kYBf16) {
+            const uint4 yv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y_last) + d0);
+            y0             = make_float4(bf_lo(yv.x), bf_hi(yv.x), bf_lo(yv.y), bf_hi(yv.y));
+            y1             = make_float4(bf_lo(yv.z), bf_hi(yv.z), bf_lo(yv.w), bf_hi(yv.w));
+        } else {
+            const float4* yp = reinterpret_cast<const float4*>(static_cast<const float*>(y_last) + d0);
+            y0               = yp[0];
+            y1               = yp[1];
+        }
+        out_v = hc_write8(hv, inj_last[s], y0, y1);
+    }
+    *reinterpret_cast<uint4*>(h_row_out + uint64_t(s) * kFH + d0) = out_v;
+}
+
+}  // namespace
+
+bool q4_pf_sp2_enabled() noexcept {
+    const int ov = g_pf_sp2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = q4_sf_parse_optin(std::getenv("MAGNETO_Q4_PF_SP2"));
+    return enabled;
+}
+
+void qwen4_set_pf_sp2_override_for_test(int mode) noexcept {
+    g_pf_sp2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int qwen4_get_pf_sp2_override_for_test() noexcept {
+    return g_pf_sp2_override.load(std::memory_order_relaxed);
+}
+
+uint64_t qwen4_pf_sp2_launches_for_test() noexcept {
+    return g_pf_sp2_launches.load(std::memory_order_relaxed);
+}
+
+void qwen4_reset_pf_sp2_launches_for_test() noexcept {
+    g_pf_sp2_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool hc_planar_sp2_supported(const HcWeights& w, uint32_t local_rows) noexcept {
+    return local_rows >= 1u && w.hidden == kSp2Hidden && w.hc == kSp2HcCount && w.lowrank == 256u &&
+           w.norm_w.valid() && w.w_down_i8.valid() && w.w_down_s.valid() && w.w_up_i8.valid() && w.w_up_s.valid() &&
+           aligned16(w.norm_w) && aligned16(w.w_down_i8) && aligned16(w.w_down_s) && aligned16(w.w_up_i8) &&
+           aligned16(w.w_up_s);
+}
+
+Status launch_hc_interleaved_to_planar_sp2(HipStream& stream, const DeviceView& h_interleaved,
+                                           const DeviceView& h_planar, const DeviceView& r_inv, uint32_t local_rows,
+                                           uint32_t half_cap, float eps) {
+    if (local_rows == 0u || local_rows > half_cap) return bad("sp2 interleaved_to_planar: bad local_rows / half_cap");
+    const uint64_t ps = sp2_planar_plane_stride(half_cap);
+    if (!h_interleaved.valid() || h_interleaved.size < uint64_t(local_rows) * kFK * 2u ||
+        !h_planar.valid() || h_planar.size < uint64_t(kSp2HcCount) * ps * 2u ||
+        !r_inv.valid() || r_inv.size < uint64_t(local_rows) * 4u * 4u) {
+        return bad("sp2 interleaved_to_planar: views too small");
+    }
+    const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    gy = detail::moe_grid_avoid_stall(local_rows, kSp2HcCount, kThreads / 32u);
+    hipLaunchKernelGGL(k_hc_interleaved_to_planar_sp2, dim3(kSp2HcCount, gy, 1u), dim3(kThreads), 0, st,
+                       static_cast<const uint16_t*>(h_interleaved.dev_ptr), static_cast<uint16_t*>(h_planar.dev_ptr),
+                       static_cast<float*>(r_inv.dev_ptr), local_rows, ps, eps);
+    return hip_err(hipGetLastError(), "launch_hc_interleaved_to_planar_sp2");
+}
+
+Status launch_hc_planar_to_interleaved_sp2(HipStream& stream, const DeviceView& h_planar,
+                                           const DeviceView& h_interleaved, uint32_t local_rows, uint32_t half_cap) {
+    if (local_rows == 0u || local_rows > half_cap) return bad("sp2 planar_to_interleaved: bad local_rows / half_cap");
+    const uint64_t ps = sp2_planar_plane_stride(half_cap);
+    if (!h_planar.valid() || h_planar.size < uint64_t(kSp2HcCount) * ps * 2u ||
+        !h_interleaved.valid() || h_interleaved.size < uint64_t(local_rows) * kFK * 2u) {
+        return bad("sp2 planar_to_interleaved: views too small");
+    }
+    const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    gy = detail::moe_grid_avoid_stall(local_rows, kSp2HcCount, kThreads / 32u);
+    hipLaunchKernelGGL(k_hc_planar_to_interleaved_sp2, dim3(kSp2HcCount, gy, 1u), dim3(kThreads), 0, st,
+                       static_cast<const uint16_t*>(h_planar.dev_ptr), static_cast<uint16_t*>(h_interleaved.dev_ptr),
+                       local_rows, ps);
+    return hip_err(hipGetLastError(), "launch_hc_planar_to_interleaved_sp2");
+}
+
+Status launch_hc_planar_inject_rinv_sp2(HipStream& stream, const DeviceView& h_planar, const DeviceView& y_local,
+                                        Q4DType y_dtype, const DeviceView& inj_local, const DeviceView& r_inv,
+                                        uint32_t row_off, uint32_t row_cnt, uint32_t half_cap, float eps) {
+    if (row_cnt == 0u || uint64_t(row_off) + row_cnt > half_cap) {
+        return bad("sp2 planar_inject_rinv: bad row range");
+    }
+    const uint64_t ps  = sp2_planar_plane_stride(half_cap);
+    const uint64_t yeb = (y_dtype == Q4DType::BF16) ? 2u : 4u;
+    if (!h_planar.valid() || h_planar.size < uint64_t(kSp2HcCount) * ps * 2u ||
+        !y_local.valid() || y_local.size < uint64_t(row_off + row_cnt) * kFH * yeb ||
+        !inj_local.valid() || inj_local.size < uint64_t(row_off + row_cnt) * 4u * 4u ||
+        !r_inv.valid() || r_inv.size < uint64_t(row_off + row_cnt) * 4u * 4u) {
+        return bad("sp2 planar_inject_rinv: views too small");
+    }
+    const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    gy = detail::moe_grid_avoid_stall(row_cnt, 1u, kThreads / 32u);
+    if (y_dtype == Q4DType::BF16) {
+        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<true>), dim3(1u, gy, 1u), dim3(kThreads), 0, st,
+                           static_cast<uint16_t*>(h_planar.dev_ptr), y_local.dev_ptr,
+                           static_cast<const float*>(inj_local.dev_ptr), static_cast<float*>(r_inv.dev_ptr),
+                           row_off, row_cnt, ps, eps);
+    } else {
+        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<false>), dim3(1u, gy, 1u), dim3(kThreads), 0, st,
+                           static_cast<uint16_t*>(h_planar.dev_ptr), y_local.dev_ptr,
+                           static_cast<const float*>(inj_local.dev_ptr), static_cast<float*>(r_inv.dev_ptr),
+                           row_off, row_cnt, ps, eps);
+    }
+    return hip_err(hipGetLastError(), "launch_hc_planar_inject_rinv_sp2");
+}
+
+Status launch_hc_planar_collapse_sp2(HipStream& stream, const HcWeights& w, const DeviceView& h_planar,
+                                     const DeviceView& r_inv, const DeviceView* y_local, Q4DType y_dtype,
+                                     const DeviceView* inj_in, const DeviceView* inj_out,
+                                     const DeviceView& x_local_out, const DeviceView& workspace, uint32_t row_off,
+                                     uint32_t row_cnt, uint32_t half_cap, float eps) {
+    if (!hc_planar_sp2_supported(w, row_cnt) || uint64_t(row_off) + row_cnt > half_cap) {
+        return bad("sp2 planar_collapse: unsupported weights or row range");
+    }
+    const uint64_t ps   = sp2_planar_plane_stride(half_cap);
+    const uint64_t d_sz = uint64_t(row_off + row_cnt) * 256u * sizeof(float);
+    if (!h_planar.valid() || h_planar.size < uint64_t(kSp2HcCount) * ps * 2u ||
+        !r_inv.valid() || r_inv.size < uint64_t(row_off + row_cnt) * 4u * 4u ||
+        !x_local_out.valid() || x_local_out.size < uint64_t(row_off + row_cnt) * kFH * 2u ||
+        !workspace.valid() || workspace.size < d_sz) {
+        return bad("sp2 planar_collapse: views / workspace too small");
+    }
+    const bool with_inj = (inj_out != nullptr && inj_out->valid());
+    if (with_inj && (!w.w_inj.valid() || !aligned16(w.w_inj) || inj_out->size < uint64_t(row_off + row_cnt) * 4u * 4u)) {
+        return bad("sp2 planar_collapse: invalid w_inj or inj_out");
+    }
+    if (y_local != nullptr && y_local->valid() && inj_in != nullptr && inj_in->valid()) {
+        Status st = launch_hc_planar_inject_rinv_sp2(stream, h_planar, *y_local, y_dtype, *inj_in, r_inv, row_off,
+                                                     row_cnt, half_cap, eps);
+        if (!st.ok()) return st;
+    }
+
+    const hipStream_t st     = static_cast<hipStream_t>(stream.native_handle());
+    const uint32_t    dn_gx  = detail::moe_grid_avoid_stall(1u, (row_cnt + 31u) / 32u, kWaves);
+    const uint32_t    up_gx  = kFH / kFBC;  // 16
+    const uint32_t    up_gy  = detail::moe_grid_avoid_stall(up_gx, (row_cnt + 63u) / 64u, kWaves);
+    if (with_inj) {
+        hipLaunchKernelGGL((k_hc_planar_down_wmma_i8_sp2<true>), dim3(dn_gx), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(h_planar.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                           static_cast<const int8_t*>(w.w_down_i8.dev_ptr), static_cast<const float*>(w.w_down_s.dev_ptr),
+                           static_cast<const uint16_t*>(w.w_inj.dev_ptr), static_cast<const float*>(r_inv.dev_ptr),
+                           static_cast<float*>(workspace.dev_ptr), static_cast<float*>(inj_out->dev_ptr), row_off,
+                           row_cnt, ps);
+    } else {
+        hipLaunchKernelGGL((k_hc_planar_down_wmma_i8_sp2<false>), dim3(dn_gx), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(h_planar.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                           static_cast<const int8_t*>(w.w_down_i8.dev_ptr), static_cast<const float*>(w.w_down_s.dev_ptr),
+                           nullptr, static_cast<const float*>(r_inv.dev_ptr), static_cast<float*>(workspace.dev_ptr),
+                           nullptr, row_off, row_cnt, ps);
+    }
+    if (Status s = hip_err(hipGetLastError(), "k_hc_planar_down_wmma_i8_sp2"); !s.ok()) return s;
+
+    hipLaunchKernelGGL(k_hc_planar_up_mix_wmma_i8_sp2, dim3(up_gx, up_gy, 1u), dim3(kThreads), 0, st,
+                       static_cast<const uint16_t*>(h_planar.dev_ptr), static_cast<const uint16_t*>(w.norm_w.dev_ptr),
+                       static_cast<const int8_t*>(w.w_up_i8.dev_ptr), static_cast<const float*>(w.w_up_s.dev_ptr),
+                       static_cast<const float*>(r_inv.dev_ptr), static_cast<const float*>(workspace.dev_ptr),
+                       static_cast<uint16_t*>(x_local_out.dev_ptr), row_off, row_cnt, ps);
+    const Status s = hip_err(hipGetLastError(), "k_hc_planar_up_mix_wmma_i8_sp2");
+    if (s.ok()) g_pf_sp2_launches.fetch_add(1u, std::memory_order_relaxed);
+    return s;
+}
+
+Status launch_hc_planar_1row_final_sp2(HipStream& stream, const DeviceView& h_planar, const DeviceView* y_last,
+                                       Q4DType y_dtype, const DeviceView* inj_last, const DeviceView& h_row_out,
+                                       uint32_t local_row, uint32_t half_cap) {
+    if (local_row >= half_cap) return bad("sp2 planar_1row_final: local_row >= half_cap");
+    const uint64_t ps = sp2_planar_plane_stride(half_cap);
+    if (!h_planar.valid() || h_planar.size < uint64_t(kSp2HcCount) * ps * 2u ||
+        !h_row_out.valid() || h_row_out.size < uint64_t(kFK) * 2u) {
+        return bad("sp2 planar_1row_final: views too small");
+    }
+    const bool        do_inj = (y_last != nullptr && y_last->valid() && inj_last != nullptr && inj_last->valid());
+    const hipStream_t st     = static_cast<hipStream_t>(stream.native_handle());
+    if (do_inj) {
+        if (y_dtype == Q4DType::BF16) {
+            hipLaunchKernelGGL((k_hc_planar_1row_final_sp2<true, true>), dim3(kSp2HcCount), dim3(kThreads), 0, st,
+                               static_cast<const uint16_t*>(h_planar.dev_ptr), y_last->dev_ptr,
+                               static_cast<const float*>(inj_last->dev_ptr), static_cast<uint16_t*>(h_row_out.dev_ptr),
+                               local_row, ps);
+        } else {
+            hipLaunchKernelGGL((k_hc_planar_1row_final_sp2<true, false>), dim3(kSp2HcCount), dim3(kThreads), 0, st,
+                               static_cast<const uint16_t*>(h_planar.dev_ptr), y_last->dev_ptr,
+                               static_cast<const float*>(inj_last->dev_ptr), static_cast<uint16_t*>(h_row_out.dev_ptr),
+                               local_row, ps);
+        }
+    } else {
+        hipLaunchKernelGGL((k_hc_planar_1row_final_sp2<false, false>), dim3(kSp2HcCount), dim3(kThreads), 0, st,
+                           static_cast<const uint16_t*>(h_planar.dev_ptr), nullptr, nullptr,
+                           static_cast<uint16_t*>(h_row_out.dev_ptr), local_row, ps);
+    }
+    return hip_err(hipGetLastError(), "launch_hc_planar_1row_final_sp2");
+}
+
 } // namespace magneto::qwen4

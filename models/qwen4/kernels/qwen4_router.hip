@@ -1440,4 +1440,390 @@ Status launch_q4_router_topk_dedup_p22(HipStream& stream, const DeviceView& x, c
     return s;
 }
 
+// ============================================================================
+// [SubFrame] 1-Term FP16 WMMA 64x256x32 + Wave32 DPP Top-8 Prefill Router
+// (MAGNETO_Q4_PF_ROUTER_WMMA=1, opt-in default OFF, bypassed when strict or M < 64)
+// ============================================================================
+namespace {
+
+std::atomic<int>      g_pf_router_wmma_override{-1};
+std::atomic<uint64_t> g_pf_router_wmma_launches{0u};
+
+constexpr int kPfRtBM      = 64;
+constexpr int kPfRtBN      = 256;
+constexpr int kPfRtEpiRows = 16;
+constexpr int kPfRtLogLd   = kPfRtBN + 4;  // 260 (4-float pad avoids bank conflicts)
+
+typedef _Float16 v8f16_rt __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int pf_rt_swiz32_c8(int r, int c8) { return r * 32 + ((c8 ^ (r & 3)) * 8); }
+
+__device__ __forceinline__ uint16_t pf_rt_f32_to_f16_bits(float v) {
+    const float    clamped = fminf(fmaxf(v, -65504.0f), 65504.0f);
+    const _Float16 h       = static_cast<_Float16>(clamped);
+    return __builtin_bit_cast(uint16_t, h);
+}
+
+// Scalar-only BF16x8 -> FP16x8 conversion (zero ext_vector_type element bit-cast inside #pragma unroll).
+__device__ __forceinline__ uint4 pf_rt_bf16x8_to_f16x8_u4(uint4 b) {
+    const uint32_t w0 = static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float((b.x & 0xFFFFu) << 16))) |
+                        (static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float(b.x & 0xFFFF0000u))) << 16);
+    const uint32_t w1 = static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float((b.y & 0xFFFFu) << 16))) |
+                        (static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float(b.y & 0xFFFF0000u))) << 16);
+    const uint32_t w2 = static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float((b.z & 0xFFFFu) << 16))) |
+                        (static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float(b.z & 0xFFFF0000u))) << 16);
+    const uint32_t w3 = static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float((b.w & 0xFFFFu) << 16))) |
+                        (static_cast<uint32_t>(pf_rt_f32_to_f16_bits(__uint_as_float(b.w & 0xFFFF0000u))) << 16);
+    return make_uint4(w0, w1, w2, w3);
+}
+
+__device__ __forceinline__ v8f32 pf_rt_wmma_f16(v8f16_rt a, v8f16_rt b, v8f32 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ void pf_rt_wave_argmax_f32(float& bv, int& bi) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    auto step = [&](auto xchg) {
+        const float ov = __uint_as_float(xchg(__float_as_uint(bv)));
+        const int   oi = static_cast<int>(xchg(static_cast<uint32_t>(bi)));
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    };
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true)); });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false));
+    });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false));
+    });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+    });
+#else
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float ov = __shfl_xor(bv, mask, 32);
+        const int   oi = __shfl_xor(bi, mask, 32);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+#endif
+}
+
+__device__ __forceinline__ float pf_rt_wave_sum_f32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    auto step = [&](auto xchg) { v += __uint_as_float(xchg(__float_as_uint(v))); };
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true)); });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false));
+    });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false));
+    });
+    step([](uint32_t u) {
+        return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+    });
+#else
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float pf_rt_wave_max_f32(float v) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v = fmaxf(v, __shfl_xor(v, mask, 32));
+    return v;
+}
+
+__global__ __launch_bounds__(256) void k_q4_pf_router_f16_wmma_64x256(const uint16_t* __restrict__ x,
+                                                                      const uint16_t* __restrict__ w,
+                                                                      int32_t* __restrict__ ids,
+                                                                      float* __restrict__ wts, uint32_t m,
+                                                                      uint32_t topk, uint32_t renorm) {
+    const int m0  = static_cast<int>(blockIdx.y) * kPfRtBM;
+    const int rem = static_cast<int>(m) - m0;
+    const int cnt = rem < kPfRtBM ? rem : kPfRtBM;
+    if (cnt <= 0) return;  // block-uniform (handles stall-avoidance padding blocks cleanly)
+
+    union StageMem {
+        struct {
+            uint16_t xs[kPfRtBM * 32];  // 4,096 B
+            uint16_t ws[kPfRtBN * 32];  // 16,384 B
+        } k;
+        float slog[kPfRtEpiRows][kPfRtLogLd];  // 16,640 B (< 20 KiB total!)
+    };
+    __shared__ __attribute__((aligned(16))) StageMem sm;
+    static_assert(sizeof(StageMem) <= 24576u, "PF FP16 WMMA router stays <= 24 KiB LDS (2+ WGs/CU)");
+
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+    const int wr    = wave >> 2;  // 0..1 (rows 0..31 / 32..63)
+    const int wc    = wave & 3;   // 0..3 (expert cols 0..63 / 64..127 / 128..191 / 192..255)
+    const int h     = lane >> 4;  // 0..1
+    const int c     = lane & 15;  // 0..15
+    const int r0    = tid >> 2;   // 0..63
+    const int c8    = tid & 3;    // 0..3 (each thread loads 8 elems = 16 B along K=32)
+    const int steps = static_cast<int>(kRouterK / 32u);
+
+    const int    r0_c = r0 < (cnt - 1) ? r0 : (cnt - 1);
+    const uint4* xsrc = reinterpret_cast<const uint4*>(
+                            x + static_cast<uint64_t>(m0 + r0_c) * kRouterK) +
+                        c8;
+
+    v8f32 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    uint4 rx{};
+    uint4 rw[4];
+    auto fetch = [&](int step) __attribute__((always_inline)) {
+        const int koff = step * 32 + c8 * 8;
+        rx             = xsrc[step * 4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint16_t* wp = w + static_cast<uint64_t>(r0 + 64 * q) * kRouterK + koff;
+            rw[q]              = *reinterpret_cast<const uint4*>(wp);
+        }
+    };
+    auto stash = [&]() __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(sm.k.xs + pf_rt_swiz32_c8(r0, c8)) = pf_rt_bf16x8_to_f16x8_u4(rx);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            *reinterpret_cast<uint4*>(sm.k.ws + pf_rt_swiz32_c8(r0 + 64 * q, c8)) = pf_rt_bf16x8_to_f16x8_u4(rw[q]);
+        }
+    };
+
+    const int arow = wr * 32 + c;
+    const int bcol = wc * 64 + c;
+    fetch(0);
+    stash();
+    q4_lds_barrier();
+
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        if (step + 1 < steps) fetch(step + 1);
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int      kc = ks * 2 + h;
+            const v8f16_rt a0 = *reinterpret_cast<const v8f16_rt*>(sm.k.xs + pf_rt_swiz32_c8(arow, kc));
+            const v8f16_rt a1 = *reinterpret_cast<const v8f16_rt*>(sm.k.xs + pf_rt_swiz32_c8(arow + 16, kc));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const v8f16_rt b0 = *reinterpret_cast<const v8f16_rt*>(sm.k.ws + pf_rt_swiz32_c8(bcol + 16 * j, kc));
+                acc[0][j]         = pf_rt_wmma_f16(a0, b0, acc[0][j]);
+                acc[1][j]         = pf_rt_wmma_f16(a1, b0, acc[1][j]);
+            }
+        }
+        if (step + 1 < steps) {
+            q4_lds_barrier();
+            stash();
+            q4_lds_barrier();
+        }
+    }
+
+    // 4-pass epilogue (16 rows per pass, 2 rows per wave): wave32 DPP top-k + softmax.
+    auto select_16 = [&](int rp) __attribute__((always_inline)) {
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int rloc = wave + 8 * p;
+            if (rp + rloc >= cnt) continue;
+            const uint64_t grow = static_cast<uint64_t>(m0 + rp + rloc);
+            float v0 = sm.slog[rloc][lane];
+            float v1 = sm.slog[rloc][lane + 32];
+            float v2 = sm.slog[rloc][lane + 64];
+            float v3 = sm.slog[rloc][lane + 96];
+            float v4 = sm.slog[rloc][lane + 128];
+            float v5 = sm.slog[rloc][lane + 160];
+            float v6 = sm.slog[rloc][lane + 192];
+            float v7 = sm.slog[rloc][lane + 224];
+
+            // Compute full softmax denominator only if renorm == 0 (when renorm != 0, Z cancels out).
+            float full_denom = 1.0f;
+            float max_all    = 0.0f;
+            if (renorm == 0u) {
+                float lm = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)), fmaxf(fmaxf(v4, v5), fmaxf(v6, v7)));
+                max_all  = pf_rt_wave_max_f32(lm);
+                const float ls = expf(v0 - max_all) + expf(v1 - max_all) + expf(v2 - max_all) + expf(v3 - max_all) +
+                                 expf(v4 - max_all) + expf(v5 - max_all) + expf(v6 - max_all) + expf(v7 - max_all);
+                full_denom = pf_rt_wave_sum_f32(ls);
+            }
+
+            float my_v = -__builtin_inff();
+            int   my_i = 0;
+#pragma unroll 1
+            for (int k = 0; k < static_cast<int>(topk); ++k) {
+                float bv = v0;
+                int   bi = lane;
+                auto  upd = [&](float val, int idx) __attribute__((always_inline)) {
+                    if (val > bv || (val == bv && idx < bi)) {
+                        bv = val;
+                        bi = idx;
+                    }
+                };
+                upd(v1, lane + 32);
+                upd(v2, lane + 64);
+                upd(v3, lane + 96);
+                upd(v4, lane + 128);
+                upd(v5, lane + 160);
+                upd(v6, lane + 192);
+                upd(v7, lane + 224);
+                pf_rt_wave_argmax_f32(bv, bi);
+                if (lane == k) {
+                    my_v = bv;
+                    my_i = bi;
+                }
+                if (lane == bi) v0 = -__builtin_inff();
+                if (lane + 32 == bi) v1 = -__builtin_inff();
+                if (lane + 64 == bi) v2 = -__builtin_inff();
+                if (lane + 96 == bi) v3 = -__builtin_inff();
+                if (lane + 128 == bi) v4 = -__builtin_inff();
+                if (lane + 160 == bi) v5 = -__builtin_inff();
+                if (lane + 192 == bi) v6 = -__builtin_inff();
+                if (lane + 224 == bi) v7 = -__builtin_inff();
+            }
+
+            if (renorm != 0u) {
+                const float top0  = __shfl(my_v, 0, 32);
+                const float my_ex = (lane < static_cast<int>(topk)) ? expf(my_v - top0) : 0.0f;
+                const float total = pf_rt_wave_sum_f32(my_ex);
+                if (lane < static_cast<int>(topk)) {
+                    ids[grow * topk + lane] = static_cast<int32_t>(my_i);
+                    wts[grow * topk + lane] = my_ex / total;
+                }
+            } else {
+                if (lane < static_cast<int>(topk)) {
+                    ids[grow * topk + lane] = static_cast<int32_t>(my_i);
+                    wts[grow * topk + lane] = expf(my_v - max_all) / full_denom;
+                }
+            }
+        }
+    };
+
+    auto run_pass = [&](int tw, int rp, const v8f32 (&row_acc)[4]) __attribute__((always_inline)) {
+        if (rp >= cnt) return;
+        q4_lds_barrier();
+        if (wr == tw) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = wc * 64 + 16 * j + c;
+                // Copy ext_vector_type elements to scalar floats before LDS store (Clang 20 hygiene).
+                const float a0 = row_acc[j][0];
+                const float a1 = row_acc[j][1];
+                const float a2 = row_acc[j][2];
+                const float a3 = row_acc[j][3];
+                const float a4 = row_acc[j][4];
+                const float a5 = row_acc[j][5];
+                const float a6 = row_acc[j][6];
+                const float a7 = row_acc[j][7];
+                sm.slog[8 * h + 0][col] = a0;
+                sm.slog[8 * h + 1][col] = a1;
+                sm.slog[8 * h + 2][col] = a2;
+                sm.slog[8 * h + 3][col] = a3;
+                sm.slog[8 * h + 4][col] = a4;
+                sm.slog[8 * h + 5][col] = a5;
+                sm.slog[8 * h + 6][col] = a6;
+                sm.slog[8 * h + 7][col] = a7;
+            }
+        }
+        q4_lds_barrier();
+        select_16(rp);
+    };
+
+    run_pass(0, 0, acc[0]);
+    run_pass(0, 16, acc[1]);
+    run_pass(1, 32, acc[0]);
+    run_pass(1, 48, acc[1]);
+}
+
+uint32_t pf_rt_avoid_stall(uint32_t gy) noexcept {
+    // 8 waves/WG: avoid 2048*k +- 64 waves (ROCm/TheRock#8634).
+    const uint32_t waves = gy * 8u;
+    const uint32_t rem   = waves & 2047u;
+    if (waves >= 1984u && (rem <= 64u || rem >= 1984u)) {
+        return gy + 16u;  // +128 waves -> cleanly outside the +-64 band; padding blocks exit at cnt <= 0
+    }
+    return gy;
+}
+
+}  // namespace
+
+bool q4_pf_router_wmma_enabled() noexcept {
+    const int ov = g_pf_router_wmma_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* e = std::getenv("MAGNETO_Q4_PF_ROUTER_WMMA");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return enabled;
+}
+
+void qwen4_router_set_pf_wmma_override_for_test(int mode) noexcept {
+    g_pf_router_wmma_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int qwen4_router_get_pf_wmma_override_for_test() noexcept {
+    return g_pf_router_wmma_override.load(std::memory_order_relaxed);
+}
+
+uint64_t q4_pf_router_wmma_launches_for_test() noexcept {
+    return g_pf_router_wmma_launches.load(std::memory_order_relaxed);
+}
+
+void q4_pf_router_wmma_reset_launches_for_test() noexcept {
+    g_pf_router_wmma_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool q4_pf_router_wmma_supported(uint32_t m, uint32_t n, uint32_t k, uint32_t topk, bool rows_exact) noexcept {
+    return q4_pf_router_wmma_enabled() && !rows_exact && m >= kQ4PfRouterWmmaMinM && n == kTkE && k == kRouterK &&
+           topk >= 1u && topk <= 8u;
+}
+
+Status launch_q4_pf_router_f16_wmma(HipStream& stream, const DeviceView& x, const DeviceView& w,
+                                    const DeviceView& ids, const DeviceView& wts, uint32_t m, uint32_t n, uint32_t k,
+                                    uint32_t topk, bool renorm) {
+    auto err = [](const char* what) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string("launch_q4_pf_router_f16_wmma: ") + what);
+    };
+    if (m < kQ4PfRouterWmmaMinM || n != kTkE || k != kRouterK || topk == 0u || topk > 8u) {
+        return err("unsupported shape (need m >= 64, n == 256, k == 2048, 1 <= topk <= 8)");
+    }
+    if (x.dev_ptr == nullptr || w.dev_ptr == nullptr || ids.dev_ptr == nullptr || wts.dev_ptr == nullptr) {
+        return err("null view");
+    }
+    if (x.size < uint64_t(m) * k * 2u || w.size < uint64_t(n) * k * 2u || ids.size < uint64_t(m) * topk * 4u ||
+        wts.size < uint64_t(m) * topk * 4u) {
+        return err("views too small");
+    }
+    if (((reinterpret_cast<uintptr_t>(x.dev_ptr) | reinterpret_cast<uintptr_t>(w.dev_ptr)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(ids.dev_ptr) | reinterpret_cast<uintptr_t>(wts.dev_ptr)) & 3u) != 0u) {
+        return err("x / w must be 16 B aligned, ids / wts 4 B aligned");
+    }
+    const uint32_t    gy = pf_rt_avoid_stall((m + static_cast<uint32_t>(kPfRtBM) - 1u) / static_cast<uint32_t>(kPfRtBM));
+    const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
+    hipLaunchKernelGGL(k_q4_pf_router_f16_wmma_64x256, dim3(1u, gy, 1u), dim3(256u), 0, st,
+                       static_cast<const uint16_t*>(x.dev_ptr), static_cast<const uint16_t*>(w.dev_ptr),
+                       static_cast<int32_t*>(ids.dev_ptr), static_cast<float*>(wts.dev_ptr), m, topk,
+                       renorm ? 1u : 0u);
+    const Status s = hip_err(hipGetLastError(), "launch_q4_pf_router_f16_wmma");
+    if (s.ok()) g_pf_router_wmma_launches.fetch_add(1u, std::memory_order_relaxed);
+    return s;
+}
+
 } // namespace magneto::qwen4
