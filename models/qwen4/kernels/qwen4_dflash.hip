@@ -3753,3 +3753,651 @@ int32_t launch_exl3_q4_short_logits_f32(void* hip_stream, const void* x_rot_f16,
 }
 
 } // namespace magneto::qwen4::k_dflash_short
+
+// =================================================================================================================================
+// SubFrame-Inspired DFlash-2 Kernels (gfx1201 wave32, LDS-only barriers g_inv=0, PRIV=0 / VSP=0 / SSP=0)
+// =================================================================================================================================
+namespace magneto::qwen4::k_dflash_subframe {
+namespace {
+
+__device__ __forceinline__ void sf_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float sf_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16u);
+}
+
+__device__ __forceinline__ uint16_t sf_f32_to_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16u) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<uint16_t>(u >> 16u);
+}
+
+__device__ __forceinline__ bool sf_is_nan(float x) {
+    return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+__device__ __forceinline__ bool sf_wave2_better(float va, int32_t ia, float vb, int32_t ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    const bool na = sf_is_nan(va);
+    const bool nb = sf_is_nan(vb);
+    if (na != nb) return !na;
+    if (!na && va != vb) return va > vb;
+    return ia < ib;
+}
+
+__device__ __forceinline__ uint64_t sf_splitmix64_mix(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+__device__ __forceinline__ uint64_t sf_gumbel_pos_key(uint64_t seed, uint64_t pos) {
+    return sf_splitmix64_mix(sf_splitmix64_mix(seed + 0x9E3779B97F4A7C15ULL) ^
+                             (pos * 0xD1B54A32D192ED03ULL));
+}
+
+__device__ __forceinline__ float sf_gumbel_keyed_f32(uint64_t pos_key, uint32_t tok) {
+    const uint64_t h = sf_splitmix64_mix(pos_key ^ static_cast<uint64_t>(tok));
+    const float    u = (static_cast<float>(h >> 41) + 0.5f) * (1.0f / 8388608.0f);
+    return -logf(-logf(u));
+}
+
+__device__ __forceinline__ float sf_wave_sum_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1. Slotless Ingest Tap Gather: copies rows `[args->tap_row, args->tap_row + rows)` into fixed-address `out_taps`.
+//    Grid: (ceil((tap_row_u16 / 8) / 256), rows), Block: (256)
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void k_df_slotless_gather_taps_vec8(const DFlashSlotlessIngestArgsDev* __restrict__ args,
+                                                                      uint16_t* __restrict__ out_taps,
+                                                                      uint32_t rows, uint32_t tap_row_u16) {
+    const uint32_t r = blockIdx.y;
+    if (r >= rows) return;
+    const uint32_t vec_cols = tap_row_u16 >> 3u;
+    const uint32_t idx8     = blockIdx.x * 256u + threadIdx.x;
+    if (idx8 >= vec_cols) return;
+
+    const uint16_t* src_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(args->tap_base_ptr));
+    const uint64_t  src_row  = static_cast<uint64_t>(args->tap_row + r);
+    const uint4*    src_v    = reinterpret_cast<const uint4*>(src_base + src_row * tap_row_u16);
+    uint4*          dst_v    = reinterpret_cast<uint4*>(out_taps + static_cast<uint64_t>(r) * tap_row_u16);
+    dst_v[idx8]              = src_v[idx8];
+}
+
+__global__ __launch_bounds__(256) void k_df_slotless_gather_taps_scalar(const DFlashSlotlessIngestArgsDev* __restrict__ args,
+                                                                        uint16_t* __restrict__ out_taps,
+                                                                        uint32_t rows, uint32_t tap_row_u16) {
+    const uint32_t r = blockIdx.y;
+    if (r >= rows) return;
+    const uint32_t col = blockIdx.x * 256u + threadIdx.x;
+    if (col >= tap_row_u16) return;
+
+    const uint16_t* src_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(args->tap_base_ptr));
+    const uint64_t  src_row  = static_cast<uint64_t>(args->tap_row + r);
+    out_taps[static_cast<uint64_t>(r) * tap_row_u16 + col] = src_base[src_row * tap_row_u16 + col];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2. Slotless All-Layer Ingest K-Norm + NeoX RoPE + Ring Write:
+//    Reads `slot`, `pos0`, `kv_slab_base`, `slot_bytes`, `plane_bytes` dynamically from `d_args`!
+//    Grid: (2 * num_kv_heads, rows, num_layers), Block: (head_dim)
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(128) void k_df_slotless_kv_rope_ring_layers(
+    const uint16_t* __restrict__ kv_in, uint64_t layer_stride_elems, DFlashSlotlessKNormPtrs k_norms,
+    uint32_t rows, uint32_t num_kv_heads, uint32_t head_dim, uint32_t ring_cap, float eps, float rope_theta,
+    const DFlashSlotlessIngestArgsDev* __restrict__ args) {
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t m     = blockIdx.y;
+    const uint32_t l     = blockIdx.z;
+    const uint32_t tid   = threadIdx.x;
+    if (m >= rows || tid >= head_dim || l >= args->num_layers) return;
+
+    const uint32_t kv_dim  = num_kv_heads * head_dim;
+    const uint32_t pos0    = args->pos0;
+    const uint32_t ring_sl = (pos0 + m) % ring_cap;
+    uint8_t* const slab    = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(args->kv_slab_base)) +
+                             static_cast<uint64_t>(args->slot) * args->slot_bytes +
+                             static_cast<uint64_t>(l) * 2u * args->plane_bytes;
+    uint16_t* const kv_k   = reinterpret_cast<uint16_t*>(slab);
+    uint16_t* const kv_v   = reinterpret_cast<uint16_t*>(slab + args->plane_bytes);
+    const uint16_t* row_in = kv_in + static_cast<uint64_t>(l) * layer_stride_elems +
+                             static_cast<uint64_t>(m) * (2u * kv_dim);
+
+    if (h_idx >= num_kv_heads) {
+        const uint32_t hv = h_idx - num_kv_heads;
+        kv_v[static_cast<uint64_t>(ring_sl) * kv_dim + static_cast<uint64_t>(hv) * head_dim + tid] =
+            row_in[kv_dim + static_cast<uint64_t>(hv) * head_dim + tid];
+        return;
+    }
+
+    const uint32_t  hk    = h_idx;
+    const float     x     = sf_bf16_to_f32(row_in[static_cast<uint64_t>(hk) * head_dim + tid]);
+    const float     w_sum = sf_wave_sum_f32(x * x);
+    __shared__ float s_wsum[4];
+    __shared__ float s_vec[128];
+    const uint32_t  lane  = tid & 31u;
+    const uint32_t  wave  = tid >> 5u;
+    if (lane == 0u) s_wsum[wave] = w_sum;
+    sf_lds_barrier();
+
+    float tot = 0.0f;
+    const uint32_t nw = head_dim >> 5u;
+    for (uint32_t w = 0u; w < nw; ++w) tot += s_wsum[w];
+    const float     inv    = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    const uint16_t* kn_w   = static_cast<const uint16_t*>(k_norms.k_norm[l]);
+    const float     xn     = x * inv * sf_bf16_to_f32(kn_w[tid]);
+    s_vec[tid]             = xn;
+    sf_lds_barrier();
+
+    const uint32_t half_d   = head_dim >> 1u;
+    const uint32_t pair_idx = (tid < half_d) ? tid : (tid - half_d);
+    const uint32_t partner  = (tid < half_d) ? (tid + half_d) : (tid - half_d);
+    const float    sign     = (tid < half_d) ? -1.0f : 1.0f;
+    const float    inv_freq = expf(-logf(rope_theta) * (static_cast<float>(2u * pair_idx) / static_cast<float>(head_dim)));
+    const float    angle    = static_cast<float>(pos0 + m) * inv_freq;
+    const float    rotated  = xn * cosf(angle) + sign * s_vec[partner] * sinf(angle);
+
+    kv_k[static_cast<uint64_t>(ring_sl) * kv_dim + static_cast<uint64_t>(hk) * head_dim + tid] = sf_f32_to_bf16(rotated);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3. Keyed Gumbel-Max DFlash-2 Bigram Candidate Selector:
+//    Scores each top-K candidate with `raw * inv_temp + gumbel_scale * g(key(seq_seed, pos0 + d), tok)` (default 0.7f),
+//    writing [out_k | out_ids | out_probs (post-Gumbel margin confidence)].
+//    Grid: (1), Block: (256)
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void k_df_cand_select_gumbel_keyed(DFlashKeyedGumbelSelectArgs a) {
+    __shared__ float    s_wp[256];
+    __shared__ float    s_scores[32];
+    __shared__ int32_t  s_ids[32];
+    __shared__ int32_t  s_parent;
+    __shared__ uint32_t s_stop;
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t wave     = tid >> 5u;
+    const uint32_t K        = (a.top_k <= 32u) ? a.top_k : 32u;
+    const bool     has_bg   = (a.pred_cb != nullptr && a.succ_cb != nullptr && a.hidden_proj != nullptr && a.rank == 256u);
+    const bool     sampled  = (a.temperature > 0.0f);
+    const float    inv_temp = sampled ? (1.0f / fmaxf(a.temperature, 1.0e-6f)) : 1.0f;
+
+    const int32_t*  cand_ids    = static_cast<const int32_t*>(a.cand_ids);
+    const float*    cand_base   = static_cast<const float*>(a.cand_base);
+    const float*    hidden_proj = static_cast<const float*>(a.hidden_proj);
+    const uint16_t* pred_cb     = static_cast<const uint16_t*>(a.pred_cb);
+    const uint16_t* succ_cb     = static_cast<const uint16_t*>(a.succ_cb);
+    uint32_t*       out_k       = static_cast<uint32_t*>(a.out_k);
+    int32_t*        out_ids     = static_cast<int32_t*>(a.out_ids);
+    float*          out_probs   = static_cast<float*>(a.out_probs);
+
+    if (tid == 0u) {
+        s_parent = (a.anchor_id_dev != nullptr) ? *static_cast<const int32_t*>(a.anchor_id_dev) : 0;
+        s_stop   = 0u;
+        *out_k   = 0u;
+    }
+    sf_lds_barrier();
+
+    for (uint32_t d = 0u; d < a.K_draft; ++d) {
+        if (s_stop != 0u) break;
+        const int32_t  parent  = s_parent;
+        const uint64_t pos_key = sampled ? sf_gumbel_pos_key(a.seq_seed, a.pos0 + static_cast<uint64_t>(d)) : 0ULL;
+
+        if (has_bg) {
+            const bool p_ok = (parent >= 0 && (a.vocab_cb == 0u || static_cast<uint32_t>(parent) < a.vocab_cb));
+            s_wp[tid]       = p_ok ? (sf_bf16_to_f32(pred_cb[static_cast<uint64_t>(parent) * 256u + tid]) *
+                                      hidden_proj[static_cast<uint64_t>(d) * 256u + tid])
+                                   : 0.0f;
+            sf_lds_barrier();
+        }
+
+        for (uint32_t k = wave; k < K; k += 8u) {
+            const uint64_t c_off = static_cast<uint64_t>(d) * a.top_k + k;
+            const int32_t  tok   = cand_ids[c_off];
+            const bool     t_ok  = (tok >= 0 && (a.vocab_cb == 0u || static_cast<uint32_t>(tok) < a.vocab_cb));
+            float          edge  = 0.0f;
+            if (has_bg && t_ok) {
+                const uint16_t* sc   = succ_cb + static_cast<uint64_t>(tok) * 256u;
+                float           prod = 0.0f;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t idx = lane + j * 32u;
+                    prod               = fmaf(s_wp[idx], sf_bf16_to_f32(sc[idx]), prod);
+                }
+                edge = sf_wave_sum_f32(prod);
+            }
+            if (lane == 0u) {
+                float raw = cand_base[c_off] + edge;
+                if (a.softcap > 0.0f && !sf_is_nan(raw)) {
+                    raw = a.softcap * tanhf(raw / a.softcap);
+                }
+                if (a.ignore_eos != 0u && a.eos_token_id >= 0 && tok == a.eos_token_id) {
+                    raw = -INFINITY;
+                }
+                const float sc = (t_ok && !sf_is_nan(raw))
+                                     ? (sampled ? (raw * inv_temp + a.gumbel_scale * sf_gumbel_keyed_f32(pos_key, static_cast<uint32_t>(tok)))
+                                                : raw)
+                                     : -INFINITY;
+                s_scores[k] = sc;
+                s_ids[k]    = t_ok ? tok : -1;
+            }
+        }
+        sf_lds_barrier();
+
+        if (tid == 0u) {
+            float   best_sc  = -INFINITY;
+            int32_t best_tok = -1;
+            for (uint32_t k = 0u; k < K; ++k) {
+                if (sf_wave2_better(s_scores[k], s_ids[k], best_sc, best_tok)) {
+                    best_sc  = s_scores[k];
+                    best_tok = s_ids[k];
+                }
+            }
+            if (best_tok < 0) {
+                s_stop = 1u;
+            } else {
+                float sum_exp = 0.0f;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    if (s_ids[k] >= 0 && !sf_is_nan(s_scores[k])) {
+                        sum_exp += expf(s_scores[k] - best_sc);
+                    }
+                }
+                out_ids[d]   = best_tok;
+                out_probs[d] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+                *out_k       = d + 1u;
+                s_parent     = best_tok;
+                if (a.ignore_eos == 0u && a.eos_token_id >= 0 && best_tok == a.eos_token_id) {
+                    s_stop = 1u;
+                }
+            }
+        }
+        sf_lds_barrier();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4. 1-Barrier 2-Stage Wave32 Top-K Block Selector (standalone kernel for EXL3 2-bit HeadScreen block-max selection)
+//    Compile-time unrolled register arrays (designed for PRIV=0, VSP=0, SSP=0; verify via `magneto_isa_audit`);
+//    EXACTLY ONE `sf_lds_barrier()`!
+//    Grid: (rows), Block: (256)
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void k_df_wave2_block_topk(const float* __restrict__ bmax,
+                                                             int32_t* __restrict__ out_list,
+                                                             float* __restrict__ out_vals,
+                                                             uint32_t nb, uint32_t hot) {
+    __shared__ float   s_wv[8][kWave2MaxHot];
+    __shared__ int32_t s_wi[8][kWave2MaxHot];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+
+    const float*  brow    = bmax + static_cast<uint64_t>(row) * nb;
+    int32_t*      oi      = out_list + static_cast<uint64_t>(row) * hot;
+    float*        ov      = (out_vals != nullptr) ? (out_vals + static_cast<uint64_t>(row) * hot) : nullptr;
+    const uint32_t eff_nb = (nb <= kWave2MaxBlocks) ? nb : kWave2MaxBlocks;
+
+    float   vals[8];
+    int32_t ids[8];
+    float   bv = -INFINITY;
+    int32_t bi = -1;
+
+#pragma unroll
+    for (uint32_t c = 0u; c < 8u; ++c) {
+        const uint32_t idx = tid + c * 256u;
+        if (idx < eff_nb) {
+            const float   v  = brow[idx];
+            const int32_t id = static_cast<int32_t>(idx);
+            vals[c]          = v;
+            ids[c]           = id;
+            if (sf_wave2_better(v, id, bv, bi)) {
+                bv = v;
+                bi = id;
+            }
+        } else {
+            vals[c] = -INFINITY;
+            ids[c]  = -1;
+        }
+    }
+
+    // Stage 1: per-wave top-`hot` via wave32 shuffles (0 barriers).
+    for (uint32_t k = 0u; k < hot; ++k) {
+        float   wv = bv;
+        int32_t wi = bi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float   pv = __shfl_xor(wv, o, 32);
+            const int32_t pi = __shfl_xor(wi, o, 32);
+            if (sf_wave2_better(pv, pi, wv, wi)) {
+                wv = pv;
+                wi = pi;
+            }
+        }
+        if (lane == 0u) {
+            s_wv[wave][k] = wv;
+            s_wi[wave][k] = wi;
+        }
+        if (bi == wi && wi >= 0) {
+            bv = -INFINITY;
+            bi = -1;
+#pragma unroll
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                if (ids[c] == wi) {
+                    ids[c]  = -1;
+                    vals[c] = -INFINITY;
+                } else if (sf_wave2_better(vals[c], ids[c], bv, bi)) {
+                    bv = vals[c];
+                    bi = ids[c];
+                }
+            }
+        }
+    }
+
+    // Single LDS barrier across the entire kernel (`g_inv = 0`).
+    sf_lds_barrier();
+
+    // Stage 2: Wave 0 reduces all `8 * hot <= 256` candidates across 32 lanes (<= 8 per lane).
+    if (wave == 0u) {
+        const uint32_t n_cand = 8u * hot;
+        float          lv[8];
+        int32_t        li[8];
+        float          mbv = -INFINITY;
+        int32_t        mbi = -1;
+#pragma unroll
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            const uint32_t idx = lane + c * 32u;
+            if (idx < n_cand) {
+                const uint32_t w  = idx / hot;
+                const uint32_t p  = idx - w * hot;
+                const float    v  = s_wv[w][p];
+                const int32_t  id = s_wi[w][p];
+                lv[c]             = v;
+                li[c]             = id;
+                if (sf_wave2_better(v, id, mbv, mbi)) {
+                    mbv = v;
+                    mbi = id;
+                }
+            } else {
+                lv[c] = -INFINITY;
+                li[c] = -1;
+            }
+        }
+        for (uint32_t k = 0u; k < hot; ++k) {
+            float   wv = mbv;
+            int32_t wi = mbi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float   pv = __shfl_xor(wv, o, 32);
+                const int32_t pi = __shfl_xor(wi, o, 32);
+                if (sf_wave2_better(pv, pi, wv, wi)) {
+                    wv = pv;
+                    wi = pi;
+                }
+            }
+            if (lane == 0u) {
+                oi[k] = wi;
+                if (ov != nullptr) ov[k] = (wi >= 0) ? wv : -INFINITY;
+            }
+            if (mbi == wi && wi >= 0) {
+                mbv = -INFINITY;
+                mbi = -1;
+#pragma unroll
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    if (li[c] == wi) {
+                        li[c] = -1;
+                        lv[c] = -INFINITY;
+                    } else if (sf_wave2_better(lv[c], li[c], mbv, mbi)) {
+                        mbv = lv[c];
+                        mbi = li[c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5. Chunked 64-Row Draft Head Top-K (`MAGNETO_Q4_DFLASH_TOPK_W2=1`, wired into `Qwen4DFlashDrafter::head_and_top16`):
+//    1-barrier wave32 top-K (K <= 16) over arbitrary `vocab_local` using LDS per-wave top-K + convergent `__ballot` skip.
+//    Compile-time unrolled Stage-2 registers (designed for PRIV=0, VSP=0, SSP=0; verify via `magneto_isa_audit`);
+//    EXACTLY ONE `sf_lds_barrier()`!
+//    Grid: (chunk_rows <= 64), Block: (256)
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void k_df_head_topk_w2(const float* __restrict__ logits,
+                                                         int32_t* __restrict__ out_ids,
+                                                         float* __restrict__ out_vals,
+                                                         uint32_t vocab_local, uint32_t top_k,
+                                                         int32_t vocab_offset) {
+    __shared__ float   s_wv[8][kDraftHeadMaxTopK];
+    __shared__ int32_t s_wi[8][kDraftHeadMaxTopK];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t K    = (top_k <= kDraftHeadMaxTopK) ? top_k : kDraftHeadMaxTopK;
+
+    if (lane < K) {
+        s_wv[wave][lane] = -INFINITY;
+        s_wi[wave][lane] = -1;
+    }
+
+    const float* lrow = logits + static_cast<uint64_t>(row) * vocab_local;
+
+    auto wave_insert = [&](float v, int32_t id) {
+        const bool beats = (id >= 0) && sf_wave2_better(v, id, s_wv[wave][K - 1u], s_wi[wave][K - 1u]);
+        uint32_t   mask  = static_cast<uint32_t>(__ballot(beats));
+        while (mask != 0u) {
+            const uint32_t src = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+            mask &= (mask - 1u);
+            const float   cv = __shfl(v, static_cast<int>(src), 32);
+            const int32_t ci = __shfl(id, static_cast<int>(src), 32);
+            if (lane == 0u && sf_wave2_better(cv, ci, s_wv[wave][K - 1u], s_wi[wave][K - 1u])) {
+                uint32_t pos = K - 1u;
+                while (pos > 0u && sf_wave2_better(cv, ci, s_wv[wave][pos - 1u], s_wi[wave][pos - 1u])) {
+                    s_wv[wave][pos] = s_wv[wave][pos - 1u];
+                    s_wi[wave][pos] = s_wi[wave][pos - 1u];
+                    --pos;
+                }
+                s_wv[wave][pos] = cv;
+                s_wi[wave][pos] = ci;
+            }
+        }
+    };
+
+    // Vectorized float4 stride across vocab_local with wave-uniform loop bound (all 32 lanes stay convergent).
+    const uint32_t n4    = vocab_local >> 2u;
+    const float4*  lrow4 = reinterpret_cast<const float4*>(lrow);
+    for (uint32_t base4 = wave * 32u; base4 < n4; base4 += 256u) {
+        const uint32_t i4  = base4 + lane;
+        const bool     ok4 = (i4 < n4);
+        const float4   v4  = ok4 ? lrow4[i4] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        const int32_t  id0 = ok4 ? static_cast<int32_t>(i4 << 2u) : -1;
+        const float    tv  = s_wv[wave][K - 1u];
+        const int32_t  ti  = s_wi[wave][K - 1u];
+        const bool     any = ok4 && (sf_wave2_better(v4.x, id0 + 0, tv, ti) || sf_wave2_better(v4.y, id0 + 1, tv, ti) ||
+                                     sf_wave2_better(v4.z, id0 + 2, tv, ti) || sf_wave2_better(v4.w, id0 + 3, tv, ti));
+        if (static_cast<uint32_t>(__ballot(any)) == 0u) continue;
+        wave_insert(v4.x, ok4 ? (id0 + 0) : -1);
+        wave_insert(v4.y, ok4 ? (id0 + 1) : -1);
+        wave_insert(v4.z, ok4 ? (id0 + 2) : -1);
+        wave_insert(v4.w, ok4 ? (id0 + 3) : -1);
+    }
+    if (wave == 0u) {
+        const uint32_t tail_idx = (n4 << 2u) + lane;
+        const bool     ok       = (tail_idx < vocab_local);
+        wave_insert(ok ? lrow[tail_idx] : -INFINITY, ok ? static_cast<int32_t>(tail_idx) : -1);
+    }
+
+    // Single LDS barrier across the entire kernel (`g_inv = 0`).
+    sf_lds_barrier();
+
+    // Stage 2: Wave 0 reduces `8 * K <= 128` candidates (<= 4 per lane in scalar unrolled registers -> PRIV=0!).
+    if (wave == 0u) {
+        const uint32_t n_cand = 8u * K;
+        float          lv[4];
+        int32_t        li[4];
+        float          mbv = -INFINITY;
+        int32_t        mbi = -1;
+#pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint32_t idx = lane + c * 32u;
+            if (idx < n_cand) {
+                const uint32_t w  = idx / K;
+                const uint32_t p  = idx - w * K;
+                const float    v  = s_wv[w][p];
+                const int32_t  id = s_wi[w][p];
+                lv[c]             = v;
+                li[c]             = id;
+                if (sf_wave2_better(v, id, mbv, mbi)) {
+                    mbv = v;
+                    mbi = id;
+                }
+            } else {
+                lv[c] = -INFINITY;
+                li[c] = -1;
+            }
+        }
+        int32_t* oi = out_ids + static_cast<uint64_t>(row) * top_k;
+        float*   ov = out_vals + static_cast<uint64_t>(row) * top_k;
+        for (uint32_t k = 0u; k < K; ++k) {
+            float   wv = mbv;
+            int32_t wi = mbi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float   pv = __shfl_xor(wv, o, 32);
+                const int32_t pi = __shfl_xor(wi, o, 32);
+                if (sf_wave2_better(pv, pi, wv, wi)) {
+                    wv = pv;
+                    wi = pi;
+                }
+            }
+            if (lane == 0u) {
+                oi[k] = (wi >= 0) ? (wi + vocab_offset) : -1;
+                ov[k] = (wi >= 0) ? wv : -INFINITY;
+            }
+            if (mbi == wi && wi >= 0) {
+                mbv = -INFINITY;
+                mbi = -1;
+#pragma unroll
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    if (li[c] == wi) {
+                        li[c] = -1;
+                        lv[c] = -INFINITY;
+                    } else if (sf_wave2_better(lv[c], li[c], mbv, mbi)) {
+                        mbv = lv[c];
+                        mbi = li[c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+int32_t launch_dflash_slotless_gather_taps(void* hip_stream, const void* d_args, void* out_taps_bf16,
+                                           uint32_t rows, uint32_t tap_row_u16) {
+    if (rows == 0u || tap_row_u16 == 0u) return 0;
+    if (d_args == nullptr || out_taps_bf16 == nullptr || rows > kSlotlessIngestMaxRows) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipStream_t st = static_cast<hipStream_t>(hip_stream);
+    const auto* da = static_cast<const DFlashSlotlessIngestArgsDev*>(d_args);
+    auto*       ot = static_cast<uint16_t*>(out_taps_bf16);
+    if ((tap_row_u16 & 7u) == 0u && (reinterpret_cast<uintptr_t>(out_taps_bf16) & 15u) == 0u) {
+        const uint32_t gx = ((tap_row_u16 >> 3u) + 255u) / 256u;
+        hipLaunchKernelGGL((k_df_slotless_gather_taps_vec8), dim3(gx, rows, 1u), dim3(256u, 1u, 1u), 0, st,
+                           da, ot, rows, tap_row_u16);
+    } else {
+        const uint32_t gx = (tap_row_u16 + 255u) / 256u;
+        hipLaunchKernelGGL((k_df_slotless_gather_taps_scalar), dim3(gx, rows, 1u), dim3(256u, 1u, 1u), 0, st,
+                           da, ot, rows, tap_row_u16);
+    }
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t launch_dflash_slotless_kv_rope_ring_layers(void* hip_stream, const void* kv_in_bf16, uint64_t layer_stride_elems,
+                                                   const DFlashSlotlessKNormPtrs& k_norms, uint32_t num_layers,
+                                                   uint32_t rows, uint32_t num_kv_heads, uint32_t head_dim,
+                                                   uint32_t ring_cap, float eps, float rope_theta, const void* d_args) {
+    if (rows == 0u || num_layers == 0u) return 0;
+    if (kv_in_bf16 == nullptr || d_args == nullptr || num_layers > kSlotlessIngestMaxLayers ||
+        rows > kSlotlessIngestMaxRows || num_kv_heads == 0u || head_dim == 0u || head_dim > 128u ||
+        (head_dim % 32u) != 0u || ring_cap == 0u) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    DFlashSlotlessKNormPtrs kn{};
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        if (k_norms.k_norm[l] == nullptr) return static_cast<int32_t>(hipErrorInvalidValue);
+        kn.k_norm[l] = k_norms.k_norm[l];
+    }
+    hipLaunchKernelGGL((k_df_slotless_kv_rope_ring_layers), dim3(2u * num_kv_heads, rows, num_layers),
+                       dim3(head_dim, 1u, 1u), 0, static_cast<hipStream_t>(hip_stream),
+                       static_cast<const uint16_t*>(kv_in_bf16), layer_stride_elems, kn, rows, num_kv_heads,
+                       head_dim, ring_cap, eps, rope_theta, static_cast<const DFlashSlotlessIngestArgsDev*>(d_args));
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t launch_dflash_cand_select_gumbel_keyed(void* hip_stream, const DFlashKeyedGumbelSelectArgs& a) {
+    if (a.K_draft == 0u) return 0;
+    if (a.cand_ids == nullptr || a.cand_base == nullptr || a.out_k == nullptr || a.out_ids == nullptr ||
+        a.out_probs == nullptr || a.top_k == 0u || a.top_k > 32u) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL((k_df_cand_select_gumbel_keyed), dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(hip_stream), a);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t launch_dflash_wave2_block_topk(void* hip_stream, const void* bmax_f32, void* out_list_i32,
+                                       void* out_vals_f32_or_null, uint32_t rows, uint32_t nb, uint32_t hot) {
+    if (rows == 0u || hot == 0u) return 0;
+    if (bmax_f32 == nullptr || out_list_i32 == nullptr || nb == 0u || nb > kWave2MaxBlocks || hot > kWave2MaxHot) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL((k_df_wave2_block_topk), dim3(rows), dim3(256u), 0, static_cast<hipStream_t>(hip_stream),
+                       static_cast<const float*>(bmax_f32), static_cast<int32_t*>(out_list_i32),
+                       static_cast<float*>(out_vals_f32_or_null), nb, hot);
+    return static_cast<int32_t>(hipGetLastError());
+}
+
+int32_t launch_dflash_head_topk_chunked(void* hip_stream, const void* logits_f32, void* out_ids_i32,
+                                        void* out_vals_f32, uint32_t rows, uint32_t vocab_local,
+                                        uint32_t top_k, int32_t vocab_offset) {
+    if (rows == 0u || vocab_local == 0u || top_k == 0u) return 0;
+    if (logits_f32 == nullptr || out_ids_i32 == nullptr || out_vals_f32 == nullptr || top_k > kDraftHeadMaxTopK) {
+        return static_cast<int32_t>(hipErrorInvalidValue);
+    }
+    hipStream_t  st = static_cast<hipStream_t>(hip_stream);
+    const float* lg = static_cast<const float*>(logits_f32);
+    int32_t*     oi = static_cast<int32_t*>(out_ids_i32);
+    float*       ov = static_cast<float*>(out_vals_f32);
+    for (uint32_t r0 = 0u; r0 < rows; r0 += kDraftHeadChunkRows) {
+        const uint32_t cnt = (rows - r0 < kDraftHeadChunkRows) ? (rows - r0) : kDraftHeadChunkRows;
+        hipLaunchKernelGGL((k_df_head_topk_w2), dim3(cnt), dim3(256u), 0, st,
+                           lg + static_cast<uint64_t>(r0) * vocab_local,
+                           oi + static_cast<uint64_t>(r0) * top_k,
+                           ov + static_cast<uint64_t>(r0) * top_k,
+                           vocab_local, top_k, vocab_offset);
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return static_cast<int32_t>(err);
+    }
+    return 0;
+}
+
+} // namespace magneto::qwen4::k_dflash_subframe

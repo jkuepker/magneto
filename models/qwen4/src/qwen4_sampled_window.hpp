@@ -32,6 +32,7 @@ namespace magneto::qwen4 {
 namespace detail {
 
 inline std::atomic<int> g_q4_sampled_window_override{-1};
+inline std::atomic<int> g_q4_spec_gumbel_keyed_override{-1};
 
 inline uint64_t sw_splitmix64(uint64_t* s) noexcept {
     uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
@@ -69,6 +70,21 @@ inline bool qwen4_sampled_window_enabled() noexcept {
 
 inline void qwen4_set_sampled_window_override_for_test(int mode) noexcept {
     detail::g_q4_sampled_window_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+// MAGNETO_SPEC_GUMBEL_KEYED (opt-in default OFF = 0, "1" enables). Latched once per process; test override wins when >= 0.
+inline bool qwen4_spec_gumbel_keyed_enabled() noexcept {
+    const int ov = detail::g_q4_spec_gumbel_keyed_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() noexcept {
+        const char* e = std::getenv("MAGNETO_SPEC_GUMBEL_KEYED");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+inline void qwen4_set_spec_gumbel_keyed_override_for_test(int mode) noexcept {
+    detail::g_q4_spec_gumbel_keyed_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 // Sparse top-16 draft distribution q(x) (zero heap allocations).
@@ -496,6 +512,255 @@ inline void qwen4_rejection_verify_step(int32_t draft_tok, const Qwen4SparseDist
         }
     }
     *out_tok = last_pos;
+}
+
+// ============================================================================
+// Zero-Allocation TargetDistScratch & Keyed Gumbel-Max Coupling Helpers
+// ============================================================================
+
+inline constexpr float kQ4DFlashGumbelScale = 0.7f;
+
+// Zero-allocation (after warmup of `scratch` and `out`) target categorical distribution builder.
+// Uses `zero_top_p_keeps_one = false` so `top_p <= 0` means "disabled", matching `Qwen4Graph::sample_row`.
+inline void qwen4_target_dist_into(std::span<const float> logits, const SamplingParams& p,
+                                   armature::cache::TargetDistScratch& scratch,
+                                   armature::cache::SparseDist& out) {
+    armature::cache::build_target_dist_into(logits.data(), logits.size(), p, scratch, out,
+                                            /*zero_top_p_keeps_one=*/false);
+}
+
+// Copies a top-16 draft distribution into an `armature::cache::SparseDist` (ascending unique ids, 0-alloc after warmup).
+inline void qwen4_sparse16_to_armature(const Qwen4SparseDist16& src, armature::cache::SparseDist& dst) {
+    dst.entries.clear();
+    for (uint32_t i = 0u; i < src.count; ++i) {
+        if (src.probs[i] > 0.0f && std::isfinite(src.probs[i])) {
+            dst.entries.push_back(armature::cache::ProbEntry{src.ids[i], static_cast<double>(src.probs[i])});
+        }
+    }
+    std::sort(dst.entries.begin(), dst.entries.end(),
+              [](const armature::cache::ProbEntry& a, const armature::cache::ProbEntry& b) noexcept {
+                  return a.id < b.id;
+              });
+}
+
+// Exact target sample under keyed Gumbel-Max (`armature::cache::sample_dist_keyed`) using reusable scratch.
+inline int32_t qwen4_sample_row_keyed(std::span<const float> logits, const SamplingParams& p,
+                                      uint64_t seq_seed, uint64_t pos,
+                                      armature::cache::TargetDistScratch& scratch,
+                                      armature::cache::SparseDist& out_dist) {
+    qwen4_target_dist_into(logits, p, scratch, out_dist);
+    return armature::cache::sample_dist_keyed(out_dist, seq_seed, pos);
+}
+
+// Pure float-math SplitMix64 keyed Gumbel(0, 1) noise matching `core/kernels/sampler.hip` and
+// `models/qwen4/kernels/qwen4_dflash.hip`: `u` is strictly in (0, 1) for all 64-bit hashes.
+inline float qwen4_gumbel_keyed_f32(uint64_t pos_key, int32_t token_id) noexcept {
+    const uint64_t h = armature::splitmix64_mix(pos_key ^ static_cast<uint64_t>(static_cast<uint32_t>(token_id)));
+    const float    u = (static_cast<float>(h >> 41) + 0.5f) * (1.0f / 8388608.0f);
+    return -std::log(-std::log(u));
+}
+
+struct Qwen4GumbelPick {
+    int32_t token_id = -1;
+    float   conf     = 0.0f;
+};
+
+// Host twin of DFlash-2 keyed Gumbel-Max candidate scoring (`logit / T + 0.7f * g(key(seq_seed, pos), tok)`).
+inline Qwen4GumbelPick qwen4_score_dflash_row_gumbel_keyed(const int32_t* ids, const float* logits, uint32_t n,
+                                                           float temperature, uint64_t seq_seed, uint64_t pos,
+                                                           float softcap, uint32_t vocab,
+                                                           float gumbel_scale = kQ4DFlashGumbelScale) noexcept {
+    Qwen4GumbelPick pick{};
+    if (ids == nullptr || logits == nullptr || n == 0u) return pick;
+    const uint32_t m        = std::min<uint32_t>(n, Qwen4SparseDist16::kCap);
+    const bool     sampled  = (temperature > 0.0f);
+    const float    inv_temp = sampled ? (1.0f / std::max(temperature, 1.0e-6f)) : 1.0f;
+    const uint64_t pos_key  = sampled ? armature::cache::gumbel_pos_key(seq_seed, pos) : 0ULL;
+
+    std::array<float, Qwen4SparseDist16::kCap>   scores{};
+    std::array<int32_t, Qwen4SparseDist16::kCap> valid_ids{};
+    uint32_t                                     valid   = 0u;
+    float                                        best_sc = -std::numeric_limits<float>::infinity();
+    int32_t                                      best_id = -1;
+
+    for (uint32_t i = 0u; i < m; ++i) {
+        const int32_t tok = ids[i];
+        if (tok < 0 || static_cast<uint32_t>(tok) >= vocab) continue;
+        const float raw = static_cast<float>(detail::sw_apply_softcap(static_cast<double>(logits[i]), softcap));
+        const float sc  = sampled ? (raw * inv_temp + gumbel_scale * qwen4_gumbel_keyed_f32(pos_key, tok)) : raw;
+        scores[valid]    = sc;
+        valid_ids[valid] = tok;
+        ++valid;
+        if (best_id < 0 || sc > best_sc || (sc == best_sc && tok < best_id)) {
+            best_sc = sc;
+            best_id = tok;
+        }
+    }
+    if (valid == 0u) return pick;
+    float sum_exp = 0.0f;
+    for (uint32_t i = 0u; i < valid; ++i) sum_exp += std::exp(scores[i] - best_sc);
+    pick.token_id = best_id;
+    pick.conf     = (sum_exp > 0.0f && std::isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;
+    return pick;
+}
+
+// Explicit verification mode separating independent rejection sampling from compare-only coupled keyed Gumbel-Max.
+enum class Qwen4SampledVerifyMode : uint8_t {
+    Rejection   = 0,  // Default: independent q -> spec_reject_step
+    GumbelKeyed = 1,  // Coupled keyed Gumbel-Max -> compare-only spec_verify_chain_keyed (NEVER spec_reject_step!)
+};
+
+inline constexpr Qwen4SampledVerifyMode qwen4_sampled_verify_mode_for_step(bool keyed_coupled) noexcept {
+    return keyed_coupled ? Qwen4SampledVerifyMode::GumbelKeyed : Qwen4SampledVerifyMode::Rejection;
+}
+
+struct Qwen4SampledVerifyCounters {
+    uint64_t keyed_verify_calls = 0;
+    uint64_t reject_step_calls  = 0;
+    uint64_t rows_fetched       = 0;
+};
+
+struct Qwen4SampledVerifyOut {
+    uint32_t accepted = 0;
+    uint32_t emitted  = 0;
+};
+
+// Shared lazy, zero-allocation (after buffer warmup) row-by-row verifier used by BOTH `Qwen4Engine`
+// AND CPU unit/guardrail tests:
+//   - Fetches logits lazily via `fetch_logits_row(row_idx, logits_buf)` and stops immediately on the
+//     first mismatch/rejection (never builds unused tail target distributions).
+//   - `GumbelKeyed` uses compare-only keyed Gumbel-Max (`sample_dist_keyed`, mathematically identical
+//     to `spec_verify_chain_keyed`), NEVER calls `spec_reject_step` / `qwen4_rejection_verify_step`,
+//     and NEVER touches `rng_state`.
+//   - `Rejection` uses exact zero-bias rejection sampling (`qwen4_rejection_verify_step`) for independent `q`.
+template <typename FetchLogitsFn>
+inline Status qwen4_verify_sampled_rows(
+    Qwen4SampledVerifyMode mode,
+    uint32_t num_drafts,
+    const int32_t* draft_tokens,
+    const Qwen4SparseDist16* draft_qs,
+    const SamplingParams& sp,
+    uint64_t seq_seed,
+    uint64_t pos0,
+    uint64_t* rng_state,
+    std::vector<float>& logits_buf,
+    armature::cache::TargetDistScratch& target_scratch,
+    armature::cache::SparseDist& target_dist,
+    std::vector<float>& rej_work,
+    std::vector<int32_t>& rej_ids,
+    std::vector<double>& rej_probs,
+    int32_t* out_tokens,
+    uint32_t out_cap,
+    FetchLogitsFn&& fetch_logits_row,
+    Qwen4SampledVerifyOut* out,
+    Qwen4SampledVerifyCounters* counters = nullptr) {
+    if (out != nullptr) *out = Qwen4SampledVerifyOut{};
+    uint32_t accepted = 0u;
+    uint32_t n_emit   = 0u;
+
+    if (mode == Qwen4SampledVerifyMode::GumbelKeyed) {
+        bool mismatched = false;
+        for (uint32_t j = 0u; j < num_drafts; ++j) {
+            Status ls = fetch_logits_row(j, logits_buf);
+            if (!ls.ok()) return ls;
+            if (counters != nullptr) ++counters->rows_fetched;
+            if (counters != nullptr) ++counters->keyed_verify_calls;
+            const int32_t y = qwen4_sample_row_keyed(logits_buf, sp, seq_seed, pos0 + j, target_scratch, target_dist);
+            if (n_emit < out_cap) out_tokens[n_emit++] = y;
+            if (y >= 0 && draft_tokens != nullptr && y == draft_tokens[j]) {
+                ++accepted;
+            } else {
+                mismatched = true;
+                break;
+            }
+        }
+        if (!mismatched) {
+            Status ls = fetch_logits_row(num_drafts, logits_buf);
+            if (!ls.ok()) return ls;
+            if (counters != nullptr) ++counters->rows_fetched;
+            if (counters != nullptr) ++counters->keyed_verify_calls;
+            const int32_t bonus =
+                qwen4_sample_row_keyed(logits_buf, sp, seq_seed, pos0 + num_drafts, target_scratch, target_dist);
+            if (n_emit < out_cap) out_tokens[n_emit++] = bonus;
+        }
+        if (out != nullptr) {
+            out->accepted = accepted;
+            out->emitted  = n_emit;
+        }
+        return Status::Ok();
+    }
+
+    // Default `Rejection` mode: exact zero-bias rejection sampling for independent draft distributions `q`.
+    bool rejected = false;
+    for (uint32_t j = 0u; j < num_drafts; ++j) {
+        Status ls = fetch_logits_row(j, logits_buf);
+        if (!ls.ok()) return ls;
+        if (counters != nullptr) ++counters->rows_fetched;
+        if (counters != nullptr) ++counters->reject_step_calls;
+        qwen4_target_dist_from_logits(logits_buf, sp, rej_work, rej_ids, rej_probs);
+        bool    acc_j = false;
+        int32_t tok_j = 0;
+        qwen4_rejection_verify_step(draft_tokens[j], draft_qs[j], rej_ids, rej_probs, rng_state, &acc_j, &tok_j);
+        if (n_emit < out_cap) out_tokens[n_emit++] = tok_j;
+        if (acc_j) {
+            ++accepted;
+        } else {
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) {
+        Status ls = fetch_logits_row(num_drafts, logits_buf);
+        if (!ls.ok()) return ls;
+        if (counters != nullptr) ++counters->rows_fetched;
+        qwen4_target_dist_from_logits(logits_buf, sp, rej_work, rej_ids, rej_probs);
+        const int32_t bonus = qwen4_sample_from_dist(rej_ids, rej_probs, rng_state);
+        if (n_emit < out_cap) out_tokens[n_emit++] = bonus;
+    }
+    if (out != nullptr) {
+        out->accepted = accepted;
+        out->emitted  = n_emit;
+    }
+    return Status::Ok();
+}
+
+// Guardrail-enforced chain verifier over pre-built `SparseDist`s (thin wrapper for offline chain tests).
+inline armature::cache::KeyedVerifyResult qwen4_verify_sampled_chain(
+    Qwen4SampledVerifyMode mode,
+    const std::vector<int32_t>& draft_tokens,
+    const std::vector<armature::cache::SparseDist>& draft_qs,
+    const std::vector<armature::cache::SparseDist>& target_dists,
+    uint64_t seq_seed,
+    uint64_t pos0,
+    uint64_t* rng_state,
+    Qwen4SampledVerifyCounters* counters = nullptr) {
+    if (mode == Qwen4SampledVerifyMode::GumbelKeyed) {
+        if (counters != nullptr) ++counters->keyed_verify_calls;
+        return armature::cache::spec_verify_chain_keyed(draft_tokens, target_dists, seq_seed, pos0);
+    }
+
+    armature::cache::KeyedVerifyResult res;
+    if (target_dists.empty()) return res;
+    const size_t n_check = std::min({draft_tokens.size(), draft_qs.size(), target_dists.size()});
+    res.emitted.reserve(std::min(draft_tokens.size() + 1u, target_dists.size()));
+    bool rejected = false;
+    for (size_t i = 0; i < n_check; ++i) {
+        int32_t tok_i = -1;
+        if (counters != nullptr) ++counters->reject_step_calls;
+        const bool acc = armature::cache::spec_reject_step(target_dists[i], draft_qs[i], draft_tokens[i], rng_state, &tok_i);
+        res.emitted.push_back(tok_i);
+        if (acc) {
+            ++res.accepted;
+        } else {
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected && n_check == draft_tokens.size() && target_dists.size() > draft_tokens.size()) {
+        res.emitted.push_back(armature::cache::sample_dist(target_dists[draft_tokens.size()], rng_state));
+    }
+    res.committed = static_cast<uint32_t>(res.emitted.size());
+    return res;
 }
 
 } // namespace magneto::qwen4

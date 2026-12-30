@@ -12,9 +12,41 @@
 #include "attn_common.cuh"
 #include "attn_launchers.hpp"
 
+#include <cstdlib>
+
 namespace magneto::k_attn {
 
+void hip_launch_sample_keyed_gumbel_max(void* hip_stream, const SamplerLaunchArgs& a);
+
 namespace {
+
+bool spec_gumbel_keyed_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* e = std::getenv("MAGNETO_SPEC_GUMBEL_KEYED");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ uint64_t samp_splitmix64_mix(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+__device__ __forceinline__ uint64_t samp_gumbel_pos_key(uint64_t seed, uint64_t pos) {
+    return samp_splitmix64_mix(samp_splitmix64_mix(seed + 0x9E3779B97F4A7C15ULL) ^
+                               (pos * 0xD1B54A32D192ED03ULL));
+}
+
+// Fast pure-float SplitMix64 keyed Gumbel(0, 1) noise:
+//   u = (float(h >> 41) + 0.5f) * 2^-23 is exact in IEEE-754 FP32 for all 2^23 values,
+//   strictly in [2^-24, 1 - 2^-24] subset (0, 1), so g = -logf(-logf(u)) is always finite!
+__device__ __forceinline__ float samp_gumbel_keyed_f32(uint64_t pos_key, uint32_t token_id) {
+    const uint64_t h = samp_splitmix64_mix(pos_key ^ static_cast<uint64_t>(token_id));
+    const float    u = (static_cast<float>(h >> 41) + 0.5f) * (1.0f / 8388608.0f);
+    return -logf(-logf(u));
+}
 
 constexpr uint32_t kSampChunks = 64u;
 constexpr uint32_t kPlpMaxK    = 64u;
@@ -542,6 +574,75 @@ __global__ void k_samp_pick_stage1(SamplerLaunchArgs a) {
     }
 }
 
+__global__ __launch_bounds__(256) void k_samp_pick_stage1_keyed(SamplerLaunchArgs a) {
+    const uint32_t chunk = blockIdx.x;
+    const uint32_t r     = blockIdx.y;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    if (chunk >= kSampChunks || r >= a.num_rows) return;
+
+    const EffectiveSampParams ep = resolve_samp_params(a);
+    const uint32_t chunk_sz = (a.vocab_size + kSampChunks - 1u) / kSampChunks;
+    const uint32_t lo       = chunk * chunk_sz;
+    const uint32_t hi       = min(lo + chunk_sz, a.vocab_size);
+    const float*   row      = static_cast<const float*>(a.work_logits) + static_cast<uint64_t>(r) * a.vocab_size;
+    const uint64_t seed64   = (static_cast<uint64_t>(ep.key.y) << 32) | static_cast<uint64_t>(ep.key.x);
+    const uint64_t pos_key  = ep.is_sampled
+                                ? samp_gumbel_pos_key(seed64, static_cast<uint64_t>(ep.pos0) + static_cast<uint64_t>(r))
+                                : 0ULL;
+
+    float   best_v = -INFINITY;
+    int32_t best_i = 0x7FFFFFFF;
+
+    for (uint32_t i = lo + tid; i < hi; i += 256u) {
+        const float v = row[i];
+        if (!is_finite_f32(v)) continue;
+        const float score = ep.is_sampled
+                              ? (v * ep.inv_temp + samp_gumbel_keyed_f32(pos_key, i))
+                              : v;
+        if (samp_better(score, static_cast<int32_t>(i), best_v, best_i)) {
+            best_v = score;
+            best_i = static_cast<int32_t>(i);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   pv = __shfl_xor(best_v, off, 32);
+        const int32_t pi = __shfl_xor(best_i, off, 32);
+        if (samp_better(pv, pi, best_v, best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0u) {
+        s_v[wave] = best_v;
+        s_i[wave] = best_i;
+    }
+    lds_barrier();
+
+    if (tid == 0u) {
+        float   bv  = -INFINITY;
+        int32_t bi  = 0;
+        bool    any = false;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (s_i[w] != 0x7FFFFFFF && (!any || samp_better(s_v[w], s_i[w], bv, bi))) {
+                bv  = s_v[w];
+                bi  = s_i[w];
+                any = true;
+            }
+        }
+        const uint64_t out_off = static_cast<uint64_t>(r) * kSampChunks + chunk;
+        static_cast<float*>(a.part_vals)[out_off]  = any ? bv : -INFINITY;
+        static_cast<int32_t*>(a.part_ids)[out_off] = any ? bi : 0x7FFFFFFF;
+    }
+}
+
 __global__ void k_samp_pick_stage2(SamplerLaunchArgs a) {
     const uint32_t r = blockIdx.x;
     if (r >= a.num_rows || threadIdx.x != 0u) return;
@@ -1016,8 +1117,52 @@ __global__ void k_prompt_logprobs_s2(PromptLogprobsLaunchArgs a) {
 // ============================================================================
 // Pure-C++ Launch Wrappers
 // ============================================================================
+void hip_launch_sample_keyed_gumbel_max(void* hip_stream, const SamplerLaunchArgs& a) {
+    if (a.num_rows == 0u || a.vocab_size == 0u) return;
+    hipStream_t st = static_cast<hipStream_t>(hip_stream);
+
+    // COMPARE-ONLY CONTRACT: keyed Gumbel-Max coupled drafts MUST NEVER enter Mode B rejection.
+    SamplerLaunchArgs a_eff = a;
+    a_eff.use_mode_b = false;
+
+    const uint32_t prep_gx = (a_eff.vocab_size + 255u) / 256u;
+    hipLaunchKernelGGL(k_samp_prepare_logits,
+                       dim3(prep_gx, a_eff.num_rows, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
+
+    if (a_eff.bias_count > 0u && a_eff.logit_bias_ids != nullptr && a_eff.logit_bias_vals != nullptr) {
+        hipLaunchKernelGGL(k_samp_apply_bias,
+                           dim3((a_eff.bias_count + 255u) / 256u, a_eff.num_rows, 1u),
+                           dim3(256u, 1u, 1u), 0, st, a_eff);
+    }
+
+    const bool has_filter = (a_eff.min_p > 0.0f) || (a_eff.top_k > 0) ||
+                            (a_eff.top_p > 0.0f && a_eff.top_p < 1.0f);
+    const bool need_filter = (a_eff.step_params != nullptr) || (a_eff.temperature > 0.0f && has_filter);
+    if (need_filter) {
+        hipLaunchKernelGGL(k_samp_softmax_stats_s1,
+                           dim3(kSampChunks, a_eff.num_rows, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
+        hipLaunchKernelGGL(k_samp_softmax_stats_s2,
+                           dim3(a_eff.num_rows, 1u, 1u), dim3(64u, 1u, 1u), 0, st, a_eff);
+        hipLaunchKernelGGL(k_samp_filter_logits,
+                           dim3(a_eff.num_rows, 1u, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
+    }
+
+    hipLaunchKernelGGL(k_samp_pick_stage1_keyed,
+                       dim3(kSampChunks, a_eff.num_rows, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
+    hipLaunchKernelGGL(k_samp_pick_stage2,
+                       dim3(a_eff.num_rows, 1u, 1u), dim3(32u, 1u, 1u), 0, st, a_eff);
+    hipLaunchKernelGGL(k_samp_verify_and_emit,
+                       dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
+}
+
 void hip_launch_sample_or_verify(void* hip_stream, const SamplerLaunchArgs& a) {
     if (a.num_rows == 0u || a.vocab_size == 0u) return;
+    // Preserve uncoupled Mode B rejection callers (e.g. Inkling2): only route non-Mode-B calls
+    // automatically when `MAGNETO_SPEC_GUMBEL_KEYED=1`; coupled callers invoke `hip_launch_sample_keyed_gumbel_max`.
+    if (spec_gumbel_keyed_enabled() && !a.use_mode_b) {
+        hip_launch_sample_keyed_gumbel_max(hip_stream, a);
+        return;
+    }
     hipStream_t st = static_cast<hipStream_t>(hip_stream);
 
     // 1. Mandatory softcap-30 + grammar mask + ignore_eos -> work_logits

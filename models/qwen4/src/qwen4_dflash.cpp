@@ -1249,6 +1249,10 @@ Status Qwen4DFlashDrafter::create(Qwen4Graph& graph, const Qwen4DFlashOptions& o
         d->use_ingest_graphs_ = d->use_block_graphs_ && d->num_slots_ <= kPinIngSlots;
         if (d->use_ingest_graphs_) d->ingest_graphs_.reserve(kMaxIngestGraphs);  // no host allocation while serving
     }
+    // Opt-in default OFF (`MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`): 64-entry direct-indexed width-keyed slotless ingest cache.
+    d->slotless_ingest_ = d->use_ingest_graphs_ && qwen4_dflash_ingest_slotless_enabled() &&
+                          c.num_layers <= k_dflash_subframe::kSlotlessIngestMaxLayers && c.head_dim <= 128u &&
+                          (c.head_dim % 32u) == 0u;
 
     st = graph.device(0).set_current();
     if (!st.ok()) return st;
@@ -1808,7 +1812,7 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
         {&splitk_, kernels::kFitqDenseSplitkScratchBytes},
         {&h_ctx_, ch * H * 2u},
         // [P19-W3] fused ingest RoPE: one [chunk, 2 * kvd] slice per layer (every layer's k | v before ONE ring launch)
-        {&kv_ingest_, ch * 2u * kvd * 2u * (fuse_p19_ ? uint64_t(cfg_.num_layers) : 1u)},
+        {&kv_ingest_, ch * 2u * kvd * 2u * ((fuse_p19_ || slotless_ingest_) ? uint64_t(cfg_.num_layers) : 1u)},
         {&x_[0], uint64_t(B) * H * 2u},
         {&x_[1], uint64_t(B) * H * 2u},
         {&n_, uint64_t(B) * H * 2u},
@@ -1836,6 +1840,19 @@ Status Qwen4DFlashDrafter::alloc_buffers() {
     };
     for (const Item& it : items) {
         if (!(st = A(d0, it.bytes, it.b)).ok()) return st;
+    }
+    if (slotless_ingest_) {
+        const uint64_t sl_rows = std::min<uint64_t>(ch, kMaxSlotlessIngestGraphs);
+        const uint64_t sl_taps_bytes = sl_rows * uint64_t(cfg_.num_taps) * H * 2u;
+        if (!(st = A(d0, sizeof(k_dflash_subframe::DFlashSlotlessIngestArgsDev), &d_slotless_ing_args_)).ok()) return st;
+        if (!(st = A(d0, sl_taps_bytes, &d_slotless_taps_)).ok()) return st;
+        if (!(st = d0.alloc_pinned(kPinIngSlots * sizeof(k_dflash_subframe::DFlashSlotlessIngestArgsDev),
+                                   &pin_slotless_ing_))
+                 .ok()) {
+            return st;
+        }
+        std::memset(pin_slotless_ing_.host_ptr(), 0,
+                    kPinIngSlots * sizeof(k_dflash_subframe::DFlashSlotlessIngestArgsDev));
     }
     if (g_.embed_host_enabled()) {
         const uint64_t eb = uint64_t(B) * H * 2u;
@@ -2094,9 +2111,14 @@ Status Qwen4DFlashDrafter::ingest_rows(uint32_t slot, uint32_t pos0, uint32_t nu
     Status st = g_.device(0).set_current();
     if (!st.ok()) return st;
 
-    // Only verify-sized ingests (1 + accepted <= max_k_ + 1 rows) are graphed: prefill-chunk ingests (up to
-    // ingest_rows_cap_ rows, arbitrary lengths) stay eager so they can neither evict decode keys nor trigger captures.
-    if (use_ingest_graphs_ && num_rows <= max_k_ + 1u && num_rows <= ingest_rows_cap_ && !g_.stream(0).is_capturing()) {
+    // Default ingest graph cache graphs only verify-sized ingests (1 + accepted <= max_k_ + 1) so prefill chunks do
+    // not evict decode keys; when `MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`, the 64-entry direct-indexed slotless cache
+    // handles any chunk with `1 <= num_rows <= 64` (including short prefill chunks) with zero evictions.
+    if (slotless_ingest_ && num_rows <= kMaxSlotlessIngestGraphs && num_rows <= ingest_rows_cap_ &&
+        !g_.stream(0).is_capturing()) {
+        if (!(st = ingest_graphed_slotless(slot, pos0, num_rows, tap_row_offset, next)).ok()) return st;
+    } else if (use_ingest_graphs_ && num_rows <= max_k_ + 1u && num_rows <= ingest_rows_cap_ &&
+               !g_.stream(0).is_capturing()) {
         if (!(st = ingest_graphed(slot, pos0, num_rows, tap_row_offset, next)).ok()) return st;
     } else {
         for (uint32_t off = 0; off < num_rows; off += ingest_rows_cap_) {
@@ -2315,6 +2337,155 @@ Status Qwen4DFlashDrafter::ingest_graphed(uint32_t slot, uint32_t pos0, uint32_t
     ++stats_.ingest_graph_captures;
     ent->exec = std::move(exec);
     if (!(st = s0.launch_graph(*ent->exec)).ok()) return st;
+    ++stats_.ingest_graph_launches;
+    return Status::Ok();
+}
+
+// Slot-independent ingest body (graph-capturable): reads `slot`, `pos0`, `tap_row` strictly from `d_slotless_ing_args_`,
+// so a single captured graph per width `rows in [1..64]` serves EVERY slot and EVERY tap offset with zero evictions.
+Status Qwen4DFlashDrafter::ingest_body_slotless(uint32_t rows) {
+    const uint32_t H          = cfg_.hidden_size;
+    const uint32_t nt         = cfg_.num_taps;
+    const uint32_t tap_row_u16 = nt * H;
+    const uint32_t kvd        = cfg_.num_kv_heads * cfg_.head_dim;
+    void*          hs         = g_.stream(0).native_handle();
+    Status         st;
+
+    if (!(st = launch_err(k_dflash_subframe::launch_dflash_slotless_gather_taps(
+                              hs, d_slotless_ing_args_.dev_ptr(), d_slotless_taps_.dev_ptr(), rows, tap_row_u16),
+                          "dflash slotless gather taps"))
+             .ok()) {
+        return st;
+    }
+
+    const void* x = d_slotless_taps_.dev_ptr();
+    if (q8_ && fc8_.valid()) {
+        if (!(st = quant_act_q8(x, rows, fc8_.cols)).ok()) return st;
+        if (!(st = linear_q8(fc8_, 0u, fc8_.rows, h_ctx_.dev_ptr(), rows)).ok()) return st;
+    } else if (!(st = lin(fc_, x, h_ctx_.dev_ptr(), rows, false, H, 0)).ok()) {
+        return st;
+    }
+
+    const auto al16w = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const bool fing  = q8_ && q4_dflash_fuse_w16_enabled() && rows != 0u && (H % 512u) == 0u &&
+                      k_dflash_q8::q8_act_bytes(rows, H) <= a8_.size() &&
+                      k_dflash_q8::q8_act_scale_bytes(rows, H) <= a8s_.size() && al16w(a8_.dev_ptr()) &&
+                      (reinterpret_cast<uintptr_t>(a8s_.dev_ptr()) & 3u) == 0u;
+    if (fing) {
+        if (!(st = launch_err(k_dflash_q8::launch_dflash_rmsnorm_q8_w16(hs, h_ctx_.dev_ptr(), hidden_norm_.dev_ptr(),
+                                                                        h_ctx_.dev_ptr(), a8_.dev_ptr(), a8s_.dev_ptr(),
+                                                                        rows, H, cfg_.rms_norm_eps),
+                              "dflash slotless ingest rmsnorm -> q8"))
+                 .ok()) {
+            return st;
+        }
+    } else {
+        k_dflash::hip_launch_dflash_rmsnorm(hs, h_ctx_.dev_ptr(), hidden_norm_.dev_ptr(), h_ctx_.dev_ptr(), rows, H, 0u,
+                                            0u, 0u, cfg_.rms_norm_eps);
+        if (q8_ && !(st = quant_act_q8(h_ctx_.dev_ptr(), rows, H)).ok()) return st;
+    }
+
+    const uint64_t                         slice_elems = uint64_t(rows) * 2u * kvd;
+    k_dflash_subframe::DFlashSlotlessKNormPtrs kn{};
+    for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+        const Layer& L   = layers_[l];
+        void* const  kvo = static_cast<uint8_t*>(kv_ingest_.dev_ptr()) + uint64_t(l) * slice_elems * 2u;
+        if (q8_) {
+            if (!(st = linear_q8(L.qkv8, cfg_.num_q_heads * cfg_.head_dim, 2u * kvd, kvo, rows)).ok()) return st;
+        } else if (bf16_weights_) {
+            k_dflash::hip_launch_dflash_linear_bf16(hs, h_ctx_.dev_ptr(), L.qkv_bf16.dev_ptr(), kvo, rows, 2u * kvd, H,
+                                                    cfg_.num_q_heads * cfg_.head_dim, false);
+        } else if (L.fuse_mode == 2u) {
+            const FLin* prev_kv = (l == 0u) ? nullptr : &layers_[l - 1u].v;
+            if (!(st = lin(L.kv_f, h_ctx_.dev_ptr(), kvo, rows, false, 2u * kvd, 0, prev_kv)).ok()) return st;
+        } else {
+            const FLin* prev_k = (l == 0u) ? nullptr : &layers_[l - 1u].v;
+            if (!(st = lin(L.k, h_ctx_.dev_ptr(), kvo, rows, false, 2u * kvd, 0, prev_k)).ok()) return st;
+            if (!(st = lin(L.v, h_ctx_.dev_ptr(), kvo, rows, false, 2u * kvd, kvd, &L.k)).ok()) return st;
+        }
+        kn.k_norm[l] = L.k_norm.dev_ptr();
+    }
+
+    return launch_err(k_dflash_subframe::launch_dflash_slotless_kv_rope_ring_layers(
+                          hs, kv_ingest_.dev_ptr(), slice_elems, kn, cfg_.num_layers, rows, cfg_.num_kv_heads,
+                          cfg_.head_dim, kKvRingCap, cfg_.rms_norm_eps, cfg_.rope_theta,
+                          d_slotless_ing_args_.dev_ptr()),
+                      "dflash slotless ingest kv rope ring");
+}
+
+// 64-entry direct-indexed width-keyed slotless ingest graph cache (`MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`).
+Status Qwen4DFlashDrafter::ingest_graphed_slotless(uint32_t slot, uint32_t pos0, uint32_t rows, uint32_t tap_row,
+                                                   const Qwen4DFlashStepHint* next) {
+    const uint32_t idx = k_dflash_subframe::slotless_ingest_cache_index(rows);
+    if (idx >= kMaxSlotlessIngestGraphs) {
+        return ingest_graphed(slot, pos0, rows, tap_row, next);
+    }
+
+    HipStream& s0 = g_.stream(0);
+    const uint64_t arg_sz   = sizeof(k_dflash_subframe::DFlashSlotlessIngestArgsDev);
+    const uint64_t ring_off = uint64_t(slotless_ing_ring_++ % kPinIngSlots) * arg_sz;
+    k_dflash_subframe::DFlashSlotlessIngestArgsDev args{};
+    args.tap_base_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_.dflash_taps_rank0().dev_ptr));
+    args.kv_slab_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kv_slab_.dev_ptr()));
+    args.slot_bytes   = slot_bytes_;
+    args.plane_bytes  = plane_bytes_;
+    args.slot         = slot;
+    args.pos0         = pos0;
+    args.tap_row      = tap_row;
+    args.rows         = rows;
+    args.num_layers   = cfg_.num_layers;
+    std::memcpy(static_cast<uint8_t*>(pin_slotless_ing_.host_ptr()) + ring_off, &args, arg_sz);
+    Status st = s0.upload_async(pin_slotless_ing_.view(ring_off, arg_sz), d_slotless_ing_args_.view(0, arg_sz), arg_sz);
+    if (!st.ok()) return st;
+
+    // Preserve step-block staging hint if provided (same stream order as `ingest_graphed`).
+    if (next != nullptr && next->anchor >= 0 && static_cast<uint32_t>(next->anchor) < cfg_.vocab_size &&
+        !s0.is_capturing()) {
+        const uint64_t pin_off = kPinIng + uint64_t(ing_ring_++ % kPinIngSlots) * kPinIngSlotBytes;
+        uint8_t* const pin_blk = static_cast<uint8_t*>(pin_.host_ptr()) + pin_off;
+        fill_step_block(pin_blk, next->anchor, next->anchor_pos);
+        staged_step_.valid = false;
+        st = s0.upload_async(pin_.view(pin_off, kStepBytes), d_step_.view(0, kStepBytes), kStepBytes);
+        if (!st.ok()) return st;
+        staged_step_ = StagedStep{true, next->anchor, next->anchor_pos};
+    }
+
+    auto eager = [&]() -> Status {
+        Status es = ingest_body_slotless(rows);
+        if (es.ok()) ++stats_.ingest_eager_runs;
+        return es;
+    };
+
+    SlotlessIngestGraphEntry& ent = slotless_ingest_graphs_[idx];
+    if (ent.exec && ent.exec->valid()) {
+        if (!(st = s0.launch_graph(*ent.exec)).ok()) return st;
+        ++stats_.ingest_graph_launches;
+        return Status::Ok();
+    }
+    const uint32_t warm = std::max<uint32_t>(1u, g_.options().graph_warmup_steps);
+    if (ent.disabled) return eager();
+    if (ent.seen < warm) {
+        ++ent.seen;
+        return eager();
+    }
+
+    std::unique_ptr<HipGraphExec> exec;
+    Status cs = s0.begin_capture();
+    if (cs.ok()) {
+        const Status bs = ingest_body_slotless(rows);
+        const Status es = s0.end_capture(&exec);
+        cs = !bs.ok() ? bs : es;
+        if (cs.ok() && (!exec || !exec->valid())) cs = Status::Err(ErrorCode::BackendError, "invalid slotless ingest graph exec");
+    }
+    if (!cs.ok()) {
+        ++stats_.ingest_graph_capture_failures;
+        ent.disabled = true;
+        ent.exec.reset();
+        return eager();
+    }
+    ++stats_.ingest_graph_captures;
+    ent.exec = std::move(exec);
+    if (!(st = s0.launch_graph(*ent.exec)).ok()) return st;
     ++stats_.ingest_graph_launches;
     return Status::Ok();
 }
@@ -3195,10 +3366,20 @@ Status Qwen4DFlashDrafter::head_and_top16(uint32_t k) {
                                                                &shard0, /*exact=*/false);
             if (!st.ok()) return st;
             if (!(st = g_.device(0).set_current()).ok()) return st;
-            RankScratch& s = rs_[0];
-            k_dflash::hip_launch_dflash_top16(g_.stream(0).native_handle(), shard0.dev_ptr, nullptr,
-                                              s.s1_ids.dev_ptr(), s.s1_vals.dev_ptr(), out_i.dev_ptr, out_v.dev_ptr,
-                                              k, v_short, kTop16Chunks, 0u);
+            if (qwen4_dflash_topk_w2_enabled()) {
+                if (!(st = launch_err(k_dflash_subframe::launch_dflash_head_topk_chunked(
+                                          g_.stream(0).native_handle(), shard0.dev_ptr, out_i.dev_ptr, out_v.dev_ptr,
+                                          k, v_short, kTopK, 0),
+                                      "dflash short head topk w2"))
+                         .ok()) {
+                    return st;
+                }
+            } else {
+                RankScratch& s = rs_[0];
+                k_dflash::hip_launch_dflash_top16(g_.stream(0).native_handle(), shard0.dev_ptr, nullptr,
+                                                  s.s1_ids.dev_ptr(), s.s1_vals.dev_ptr(), out_i.dev_ptr, out_v.dev_ptr,
+                                                  k, v_short, kTop16Chunks, 0u);
+            }
         }
         if (direct) return g_.device(0).set_current();
         // Rare case: output_multiplier != 1.0f -> scale rank-0 top-16 on host and upload to cand_ids_dev_/cand_base_dev_.
@@ -3252,10 +3433,20 @@ Status Qwen4DFlashDrafter::head_and_top16(uint32_t k) {
         const uint32_t vloc = g_.vocab_shard_size();
         for (uint32_t r = 0; r < tp_; ++r) {
             if (!(st = g_.device(r).set_current()).ok()) return st;
-            RankScratch& s = rs_[r];
-            k_dflash::hip_launch_dflash_top16(g_.stream(r).native_handle(), shards[r].dev_ptr, nullptr, s.s1_ids.dev_ptr(),
-                                              s.s1_vals.dev_ptr(), out_ids[r].dev_ptr, out_vals[r].dev_ptr, k, vloc,
-                                              kTop16Chunks, 0u);
+            if (qwen4_dflash_topk_w2_enabled()) {
+                if (!(st = launch_err(k_dflash_subframe::launch_dflash_head_topk_chunked(
+                                          g_.stream(r).native_handle(), shards[r].dev_ptr, out_ids[r].dev_ptr,
+                                          out_vals[r].dev_ptr, k, vloc, kTopK, 0),
+                                      "dflash head topk w2"))
+                         .ok()) {
+                    return st;
+                }
+            } else {
+                RankScratch& s = rs_[r];
+                k_dflash::hip_launch_dflash_top16(g_.stream(r).native_handle(), shards[r].dev_ptr, nullptr, s.s1_ids.dev_ptr(),
+                                                  s.s1_vals.dev_ptr(), out_ids[r].dev_ptr, out_vals[r].dev_ptr, k, vloc,
+                                                  kTop16Chunks, 0u);
+            }
         }
         if (direct) return g_.device(0).set_current();
     }
@@ -4866,6 +5057,95 @@ Status Qwen4DFlashDrafter::propose_sampled_cands(uint32_t slot, int32_t anchor, 
     out->cand_rows        = k;
     slots_[slot].kv_len   = std::min<uint32_t>(slots_[slot].kv_len, anchor_pos);
     ++stats_.proposals;
+    return Status::Ok();
+}
+
+Status Qwen4DFlashDrafter::propose_gumbel_keyed(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k,
+                                                float temperature, uint64_t seq_seed, bool ignore_eos,
+                                                Qwen4DFlashDraft* out) {
+    if (out == nullptr) return bad("propose_gumbel_keyed: null out");
+    *out = Qwen4DFlashDraft{};
+    if (slot >= num_slots_) return bad("propose_gumbel_keyed: slot out of range");
+    const uint32_t k1 = single_round_k();
+    k                 = std::min<uint32_t>(k, std::min<uint32_t>(max_k_, k1));
+    if (k == 0u) return Status::Ok();
+    if (anchor < 0 || static_cast<uint32_t>(anchor) >= cfg_.vocab_size) return bad("propose_gumbel_keyed: anchor out of vocab");
+    if (slots_[slot].kv_len < anchor_pos) return bad("propose_gumbel_keyed: draft KV does not cover [0, anchor_pos)");
+    if (k > g_.logits_rows_capacity()) return bad("propose_gumbel_keyed: k exceeds graph logits rows");
+
+    Status st = g_.device(0).set_current();
+    if (!st.ok()) return st;
+    pack_k_ = k;
+    const bool p2p_head = p2p_head_ok(k);
+    const auto p2p_err_path = [&](const Status& why) -> Status {
+        if (p2p_head) (void)p2p_check_errors();
+        return why;
+    };
+    if (!(st = run_block(slot, anchor, anchor_pos, /*full=*/false, ignore_eos, /*cut_q=*/0u, /*chain=*/0u,
+                         /*probe_q=*/0u, /*greedy_ok=*/false))
+             .ok()) {
+        return p2p_err_path(st);
+    }
+    head_p29w2_ = qwen4_df_head_greedy_p29w2_mode() > 0 ? kQ4DfHeadHoistP29W2 : kQ4DfHeadLegacyP29W2;
+    if (!(st = sel_and_top16(k)).ok()) return p2p_err_path(st);
+    if (!(st = g_.device(0).set_current()).ok()) return p2p_err_path(st);
+
+    uint8_t* const out_dev = static_cast<uint8_t*>(d_out_pack_.dev_ptr());
+    k_dflash_subframe::DFlashKeyedGumbelSelectArgs ga{};
+    ga.cand_ids      = cand_ids_dev_.dev_ptr();
+    ga.cand_base     = cand_base_dev_.dev_ptr();
+    ga.hidden_proj   = sel_proj_f32_.dev_ptr();
+    ga.pred_cb       = pred_cb_.dev_ptr();
+    ga.succ_cb       = succ_cb_.dev_ptr();
+    ga.anchor_id_dev = static_cast<const uint8_t*>(d_step_.dev_ptr()) + kStepIdsOff;
+    ga.out_k         = out_dev;
+    ga.out_ids       = out_dev + kOutIdsOff;
+    ga.out_probs     = out_dev + kOutProbsOff;
+    ga.K_draft       = k;
+    ga.top_k         = cfg_.selector_top_k;
+    ga.rank          = cfg_.selector_rank;
+    ga.vocab_cb      = cfg_.vocab_size;
+    ga.eos_token_id  = eos_token_;
+    ga.ignore_eos    = ignore_eos ? 1u : 0u;
+    ga.pos0          = static_cast<uint64_t>(anchor_pos) + 1u;
+    ga.seq_seed      = seq_seed;
+    ga.temperature   = temperature;
+    ga.gumbel_scale  = 0.7f;
+    ga.softcap       = cfg_.softcap > 0.0f ? cfg_.softcap : 0.0f;
+    if (!(st = launch_err(k_dflash_subframe::launch_dflash_cand_select_gumbel_keyed(g_.stream(0).native_handle(), ga),
+                          "dflash cand select gumbel keyed"))
+             .ok()) {
+        return p2p_err_path(st);
+    }
+
+    const uint64_t     dl_bytes = kOutProbsOff + uint64_t(k) * 4u;
+    alignas(4) uint8_t raw_stack[kOutPackBytes]{};
+    const uint8_t*     raw = nullptr;
+    HipStream&         s0  = g_.stream(0);
+    if (dflash_async_pin_enabled() && pin_.valid() && dl_bytes <= kOutPackBytes) {
+        if (!(st = s0.download_async(d_out_pack_.view(0, dl_bytes), pin_.view(kPinOut, dl_bytes), dl_bytes)).ok()) {
+            return p2p_err_path(st);
+        }
+        if (!(st = df_sync_small_d2h(s0)).ok()) return p2p_err_path(st);
+        raw = static_cast<const uint8_t*>(pin_.host_ptr()) + kPinOut;
+    } else {
+        if (!(st = s0.download_sync(d_out_pack_.view(0, dl_bytes), raw_stack, dl_bytes)).ok()) return p2p_err_path(st);
+        raw = raw_stack;
+    }
+    if (p2p_head && p2p_spin_ != 0u) {
+        if (!(st = p2p_check_errors()).ok()) return st;
+    }
+    uint32_t nk = 0u;
+    std::memcpy(&nk, raw, sizeof(nk));
+    nk = std::min<uint32_t>(nk, k);
+    out->num_draft = nk;
+    if (nk > 0u) {
+        std::memcpy(out->ids.data(), raw + kOutIdsOff, uint64_t(nk) * 4u);
+        std::memcpy(out->probs.data(), raw + kOutProbsOff, uint64_t(nk) * 4u);
+    }
+    slots_[slot].kv_len = std::min<uint32_t>(slots_[slot].kv_len, anchor_pos);
+    ++stats_.proposals;
+    stats_.drafted_tokens += nk;
     return Status::Ok();
 }
 

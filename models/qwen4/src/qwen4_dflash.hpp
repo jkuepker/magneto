@@ -2248,6 +2248,13 @@ public:
     Status   propose_sampled_cands(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k,
                                    Qwen4DFlashDraft* out);
 
+    // Keyed Gumbel-Max stochastic DFlash-2 proposal (`MAGNETO_SPEC_GUMBEL_KEYED=1`, opt-in default OFF):
+    // Scores top-K candidates with `logit / T + 0.7f * g(key(seq_seed, anchor_pos + 1 + d), tok)` and writes
+    // ids + post-Gumbel margin confidences into `out`. MUST be verified compare-only via `spec_verify_chain_keyed`
+    // (NEVER passed to `spec_reject_step`!).
+    Status   propose_gumbel_keyed(uint32_t slot, int32_t anchor, uint32_t anchor_pos, uint32_t k,
+                                  float temperature, uint64_t seq_seed, bool ignore_eos, Qwen4DFlashDraft* out);
+
     // Clamps kv_len to `committed_len` (ring entries >= it are simply rewritten by the next ingest).
     void     rollback_slot(uint32_t slot, uint32_t committed_len) noexcept;
     void     reset_slot_index(uint32_t slot) noexcept { rollback_slot(slot, 0u); }
@@ -2437,6 +2444,15 @@ private:
     // every new key eager. 8 slots x ~8 row counts x a few tap offsets needs headroom (reserved once at startup).
     static constexpr size_t kMaxIngestGraphs = 256;
 
+    // Direct-indexed 64-entry slotless ingest graph cache (`MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`, opt-in default OFF):
+    // keyed strictly by `rows - 1` in [0..63]; `slot`, `pos0`, and `tap_row` flow via fixed-address device metadata.
+    static constexpr size_t kMaxSlotlessIngestGraphs = 64;
+    struct SlotlessIngestGraphEntry {
+        uint32_t                      seen     = 0;
+        bool                          disabled = false;
+        std::unique_ptr<HipGraphExec> exec;
+    };
+
     explicit Qwen4DFlashDrafter(Qwen4Graph& g) : g_(g) {}
 
     Status load_weights(const std::string& fitq_path);
@@ -2537,6 +2553,10 @@ private:
     // Single-chunk ingest via the per-(slot, rows, tap_row) HipGraph cache (opt-in).
     Status ingest_graphed(uint32_t slot, uint32_t pos0, uint32_t rows, uint32_t tap_row,
                           const Qwen4DFlashStepHint* next);
+    // Slot-independent 64-entry width-keyed ingest body & graphed launcher (`MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`).
+    Status ingest_body_slotless(uint32_t rows);
+    Status ingest_graphed_slotless(uint32_t slot, uint32_t pos0, uint32_t rows, uint32_t tap_row,
+                                   const Qwen4DFlashStepHint* next);
     // [P15-W3] Writes the 128 B step block of a proposal (DFlashStepParamsDev + block ids [anchor, mask x (B - 1)], zero
     // tail) into pinned memory: the ONE definition shared by run_block's upload and the ingest-folded upload.
     void   fill_step_block(uint8_t* dst, int32_t anchor, uint32_t anchor_pos) const noexcept;
@@ -2693,9 +2713,17 @@ private:
     DeviceBuffer d_embed_in_;    // [B, H] BF16 fixed-address input when g_.embed_host_enabled()
     PinnedBuffer pin_embed_;     // [kPinStepSlots, B, H] BF16 H2D staging ring when g_.embed_host_enabled()
 
+    // Slotless 64-entry ingest graph cache resources (allocated only when `MAGNETO_Q4_DFLASH_INGEST_SLOTLESS=1`).
+    bool         slotless_ingest_   = false;
+    DeviceBuffer d_slotless_ing_args_;   // 64 B fixed-address DFlashSlotlessIngestArgsDev
+    DeviceBuffer d_slotless_taps_;       // [<=64, num_taps * H] BF16 gathered tap rows
+    PinnedBuffer pin_slotless_ing_;      // 64 rotating 64 B H2D staging slots
+    uint32_t     slotless_ing_ring_ = 0;
+
     // Declared last: graph execs are destroyed before any buffer they reference.
-    std::vector<BlockGraphEntry>  block_graphs_;
-    std::vector<IngestGraphEntry> ingest_graphs_;
+    std::vector<BlockGraphEntry>                                           block_graphs_;
+    std::vector<IngestGraphEntry>                                          ingest_graphs_;
+    std::array<SlotlessIngestGraphEntry, kMaxSlotlessIngestGraphs>         slotless_ingest_graphs_{};
 };
 
 // Rare-token EMA tracker (`cheaper-rounds.patch`): switches DFlash-2 head from COMMON_IDS (98304) to full vocab when rare > 0.03.

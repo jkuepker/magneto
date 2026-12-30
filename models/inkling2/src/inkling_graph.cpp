@@ -1015,9 +1015,8 @@ Status InklingGraph::upload_token_ids_ring(const int32_t* tokens, uint32_t num_t
 }
 
 uint64_t InklingGraph::resolve_rng_seed(const SamplingParams& sp) noexcept {
-    if (sp.has_seed) return sp.seed;
-    const uint64_t c = rng_counter_.fetch_add(1, std::memory_order_relaxed);
-    return 0x9E3779B97F4A7C15ULL ^ (c * 0xBF58476D1CE4E5B9ULL);
+    const uint64_t req_id = sp.has_seed ? 0ULL : rng_counter_.fetch_add(1, std::memory_order_relaxed);
+    return armature::resolve_request_seed(sp, req_id);
 }
 
 // ============================================================================

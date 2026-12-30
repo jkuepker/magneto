@@ -129,8 +129,14 @@
 //     different split-K / wave tiling would change the FP32 accumulation order, so it was deliberately NOT retiled.
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <type_traits>
 
 namespace magneto::qwen4 {
 
@@ -335,4 +341,467 @@ int32_t launch_exl3_q4_short_logits_f32(void* hip_stream, const void* x_rot_f16,
                                         const void* gscale_u16, const void* srow_f32, void* out_logits_f32,
                                         uint32_t M, uint32_t V_short, uint32_t K);
 } // namespace k_dflash_short
+
+// =================================================================================================================================
+// SubFrame-Inspired DFlash-2 Upgrades (ALL opt-in default OFF = 0, latched once per process, pure C++20 header):
+//   1. `MAGNETO_Q4_DFLASH_INGEST_SLOTLESS` (default 0): 64-entry direct-indexed width-keyed slotless ingest/absorb graph cache.
+//   2. `MAGNETO_Q4_DFLASH_TOPK_W2`         (default 0): wires `launch_dflash_head_topk_chunked` (1-barrier chunked 64-row draft
+//      head top-K) in `Qwen4DFlashDrafter::head_and_top16`. Also provides the standalone 1-barrier 2-stage wave32 block selector
+//      `launch_dflash_wave2_block_topk` (wiring into EXL3 2-bit HeadScreen deferred to HeadScreen integration / GPU A/B).
+//   3. Keyed Gumbel-Max bigram candidate selector (`logit / T + 0.7f * g(key(seq_seed, pos0 + d), tok)`).
+// =================================================================================================================================
+namespace detail_subframe {
+inline std::atomic<int>& ingest_slotless_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline std::atomic<int>& topk_w2_override() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline bool env_opt_in_default_off(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+}
+} // namespace detail_subframe
+
+inline void qwen4_set_dflash_ingest_slotless_override_for_test(int mode) noexcept {
+    detail_subframe::ingest_slotless_override().store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+inline bool qwen4_dflash_ingest_slotless_enabled() noexcept {
+    const int ov = detail_subframe::ingest_slotless_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = detail_subframe::env_opt_in_default_off("MAGNETO_Q4_DFLASH_INGEST_SLOTLESS");
+    return enabled;
+}
+
+inline void qwen4_set_dflash_topk_w2_override_for_test(int mode) noexcept {
+    detail_subframe::topk_w2_override().store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+inline bool qwen4_dflash_topk_w2_enabled() noexcept {
+    const int ov = detail_subframe::topk_w2_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = detail_subframe::env_opt_in_default_off("MAGNETO_Q4_DFLASH_TOPK_W2");
+    return enabled;
+}
+
+namespace k_dflash_subframe {
+
+inline constexpr uint32_t kSlotlessIngestMaxRows   = 64u;
+inline constexpr uint32_t kSlotlessIngestMaxLayers = 8u;
+inline constexpr uint32_t kWave2MaxHot             = 32u;
+inline constexpr uint32_t kWave2MaxBlocks          = 2048u;
+inline constexpr uint32_t kDraftHeadChunkRows      = 64u;
+inline constexpr uint32_t kDraftHeadMaxTopK        = 16u;
+
+// Fixed-address device metadata updated via one 64 B async H2D copy before `hipGraphLaunch`,
+// removing `slot`, `pos0`, and `tap_row` completely from the ingest graph key!
+struct alignas(64) DFlashSlotlessIngestArgsDev {
+    uint64_t tap_base_ptr = 0u;
+    uint64_t kv_slab_base = 0u;
+    uint64_t slot_bytes   = 0u;
+    uint64_t plane_bytes  = 0u;
+    uint32_t slot         = 0u;
+    uint32_t pos0         = 0u;
+    uint32_t tap_row      = 0u;
+    uint32_t rows         = 0u;
+    uint32_t num_layers   = 0u;
+    uint32_t pad[3]       = {};
+};
+static_assert(sizeof(DFlashSlotlessIngestArgsDev) == 64u, "DFlashSlotlessIngestArgsDev fits in 64 B");
+static_assert(std::is_trivially_copyable_v<DFlashSlotlessIngestArgsDev>, "POD required for async H2D");
+
+struct DFlashSlotlessKNormPtrs {
+    const void* k_norm[kSlotlessIngestMaxLayers] = {};
+};
+
+// Direct-indexed width-only slotless ingest graph key: maps `rows in [1..64]` strictly into `[0..63]`.
+constexpr uint32_t slotless_ingest_cache_index(uint32_t rows) noexcept {
+    return (rows >= 1u && rows <= kSlotlessIngestMaxRows) ? (rows - 1u) : kSlotlessIngestMaxRows;
+}
+
+// Pure C++20 direct-indexed 64-entry slotless ingest graph directory (mirrors `Qwen4DFlashDrafter::slotless_ingest_graphs_`).
+struct DFlashSlotlessIngestDirectory {
+    struct Entry {
+        uint32_t seen     = 0u;
+        bool     captured = false;
+    };
+
+    std::array<Entry, kSlotlessIngestMaxRows> entries{};
+    uint64_t                                  hits            = 0u;
+    uint64_t                                  captures        = 0u;
+    uint64_t                                  warmup_eagers   = 0u;
+    uint64_t                                  overflow_eagers = 0u;
+    uint64_t                                  evictions       = 0u;
+
+    void reset() noexcept {
+        entries.fill(Entry{});
+        hits            = 0u;
+        captures        = 0u;
+        warmup_eagers   = 0u;
+        overflow_eagers = 0u;
+        evictions       = 0u;
+    }
+
+    uint32_t active_entries() const noexcept {
+        uint32_t n = 0u;
+        for (const Entry& e : entries) {
+            if (e.captured) ++n;
+        }
+        return n;
+    }
+
+    // Returns direct table index in [0..63] if handled by the 64-entry slotless cache, or kSlotlessIngestMaxRows if out of range.
+    // Note: `slot` and `tap_row` are passed strictly via device metadata and NEVER enter the cache key!
+    uint32_t lookup_or_capture(uint32_t /*slot*/, uint32_t rows, uint32_t /*tap_row*/, uint32_t warmup_steps = 1u) noexcept {
+        const uint32_t idx = slotless_ingest_cache_index(rows);
+        if (idx >= kSlotlessIngestMaxRows) {
+            ++overflow_eagers;
+            return kSlotlessIngestMaxRows;
+        }
+        Entry& e = entries[idx];
+        if (e.captured) {
+            ++hits;
+            return idx;
+        }
+        if (e.seen < warmup_steps) {
+            ++e.seen;
+            ++warmup_eagers;
+            return idx;
+        }
+        e.captured = true;
+        ++captures;
+        ++hits;
+        return idx;
+    }
+};
+
+struct DFlashKeyedGumbelSelectArgs {
+    const void* cand_ids      = nullptr;  // [K_draft, top_k] I32
+    const void* cand_base     = nullptr;  // [K_draft, top_k] F32
+    const void* hidden_proj   = nullptr;  // [K_draft, rank] F32 (optional if pred_cb/succ_cb null)
+    const void* pred_cb       = nullptr;  // [vocab_cb, rank] BF16 (optional)
+    const void* succ_cb       = nullptr;  // [vocab_cb, rank] BF16 (optional)
+    const void* anchor_id_dev = nullptr;  // [1] I32 (device)
+    void*       out_k         = nullptr;  // [1] U32
+    void*       out_ids       = nullptr;  // [K_draft] I32
+    void*       out_probs     = nullptr;  // [K_draft] F32 (post-Gumbel margin confidence)
+    uint32_t    K_draft       = 7u;
+    uint32_t    top_k         = 16u;
+    uint32_t    rank          = 256u;
+    uint32_t    vocab_cb      = 0u;
+    int32_t     eos_token_id  = -1;
+    uint32_t    ignore_eos    = 0u;
+    uint64_t    pos0          = 0u;       // key position of draft 0 (= anchor_pos + 1)
+    uint64_t    seq_seed      = 0u;
+    float       temperature   = 1.0f;
+    float       gumbel_scale  = 0.7f;
+    float       softcap       = 0.0f;
+};
+
+// Strict total order for top-K selection:
+//   - invalid id (< 0) always loses to valid id (>= 0),
+//   - NaN always loses to any non-NaN (including -Inf),
+//   - higher value wins; exact ties (incl. +0/-0 or both NaN) break on lowest id.
+inline bool wave2_topk_better(float va, int32_t ia, float vb, int32_t ib) noexcept {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    const bool na = std::isnan(va);
+    const bool nb = std::isnan(vb);
+    if (na != nb) return !na;
+    if (!na && va != vb) return va > vb;
+    return ia < ib;
+}
+
+// Pure C++20 CPU twin of the 1-barrier 2-stage wave32 top-K block selector (`k_df_wave2_block_topk`).
+// Executes the exact 8-wave x 32-lane Stage 1 -> single-barrier -> Wave-0 Stage 2 merge algorithm.
+inline void dflash_wave2_block_topk_cpu(const float* bmax, uint32_t rows, uint32_t nb, uint32_t hot,
+                                        int32_t* out_list, float* out_vals = nullptr) noexcept {
+    if (bmax == nullptr || out_list == nullptr || rows == 0u || hot == 0u) return;
+    const uint32_t eff_hot = std::min<uint32_t>(hot, kWave2MaxHot);
+    const uint32_t eff_nb  = std::min<uint32_t>(nb, kWave2MaxBlocks);
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* row = bmax + static_cast<size_t>(r) * nb;
+        int32_t*     oi  = out_list + static_cast<size_t>(r) * hot;
+        float*       ov  = (out_vals != nullptr) ? (out_vals + static_cast<size_t>(r) * hot) : nullptr;
+
+        std::array<std::array<float, kWave2MaxHot>, 8>   s_wv{};
+        std::array<std::array<int32_t, kWave2MaxHot>, 8> s_wi{};
+
+        // Stage 1: 8 waves x 32 lanes, each thread holds <= 8 local blocks.
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            std::array<std::array<float, 8>, 32>   t_vals{};
+            std::array<std::array<int32_t, 8>, 32> t_ids{};
+            std::array<float, 32>                  l_bv{};
+            std::array<int32_t, 32>                l_bi{};
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                const uint32_t tid = w * 32u + lane;
+                float          bv  = -std::numeric_limits<float>::infinity();
+                int32_t        bi  = -1;
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    const uint32_t idx = tid + c * 256u;
+                    if (idx < eff_nb) {
+                        const float   v  = row[idx];
+                        const int32_t id = static_cast<int32_t>(idx);
+                        t_vals[lane][c]  = v;
+                        t_ids[lane][c]   = id;
+                        if (wave2_topk_better(v, id, bv, bi)) {
+                            bv = v;
+                            bi = id;
+                        }
+                    } else {
+                        t_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                        t_ids[lane][c]  = -1;
+                    }
+                }
+                l_bv[lane] = bv;
+                l_bi[lane] = bi;
+            }
+
+            for (uint32_t k = 0u; k < eff_hot; ++k) {
+                float   wv = -std::numeric_limits<float>::infinity();
+                int32_t wi = -1;
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    if (wave2_topk_better(l_bv[lane], l_bi[lane], wv, wi)) {
+                        wv = l_bv[lane];
+                        wi = l_bi[lane];
+                    }
+                }
+                s_wv[w][k] = wv;
+                s_wi[w][k] = wi;
+                if (wi >= 0) {
+                    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                        if (l_bi[lane] == wi) {
+                            float   nbv = -std::numeric_limits<float>::infinity();
+                            int32_t nbi = -1;
+                            for (uint32_t c = 0u; c < 8u; ++c) {
+                                if (t_ids[lane][c] == wi) {
+                                    t_ids[lane][c]  = -1;
+                                    t_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                                } else if (wave2_topk_better(t_vals[lane][c], t_ids[lane][c], nbv, nbi)) {
+                                    nbv = t_vals[lane][c];
+                                    nbi = t_ids[lane][c];
+                                }
+                            }
+                            l_bv[lane] = nbv;
+                            l_bi[lane] = nbi;
+                        }
+                    }
+                }
+            }
+        }
+
+        // [SINGLE LDS BARRIER on device]
+        // Stage 2: Wave 0 reduces 8 * eff_hot <= 256 candidates across 32 lanes (<= 8 per lane).
+        const uint32_t                         n_cand = 8u * eff_hot;
+        std::array<std::array<float, 8>, 32>   m_vals{};
+        std::array<std::array<int32_t, 8>, 32> m_ids{};
+        std::array<float, 32>                  m_bv{};
+        std::array<int32_t, 32>                m_bi{};
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            float   bv = -std::numeric_limits<float>::infinity();
+            int32_t bi = -1;
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                const uint32_t idx = lane + c * 32u;
+                if (idx < n_cand) {
+                    const uint32_t w  = idx / eff_hot;
+                    const uint32_t p  = idx - w * eff_hot;
+                    const float    v  = s_wv[w][p];
+                    const int32_t  id = s_wi[w][p];
+                    m_vals[lane][c]   = v;
+                    m_ids[lane][c]    = id;
+                    if (wave2_topk_better(v, id, bv, bi)) {
+                        bv = v;
+                        bi = id;
+                    }
+                } else {
+                    m_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                    m_ids[lane][c]  = -1;
+                }
+            }
+            m_bv[lane] = bv;
+            m_bi[lane] = bi;
+        }
+
+        for (uint32_t k = 0u; k < eff_hot; ++k) {
+            float   wv = -std::numeric_limits<float>::infinity();
+            int32_t wi = -1;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                if (wave2_topk_better(m_bv[lane], m_bi[lane], wv, wi)) {
+                    wv = m_bv[lane];
+                    wi = m_bi[lane];
+                }
+            }
+            oi[k] = wi;
+            if (ov != nullptr) ov[k] = (wi >= 0) ? wv : -std::numeric_limits<float>::infinity();
+            if (wi >= 0) {
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    if (m_bi[lane] == wi) {
+                        float   nbv = -std::numeric_limits<float>::infinity();
+                        int32_t nbi = -1;
+                        for (uint32_t c = 0u; c < 8u; ++c) {
+                            if (m_ids[lane][c] == wi) {
+                                m_ids[lane][c]  = -1;
+                                m_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                            } else if (wave2_topk_better(m_vals[lane][c], m_ids[lane][c], nbv, nbi)) {
+                                nbv = m_vals[lane][c];
+                                nbi = m_ids[lane][c];
+                            }
+                        }
+                        m_bv[lane] = nbv;
+                        m_bi[lane] = nbi;
+                    }
+                }
+            }
+        }
+        for (uint32_t k = eff_hot; k < hot; ++k) {
+            oi[k] = -1;
+            if (ov != nullptr) ov[k] = -std::numeric_limits<float>::infinity();
+        }
+    }
+}
+
+// Pure C++20 CPU twin of the WIRED chunked 64-row draft head top-K kernel (`k_df_head_topk_w2`).
+// Executes the exact 64-row chunking, 8-wave float4-striped LDS top-K insertion (with wave-0 tail),
+// single barrier, and Stage-2 wave-0 reduction over `8 * K <= 128` candidates.
+inline void dflash_head_topk_w2_cpu(const float* logits, uint32_t rows, uint32_t vocab_local, uint32_t top_k,
+                                    int32_t vocab_offset, int32_t* out_ids, float* out_vals) noexcept {
+    if (logits == nullptr || out_ids == nullptr || out_vals == nullptr || rows == 0u || vocab_local == 0u || top_k == 0u) {
+        return;
+    }
+    const uint32_t K = std::min<uint32_t>(top_k, kDraftHeadMaxTopK);
+    for (uint32_t r0 = 0u; r0 < rows; r0 += kDraftHeadChunkRows) {
+        const uint32_t cnt = std::min<uint32_t>(kDraftHeadChunkRows, rows - r0);
+        for (uint32_t cr = 0u; cr < cnt; ++cr) {
+            const uint32_t row  = r0 + cr;
+            const float*   lrow = logits + static_cast<size_t>(row) * vocab_local;
+            int32_t*       oi   = out_ids + static_cast<size_t>(row) * top_k;
+            float*         ov   = out_vals + static_cast<size_t>(row) * top_k;
+
+            std::array<std::array<float, kDraftHeadMaxTopK>, 8>   s_wv{};
+            std::array<std::array<int32_t, kDraftHeadMaxTopK>, 8> s_wi{};
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                s_wv[w].fill(-std::numeric_limits<float>::infinity());
+                s_wi[w].fill(-1);
+            }
+
+            auto wave_insert_one = [&](uint32_t w, float v, int32_t id) {
+                if (id < 0 || !wave2_topk_better(v, id, s_wv[w][K - 1u], s_wi[w][K - 1u])) return;
+                uint32_t pos = K - 1u;
+                while (pos > 0u && wave2_topk_better(v, id, s_wv[w][pos - 1u], s_wi[w][pos - 1u])) {
+                    s_wv[w][pos] = s_wv[w][pos - 1u];
+                    s_wi[w][pos] = s_wi[w][pos - 1u];
+                    --pos;
+                }
+                s_wv[w][pos] = v;
+                s_wi[w][pos] = id;
+            };
+
+            const uint32_t n4 = vocab_local >> 2u;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                for (uint32_t base4 = w * 32u; base4 < n4; base4 += 256u) {
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                            const uint32_t i4 = base4 + lane;
+                            if (i4 >= n4) continue;
+                            const uint32_t idx = (i4 << 2u) + j;
+                            wave_insert_one(w, lrow[idx], static_cast<int32_t>(idx));
+                        }
+                    }
+                }
+            }
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                const uint32_t tail_idx = (n4 << 2u) + lane;
+                if (tail_idx < vocab_local) {
+                    wave_insert_one(0u, lrow[tail_idx], static_cast<int32_t>(tail_idx));
+                }
+            }
+
+            // [SINGLE LDS BARRIER on device]
+            // Stage 2: Wave 0 reduces `8 * K <= 128` candidates (<= 4 per lane across 32 lanes).
+            const uint32_t                         n_cand = 8u * K;
+            std::array<std::array<float, 4>, 32>   m_vals{};
+            std::array<std::array<int32_t, 4>, 32> m_ids{};
+            std::array<float, 32>                  m_bv{};
+            std::array<int32_t, 32>                m_bi{};
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                float   bv = -std::numeric_limits<float>::infinity();
+                int32_t bi = -1;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t idx = lane + c * 32u;
+                    if (idx < n_cand) {
+                        const uint32_t w  = idx / K;
+                        const uint32_t p  = idx - w * K;
+                        const float    v  = s_wv[w][p];
+                        const int32_t  id = s_wi[w][p];
+                        m_vals[lane][c]   = v;
+                        m_ids[lane][c]    = id;
+                        if (wave2_topk_better(v, id, bv, bi)) {
+                            bv = v;
+                            bi = id;
+                        }
+                    } else {
+                        m_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                        m_ids[lane][c]  = -1;
+                    }
+                }
+                m_bv[lane] = bv;
+                m_bi[lane] = bi;
+            }
+
+            for (uint32_t k = 0u; k < K; ++k) {
+                float   wv = -std::numeric_limits<float>::infinity();
+                int32_t wi = -1;
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    if (wave2_topk_better(m_bv[lane], m_bi[lane], wv, wi)) {
+                        wv = m_bv[lane];
+                        wi = m_bi[lane];
+                    }
+                }
+                oi[k] = (wi >= 0) ? (wi + vocab_offset) : -1;
+                ov[k] = (wi >= 0) ? wv : -std::numeric_limits<float>::infinity();
+                if (wi >= 0) {
+                    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                        if (m_bi[lane] == wi) {
+                            float   nbv = -std::numeric_limits<float>::infinity();
+                            int32_t nbi = -1;
+                            for (uint32_t c = 0u; c < 4u; ++c) {
+                                if (m_ids[lane][c] == wi) {
+                                    m_ids[lane][c]  = -1;
+                                    m_vals[lane][c] = -std::numeric_limits<float>::infinity();
+                                } else if (wave2_topk_better(m_vals[lane][c], m_ids[lane][c], nbv, nbi)) {
+                                    nbv = m_vals[lane][c];
+                                    nbi = m_ids[lane][c];
+                                }
+                            }
+                            m_bv[lane] = nbv;
+                            m_bi[lane] = nbi;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Launchers implemented in `models/qwen4/kernels/qwen4_dflash.hip` (HIP-off stubs in `qwen4_dflash_subframe_stubs.cpp`).
+int32_t launch_dflash_slotless_gather_taps(void* hip_stream, const void* d_args, void* out_taps_bf16,
+                                           uint32_t rows, uint32_t tap_row_u16);
+
+int32_t launch_dflash_slotless_kv_rope_ring_layers(void* hip_stream, const void* kv_in_bf16, uint64_t layer_stride_elems,
+                                                   const DFlashSlotlessKNormPtrs& k_norms, uint32_t num_layers,
+                                                   uint32_t rows, uint32_t num_kv_heads, uint32_t head_dim,
+                                                   uint32_t ring_cap, float eps, float rope_theta, const void* d_args);
+
+int32_t launch_dflash_cand_select_gumbel_keyed(void* hip_stream, const DFlashKeyedGumbelSelectArgs& a);
+
+int32_t launch_dflash_wave2_block_topk(void* hip_stream, const void* bmax_f32, void* out_list_i32,
+                                       void* out_vals_f32_or_null, uint32_t rows, uint32_t nb, uint32_t hot);
+
+int32_t launch_dflash_head_topk_chunked(void* hip_stream, const void* logits_f32, void* out_ids_i32,
+                                        void* out_vals_f32, uint32_t rows, uint32_t vocab_local,
+                                        uint32_t top_k, int32_t vocab_offset);
+
+} // namespace k_dflash_subframe
 } // namespace magneto::qwen4

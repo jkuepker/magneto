@@ -702,7 +702,7 @@ private:
             s.cb          = std::move(admitted->back().cb);
             s.t_admit     = Clock::now();
             s.m.prompt_tokens = uint32_t(s.req.prompt_tokens.size());
-            const uint64_t raw_seed = s.req.sampling.has_seed ? s.req.sampling.seed : s.req.request_id ^ 0xC0FFEEULL;
+            const uint64_t raw_seed = armature::resolve_request_seed(s.req.sampling, s.req.request_id);
             s.rng                   = splitmix_seed(raw_seed);
             s.draft_rng             = splitmix_seed(raw_seed ^ 0x85EBCA6BULL);
             if (morph_spec_on_ && spec_k_ > 0u && slot < morph_slots_.size() && morph_slots_[slot]) {

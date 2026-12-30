@@ -46,6 +46,16 @@ namespace magneto::muse_glimmer {
 
 Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engine>* out);
 
+// Unified request seed resolution for Muse-Glimmer (exported for CPU unit & property tests).
+uint64_t resolve_mg_request_seed(const SamplingParams& sp, uint64_t request_id,
+                                 uint64_t process_entropy) noexcept {
+    return armature::resolve_request_seed(sp, request_id, process_entropy);
+}
+
+uint64_t resolve_mg_request_seed(const SamplingParams& sp, uint64_t request_id) noexcept {
+    return armature::resolve_request_seed(sp, request_id);
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -213,6 +223,9 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!running_ || stop_requested_.load(std::memory_order_acquire)) {
                 return Status::Err(ErrorCode::Busy, "MuseGlimmerEngine: not accepting requests");
+            }
+            if (req.request_id == 0u) {
+                req.request_id = next_id_.fetch_add(1u, std::memory_order_relaxed);
             }
             queue_.push_back(PendingJob{std::move(req), std::move(on_event)});
             waiting_.store(queue_.size(), std::memory_order_relaxed);
@@ -426,7 +439,8 @@ private:
         const uint32_t spec_k = use_spec ? std::clamp(cfg_.spec.max_draft_k, 1u, max_df_k) : 0u;
 
         graph_->reset_slot(0u);
-        std::mt19937_64 rng(sp.has_seed ? sp.seed : 0x9E3779B97F4A7C15ULL);
+        const uint64_t resolved_seed = resolve_mg_request_seed(sp, req.request_id);
+        std::mt19937_64 rng(resolved_seed);
         MgContextCopy ctx_copy;
         if (use_spec && context_copy_enabled) {
             ctx_copy.reset(req.prompt_tokens);
@@ -711,6 +725,7 @@ private:
 
     std::atomic<bool>     ready_{false};
     std::atomic<bool>     spec_enabled_{false};
+    std::atomic<uint64_t> next_id_{1};
     std::atomic<uint64_t> running_reqs_{0};
     std::atomic<uint64_t> waiting_{0};
     std::atomic<uint64_t> prompt_tokens_total_{0};
