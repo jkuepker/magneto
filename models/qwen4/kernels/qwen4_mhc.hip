@@ -23064,8 +23064,7 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_1row_final_sp2(
 bool q4_pf_sp2_enabled() noexcept {
     const int ov = g_pf_sp2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool enabled =
-        q4_sf_parse_default_on(std::getenv("MAGNETO_Q4_PF_SP2"), std::getenv("MAGNETO_NO_Q4_PF_SP2"));
+    static const bool enabled = q4_sf_parse_optin(std::getenv("MAGNETO_Q4_PF_SP2"));
     return enabled;
 }
 

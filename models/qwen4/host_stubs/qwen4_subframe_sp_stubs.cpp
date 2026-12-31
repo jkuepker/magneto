@@ -27,8 +27,7 @@ namespace magneto::qwen4 {
 bool q4_pf_sp2_enabled() noexcept {
     const int ov = g_stub_sp2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool enabled =
-        q4_sf_parse_default_on(std::getenv("MAGNETO_Q4_PF_SP2"), std::getenv("MAGNETO_NO_Q4_PF_SP2"));
+    static const bool enabled = q4_sf_parse_optin(std::getenv("MAGNETO_Q4_PF_SP2"));
     return enabled;
 }
 

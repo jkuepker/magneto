@@ -52,9 +52,9 @@ float bf16_to_f32(uint16_t b) noexcept {
 float sigmoid_ref(float x) noexcept { return 1.0f / (1.0f + std::exp(-x)); }
 float silu_ref(float x) noexcept { return x / (1.0f + std::exp(-x)); }
 
-// ---- 1. Default-ON (promoted SP2) & opt-in default-OFF verification ----
+// ---- 1. Opt-in default-OFF verification for all 5 levers ----
 void test_all_optin_flags_default_off() {
-    CHECK(q4_pf_sp2_enabled());  // Promoted to default ON in Wave 11 (rollback: MAGNETO_NO_Q4_PF_SP2=1)
+    CHECK(!q4_pf_sp2_enabled());  // Opt-in default OFF until 512t KL parity defect is resolved
     CHECK(!kp::p2p_single_flag_enabled());
     CHECK(!q4_pf_router_wmma_enabled());
     CHECK(!q4_verify_key_canon_enabled());
