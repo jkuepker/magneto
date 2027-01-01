@@ -89,9 +89,9 @@ public:
                         ? cache_.encode_chat_incremental(*native_, messages, opts, out_ids, &native_starts)
                         : enc_.render(messages, opts, out_ids);
         if (!st.ok()) return st;
-        // `starts_in_reasoning` cannot carry per-request options; hand the exact options-aware parser over instead.
-        if (out_starts_in_reasoning) *out_starts_in_reasoning = false;
-        pending_parser_slot() = enc_.make_stream_parser_for(opts);
+        // Per-request options-aware parser selection is handled directly by OpenAiApiHandler::set_options_parser_factory
+        // so ForeignRenderer::encode_chat stays pure and compatible with IncrementalChatCache domain=2 memoization.
+        if (out_starts_in_reasoning) *out_starts_in_reasoning = native_starts;
         return st;
     }
 

@@ -286,10 +286,14 @@ struct OpenAiApiHandler::Impl {
           adapter(eng, meta),
           handler(adapter, tok_view.get(), *renderer,
                   [&tok](bool) -> std::unique_ptr<StreamDeltaParser> {
-                      if (auto p = magneto::detail::take_pending_stream_parser()) return p;
                       return tok.chat().make_stream_parser();
                   },
-                  to_armature_meta(meta)) {}
+                  to_armature_meta(meta)) {
+        handler.set_options_parser_factory(
+            [&tok](const ChatRenderOptions& opts, bool) -> std::unique_ptr<StreamDeltaParser> {
+                return tok.chat().make_stream_parser_for(opts);
+            });
+    }
 
     Engine&                                         engine;
     magneto::detail::ArmatureTokenizerView          tok_view;
