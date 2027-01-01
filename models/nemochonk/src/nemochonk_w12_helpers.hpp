@@ -120,6 +120,7 @@ struct NcMtpGraphKey {
     bool     want_logits = false;
     bool     head_direct = false;   // T == S && nd == S: head reads xr[0..nd-1] directly without gather
     bool     ragged      = false;
+    bool     kv_only     = false;   // [R2] KV-only catch-up body
 
     bool operator==(const NcMtpGraphKey&) const noexcept = default;
 };
@@ -130,14 +131,16 @@ struct NcMtpGraphKeyHash {
         h = detail::w12_mix64(h, (uint64_t(k.T) << 32) | uint64_t(k.S));
         h = detail::w12_mix64(h, (uint64_t(k.stride) << 32) | uint64_t(k.nd));
         h = detail::w12_mix64(h, (uint64_t(k.sparse) << 0) | (uint64_t(k.want_logits) << 1) |
-                                     (uint64_t(k.head_direct) << 2) | (uint64_t(k.ragged) << 3));
+                                     (uint64_t(k.head_direct) << 2) | (uint64_t(k.ragged) << 3) |
+                                     (uint64_t(k.kv_only) << 4));
         return size_t(h);
     }
 };
 
 inline NcMtpGraphKey nc_make_mtp_graph_key(std::span<const uint32_t> seq_lens, uint32_t nd, uint32_t stride,
-                                           bool sparse, bool want_logits) noexcept {
+                                           bool sparse, bool want_logits, bool kv_only = false) noexcept {
     NcMtpGraphKey k;
+    k.kv_only     = kv_only;
     k.S           = uint32_t(seq_lens.size());
     k.nd          = nd;
     k.stride      = stride;
@@ -160,6 +163,7 @@ struct NcMtpChainGraphKey {
     uint32_t                               S      = 0;
     uint32_t                               K      = 0;
     bool                                   ragged = false;
+    bool                                   kv_only = false;   // [R2] KV-only catch-up at depth 0
     std::array<uint8_t, kNcW12MtpMaxDepth> sparse{};
     std::array<uint32_t, kNcW12MtpMaxDepth> stride{};
 
@@ -170,7 +174,7 @@ struct NcMtpChainGraphKeyHash {
     size_t operator()(const NcMtpChainGraphKey& k) const noexcept {
         uint64_t h = 0x4D5450434841494EULL;
         h = detail::w12_mix64(h, (uint64_t(k.T) << 32) | uint64_t(k.S));
-        h = detail::w12_mix64(h, (uint64_t(k.K) << 8) | uint64_t(k.ragged));
+        h = detail::w12_mix64(h, (uint64_t(k.K) << 8) | (uint64_t(k.kv_only) << 1) | uint64_t(k.ragged));
         for (uint32_t d = 0; d < k.K && d < kNcW12MtpMaxDepth; ++d) {
             h = detail::w12_mix64(h, (uint64_t(k.stride[d]) << 1) | uint64_t(k.sparse[d] ? 1u : 0u));
         }
@@ -180,8 +184,10 @@ struct NcMtpChainGraphKeyHash {
 
 inline NcMtpChainGraphKey nc_make_mtp_chain_graph_key(std::span<const uint32_t> seq_lens, uint32_t K,
                                                       std::span<const bool> sparse_per_depth,
-                                                      std::span<const uint32_t> stride_per_depth) noexcept {
+                                                      std::span<const uint32_t> stride_per_depth,
+                                                      bool kv_only = false) noexcept {
     NcMtpChainGraphKey k;
+    k.kv_only = kv_only;
     k.S = uint32_t(seq_lens.size());
     k.K = std::min<uint32_t>(K, kNcW12MtpMaxDepth);
     uint32_t mn = UINT32_MAX, mx = 0u, tot = 0u;

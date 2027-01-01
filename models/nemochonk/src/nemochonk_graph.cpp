@@ -5,6 +5,7 @@
 #include "nemochonk_graph.hpp"
 #include "nemochonk_spec_helpers.hpp"
 #include "nemochonk_r1_helpers.hpp"
+#include "nemochonk_r2_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "nemochonk/config.hpp"
@@ -1098,7 +1099,7 @@ struct NemoChonkGraph::Impl {
     bool     embed_host_chain_on = true;  // latched at init: !MAGNETO_NO_NC_W8_EMBED_HOST_CHAIN
     std::vector<HostMappedRegistration> host_embed_regs; // RAII hipHostRegister guards for zero-copy MTP chain reads
     bool     fuse_mix_moe        = false; // TP = 2 MoE blocks: one P2P AllReduce over [moe_y | mix_out]
-    bool     exact        = false;  // current step is rows-exact (every sequence <= kNcExactMaxRows tokens)
+    bool     exact        = false;  // current step is rows-exact (see nc_r2_seq_exact)
     // MTP
     bool     mtp_on            = false;
     uint32_t mtp_layer         = 0;      // DSA cache layer index of the MTP layer (== trunk DSA layer count)
@@ -1150,13 +1151,47 @@ struct NemoChonkGraph::Impl {
     bool moe_e4m3_inter_w10 = true; // !MAGNETO_NO_NC_W10_MOE_E4M3_INTER: Stage-1 E4M3 + per-32 scale `inter` (4K in 224 MiB)
     bool idx_wmma_w10       = true; // !MAGNETO_NO_NC_W10_IDX_WMMA: BF16 WMMA DSA indexer scoring (T >= 64)
     bool wide_fp8_w10       = true; // !MAGNETO_NO_NC_W10_WIDE_FP8: fused k_nc_wide_fused + FP8 row quantization
+    // ---- Round 2 (latched ONCE at create(); MAGNETO_NO_NC_R2_*=1 rolls back) ----
+    bool mtp_kv_graph_r2 = true;    // !MAGNETO_NO_NC_R2_CAL_GATE: KV-only MTP catch-ups of T <= 16 rows run as HipGraphs
+    bool pf_overlap_r2   = true;    // !MAGNETO_NO_NC_R2_PF_OVERLAP: prefill MoE AllReduces on the auxiliary stream
+    struct PfOverlapEvents {
+        std::unique_ptr<HipEvent> mix_in, mix_out, y_in, y_out;   // partial ready (main) / reduced (aux)
+    };
+    std::array<PfOverlapEvents, kNcMaxTpRanks> pf_ev{};           // empty unless init_overlap() succeeded on both ranks
+    uint64_t pf_overlap_blocks = 0;
+    bool     profile_env       = false;   // MAGNETO_NC_PROFILE=1
+    bool     prof_on           = false;   // the current forward is a profiled prefill
+    NcPfPhase prof_cur         = NcPfPhase::Other;
+    std::chrono::steady_clock::time_point prof_t{};
+    NcPrefillProfile prof;
+
+    // Charges the time since the last boundary to the current phase and enters `next`. Returns the phase it left.
+    NcPfPhase prof_phase(NcPfPhase next) {
+        const NcPfPhase prev = prof_cur;
+        if (!prof_on) return prev;
+        (void)each([&](uint32_t r) { return stream(r).synchronize(); });   // an error resurfaces at the step's own sync
+        const auto now = std::chrono::steady_clock::now();
+        prof.add(prev, std::chrono::duration<double, std::milli>(now - prof_t).count());
+        prof_t   = now;
+        prof_cur = next;
+        return prev;
+    }
+
+    // One MTP prefill catch-up (its P2P included), timed from `t0` to now; the streams are drained.
+    void profile_mtp(const char* what, uint32_t T, std::chrono::steady_clock::time_point t0) const {
+        if (!profile_env || small(T)) return;
+        NcPrefillProfile p;
+        p.add(NcPfPhase::Mtp, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fprintf(stderr, "%s\n", p.format(what, T).c_str());
+    }
+
     uint64_t hs4_stat_steps = 0, hs4_stat_rows = 0, hs4_stat_ovf = 0, hs4_stat_cands = 0;
     bool hs_active_step    = false; // current forward() step uses HeadScreen inside run_body (writes am, skips logits)
     bool hs_used_last      = false; // last forward() deferred full w.logits via HeadScreen / Early-Reject
     bool er_active_step    = false; // current forward() step uses Speculative Prefix Early-Rejection lm_head
     uint64_t er_steps      = 0;
     std::vector<std::vector<int32_t>>                   slot_recent;
-    std::vector<std::array<int32_t, kNcExactMaxRows>>   slot_verify_toks;
+    std::vector<std::array<int32_t, kNcVerifyMaxRows>>  slot_verify_toks;
     std::vector<uint8_t>                                slot_verify_len;
 
     void append_slot_recent(uint32_t slot, std::span<const int32_t> toks) {
@@ -1182,6 +1217,7 @@ struct NemoChonkGraph::Impl {
 
     uint32_t tp() const noexcept { return g.opts_.tp; }
     HipStream& stream(uint32_t r) const noexcept { return g.devices_[r]->compute_stream(); }
+    HipStream& aux_stream(uint32_t r) const noexcept { return g.devices_[r]->transfer_stream(); }   // idle after loading
     const NemoChonkDims& d() const noexcept { return g.dims_; }
 
     // hipBLASLt M bucketing: exact for decode-sized M, 64-row buckets above (every bucket is pre-pinned).
@@ -1434,6 +1470,12 @@ struct NemoChonkGraph::Impl {
     // function of symmetric inputs, decided before enqueuing), else the main-channel launch_p2p_allreduce. Bit-identical.
     Status allreduce_shaped(const std::array<DeviceView, kNcMaxTpRanks>& v, uint32_t T, uint32_t hidden) {
         if (tp() == 1u || T == 0u || hidden == 0u) return Status::Ok();
+        const NcPfPhase outer = prof_phase(NcPfPhase::P2P);
+        const Status    st    = allreduce_shaped_impl(v, T, hidden);
+        (void)prof_phase(outer);
+        return st;
+    }
+    Status allreduce_shaped_impl(const std::array<DeviceView, kNcMaxTpRanks>& v, uint32_t T, uint32_t hidden) {
         const uint64_t bytes = uint64_t(T) * hidden * kBf16;
         if (p2p_bulk_w4 && tp() == 2u && T >= kNcP2PBulkMinTokens) {
             bool bulk = true;
@@ -1454,6 +1496,46 @@ struct NemoChonkGraph::Impl {
         std::array<DeviceView, kNcMaxTpRanks> v{};
         for (uint32_t r = 0; r < tp(); ++r) v[r] = ws[r].*buf;
         return allreduce_shaped(v, T, hidden);
+    }
+
+    // [R2] Prefill MoE blocks at TP = 2: may mix_out and moe_y be reduced on the auxiliary stream while the main stream runs
+    // the routed and the shared experts? Pure function of symmetric inputs, decided before anything is enqueued.
+    // Same P2P state, same bulk channel, no extra VRAM: the two streams never have an AllReduce in flight at the same time,
+    // because every aux AllReduce starts behind an event of the main stream and the main stream waits for it before its next
+    // AllReduce (the shared-expert one).
+    // No deadlock, even if a spinning kernel keeps every other queue of its GPU from running: an AllReduce stays whole on
+    // ONE queue per rank (post and wait are one kernel, see launch_nc_p2p_allreduce_bulk_bf16), both ranks submit in the same
+    // order, and a spin only waits for the peer's post of the same call (which precedes the peer's own wait) or for its ack
+    // of an earlier one.
+    bool pf_overlap_ok(uint32_t T) {
+        if (!pf_overlap_r2 || prof_on || tp() != 2u || !p2p_bulk_w4 || small(T) || T < kNcP2PBulkMinTokens) return false;
+        const uint32_t dim = d().dim, lat = d().expert_latent_dim;
+        for (uint32_t r = 0; r < tp(); ++r) {
+            const Workspace& w = ws[r];
+            if (pf_ev[r].y_out == nullptr || stream(r).is_capturing()) return false;
+            if (w.ar.copy_stream != nullptr && w.ar.copy_stream->native_handle() == aux_stream(r).native_handle()) return false;
+            if (!aligned16(w.mix_out) || !aligned16(moe_y_at(r, T)) ||
+                !nc_p2p_bulk_bf16_supported(aux_stream(r), w.ar, T, dim) ||
+                !nc_p2p_bulk_bf16_supported(aux_stream(r), w.ar, T, lat)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // In-place AllReduce of v[r] = [T, hidden] on the auxiliary streams, behind everything enqueued on the main streams so
+    // far; `done` fires when it finished. The buffers must stay untouched until the main stream waited for `done`.
+    Status allreduce_aux(const std::array<DeviceView, kNcMaxTpRanks>& v, uint32_t T, uint32_t hidden,
+                         std::unique_ptr<HipEvent> PfOverlapEvents::*ready, std::unique_ptr<HipEvent> PfOverlapEvents::*done) {
+        ++ar_calls;
+        return each([&](uint32_t r) {
+            HipStream&       a  = aux_stream(r);
+            const HipEvent&  in = *(pf_ev[r].*ready);
+            const DeviceView x  = v[r].slice(0, uint64_t(T) * hidden * kBf16);
+            NC_TRY(stream(r).record_event(in));
+            NC_TRY(a.wait_event(in));
+            NC_TRY(launch_nc_p2p_allreduce_bulk_bf16(a, ws[r].ar, x, x, T, hidden));
+            return a.record_event(*(pf_ev[r].*done));
+        });
     }
 
     // Wide-residual write (+ reads) whose update `reduce` (a Workspace member, nullptr = already reduced / TP = 1) still
@@ -1539,6 +1621,7 @@ struct NemoChonkGraph::Impl {
 
     Status init_workspace();
     Status init_allreduce();
+    void   init_overlap();
     Status prepin();
     Status run_block(const NcBlock& b, std::span<const NcStepDesc> dsc, uint32_t T, const NcBlock* next,
                      bool head_read);
@@ -1549,7 +1632,7 @@ struct NemoChonkGraph::Impl {
     Status   dsa_kv_rows(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd, uint32_t T);
     Status   moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done, const DeviceView& my);
     Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my,
-                           bool moe_yn_done = false);
+                           bool moe_yn_done = false, const HipEvent* my_ready = nullptr);
     // `kv_only` [R1]: all T rows only fill the MTP cache; `kv_tail` describes the n_logit_rows draft rows (rows
     // off_lcodes of T) the rest of the layer runs on.
     Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows, bool dev_host_embed = false,
@@ -2041,6 +2124,21 @@ Status NemoChonkGraph::Impl::init_allreduce() {
     return k_p2p::p2p_allreduce_connect(ws[0].ar, ws[1].ar);
 }
 
+// [R2] Events of the prefill overlap. All or nothing on both ranks; without them prefill keeps the serial AllReduce order.
+void NemoChonkGraph::Impl::init_overlap() {
+    if (!pf_overlap_r2 || tp() != 2u || d().num_moe_layers() == 0u) return;
+    const Status st = each([&](uint32_t r) {
+        for (std::unique_ptr<HipEvent>* e : {&pf_ev[r].mix_in, &pf_ev[r].mix_out, &pf_ev[r].y_in, &pf_ev[r].y_out}) {
+            NC_TRY(stream(r).create_event(false, e));
+        }
+        return Status::Ok();
+    });
+    if (st.ok()) return;
+    std::fprintf(stderr, "nemochonk_graph: prefill AllReduce overlap off (%s)\n", st.message.c_str());
+    for (PfOverlapEvents& e : pf_ev) e = PfOverlapEvents{};
+    pf_overlap_r2 = false;
+}
+
 // Runs every (M bucket, N, K, out dtype) GEMM shape of the model once at startup so hipBLASLt selects and pins its
 // algos before serving (HIPBLAS_COMPUTE_32F is the context's only compute type).
 Status NemoChonkGraph::Impl::prepin() {
@@ -2240,7 +2338,10 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
     const uint32_t lat = b.is_moe() ? D.expert_latent_dim : 0u;
     (void)M;
 
+    const bool overlap = b.is_moe() && pf_overlap_ok(T);
+
     // ---- 1. mixer (the small-T GEMV group also carries the MoE router + down-projection) ----
+    (void)prof_phase(b.mixer == NcMixerKind::Gdp ? NcPfPhase::Gdp : NcPfPhase::Dsa);
     if (b.mixer == NcMixerKind::Gdp) {
         const uint32_t qd = D.gdp_q_dim_local(t), kd = D.gdp_k_dim_local(t), vd = D.gdp_v_dim_local(t);
         const uint32_t C  = qd + kd + vd;
@@ -2322,14 +2423,27 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             return dsa_mixer(r, V(r), b.mixer_ordinal, dsc[r], T, extra.data(), ne);
         }));
     }
+    // [R2] The routed MoE reads only sc and writes only moe_y: reduce mix_out next to it.
+    if (overlap) {
+        NC_TRY(allreduce_aux({ws[0].mix_out, ws[1].mix_out}, T, dim, &PfOverlapEvents::mix_in, &PfOverlapEvents::mix_out));
+        ++pf_overlap_blocks;
+    }
     // ---- 2. routed shortcut MoE (sc only): router + experts -> moe_y, BEFORE the mixer AllReduce ----
     if (b.is_moe()) {
+        (void)prof_phase(NcPfPhase::MoeRouted);
         NC_TRY(each([&](uint32_t r) { return moe_routed(r, V(r), T, /*gemv_done=*/sm, moe_y_at(r, T)); }));
     }
+    // [R2] The shared expert needs only mix_out: reduce moe_y next to it (moe_up_shared waits for y_out). Both reductions are
+    // element-wise, so splitting [moe_y | mix_out] in two calls changes no bit.
+    if (overlap) {
+        NC_TRY(allreduce_aux({moe_y_at(0u, T), moe_y_at(1u, T)}, T, lat, &PfOverlapEvents::y_in, &PfOverlapEvents::y_out));
+        NC_TRY(each([&](uint32_t r) { return stream(r).wait_event(*pf_ev[r].mix_out); }));
+    }
+    (void)prof_phase(NcPfPhase::Residual);
 
     // ---- 3 & 4. MoE blocks: [W9] 1-WG fused P2P [mix_out|moe_y] + wide write + xf & moe_yn norms when eligible ----
     bool mixmoe_fused_done = false;
-    if (b.is_moe() && fuse_mix_moe && p2p_mixmoe_w9 && p2p_wide_w4 && t == 2u) {
+    if (!overlap && b.is_moe() && fuse_mix_moe && p2p_mixmoe_w9 && p2p_wide_w4 && t == 2u) {
         std::array<NcWideWrite, kNcMaxTpRanks> wr{};
         std::array<NcWideRead, kNcMaxTpRanks>  rd{};
         bool                                   ok = true;
@@ -2360,7 +2474,9 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
     if (!mixmoe_fused_done) {
         // ---- 3. MoE blocks: mixer AllReduce (fused with the routed latent [moe_y | mix_out]) ----
         // (Dense / no-FFN blocks: the mix_out AllReduce directly feeds the step-4 write, see wide_write_ar.)
-        if (b.is_moe() && fuse_mix_moe) {
+        if (overlap) {
+            // both halves are on the auxiliary stream
+        } else if (b.is_moe() && fuse_mix_moe) {
             std::array<DeviceView, kNcMaxTpRanks> v{};
             for (uint32_t r = 0; r < t; ++r) v[r] = mixmoe_at(r, T);
             NC_TRY(allreduce_shaped(v, T, lat + dim));
@@ -2392,6 +2508,7 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
     if (!b.has_ffn()) return Status::Ok();
 
     // ---- 5. FFN ----
+    (void)prof_phase(b.ffn == NcFfnKind::Dense ? NcPfPhase::Dense : NcPfPhase::MoeShared);
     if (b.ffn == NcFfnKind::Dense) {
         const uint32_t hl = D.hidden_local(t);
         NC_TRY(each([&](uint32_t r) {
@@ -2410,12 +2527,15 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
         }));
     } else {
         // routed up-projection (replicated) + shared expert on the POST-mixer streams (xf).
-        NC_TRY(each([&](uint32_t r) { return moe_up_shared(r, V(r), T, moe_y_at(r, T), mixmoe_fused_done); }));
+        NC_TRY(each([&](uint32_t r) {
+            return moe_up_shared(r, V(r), T, moe_y_at(r, T), mixmoe_fused_done, overlap ? pf_ev[r].y_out.get() : nullptr);
+        }));
     }
 
     // ---- 6. FFN AllReduce (dense: ffn_out; MoE: the shared-expert partial -- `routed` is replicated) + FFN write,
     //      fused with the next consumer's reads (next block's xn [+ sc], or the head readout) ----
     const bool moe = b.ffn == NcFfnKind::Moe;
+    (void)prof_phase(NcPfPhase::Residual);
     return wide_write_ar(moe ? &Workspace::shared_out : &Workspace::ffn_out, T,
                          [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
                              Workspace&          w = ws[r];
@@ -2649,13 +2769,23 @@ Status NemoChonkGraph::Impl::moe_routed(uint32_t r, const NcBlockViews& v, uint3
 }
 
 // Routed up-projection (my -> rmsnorm -> routed) + shared expert over xf -> shared_out (pre-AllReduce partial).
+// `my_ready` [R2] (prefill only): `my` is still being reduced on the auxiliary stream; the shared expert runs first, then the
+// main stream waits for the event. The two branches share no buffer but x_fp8, which every mm() refills for itself.
 Status NemoChonkGraph::Impl::moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my,
-                                           bool moe_yn_done) {
+                                           bool moe_yn_done, const HipEvent* my_ready) {
     const NemoChonkDims& D   = d();
     const uint32_t       dim = D.dim, lat = D.expert_latent_dim, sl = D.shared_hidden_local(tp());
     Workspace&           w   = ws[r];
     HipStream&           s   = stream(r);
     const NcLinW         lu{v.moe_up_proj, v.q[kNcLinMoeUp]}, l1{v.shared_w1, v.q[kNcLinSharedW1]};
+    if (my_ready != nullptr) {
+        NC_TRY(mm(r, w.xf, l1, w.shared_h, T, sl, dim, false, /*reuse_x=*/fp8x_matches(r, w.xf, T, dim)));
+        NC_TRY(nck::clamped_relu2(s, w.shared_h, w.shared_a, uint64_t(T) * sl, D.tanh_clamp));
+        NC_TRY(mm(r, w.shared_a, NcLinW{v.shared_w2, v.q[kNcLinSharedW2]}, w.shared_out, T, dim, sl, false));
+        NC_TRY(s.wait_event(*my_ready));
+        NC_TRY(nck::rmsnorm_bf16(s, my, v.moe_expert_norm, w.moe_yn, T, lat, D.rms_eps));
+        return mm(r, w.moe_yn, lu, w.routed, T, dim, lat, false);
+    }
     if (!moe_yn_done) NC_TRY(nck::rmsnorm_bf16(s, my, v.moe_expert_norm, w.moe_yn, T, lat, D.rms_eps));
     if (small(T)) {
         // ONE GEMV launch: up-projection (x = moe_yn, K = latent) + shared w1 (x = xf, K = dim).
@@ -2713,6 +2843,7 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
         NC_TRY(run_block(D.blocks[i], dsc, T, i + 1u < nb ? &D.blocks[i + 1u] : nullptr, num_rows > 0u));
     }
 
+    (void)prof_phase(NcPfPhase::Other);
     // ---- head: (readout -> final norm already in xr) -> requested rows -> lm_head (F32, vocab shard) or [NC-W5] HS ----
     if (num_rows == 0u) return Status::Ok();
     bool identity = num_rows <= T;
@@ -3073,15 +3204,18 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
 
     // Body (device-only, capturable): MTP layer + draft head (rows of each want_draft sequence's last token -> lm_head
     // GEMV -> device argmax). Both uniform and (Wave 12, opt-out MAGNETO_NO_NC_W12_RAGGED_GRAPH=1) ragged steps with
-    // max_seq_tokens <= 4 and T <= 256 run as paired HipGraphs; draft-row gathers read `off_lcodes` from device blob.
+    // max_seq_tokens <= 4 and T <= 256 -- and [R2] KV-only catch-ups of T <= 16 rows -- run as paired HipGraphs; draft-row gathers read `off_lcodes` from device blob.
     const bool uniform     = (min_seq_tokens == max_seq_tokens);
     const bool head_direct = req.kv_only || (uniform && min_seq_tokens == 1u && nd == S);
     const bool mtp_graph_ok =
-        graphs_on && !req.kv_only && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && ((uniform && nd == S) || ragged_graph_on);
+        graphs_on && ((uniform && nd == S) || ragged_graph_on) &&
+        nc_r2_mtp_graph_shape_ok(req.kv_only, mtp_kv_graph_r2 && gemv_on, T, max_seq_tokens, kNcExactMaxRows, kNcGemvMaxRows,
+                                 kNcGraphMaxRows);
     NcPairedGraph* pg = nullptr;
     if (mtp_graph_ok) {
         const NcMtpGraphKey gk =
-            nc_make_mtp_graph_key(std::span<const uint32_t>(seq_lens.data(), S), nd, stride, sparse, req.want_logits);
+            nc_make_mtp_graph_key(std::span<const uint32_t>(seq_lens.data(), S), nd, stride, sparse, req.want_logits,
+                                  req.kv_only);
         pg = mtp_graphs.get_or_create(gk);
         if (pg->g[0] && launcher) launcher->prewake();
     }
@@ -3107,6 +3241,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
             return run_head(w.lg_in);
         });
     };
+    const auto prof_t0 = std::chrono::steady_clock::now();
     NC_TRY(run_graphed(pg, body, "mtp_forward"));
     if (nd > 0u) {
         const uint64_t lb = uint64_t(nd) * Vl * kF32;
@@ -3121,6 +3256,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     }
     NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
 #undef NC_TRY_P
+    profile_mtp("mtp", T, prof_t0);
     // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers). When `req.want_logits` is
     // true, expose the `nd` downloaded draft logits rows via `logits_row(k, ...)`.
     num_rows       = req.want_logits ? nd : 0u;
@@ -3355,14 +3491,17 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     // Uniform and (Wave 12, default ON) ragged catch-ups with every seq <= 4 rows run the whole chain as ONE paired
     // HipGraph keyed by (T, S, K, ragged, sparse[], stride[]); bounded LRU cache (<= 64 entries).
     NcPairedGraph* pg = nullptr;
-    if (graphs_on && !req.kv_only && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows &&
-        (uniform || ragged_graph_on)) {
+    if (graphs_on && (uniform || ragged_graph_on) &&
+        nc_r2_mtp_graph_shape_ok(req.kv_only, mtp_kv_graph_r2 && gemv_on, T, max_seq_tokens, kNcExactMaxRows, kNcGemvMaxRows,
+                                 kNcGraphMaxRows)) {
         const NcMtpChainGraphKey gk = nc_make_mtp_chain_graph_key(
             std::span<const uint32_t>(seq_lens.data(), S), K,
-            std::span<const bool>(sparse.data(), K), std::span<const uint32_t>(stride.data(), K));
+            std::span<const bool>(sparse.data(), K), std::span<const uint32_t>(stride.data(), K),
+            req.kv_only);
         pg = chain_graphs.get_or_create(gk);
         if (pg->g[0] && launcher) launcher->prewake();
     }
+    const auto prof_t0 = std::chrono::steady_clock::now();
     NC_TRY(run_graphed(pg, body, "mtp_forward_chain"));
     const uint64_t db = uint64_t(K) * sb;
     NC_TRY_P(each([&](uint32_t r) {
@@ -3371,6 +3510,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     }));
     NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
 #undef NC_TRY_P
+    profile_mtp("mtp_chain", T, prof_t0);
     std::memcpy(out.data(), ws[0].chain_host.host_ptr(), db);
     // The trunk's logits rows are gone (the draft head reused the logits / argmax buffers); afterwards the graph behaves
     // like after the last chained mtp_forward (one row per sequence), or after the catch-up itself when K == 1.
@@ -3519,9 +3659,9 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
         const NcSeqInput& q = req.seqs[i];
         if (!pool.slot_active(q.slot)) return bad("forward: slot " + std::to_string(q.slot) + " not allocated");
         if (q.tokens.empty()) return bad("forward: empty token span");
-        if (q.verify && (!mtp_on || q.tokens.size() > uint64_t(pool.config().spec_records_per_slot) + 1u ||
+        if (q.verify && (!mtp_on || q.tokens.size() > uint64_t(pool.config().spec_records_limit()) + 1u ||
                          !pool.state_valid(q.slot))) {
-            return bad("forward: verify needs MTP, <= 1 + mtp_depth tokens and a committed recurrent state");
+            return bad("forward: verify needs MTP, <= 1 + spec_records_limit tokens and a committed recurrent state");
         }
         seq_lens[i]    = uint32_t(q.tokens.size());
         max_seq_tokens = std::max<uint32_t>(max_seq_tokens, seq_lens[i]);
@@ -3542,11 +3682,11 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     // Every verify sequence needs its records before anything is queued. The engine leases them when it drafts; direct
     // callers get them here. All or nothing: leases taken by a refused step go back.
     for (uint32_t i = 0, first_new = 0; i < S; ++i) {
-        if (!req.seqs[i].verify || pool.holds_spec(req.seqs[i].slot)) continue;
-        if (pool.acquire_spec(req.seqs[i].slot)) {
-            new_leases[first_new++] = req.seqs[i].slot;
-            continue;
-        }
+        if (!req.seqs[i].verify) continue;
+        const uint32_t slot = req.seqs[i].slot;
+        const bool     held = pool.holds_spec(slot);
+        if (!held && pool.acquire_spec(slot)) new_leases[first_new++] = slot;
+        if (pool.extend_spec(slot, seq_lens[i] - 1u) >= seq_lens[i] - 1u) continue;
         while (first_new > 0u) pool.release_spec(new_leases[--first_new]);
         return Status::Err(ErrorCode::Busy, "nemochonk_graph: no free speculative records (MAGNETO_NC_MAX_SPEC_SEQS)");
     }
@@ -3605,7 +3745,9 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
 
     // ---- step shape: indexer mode + stride, HipGraph eligibility ----
     // Rows-exact step (decode / MTP verify): row-invariant kernels only (see kNcExactMaxRows).
-    exact = max_seq_tokens <= kNcExactMaxRows;
+    exact = std::all_of(req.seqs.begin(), req.seqs.end(), [](const NcSeqInput& q) {
+        return nc_r2_seq_exact(uint32_t(q.tokens.size()), q.verify, kNcExactMaxRows, kNcVerifyMaxRows);
+    });
     if (exact) ++exact_steps;
     const bool     sparse = (D.num_dsa_layers() > 0u || mtp_on) && max_ctx > D.index_topk;
     const uint32_t stride = idx_stride(max_ctx, T);
@@ -3669,7 +3811,20 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
 
     // ---- body: eager, captured (paired single-device graphs) or replayed ----
     if (!eligible) {
-        NC_TRY_P(run_body(dspan, T));
+        if (profile_env && !small(T)) {
+            NC_TRY_P(each([&](uint32_t r) { return stream(r).synchronize(); }));
+            prof     = NcPrefillProfile{};
+            prof_cur = NcPfPhase::Other;
+            prof_t   = std::chrono::steady_clock::now();
+            prof_on  = true;
+        }
+        const Status bs = run_body(dspan, T);
+        if (prof_on) {
+            (void)prof_phase(NcPfPhase::Other);
+            prof_on = false;
+            std::fprintf(stderr, "%s\n", prof.format("prefill", T).c_str());
+        }
+        NC_TRY_P(bs);
         ++eager_ineligible;
     } else if (pg->g[0]) {
         NC_TRY(replay(*pg));   // replay() poisons on failure
@@ -3764,7 +3919,7 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
             pool.commit_tokens(q.slot, pool.seq_len(q.slot) + uint32_t(q.tokens.size()));
             append_slot_recent(q.slot, q.tokens);
         } else if (q.slot < slot_verify_toks.size()) {
-            const uint32_t vn = std::min<uint32_t>(uint32_t(q.tokens.size()), kNcExactMaxRows);
+            const uint32_t vn = std::min<uint32_t>(uint32_t(q.tokens.size()), kNcVerifyMaxRows);
             for (uint32_t j = 0; j < vn; ++j) slot_verify_toks[q.slot][j] = q.tokens[j];
             slot_verify_len[q.slot] = static_cast<uint8_t>(vn);
         }
@@ -3792,7 +3947,10 @@ NemoChonkGraph::~NemoChonkGraph() {
                      ok_rows > 0u ? double(impl_->hs4_stat_cands) / double(ok_rows) : 0.0);
     }
     if (impl_ && !impl_->poisoned) {
-        for (uint32_t r = 0; r < uint32_t(devices_.size()); ++r) (void)devices_[r]->compute_stream().synchronize();
+        for (uint32_t r = 0; r < uint32_t(devices_.size()); ++r) {
+            (void)devices_[r]->compute_stream().synchronize();
+            if (impl_->pf_overlap_blocks > 0u) (void)impl_->aux_stream(r).synchronize();
+        }
     }
 }
 
@@ -3863,6 +4021,7 @@ Status NemoChonkGraph::init() {
     // MTP verify rows: up to (1 + depth) logits rows per sequence.
     if (dims_.mtp_depth > 0u) {
         opts_.logits_rows = std::max<uint32_t>(opts_.logits_rows, opts_.max_slots * (1u + dims_.mtp_depth));
+        if (nc_r2_deep_morph_enabled()) opts_.logits_rows = std::max<uint32_t>(opts_.logits_rows, kNcVerifyMaxRows);
     }
 
     impl_             = std::make_unique<Impl>(*this);
@@ -3897,6 +4056,10 @@ Status NemoChonkGraph::init() {
     impl_->moe_e4m3_inter_w10 = nc_w10_moe_e4m3_inter_enabled();
     impl_->idx_wmma_w10       = nc_w10_idx_wmma_enabled();
     impl_->wide_fp8_w10       = nc_w10_wide_fp8_enabled();
+    // Round 2 (latched ONCE at create()).
+    impl_->mtp_kv_graph_r2 = nc_r2_cal_gate_enabled();
+    impl_->pf_overlap_r2   = nc_r2_pf_overlap_enabled();
+    impl_->profile_env     = nc_profile_enabled();
     impl_->gemv_on             = opts_.use_gemv;
     impl_->embed_host          = has_host_embed;
     impl_->embed_host_chain_on = nc_w8_embed_host_chain_enabled();
@@ -3917,6 +4080,7 @@ Status NemoChonkGraph::init() {
     }
     NC_TRY(impl_->init_workspace());
     NC_TRY(impl_->init_allreduce());
+    impl_->init_overlap();
     NC_TRY(impl_->prepin());
 
     NemoChonkStateConfig sc;
@@ -3937,6 +4101,7 @@ Status NemoChonkGraph::init() {
     sc.gdp_conv_kernel   = dims_.gdp_conv_kernel;
     sc.num_dsa_layers    = dims_.num_dsa_layers() + (impl_->mtp_on ? 1u : 0u);   // + the MTP layer's KV
     sc.spec_records_per_slot = impl_->mtp_on ? dims_.mtp_depth : 0u;
+    sc.spec_records_deep     = nc_r2_deep_morph_enabled() ? kNcTrainFreeMaxDepth : 0u;
     sc.dsa_kv_heads      = dims_.dsa_kv_heads;
     sc.dsa_head_dim      = dims_.dsa_head_dim;
     sc.index_head_dim    = dims_.index_head_dim;
@@ -4201,9 +4366,9 @@ bool NemoChonkGraph::mtp_enabled() const noexcept { return impl_ && impl_->mtp_o
 Status NemoChonkGraph::accept(uint32_t slot, uint32_t new_len, uint32_t rows) {
     if (!impl_ || !impl_->mtp_on) return bad("accept: MTP speculative decoding is not enabled");
     if (!pool_->slot_active(slot)) return bad("accept: slot not allocated");
-    if (rows == 0u || rows > pool_->config().spec_records_per_slot + 1u) return bad("accept: rows out of range");
+    if (rows == 0u || rows > pool_->config().spec_records_limit() + 1u) return bad("accept: rows out of range");
     if (new_len < rows || new_len > opts_.max_model_len) return bad("accept: bad new_len");
-    if (rows >= 2u && !pool_->holds_spec(slot)) return bad("accept: no verify step in flight for this slot");
+    if (rows >= 2u && pool_->spec_record(slot, rows - 2u) < 0) return bad("accept: no verify step in flight for this slot");
     pool_->accept_spec(slot, new_len, rows);
     if (slot < impl_->slot_verify_len.size() && impl_->slot_verify_len[slot] > 0u) {
         const uint32_t n = std::min<uint32_t>(rows, impl_->slot_verify_len[slot]);
@@ -4400,6 +4565,7 @@ NemoChonkGraphMetrics NemoChonkGraph::metrics() const noexcept {
         m.hip_graph_hits           = impl_->graph_hits;
         m.hip_graph_misses         = impl_->graph_misses;
         m.hip_graph_captures       = impl_->graph_captures;
+        m.prefill_overlap_blocks   = impl_->pf_overlap_blocks;
         m.hip_graph_capture_failures = impl_->graph_capture_failures;
         m.steps_eager_ineligible   = impl_->eager_ineligible;
         m.hip_graph_evictions      = impl_->trunk_graphs.evictions() + impl_->mtp_graphs.evictions() +

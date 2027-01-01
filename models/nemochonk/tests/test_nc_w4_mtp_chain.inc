@@ -8,6 +8,9 @@
 //       match over S = 1, 4 x n0 = 1..4 (ragged prompts 7..10 tokens: the chain crosses index_topk = 8, i.e. the
 //       dense -> sparse DSA switch), the chain run twice (HipGraph warm-up / capture / replay), TP = 1 and TP = 2.
 //
+//   (4) [R2] verifies of R = 5..8 rows (one and two sequences) vs R = 1 decode, and replayed KV-only catch-ups: 0-bit;
+//   (5) [R2] TP = 2 prefill with the MoE AllReduces on the auxiliary stream vs the serial order: 0-bit.
+//
 // Not a standalone TU and it #includes nothing. Included INSIDE the anonymous namespace of test_nemochonk_kernels_gpu.cpp
 // (uses CHECK, ST, Gpu, Rng, galloc, up_bf / up_i32 / up_f32, dn_bf / dn_i32 / dn_f32, randn_bf, tiny_dims, make_tiny,
 // add_tiny_mtp, bind_uploaded, shard, HostModel, mxfp4_moe_workspace_bytes). Wiring (coordinator, AFTER
@@ -572,6 +575,186 @@ void ncw4_chain_graph_case(std::vector<Gpu*> gpus, const HostModel& M, const Nem
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// (4) [R2] deep verify (R <= 8 rows of one sequence) vs R = 1 decode, KV-only HipGraph replay
+// ---------------------------------------------------------------------------------------------------------------------
+void ncr2_graph(const std::vector<Gpu*>& gpus, const HostModel& M, const NemoChonkDims& D, uint32_t max_tokens,
+                uint32_t max_len, std::unique_ptr<NemoChonkGraph>* out) {
+    const uint32_t                  tp = uint32_t(gpus.size());
+    std::vector<NemoChonkRankViews> views(tp);
+    std::vector<HipDevice*>         devs;
+    for (uint32_t r = 0; r < tp; ++r) {
+        devs.push_back(gpus[r]->dev.get());
+        ST(bind_uploaded(*gpus[r], tp == 1u ? M : shard(M, D, r), D, tp, false, &views[r]));
+    }
+    NemoChonkGraphOptions o;
+    o.tp = tp, o.max_slots = 4, o.max_model_len = max_len, o.max_tokens = max_tokens, o.logits_rows = 32, o.page_tokens = 16;
+    o.num_kv_pages = 4u * (max_len / 16u), o.p2p_blocks = 4, o.p2p_spin_limit = tp == 2u ? (1ull << 28) : 0u;
+    o.indexer_scores_bytes = uint64_t(8u) * o.max_model_len * 4u;
+    o.moe_workspace_bytes  = mxfp4_moe_workspace_bytes(16u, D.moe_topk, D.expert_hidden_dim);
+    o.mtp_depth            = 3;
+    ST(NemoChonkGraph::create(o, D, std::span<HipDevice* const>(devs.data(), devs.size()), std::move(views), {}, out));
+}
+
+void ncr2_deep_verify_case(const std::vector<Gpu*>& gpus, const HostModel& M, const NemoChonkDims& D,
+                           const std::vector<std::vector<int32_t>>& prompts) {
+    const uint32_t                  tp = uint32_t(gpus.size());
+    std::unique_ptr<NemoChonkGraph> graph;
+    ncr2_graph(gpus, M, D, 64u, 64u, &graph);
+    if (!graph || !graph->mtp_enabled()) {
+        CHECK(false, "tp=%u deep verify: no MTP graph", tp);
+        return;
+    }
+    NemoChonkStatePool& pool = graph->state_pool();
+    CHECK(pool.config().spec_records_limit() == kNcTrainFreeMaxDepth, "tp=%u: spec_records_limit %u", tp,
+          pool.config().spec_records_limit());
+    struct In {
+        uint32_t             slot = 0;
+        std::vector<int32_t> toks;
+        bool                 verify = false;
+    };
+    // One forward; `rows` = the F32 logits rows of every token (last token only for prompts).
+    using Rows    = std::vector<std::vector<float>>;
+    auto fwd_into = [&](const std::vector<In>& in, Rows& rows) {
+        std::vector<NcSeqInput> q(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            q[i].slot = in[i].slot, q[i].verify = q[i].all_logits = in[i].verify;
+            q[i].tokens = std::span<const int32_t>(in[i].toks.data(), in[i].toks.size());
+        }
+        NcForwardRequest fr;
+        fr.seqs = std::span<const NcSeqInput>(q.data(), q.size());
+        NcForwardResult res;
+        ST(graph->forward(fr, &res));
+        CHECK(res.num_logit_rows == rows.size(), "tp=%u: %u logits rows, expected %zu", tp, res.num_logit_rows, rows.size());
+        for (uint32_t k = 0; k < rows.size(); ++k) ST(graph->logits_row(k, rows[k]));
+    };
+    auto fwd = [&](const std::vector<In>& in) {   // rows stay zero after a failed (and reported) forward
+        size_t n = 0;
+        for (const In& x : in) n += x.verify ? x.toks.size() : 1u;
+        Rows rows(n, std::vector<float>(D.vocab_size, 0.0f));
+        fwd_into(in, rows);
+        return rows;
+    };
+    const auto argmax = [](const std::vector<float>& v) { return int32_t(std::max_element(v.begin(), v.end()) - v.begin()); };
+    auto prefill = [&](uint32_t p) {
+        uint32_t     s  = 0;
+        const Status as = pool.acquire_any_slot(&s);
+        CHECK(as.ok(), "tp=%u: no free slot", tp);
+        (void)fwd({In{s, prompts[p], false}});
+        return s;
+    };
+    // R = 1 references: toks[p][i] is fed at step i and yields ref[p][i].
+    constexpr uint32_t                           N = 10;
+    std::array<std::vector<int32_t>, 2>            toks;
+    std::array<Rows, 2>                          ref;
+    for (uint32_t p = 0; p < 2u; ++p) {
+        const uint32_t s = prefill(p);
+        toks[p].push_back(int32_t(5u + p));
+        for (uint32_t i = 0; i < N; ++i) {
+            ref[p].push_back(fwd({In{s, {toks[p][i]}, false}})[0]);
+            toks[p].push_back(argmax(ref[p][i]));
+        }
+        pool.free_slot(s);
+    }
+    const auto head = [&](uint32_t p, uint32_t n) { return std::vector<int32_t>(toks[p].begin(), toks[p].begin() + ptrdiff_t(n)); };
+    uint32_t   cases = 0;
+    for (uint32_t R = 5; R <= 8u; ++R) {
+        for (uint32_t a : {1u, 4u, R}) {   // eager warm-up, capture + replay, replay
+            const uint32_t s    = prefill(0u);
+            const uint32_t P    = pool.seq_len(s);
+            const auto     rows = fwd({In{s, head(0u, R), true}});
+            for (uint32_t j = 0; j < R; ++j) CHECK(ncw4_bits_eq(rows[j], ref[0][j]), "tp=%u R=%u row %u != R=1 logits", tp, R, j);
+            ST(graph->accept(s, P + a, a));
+            const auto next = fwd({In{s, {toks[0][a]}, false}});   // recurrent state + KV after the accepted prefix
+            CHECK(ncw4_bits_eq(next[0], ref[0][a]), "tp=%u R=%u accept %u: next step != R=1 logits", tp, R, a);
+            pool.free_slot(s);
+            ++cases;
+        }
+    }
+    for (uint32_t it = 0; it < 3u; ++it) {   // two deep sequences: 8 + 6 rows use all 12 shared records
+        const uint32_t s0 = prefill(0u), s1 = prefill(1u);
+        const uint32_t P0 = pool.seq_len(s0), P1 = pool.seq_len(s1);
+        const auto     rows = fwd({In{s0, head(0u, 8u), true}, In{s1, head(1u, 6u), true}});
+        for (uint32_t j = 0; j < 8u; ++j) CHECK(ncw4_bits_eq(rows[j], ref[0][j]), "tp=%u c=2 seq 0 row %u != R=1", tp, j);
+        for (uint32_t j = 0; j < 6u; ++j) CHECK(ncw4_bits_eq(rows[8u + j], ref[1][j]), "tp=%u c=2 seq 1 row %u != R=1", tp, j);
+        ST(graph->accept(s0, P0 + 8u, 8u));
+        ST(graph->accept(s1, P1 + 5u, 5u));
+        const auto next = fwd({In{s0, {toks[0][8]}, false}, In{s1, {toks[1][5]}, false}});
+        CHECK(ncw4_bits_eq(next[0], ref[0][8]) && ncw4_bits_eq(next[1], ref[1][5]), "tp=%u c=2: next step != R=1", tp);
+        pool.free_slot(s0);
+        pool.free_slot(s1);
+        ++cases;
+    }
+    CHECK(pool.metrics().spec_leases_free == pool.metrics().spec_leases, "tp=%u: leaked speculative records", tp);
+
+    // KV-only catch-up without drafts: eager warm-up, then HipGraph replays; the MTP KV must not change by a bit.
+    std::vector<uint8_t>      kv_ref;
+    std::vector<PinnedBuffer> stage(tp);
+    for (uint32_t r = 0; r < tp; ++r) ST(gpus[r]->dev->alloc_pinned(1u << 16, &stage[r]));
+    const NemoChonkGraphMetrics m0 = graph->metrics();
+    for (uint32_t it = 0; it < 4u; ++it) {
+        const uint32_t       s = prefill(0u);
+        std::vector<int32_t> t(prompts[0].begin() + 1, prompts[0].end());
+        t.push_back(5);
+        NcMtpSeq q;
+        q.slot = s, q.pos0 = 0u, q.h_row = 0, q.want_draft = false;
+        q.tokens = std::span<const int32_t>(t.data(), t.size());
+        NcMtpRequest mr;
+        mr.seqs    = std::span<const NcMtpSeq>(&q, 1u);
+        mr.kv_only = true;
+        ST(graph->mtp_forward(mr, {}));
+        std::vector<uint8_t> pl(pool.prefix_payload_bytes(pool.seq_len(s)));
+        ST(pool.export_slot_prefix(s, stage, pl));
+        if (it == 0u) kv_ref = pl;
+        else CHECK(pl == kv_ref, "tp=%u: KV-only HipGraph run %u != eager MTP KV", tp, it);
+        pool.free_slot(s);
+    }
+    const NemoChonkGraphMetrics m1 = graph->metrics();
+    CHECK(m1.hip_graph_hits >= m0.hip_graph_hits + 3u && m1.mtp_eager_ineligible == m0.mtp_eager_ineligible,
+          "tp=%u: KV-only catch-ups did not replay", tp);
+    std::printf("  tp=%u deep verify R = 5..8 and 8 + 6 rows vs R = 1: %u cases; KV-only replay checked\n", tp, cases);
+}
+
+// (5) [R2] prefill with the MoE AllReduces on the auxiliary stream vs the serial order: 0-bit streams and logits.
+void ncr2_overlap_case(Gpu& g0, Gpu& g1, const HostModel& M, const NemoChonkDims& D) {
+    constexpr uint32_t   T = 320;   // >= 256 rows: the bulk copy-engine channel
+    Rng                  rng(0x52F0);
+    std::vector<int32_t> toks(T);
+    for (int32_t& t : toks) t = int32_t(3u + rng.next() % (D.vocab_size - 3u));
+    std::array<std::vector<float>, 2> streams, logits;
+    const char*                       env   = "MAGNETO_NO_NC_R2_PF_OVERLAP";
+    const char*                       old   = std::getenv(env);
+    const std::string                 saved = old != nullptr ? old : "";
+    for (uint32_t on = 0; on < 2u; ++on) {
+        ::setenv(env, on != 0u ? "0" : "1", 1);
+        std::unique_ptr<NemoChonkGraph> graph;
+        ncr2_graph({&g0, &g1}, M, D, T, T + 64u, &graph);
+        if (!graph) continue;
+        for (uint32_t it = 0; it < 8u; ++it) {
+            uint32_t s = 0;
+            ST(graph->state_pool().acquire_any_slot(&s));
+            NcSeqInput q;
+            q.slot = s, q.tokens = std::span<const int32_t>(toks.data(), toks.size());
+            NcForwardRequest fr;
+            fr.seqs = std::span<const NcSeqInput>(&q, 1u);
+            NcForwardResult res;
+            ST(graph->forward(fr, &res));
+            std::vector<float> st, lg(D.vocab_size);
+            ST(graph->download_streams(&st));
+            ST(graph->logits_row(0u, lg));
+            if (it == 0u) streams[on] = st, logits[on] = lg;
+            CHECK(ncw4_bits_eq(st, streams[0]) && ncw4_bits_eq(lg, logits[0]), "prefill overlap=%u run %u != serial", on, it);
+            graph->state_pool().free_slot(s);
+        }
+        CHECK((graph->metrics().prefill_overlap_blocks > 0u) == (on != 0u), "prefill overlap=%u: %llu overlapped blocks", on,
+              (unsigned long long)graph->metrics().prefill_overlap_blocks);
+        graph.reset();
+    }
+    if (old != nullptr) ::setenv(env, saved.c_str(), 1);
+    else ::unsetenv(env);
+    std::printf("  tp=2 prefill AllReduce overlap vs serial (T = %u, 8 runs each) checked\n", T);
+}
+
 void test_nc_w4_mtp_chain(Gpu& g0, Gpu* g1) {
     ncw4_test_gather(g0);
     g0.keep.clear();
@@ -590,8 +773,16 @@ void test_nc_w4_mtp_chain(Gpu& g0, Gpu* g1) {
     }
     ncw4_chain_graph_case({&g0}, M, D, prompts);
     g0.keep.clear();
+    ncr2_deep_verify_case({&g0}, M, D, prompts);
+    g0.keep.clear();
     if (g1 != nullptr && D.validate(2).ok()) {
         ncw4_chain_graph_case({&g0, g1}, M, D, prompts);
+        g0.keep.clear();
+        g1->keep.clear();
+        ncr2_deep_verify_case({&g0, g1}, M, D, prompts);
+        g0.keep.clear();
+        g1->keep.clear();
+        ncr2_overlap_case(g0, *g1, M, D);
         g0.keep.clear();
         g1->keep.clear();
     } else {

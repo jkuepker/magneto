@@ -42,6 +42,7 @@
 
 #include "nemochonk_dsa_moe.hpp"
 #include "nemochonk_linear.hpp"
+#include "nemochonk_r2_helpers.hpp"
 #include "nemochonk_mtp_ops.hpp"
 #include "nemochonk_wide_gdp.hpp"
 
