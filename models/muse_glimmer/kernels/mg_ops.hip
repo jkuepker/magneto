@@ -3,6 +3,7 @@
 // avoid_2048_wave_stall on grids, and direct ModelOpt `weight_scale_2` multiplication.
 
 #include "mg_ops.hpp"
+#include "mg_w7_plan.hpp"
 
 #include "common.cuh"
 
@@ -1491,7 +1492,7 @@ Status launch_mg_nvfp4_gemv(HipStream& stream, DeviceView x_bf16, DeviceView wei
     // Hardware gfx1201 BF16 WMMA NVFP4 W4A16 path: 0-ULP rows-exact across ALL rows_m (M=1 == M=2..N)!
     // Split-K choice depends ONLY on weight dimensions (out_n, in_k), never on rows_m.
     const uint32_t gy = (rows_m + 15u) / 16u;
-    if (out_n <= 4096u && in_k >= 512u) {
+    if (mg_w7_gemv_uses_splitk(out_n, in_k)) {
         const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 15u) / 16u, gy, 128u);
         hipLaunchKernelGGL(mg_nvfp4_wmma_bm16_sk4_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
                            static_cast<const uint16_t*>(x_bf16.dev_ptr),

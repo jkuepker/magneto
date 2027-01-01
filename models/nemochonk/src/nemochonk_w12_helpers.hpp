@@ -4,7 +4,7 @@
 //   1. Latched Wave 12 feature/rollback env helpers:
 //      - `nc_w12_async_ssd_enabled()`      (default ON;  opt-out `MAGNETO_NO_NC_W12_ASYNC_SSD=1`)
 //      - `nc_w12_ragged_graph_enabled()`   (default ON;  opt-out `MAGNETO_NO_NC_W12_RAGGED_GRAPH=1`)
-//      - `nc_w12_packed_prefill_enabled()` (default OFF; opt-in  `MAGNETO_NC_W12_PACKED_PREFILL=1`)
+//      - `nc_w12_packed_prefill_enabled()` (default ON;  opt-out `MAGNETO_NO_NC_W12_PACKED_PREFILL=1`)
 //   2. Ragged HipGraph canonical keys (trunk verify, MTP forward, MTP chain) + strict bounded LRU graph cache
 //      (`kNcW12MaxGraphCacheEntries = 64`).
 //   3. Mixed Morph/ContextCopy + MTP chain eligibility and masked draft-output scatter (zero cross-slot corruption).
@@ -57,10 +57,16 @@ inline bool nc_w12_ragged_graph_enabled() noexcept {
     return !detail::w12_env_true("MAGNETO_NO_NC_W12_RAGGED_GRAPH", false);
 }
 
-// Default OFF; opt-in via MAGNETO_NC_W12_PACKED_PREFILL=1 (MAGNETO_NO_NC_W12_PACKED_PREFILL=1 forces OFF).
+// [C2R1] Default ON; rollback via MAGNETO_NO_NC_W12_PACKED_PREFILL=1 (or MAGNETO_NC_W12_PACKED_PREFILL=0).
 inline bool nc_w12_packed_prefill_enabled() noexcept {
     if (detail::w12_env_true("MAGNETO_NO_NC_W12_PACKED_PREFILL", false)) return false;
-    return detail::w12_env_true("MAGNETO_NC_W12_PACKED_PREFILL", false);
+    return detail::w12_env_true("MAGNETO_NC_W12_PACKED_PREFILL", true);
+}
+
+// [C2R1] Pack only when there is something to pack. With a single prefilling sequence the step takes the unpacked
+// path, which keeps the tail absorb (a prompt slightly over one chunk stays one forward) and the uncapped budget.
+inline constexpr bool nc_w12_pack_this_step(bool enabled, size_t waiting_prefill_seqs) noexcept {
+    return enabled && waiting_prefill_seqs > 1u;
 }
 
 // =========================================================================================================
@@ -304,7 +310,7 @@ inline void nc_w12_apply_mtp_chain_outputs(std::span<const uint8_t> want_mask,
 }
 
 // =========================================================================================================
-// 3. Deterministic Multi-Sequence Packed Prefill Planner (`MAGNETO_NC_W12_PACKED_PREFILL=1`, default OFF)
+// 3. Deterministic Multi-Sequence Packed Prefill Planner (default ON; `MAGNETO_NO_NC_W12_PACKED_PREFILL=1`)
 // =========================================================================================================
 struct NcPrefillCandidate {
     uint32_t slot        = 0;

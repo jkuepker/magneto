@@ -3,6 +3,7 @@
 // per rank + pinned staging, all sized at create()).
 
 #include "nemochonk_graph.hpp"
+#include "nemochonk_c2r1_helpers.hpp"
 #include "nemochonk_spec_helpers.hpp"
 #include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_r2_helpers.hpp"
@@ -148,6 +149,11 @@ inline Status pack_qkv(HipStream& st, const DeviceView& q, const DeviceView& k, 
     return launch_pack_qkv_bf16(st, q, k, v, out, T, qd, kd, vd);
 }
 
+inline Status split_cols4_bf16(HipStream& st, const DeviceView& in, const DeviceView& o0, const DeviceView& o1,
+                               const DeviceView& o2, const DeviceView& o3, uint32_t T, uint32_t d0, uint32_t d1,
+                               uint32_t d2, uint32_t d3) {
+    return launch_split_cols4_bf16(st, in, o0, o1, o2, o3, T, d0, d1, d2, d3);
+}
 [[maybe_unused]] inline Status split_qkv(HipStream& st, const DeviceView& in, const DeviceView& q, const DeviceView& k,
                         const DeviceView& v, uint32_t T, uint32_t qd, uint32_t kd, uint32_t vd) {
     return launch_split_qkv_bf16(st, in, q, k, v, T, qd, kd, vd);
@@ -1027,6 +1033,7 @@ struct NemoChonkGraph::Workspace {
     DeviceView mixmoe;                                                // [mp * latent | mp * dim] (mix_out = tail)
     DeviceView qkv, qkvg, gq, gk, gv, gate, dec, beta, db, o, y;      // GDP
     DeviceView dq, dk, dv, qi_in, qi, ki_raw, ki, wi, topk_pos, scores, attn_o;   // DSA
+    DeviceView dsa_cat;   // [C2R1] concat projection scratch: aliases [topk_pos .. attn_o] (written only afterwards)
     DeviceView ffn_h, ffn_a;                                          // dense FFN hidden
     DeviceView shared_h, shared_a;                                    // MoE shared-expert hidden (may alias ffn_h/ffn_a)
     DeviceView scratch_slab;                                          // [NC-W10] disjoint phase-shared scratch backing
@@ -1162,6 +1169,7 @@ struct NemoChonkGraph::Impl {
     bool mtp_kv_graph_r2 = true;    // !MAGNETO_NO_NC_R2_CAL_GATE: KV-only MTP catch-ups of T <= 16 rows run as HipGraphs
     bool pf_overlap_r2   = true;    // !MAGNETO_NO_NC_R2_PF_OVERLAP: prefill MoE AllReduces on the auxiliary stream
     // ---- Round 3 (latched ONCE at create(); MAGNETO_NO_NC_R3_*=1 rolls back) ----
+    bool dsa_concat_c2r1  = true;   // !MAGNETO_NO_NC_C2R1_DSA_CONCAT: [wq|wk|wv|idx_wk] FP8 concat
     bool gdp_concat_r3    = true;   // !MAGNETO_NO_NC_R3_GDP_CONCAT: [wq|wk|wv|wo_gate] FP8 + [w_decay|w_beta] BF16 concat
     bool shared_ar_ovl_r3 = true;   // !MAGNETO_NO_NC_R3_SHARED_AR_OVL: overlap MoE shared_out AR on aux_stream
     struct PfOverlapEvents {
@@ -1313,6 +1321,21 @@ struct NemoChonkGraph::Impl {
     bool fp8x_matches(uint32_t r, const DeviceView& x, uint32_t T, uint32_t K) const noexcept {
         const Fp8XKey& c = fp8x[r];
         return c.ptr != nullptr && c.ptr == x.dev_ptr && c.M == T && c.K == K;
+    }
+
+    // [C2R1] Rows [off, off + cols) of the concatenated DSA FP8 projection as a weight.
+    NcLinW dsa_concat_lin(const NcBlockViews& v, uint32_t off, uint32_t cols) const noexcept {
+        const uint64_t dim = d().dim;
+        return NcLinW{{}, NcQuantView{v.dsa_wqkvik_q.q.slice(uint64_t(off) * dim, uint64_t(cols) * dim),
+                                      v.dsa_wqkvik_q.scale.slice(uint64_t(off) * kF32, uint64_t(cols) * kF32)}};
+    }
+    // True iff mm() will serve a [T, cols] concatenated projection with the native FP8 WMMA into `dsa_cat`.
+    bool dsa_concat_ok(uint32_t r, const NcBlockViews& v, const NcDsaConcatPlan& cp, uint32_t T,
+                       uint32_t cols) const noexcept {
+        if (!dsa_concat_c2r1 || !cp.ok() || !v.dsa_wqkvik_q.valid() || small(T)) return false;
+        if (nc_dsa_concat_bytes(T, cols) > ws[r].dsa_cat.size) return false;
+        const NcLinW l = dsa_concat_lin(v, cp.cols() - cols, cols);
+        return fp8_wmma_w5_ok(l, r, T, cols, d().dim, false);
     }
 
     // [NC-W10] True iff `launch_wide_residual_fused` on rank `r` can emit per-row E4M3 + scale for read 0 straight into
@@ -2043,8 +2066,10 @@ Status NemoChonkGraph::Impl::init_workspace() {
                 w.ki_raw     = carve(off, uint64_t(mp) * ihd * kBf16);
                 w.ki         = carve(off, uint64_t(mp) * ihd * kBf16);
                 w.wi         = carve(off, uint64_t(mp) * ih * kBf16);
+                const uint64_t cat_off = off;
                 w.topk_pos   = carve(off, uint64_t(mp) * topk * kI32);
                 w.attn_o     = carve(off, uint64_t(mp) * dqd * kBf16);
+                if (off > cat_off) w.dsa_cat = w.scratch_slab.slice(cat_off, off - cat_off);
             }
             // Dense FFN (never runs in MTP)
             if (hid_den > 0u) {
@@ -2674,6 +2699,10 @@ Status NemoChonkGraph::Impl::dsa_kv_rows(uint32_t r, const NcBlockViews& v, uint
     if (small(T)) {
         const std::array<NcGemvSeg, 3> sg{nc_seg(lk, w.dk, kvd), nc_seg(lv, w.dv, kvd), nc_seg(lik, w.ki_raw, ihd)};
         NC_TRY(gemv(s, w.xn, T, dim, sg.data(), 3u));
+    } else if (const NcDsaConcatPlan cp{D.dsa_heads_local(tp()) * hd, kvd, kvd, ihd};
+               dsa_concat_ok(r, v, cp, T, cp.kv_cols())) {
+        NC_TRY(mm(r, w.xn, dsa_concat_lin(v, cp.off_k(), cp.kv_cols()), w.dsa_cat, T, cp.kv_cols(), dim, false));
+        NC_TRY(nck::split_cols4_bf16(s, w.dsa_cat, w.dk, w.dv, w.ki_raw, DeviceView{}, T, cp.k, cp.v, cp.ik, 0u));
     } else {
         NC_TRY(mm(r, w.xn, lk, w.dk, T, kvd, dim, false));
         NC_TRY(mm(r, w.xn, lv, w.dv, T, kvd, dim, false, /*reuse_x=*/true));
@@ -2730,11 +2759,19 @@ Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32
     } else {
         // Back-to-back projections of xn (qi_in was written by the layernorm above, before any of them): reuse fused
         // FP8 quant if present.
-        NC_TRY(mm(r, w.xn, lq, w.dq, T, nq * hd, dim, false, /*reuse_x=*/fp8x_matches(r, w.xn, T, dim)));
-        if (!kv_done) {
-            NC_TRY(mm(r, w.xn, lk, w.dk, T, nkv * hd, dim, false, /*reuse_x=*/true));
-            NC_TRY(mm(r, w.xn, lv, w.dv, T, nkv * hd, dim, false, /*reuse_x=*/true));
-            NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+        const NcDsaConcatPlan cp{nq * hd, nkv * hd, nkv * hd, ihd};
+        if (!kv_done && dsa_concat_ok(r, v, cp, T, cp.cols())) {
+            // [C2R1] One FP8 WMMA [wq|wk|wv|idx_wk] then a bit-exact column split (0-bit: 128-aligned segments).
+            NC_TRY(mm(r, w.xn, dsa_concat_lin(v, 0u, cp.cols()), w.dsa_cat, T, cp.cols(), dim, false,
+                      /*reuse_x=*/fp8x_matches(r, w.xn, T, dim)));
+            NC_TRY(nck::split_cols4_bf16(s, w.dsa_cat, w.dq, w.dk, w.dv, w.ki_raw, T, cp.q, cp.k, cp.v, cp.ik));
+        } else {
+            NC_TRY(mm(r, w.xn, lq, w.dq, T, nq * hd, dim, false, /*reuse_x=*/fp8x_matches(r, w.xn, T, dim)));
+            if (!kv_done) {
+                NC_TRY(mm(r, w.xn, lk, w.dk, T, nkv * hd, dim, false, /*reuse_x=*/true));
+                NC_TRY(mm(r, w.xn, lv, w.dv, T, nkv * hd, dim, false, /*reuse_x=*/true));
+                NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+            }
         }
         if (sd.sparse) {
             NC_TRY(gemm_row_invariant(r, w.xn, v.idx_weights_proj, w.wi, T, ih, dim, false));
@@ -4160,6 +4197,7 @@ Status NemoChonkGraph::init() {
     impl_->pf_overlap_r2    = nc_r2_pf_overlap_enabled();
     // Round 3 (latched ONCE at create()).
     impl_->gdp_concat_r3    = nc_r3_gdp_concat_enabled();
+    impl_->dsa_concat_c2r1  = nc_c2r1_dsa_concat_enabled();
     impl_->shared_ar_ovl_r3 = nc_r3_shared_ar_ovl_enabled();
     impl_->profile_env      = nc_profile_enabled();
     impl_->gemv_on             = opts_.use_gemv;
@@ -4385,6 +4423,55 @@ Status NemoChonkGraph::quantize_trunk(std::vector<NemoChonkDeviceWeights>* wv) {
             auto it = bw.extras.find(rel);
             return it == bw.extras.end() ? nullptr : &it->second;
         };
+        // [C2R1] Quantize [wq|wk|wv|idx_wk] into one FP8 weight + row-scale buffer (0 B net VRAM) and slice the four
+        // individual views onto it, so decode GEMV and the MAGNETO_NO_NC_C2R1_DSA_CONCAT=1 rollback stay exact.
+        // Leaves every view untouched when the shapes are not eligible (the caller's quant() calls then run).
+        auto cat_dsa = [&](NcBlockViews& v, NemoChonkBlockWeights& bw) -> Status {
+            const NcDsaConcatPlan cp{D.dsa_heads_local(t) * D.dsa_head_dim, D.dsa_kv_heads * D.dsa_head_dim,
+                                     D.dsa_kv_heads * D.dsa_head_dim, D.index_head_dim};
+            struct Part {
+                DeviceView*      bf;
+                NemoChonkTensor* tensor;
+                uint32_t         off, n;
+                uint32_t         lin;
+            };
+            const std::array<Part, 4> parts{{
+                {&v.dsa_wq, bw.slot(S::DsaWq), cp.off_q(), cp.q, kNcLinDsaWq},
+                {&v.dsa_wk, bw.slot(S::DsaWk), cp.off_k(), cp.k, kNcLinDsaWk},
+                {&v.dsa_wv, bw.slot(S::DsaWv), cp.off_v(), cp.v, kNcLinDsaWv},
+                {&v.idx_wk, extra(bw, "attention.indexer.wk.weight"), cp.off_ik(), cp.ik, kNcLinIdxWk},
+            }};
+            if (!cp.ok() || dm % 16u != 0u) return Status::Ok();
+            for (const Part& p : parts) {
+                if (!p.bf->valid() || p.tensor == nullptr || !p.tensor->buf.valid() ||
+                    p.bf->size != uint64_t(p.n) * dm * kBf16) {
+                    return Status::Ok();
+                }
+            }
+            const uint64_t N  = cp.cols();
+            const uint64_t qb = align256(N * dm), sb = align256(N * kF32);
+            DeviceBuffer   buf;
+            NC_TRY(dev.alloc_device(qb + sb, &buf));
+            const DeviceView q_all = buf.view(0, N * dm);
+            const DeviceView s_all = buf.view(qb, N * kF32);
+            for (const Part& p : parts) {
+                const NcQuantView q{q_all.slice(uint64_t(p.off) * dm, uint64_t(p.n) * dm),
+                                    s_all.slice(uint64_t(p.off) * kF32, uint64_t(p.n) * kF32)};
+                NC_TRY(launch_nc_fp8_quantize_rows(st, *p.bf, q.q, q.scale, p.n, dm));
+                v.q[p.lin] = q;
+            }
+            NC_TRY(st.synchronize());
+            if (r == 0u) fp8_bytes_ += buf.size();
+            for (const Part& p : parts) {
+                if (r == 0u) bf16_freed_ += p.tensor->buf.size();
+                p.tensor->buf.reset();
+                *p.bf = DeviceView{};
+                ++n_quant;
+            }
+            v.dsa_wqkvik_q = NcQuantView{q_all, s_all};
+            store->push_back(std::move(buf));
+            return Status::Ok();
+        };
         for (const NcBlock& b : D.blocks) {
             NcBlockViews&          v  = views_[r].blocks[b.block_idx];
             NemoChonkBlockWeights& bw = w.blocks[b.block_idx];
@@ -4472,6 +4559,7 @@ Status NemoChonkGraph::quantize_trunk(std::vector<NemoChonkDeviceWeights>* wv) {
             } else {
                 const uint32_t qd = D.dsa_heads_local(t) * D.dsa_head_dim, hd = D.dsa_kv_heads * D.dsa_head_dim;
                 const uint32_t ih = D.index_heads, ihd = D.index_head_dim;
+                NC_TRY(cat_dsa(v, bw));   // [C2R1] (the quant() calls below skip already-released views)
                 NC_TRY(quant(v.dsa_wq, bw.slot(S::DsaWq), qd, dm, &v.q[kNcLinDsaWq]));
                 NC_TRY(quant(v.dsa_wk, bw.slot(S::DsaWk), hd, dm, &v.q[kNcLinDsaWk]));
                 NC_TRY(quant(v.dsa_wv, bw.slot(S::DsaWv), hd, dm, &v.q[kNcLinDsaWv]));
@@ -4501,6 +4589,7 @@ Status NemoChonkGraph::quantize_trunk(std::vector<NemoChonkDeviceWeights>* wv) {
             const uint32_t qd = D.dsa_heads_local(t) * D.dsa_head_dim, hd = D.dsa_kv_heads * D.dsa_head_dim;
             const uint32_t ih = D.index_heads, ihd = D.index_head_dim;
             const uint32_t lat = D.expert_latent_dim, sl = D.shared_hidden_local(t);
+            NC_TRY(cat_dsa(v, mb));   // [C2R1]
             NC_TRY(quant(v.dsa_wq, mb.slot(S::DsaWq), qd, dm, &v.q[kNcLinDsaWq]));
             NC_TRY(quant(v.dsa_wk, mb.slot(S::DsaWk), hd, dm, &v.q[kNcLinDsaWk]));
             NC_TRY(quant(v.dsa_wv, mb.slot(S::DsaWv), hd, dm, &v.q[kNcLinDsaWv]));

@@ -165,6 +165,12 @@ Status launch_pack_qkv_bf16(HipStream& stream, DeviceView q_bf16, DeviceView k_b
 Status launch_split_qkv_bf16(HipStream& stream, DeviceView in_qkv_bf16, DeviceView q_bf16, DeviceView k_bf16,
                              DeviceView v_bf16, uint32_t num_tokens, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim);
 
+// [C2R1] Splits packed [T, d0 + d1 + d2 + d3] BF16 rows into four dense [T, d_i] tensors (bit-exact copy). d3 == 0 is a
+// three-way split (out3 ignored); d0..d2 must be non-zero. Outputs must not overlap the input or each other.
+Status launch_split_cols4_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out0, DeviceView out1, DeviceView out2,
+                               DeviceView out3, uint32_t num_tokens, uint32_t d0, uint32_t d1, uint32_t d2,
+                               uint32_t d3);
+
 // Rank-H_r Householder Gated Delta Product recurrence on FP32 state S[num_heads, dv = 64, dk = 128] (row v, column k):
 //   Layouts (head-major, then Householder index r):
 //     q     BF16 [T, nh, dk]          k    BF16 [T, nh, hr, dk]     v BF16 [T, nh, hr, dv]

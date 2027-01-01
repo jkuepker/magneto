@@ -5,7 +5,7 @@
 //   2. Ragged HipGraph key canonicalization (trunk verify, MTP forward, MTP chain), strict bounded LRU graph cache
 //      eviction (<= 64 entries), mixed Morph/ContextCopy + MTP chain eligibility & draft masking (zero cross-slot
 //      corruption), and MAGNETO_NO_NC_W12_RAGGED_GRAPH=1 rollback.
-//   3. Opt-in multi-sequence packed prefill planner (MAGNETO_NC_W12_PACKED_PREFILL=1, default OFF): chunk budget
+//   3. Opt-in multi-sequence packed prefill planner (default ON, MAGNETO_NO_NC_W12_PACKED_PREFILL=1): chunk budget
 //      <= 4096, deterministic TP=2 rank-0/rank-1 agreement, system_end boundary clamping, and zero token
 //      loss/reordering across 1,000 randomized arrival queues.
 //
@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -557,25 +558,27 @@ void test_w12_ragged_graph_keys_and_cache() {
 }
 
 // =========================================================================================================
-// 3. Opt-In Multi-Sequence Packed Prefill Planner Tests
+// 3. Multi-Sequence Packed Prefill Planner Tests
 // =========================================================================================================
 void test_w12_packed_prefill_planner() {
-    // Default OFF, opt-in MAGNETO_NC_W12_PACKED_PREFILL=1, NO_* overrides.
+    // [C2R1] Default ON; MAGNETO_NO_NC_W12_PACKED_PREFILL=1 rolls back (and wins), =0 on the positive knob too.
     {
-        ScopedEnv e1("MAGNETO_NC_W12_PACKED_PREFILL", nullptr);
-        ScopedEnv e2("MAGNETO_NO_NC_W12_PACKED_PREFILL", nullptr);
-        CHECK(!nc_w12_packed_prefill_enabled());
+        const char* const pos_vals[] = {nullptr, "", "1", "0", "false", "off"};
+        const char* const no_vals[]  = {nullptr, "", "0", "1"};
+        for (const char* pos : pos_vals) {
+            for (const char* no : no_vals) {
+                ScopedEnv  e1("MAGNETO_NC_W12_PACKED_PREFILL", pos);
+                ScopedEnv  e2("MAGNETO_NO_NC_W12_PACKED_PREFILL", no);
+                const bool pos_off = pos != nullptr && (std::string_view(pos) == "0" || std::string_view(pos) == "false" ||
+                                                        std::string_view(pos) == "off");
+                const bool no_on = no != nullptr && std::string_view(no) == "1";
+                CHECK(nc_w12_packed_prefill_enabled() == (!pos_off && !no_on));
+            }
+        }
     }
-    {
-        ScopedEnv e1("MAGNETO_NC_W12_PACKED_PREFILL", "1");
-        ScopedEnv e2("MAGNETO_NO_NC_W12_PACKED_PREFILL", nullptr);
-        CHECK(nc_w12_packed_prefill_enabled());
-    }
-    {
-        ScopedEnv e1("MAGNETO_NC_W12_PACKED_PREFILL", "1");
-        ScopedEnv e2("MAGNETO_NO_NC_W12_PACKED_PREFILL", "1");
-        CHECK(!nc_w12_packed_prefill_enabled());
-    }
+    // A lone prefilling sequence keeps the unpacked path (tail absorb); two or more pack.
+    CHECK(!nc_w12_pack_this_step(true, 0u) && !nc_w12_pack_this_step(true, 1u) && nc_w12_pack_this_step(true, 2u));
+    CHECK(!nc_w12_pack_this_step(false, 2u) && !nc_w12_pack_this_step(false, 16u));
 
     // Unit test: c=4 x 1024-token prompts -> packed=false takes 1 seq, packed=true packs all 4 into 1 x 4096 step!
     {

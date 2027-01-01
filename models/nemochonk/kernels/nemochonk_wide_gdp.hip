@@ -545,6 +545,21 @@ __global__ __launch_bounds__(256) void k_nc_split_qkv(const uint16_t* __restrict
     nc_copy_row<kVec8>(row + qd + kd, v + uint64_t(t) * vd, vd);
 }
 
+template <bool kVec8>
+__global__ __launch_bounds__(256) void k_nc_split_cols4(const uint16_t* __restrict__ in, uint16_t* __restrict__ o0,
+                                                        uint16_t* __restrict__ o1, uint16_t* __restrict__ o2,
+                                                        uint16_t* __restrict__ o3, uint32_t T, uint32_t d0,
+                                                        uint32_t d1, uint32_t d2, uint32_t d3) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint64_t  C   = uint64_t(d0) + d1 + d2 + d3;
+    const uint16_t* row = in + uint64_t(t) * C;
+    nc_copy_row<kVec8>(row, o0 + uint64_t(t) * d0, d0);
+    nc_copy_row<kVec8>(row + d0, o1 + uint64_t(t) * d1, d1);
+    nc_copy_row<kVec8>(row + d0 + d1, o2 + uint64_t(t) * d2, d2);
+    if (d3 != 0u) nc_copy_row<kVec8>(row + d0 + d1 + d2, o3 + uint64_t(t) * d3, d3);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // 4a. GDP depthwise causal conv1d (K = 4) + SiLU over packed q|k|v channels.
 // Records: BF16 [3, C] = the last three raw inputs, oldest first. Weight row [4]: w[0] * x[t-3] ... w[3] * x[t].
@@ -1371,6 +1386,45 @@ Status launch_split_qkv_bf16(HipStream& stream, DeviceView in_qkv_bf16, DeviceVi
                            num_tokens, q_dim, k_dim, v_dim);
     }
     return hip_err(hipGetLastError(), "launch_split_qkv_bf16");
+}
+
+Status launch_split_cols4_bf16(HipStream& stream, DeviceView in_bf16, DeviceView out0, DeviceView out1, DeviceView out2,
+                               DeviceView out3, uint32_t num_tokens, uint32_t d0, uint32_t d1, uint32_t d2,
+                               uint32_t d3) {
+    if (num_tokens == 0u) return Status::Ok();
+    if (d0 == 0u || d1 == 0u || d2 == 0u) return bad("split_cols4: d0 / d1 / d2 must be > 0");
+    const DeviceView outs[4] = {out0, out1, out2, out3};
+    const uint32_t   dims[4] = {d0, d1, d2, d3};
+    const uint32_t   n       = d3 != 0u ? 4u : 3u;
+    const uint64_t   ib      = uint64_t(num_tokens) * (uint64_t(d0) + d1 + d2 + d3) * 2u;
+    if (!fits(in_bf16, ib)) return bad("split_cols4: in too small");
+    bool vec8 = ((d0 | d1 | d2 | d3) & 7u) == 0u && aligned16(in_bf16.dev_ptr);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t ob = uint64_t(num_tokens) * dims[i] * 2u;
+        if (!fits(outs[i], ob)) return bad("split_cols4: output too small");
+        if (overlap(in_bf16, ib, outs[i], ob)) return bad("split_cols4: an output overlaps in");
+        for (uint32_t j = 0; j < i; ++j) {
+            if (overlap(outs[i], ob, outs[j], uint64_t(num_tokens) * dims[j] * 2u)) {
+                return bad("split_cols4: outputs overlap each other");
+            }
+        }
+        vec8 = vec8 && aligned16(outs[i].dev_ptr);
+    }
+    uint32_t gx = 0u;
+    if (!token_grid(num_tokens, gx)) return bad("split_cols4: num_tokens exceeds grid");
+    const auto* ip = static_cast<const uint16_t*>(in_bf16.dev_ptr);
+    auto*       p0 = static_cast<uint16_t*>(out0.dev_ptr);
+    auto*       p1 = static_cast<uint16_t*>(out1.dev_ptr);
+    auto*       p2 = static_cast<uint16_t*>(out2.dev_ptr);
+    auto*       p3 = d3 != 0u ? static_cast<uint16_t*>(out3.dev_ptr) : nullptr;
+    if (vec8) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_split_cols4<true>), dim3(gx), dim3(256), 0, native(stream), ip, p0, p1,
+                           p2, p3, num_tokens, d0, d1, d2, d3);
+    } else {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_split_cols4<false>), dim3(gx), dim3(256), 0, native(stream), ip, p0, p1,
+                           p2, p3, num_tokens, d0, d1, d2, d3);
+    }
+    return hip_err(hipGetLastError(), "launch_split_cols4_bf16");
 }
 
 // =====================================================================================================================
