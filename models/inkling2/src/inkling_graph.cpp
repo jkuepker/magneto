@@ -12,6 +12,7 @@
 //   - `wire_kv_ring_transfer_hooks()` bridging `KVCacheManager` <-> `KernelRegistry`
 
 #include "inkling_graph.hpp"
+#include "inkling_safety_helpers.hpp"
 
 #include "fitq_launchers.hpp"
 #include "../../../core/cache/cache_internal.hpp"
@@ -1686,6 +1687,18 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                            "InklingGraph::launch_forward_48_visits: num_tokens out of range");
     }
 
+    const ModelConfig& mcfg = weights_.config();
+    const GlobalWeights& gw = weights_.globals();
+    const uint32_t D = mcfg.dims.hidden_size;
+    const uint32_t V = mcfg.dims.vocab_size_real;
+    if (!step_params_override.valid() && tokens != nullptr) {
+        if (Status vst = inkling_validate_token_ids(std::span<const int32_t>(tokens, num_tokens), V,
+                                                    "InklingGraph::launch_forward_48_visits");
+            !vst.ok()) {
+            return vst;
+        }
+    }
+
     const bool has_tree = (tree_plan != nullptr && tree_plan->is_tree && tree_plan->R == num_tokens && num_tokens >= 2u && num_tokens <= 16u);
     struct MoeTreeGuard {
         MagnetoKernelRegistry* ext = nullptr;
@@ -1699,10 +1712,6 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
         tree_guard.active = true;
     }
 
-    const ModelConfig& mcfg = weights_.config();
-    const GlobalWeights& gw = weights_.globals();
-    const uint32_t D = mcfg.dims.hidden_size;
-    const uint32_t V = mcfg.dims.vocab_size_real;
     const uint64_t row_bytes_bf16 = static_cast<uint64_t>(num_tokens) * D * 2ULL;
     const uint64_t row_bytes_f32  = static_cast<uint64_t>(num_tokens) * D * sizeof(float);
 
@@ -7019,8 +7028,13 @@ Status InklingGraph::eval_prompt_logprobs(SequenceKVState& slot,
     if (!initialized_ || out == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "InklingGraph::eval_prompt_logprobs: invalid args");
     }
-    if (prompt_tokens.empty()) {
-        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty prompt_tokens");
+    if (Status vst = inkling_validate_prompt_tokens(prompt_tokens,
+                                                    weights_.config().dims.vocab_size_real,
+                                                    cfg_.max_model_len,
+                                                    /*allow_exact_max_len=*/true,
+                                                    "InklingGraph::eval_prompt_logprobs");
+        !vst.ok()) {
+        return vst;
     }
 
     const auto t0 = std::chrono::steady_clock::now();

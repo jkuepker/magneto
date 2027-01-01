@@ -17,6 +17,7 @@
 #include "qwen4/register_model.hpp"
 #include "../core/runtime/dp_router_engine.hpp"
 #include "../core/server/server_internal.hpp"
+#include "magneto_cli_parse.hpp"
 
 #include <fmt/format.h>
 
@@ -161,59 +162,15 @@ void print_usage(const char* argv0) {
 }
 
 bool parse_i32(std::string_view sv, int32_t* out) {
-    if (sv.empty()) return false;
-    try {
-        size_t pos = 0;
-        std::string s(sv);
-        long v = std::stol(s, &pos, 10);
-        if (pos != s.size() || v < INT32_MIN || v > INT32_MAX) return false;
-        *out = static_cast<int32_t>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return magneto::cli::parse_i32(sv, out);
 }
 
 bool parse_u32(std::string_view sv, uint32_t* out) {
-    if (sv.empty() || sv.front() == '-') return false;
-    try {
-        size_t pos = 0;
-        std::string s(sv);
-        unsigned long v = std::stoul(s, &pos, 10);
-        if (pos != s.size() || v > UINT32_MAX) return false;
-        *out = static_cast<uint32_t>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return magneto::cli::parse_u32(sv, out);
 }
 
-bool parse_u64(std::string_view sv, uint64_t* out) {
-    if (sv.empty() || sv.front() == '-') return false;
-    try {
-        size_t pos = 0;
-        std::string s(sv);
-        unsigned long long v = std::stoull(s, &pos, 10);
-        if (pos != s.size()) return false;
-        *out = static_cast<uint64_t>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool parse_f32(std::string_view sv, float* out) {
-    if (sv.empty()) return false;
-    try {
-        size_t pos = 0;
-        std::string s(sv);
-        float v = std::stof(s, &pos);
-        if (pos != s.size()) return false;
-        *out = v;
-        return true;
-    } catch (...) {
-        return false;
-    }
+bool parse_gb_to_bytes(std::string_view sv, uint64_t* out_bytes) {
+    return magneto::cli::parse_gb_to_bytes(sv, out_bytes);
 }
 
 std::filesystem::path resolve_hf_hub_dir() {
@@ -251,38 +208,7 @@ bool has_dflash_files(const std::filesystem::path& dir) {
 bool parse_device_list(std::string_view sv,
                        std::vector<int32_t>* out,
                        std::string* err) {
-    out->clear();
-    if (sv.empty()) {
-        *err = "device list must not be empty";
-        return false;
-    }
-    std::unordered_set<int32_t> seen;
-    size_t pos = 0;
-    while (true) {
-        const size_t comma = sv.find(',', pos);
-        std::string_view tok = (comma == std::string_view::npos)
-                                   ? sv.substr(pos)
-                                   : sv.substr(pos, comma - pos);
-        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) {
-            tok.remove_prefix(1);
-        }
-        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) {
-            tok.remove_suffix(1);
-        }
-        int32_t dev = -1;
-        if (tok.empty() || !parse_i32(tok, &dev) || dev < 0) {
-            *err = fmt::format("invalid device ID '{}'", tok);
-            return false;
-        }
-        if (!seen.insert(dev).second) {
-            *err = fmt::format("duplicate device ID {}", dev);
-            return false;
-        }
-        out->push_back(dev);
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
-    }
-    return !out->empty();
+    return magneto::cli::parse_device_list(sv, out, err);
 }
 
 std::string format_eos_list(std::span<const int32_t> ids) {
@@ -547,17 +473,14 @@ int main(int argc, char** argv) {
         } else if (flag == "--spec-cut") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             launch_meta.spec_cut = val;
-            if (val == "adaptive") {
-                engine_cfg.spec.adaptive_cut = true;
-            } else {
-                float c = 0.5f;
-                if (!parse_f32(val, &c) || c < 0.0f || c > 1.0f) {
-                    fmt::print(stderr, "Error: invalid --spec-cut (expected adaptive or float in [0,1]): {}\n", val);
-                    return 2;
-                }
-                engine_cfg.spec.adaptive_cut = false;
-                engine_cfg.spec.fixed_cut = c;
+            bool  adaptive = true;
+            float fixed_c  = engine_cfg.spec.fixed_cut;
+            if (!magneto::cli::parse_spec_cut(val, &adaptive, &fixed_c)) {
+                fmt::print(stderr, "Error: invalid --spec-cut (expected adaptive or finite float in [0,1]): {}\n", val);
+                return 2;
             }
+            engine_cfg.spec.adaptive_cut = adaptive;
+            if (!adaptive) engine_cfg.spec.fixed_cut = fixed_c;
         } else if (flag == "--kv-dtype") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             engine_cfg.kv_fp8 = false;
@@ -628,19 +551,21 @@ int main(int argc, char** argv) {
             if (!next_val(i, flag, eq_val, &engine_cfg.ssd_cache_dir)) return 2;
             launch_meta.ssd_cache_dir = engine_cfg.ssd_cache_dir;
         } else if (flag == "--ssd-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
-                fmt::print(stderr, "Error: invalid --ssd-cache-gb: {}\n", val);
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gb_to_bytes(val, &bytes)) {
+                fmt::print(stderr, "Error: invalid --ssd-cache-gb (must be 0..{}): {}\n",
+                           magneto::cli::kMaxGiBForShift30, val);
                 return 2;
             }
-            engine_cfg.ssd_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ssd_cache_max_bytes = bytes;
         } else if (flag == "--ram-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
-                fmt::print(stderr, "Error: invalid --ram-cache-gb: {}\n", val);
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gb_to_bytes(val, &bytes)) {
+                fmt::print(stderr, "Error: invalid --ram-cache-gb (must be 0..{}): {}\n",
+                           magneto::cli::kMaxGiBForShift30, val);
                 return 2;
             }
-            engine_cfg.ram_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ram_cache_max_bytes = bytes;
         } else if (flag == "--ssd-io-threads") {
             uint32_t nt = 0;
             if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &nt) || nt == 0) {

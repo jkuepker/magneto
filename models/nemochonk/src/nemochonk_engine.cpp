@@ -39,6 +39,7 @@
 #include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_r2_helpers.hpp"
 #include "nemochonk_r4_helpers.hpp"
+#include "nemochonk_r5_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
@@ -1121,7 +1122,12 @@ private:
         }
         if (!st.ok()) {
             for (Seq* s : who) {
-                if (s->active) finish_seq(*s, FinishReason::Error, nullptr, 0u, st.message);
+                if (s->active) {
+                    clear_drafts(*s);
+                    graph_->state_pool().release_spec(s->slot);
+                    finish_seq(*s, FinishReason::Error, nullptr, 0u, st.message);
+                    ++step_errors_terminated_;
+                }
             }
             return st;
         }
@@ -1168,8 +1174,13 @@ private:
         const Status st = run_mtp_jobs(jobs, depth_k, kv_only);
         sync_graph_metrics();
         for (const MtpJob& j : jobs) {
-            if (st.ok()) note_mtp_rows(j);
-            if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
+            if (st.ok()) {
+                note_mtp_rows(j);
+                if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
+            } else {
+                clear_drafts(*j.s);
+                graph_->state_pool().release_spec(j.s->slot);
+            }
         }
         return st;
     }
@@ -1242,9 +1253,31 @@ private:
         }
         sync_graph_metrics();
         for (const MtpJob& j : jobs) {
-            if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
+            if (!st.ok()) {
+                clear_drafts(*j.s);
+                graph_->state_pool().release_spec(j.s->slot);
+            } else if (j.s->ndraft == 0u) {
+                graph_->state_pool().release_spec(j.s->slot);
+            }
         }
         return st;
+    }
+
+    // Terminates all active sequences participating in failed MTP jobs so no waiter hangs and no slot/spec lease leaks.
+    void fail_mtp_jobs(const std::vector<MtpJob>& jobs, const Status& err) {
+        std::vector<Seq*> affected;
+        affected.reserve(jobs.size());
+        for (const MtpJob& j : jobs) affected.push_back(j.s);
+        step_errors_terminated_ += nc_fail_affected_seqs(
+            affected, err,
+            [](const Seq& s) { return s.active; },
+            [&](Seq& s) {
+                clear_drafts(s);
+                graph_->state_pool().release_spec(s.slot);
+            },
+            [&](Seq& s, const Status& st) {
+                finish_seq(s, FinishReason::Error, nullptr, 0u, st.message);
+            });
     }
 
     // [R2/R3] run_mtp_jobs + the cost of one drafting chain or decode-sized KV-only catch-up.
@@ -1438,6 +1471,7 @@ private:
     // One engine step: (1) ONE rows-exact decode / verify forward over every decoding slot, accept + MTP drafts;
     // (2) at most one prefill chunk (its own forward) of the oldest prefilling slot (+ its MTP catch-up).
     Status step() {
+        step_errors_terminated_ = 0u;
         const uint32_t budget  = graph_->max_tokens();
         const uint32_t row_cap = graph_->logits_rows_capacity();
         for (Seq& s : seqs_) {
@@ -1630,7 +1664,11 @@ private:
                 // planner's probes would draft from a cache with holes and never see acceptance recover.
                 if (depth_planner_.batch_allows_spec(decoding_seqs())) {
                     const uint32_t depth_k = plan_drafts(jobs, std::vector<uint8_t>(jobs.size(), 1u));
-                    NCE_TRY(lazy_mtp_on_ ? run_mtp_lazy(jobs, depth_k) : run_mtp(jobs, depth_k));
+                    const Status   mst     = lazy_mtp_on_ ? run_mtp_lazy(jobs, depth_k) : run_mtp(jobs, depth_k);
+                    if (!mst.ok()) {
+                        fail_mtp_jobs(jobs, mst);
+                        return mst;
+                    }
                 }
             }
         }
@@ -1747,7 +1785,11 @@ private:
             if (!jobs.empty()) {
                 // [R1] Rows before a drafting one only ever serve as MTP KV: skip their attention / MoE / head.
                 const uint32_t depth_k = plan_drafts(jobs, may_draft);
-                NCE_TRY(run_mtp(jobs, depth_k, kv_only_mtp_on_ && long_rows));
+                const Status   mst     = run_mtp(jobs, depth_k, kv_only_mtp_on_ && long_rows);
+                if (!mst.ok()) {
+                    fail_mtp_jobs(jobs, mst);
+                    return mst;
+                }
             }
         }
         // Pinned system-message checkpoints or prompt-boundary checkpoints (first tokens are already delivered).
@@ -1842,7 +1884,19 @@ private:
                 admit_locked(&admitted);
             }
             const Status st = step();
-            if (!st.ok()) std::fprintf(stderr, "[nemochonk_engine] step failed: %s\n", st.message.c_str());
+            if (!st.ok()) {
+                std::fprintf(stderr, "[nemochonk_engine] step failed: %s\n", st.message.c_str());
+                (void)nc_recover_step_error(
+                    st, step_errors_terminated_, seqs_,
+                    [](const Seq& s) { return s.active; },
+                    [&](Seq& s) {
+                        clear_drafts(s);
+                        graph_->state_pool().release_spec(s.slot);
+                    },
+                    [&](Seq& s, const Status& err) {
+                        finish_seq(s, FinishReason::Error, nullptr, 0u, err.message);
+                    });
+            }
             publish_slots();
         }
     }
@@ -1895,6 +1949,7 @@ private:
     std::atomic<uint64_t>           spec_draft_tokens_{0}, spec_accepted_{0}, spec_drafts_{0};
     ServerInfo                      server_info_;
     uint64_t                        order_ = 0;
+    uint32_t                        step_errors_terminated_ = 0;
 
     mutable std::mutex                  mu_;       // queue_, plp_, slot_view_, running_ / stop_req_
     std::mutex                          gpu_mu_;   // graph + seqs_

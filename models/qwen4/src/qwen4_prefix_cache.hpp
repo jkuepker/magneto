@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace magneto::qwen4 {
@@ -172,9 +173,10 @@ public:
     uint64_t ram_pinned_bytes() const noexcept;
     uint64_t ssd_used_bytes() const noexcept;
     uint64_t ssd_pinned_bytes() const noexcept;
+    uint64_t ssd_reserved_bytes() const noexcept;
     size_t   entry_count() const noexcept;
-    uint64_t ssd_direct_opens() const noexcept { return ssd_direct_opens_; }
-    uint64_t ssd_buffered_opens() const noexcept { return ssd_buffered_opens_; }
+    uint64_t ssd_direct_opens() const noexcept { return ssd_direct_opens_.load(std::memory_order_relaxed); }
+    uint64_t ssd_buffered_opens() const noexcept { return ssd_buffered_opens_.load(std::memory_order_relaxed); }
 
 private:
     struct Entry {
@@ -216,8 +218,12 @@ private:
     void   unlink_ssd_file(const Hash256& key) noexcept;
     std::string ssd_file_path(const Hash256& key) const;
 
+    bool   reserve_ssd_quota_locked(const Hash256& key, uint64_t need_bytes, bool want_pin, bool* out_pin_ssd);
+    void   release_ssd_reservation_locked(const Hash256& key, uint64_t reserved_bytes, bool reserved_pin);
+    void   evict_ssd_pinned_for_locked(uint64_t need_pinned_bytes);
+
     void   insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes, bool stored_ssd,
-                               bool pinned);
+                               bool pinned, bool pin_ssd_hint);
     void   drop_ram_locked(Entry& e);
     void   drop_ssd_locked(Entry& e, bool unlink);
     void   touch_ram_locked(Entry& e);
@@ -230,21 +236,25 @@ private:
 
     Q4PrefixCacheConfig cfg_;
     std::vector<PinnedBuffer> stage_;
-    bool        ssd_enabled_ = false;
-    [[maybe_unused]] bool force_buffered_io_ = false; // only read where O_DIRECT exists
-    std::string ssd_bucket_dir_;
+    bool                      ssd_enabled_ = false;
+    [[maybe_unused]] std::atomic<bool> force_buffered_io_{false}; // only read where O_DIRECT exists
+    std::string               ssd_bucket_dir_;
 
     mutable std::mutex                                              mu_;
     std::unordered_map<Hash256, Entry, Hash256Hash>                 entries_;
+    std::unordered_set<Hash256, Hash256Hash>                        ssd_inflight_keys_;
     std::list<Hash256>                                              ram_lru_;
     std::list<Hash256>                                              ssd_lru_;
     std::map<uint32_t, uint32_t, std::greater<uint32_t>>            len_counts_;
-    uint64_t                                                        ram_used_bytes_     = 0;
-    uint64_t                                                        ram_pinned_bytes_   = 0;
-    uint64_t                                                        ssd_used_bytes_     = 0;
-    uint64_t                                                        ssd_pinned_bytes_   = 0;
-    uint64_t                                                        ssd_direct_opens_   = 0;
-    uint64_t                                                        ssd_buffered_opens_ = 0;
+    uint64_t                                                        ram_used_bytes_            = 0;
+    uint64_t                                                        ram_pinned_bytes_          = 0;
+    uint64_t                                                        ssd_used_bytes_            = 0;
+    uint64_t                                                        ssd_pinned_bytes_          = 0;
+    uint64_t                                                        ssd_reserved_bytes_        = 0;
+    uint64_t                                                        ssd_reserved_pinned_bytes_ = 0;
+    std::atomic<uint64_t>                                           ssd_direct_opens_{0};
+    std::atomic<uint64_t>                                           ssd_buffered_opens_{0};
+    std::atomic<uint64_t>                                           tmp_seq_{0};
     std::atomic<uint64_t>                                           short_skips_{0};
 };
 

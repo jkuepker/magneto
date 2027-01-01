@@ -12,8 +12,40 @@
 #include <limits>
 #include <numeric>
 #include <span>
+#include <string>
 
 namespace magneto::qwen4 {
+
+// Validates prompt tokens for `Qwen4Engine::submit` (allow_exact_max_len == false: strictly < max_model_len
+// so at least 1 generated token fits and KV page reservations never ask for max_pages + 1) and
+// `Qwen4Engine::eval_prompt_logprobs` / `run_plp` (allow_exact_max_len == true: <= max_model_len).
+inline Status qwen4_validate_prompt_tokens(std::span<const int32_t> prompt_tokens,
+                                           uint32_t                 vocab_size,
+                                           uint32_t                 max_model_len,
+                                           bool                     allow_exact_max_len,
+                                           const char*              context = "qwen4_engine") {
+    if (prompt_tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           std::string(context) + ": prompt_tokens cannot be empty");
+    }
+    const bool overflow = allow_exact_max_len ? (prompt_tokens.size() > max_model_len)
+                                              : (prompt_tokens.size() >= max_model_len);
+    if (overflow) {
+        return Status::Err(ErrorCode::ContextOverflow,
+                           std::string(context) + ": prompt exceeds max_model_len");
+    }
+    if (vocab_size == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           std::string(context) + ": invalid vocab_size 0");
+    }
+    for (int32_t t : prompt_tokens) {
+        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               std::string(context) + ": prompt token id out of range");
+        }
+    }
+    return Status::Ok();
+}
 
 namespace detail {
 

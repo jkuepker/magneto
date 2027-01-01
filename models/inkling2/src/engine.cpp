@@ -5,6 +5,7 @@
 
 #include "dflash_drafter.hpp"
 #include "inkling_graph.hpp"
+#include "inkling_safety_helpers.hpp"
 #include "magneto/engine.hpp"
 #include "magneto/tokenizer.hpp"
 #include "inkling2/constants.hpp"
@@ -344,6 +345,14 @@ public:
         if (!ready_.load(std::memory_order_acquire)) {
             return Status::Err(ErrorCode::Busy, "Engine not ready");
         }
+        if (Status vst = inkling_validate_prompt_tokens(req.prompt_tokens,
+                                                        deps_.weights->config().dims.vocab_size_real,
+                                                        cfg_.max_model_len,
+                                                        /*allow_exact_max_len=*/true,
+                                                        "InklingEngine::submit");
+            !vst.ok()) {
+            return vst;
+        }
         if (req.request_id == 0) {
             req.request_id = next_internal_req_id_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -431,8 +440,16 @@ public:
         if (!ready_.load(std::memory_order_acquire)) {
             return Status::Err(ErrorCode::Busy, "Engine not ready");
         }
-        if (out == nullptr || prompt_tokens.empty()) {
+        if (out == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: invalid args");
+        }
+        if (Status vst = inkling_validate_prompt_tokens(prompt_tokens,
+                                                        deps_.weights->config().dims.vocab_size_real,
+                                                        cfg_.max_model_len,
+                                                        /*allow_exact_max_len=*/true,
+                                                        "InklingEngine::eval_prompt_logprobs");
+            !vst.ok()) {
+            return vst;
         }
 
         // If worker thread is active, route through it to serialize GPU stream & DeviceArena cleanly.

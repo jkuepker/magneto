@@ -102,6 +102,7 @@
 #include "qwen4_graph.hpp"
 #include "qwen4_mtp.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_sample_helpers.hpp"
 #include "qwen4_verify_util.hpp"
 
 #include "blake3.hpp"
@@ -873,14 +874,8 @@ public:
 
     Status submit(GenerationRequest req, TokenCallback on_event) override {
         if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
-        if (req.prompt_tokens.empty()) return bad("submit: prompt_tokens cannot be empty");
-        if (req.prompt_tokens.size() > cfg_.max_model_len) {
-            return Status::Err(ErrorCode::ContextOverflow, "qwen4_engine: prompt exceeds max_model_len");
-        }
-        const uint32_t vocab = graph_->config().vocab_size;
-        for (int32_t t : req.prompt_tokens) {
-            if (t < 0 || uint32_t(t) >= vocab) return bad("submit: prompt token id out of range");
-        }
+        Q4E_TRY(qwen4_validate_prompt_tokens(req.prompt_tokens, graph_->config().vocab_size, cfg_.max_model_len,
+                                             /*allow_exact_max_len=*/false, "qwen4_engine"));
         if (!req.json_schema.empty()) return unsupported("json_schema constrained decoding is not implemented for qwen4");
         if (req.request_id == 0) req.request_id = next_id_.fetch_add(1, std::memory_order_relaxed);
         {
@@ -894,7 +889,9 @@ public:
     Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                 PromptLogprobsResult* out) override {
         if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
-        if (out == nullptr || prompt_tokens.empty()) return bad("eval_prompt_logprobs: invalid args");
+        if (out == nullptr) return bad("eval_prompt_logprobs: invalid args");
+        Q4E_TRY(qwen4_validate_prompt_tokens(prompt_tokens, graph_->config().vocab_size, cfg_.max_model_len,
+                                             /*allow_exact_max_len=*/true, "qwen4_engine"));
         std::shared_ptr<PlpJob> job;
         std::future<Status>     fut;
         {
@@ -2895,12 +2892,9 @@ private:
     }
 
     Status run_plp(const std::vector<int32_t>& toks, uint32_t top_k, PromptLogprobsResult* out) {
+        Q4E_TRY(qwen4_validate_prompt_tokens(toks, graph_->config().vocab_size, cfg_.max_model_len,
+                                             /*allow_exact_max_len=*/true, "qwen4_engine"));
         const uint32_t N = uint32_t(toks.size());
-        if (N > cfg_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "qwen4_engine: prompt exceeds max_model_len");
-        const uint32_t vocab = graph_->config().vocab_size;
-        for (int32_t t : toks) {
-            if (t < 0 || uint32_t(t) >= vocab) return bad("eval_prompt_logprobs: token id out of range");
-        }
         auto&    pool = graph_->state_pool();
         uint32_t slot = 0;
         Q4E_TRY(pool.acquire_any_slot(&slot));
