@@ -454,6 +454,98 @@ void ncw4_chain_graph_case(std::vector<Gpu*> gpus, const HostModel& M, const Nem
         rb_graph->state_pool().free_slot(rbs);
     }
 
+    // [R1] KV-only catch-up: the MTP layer's K / V / indexer-K rows must be bit-identical to the full step's for whole
+    // prompts in one call, rows taken from the lazy stash, and the KV-only chain; two chunks are only comparable while every
+    // call stays on the small-T GEMV path (T <= 16). Drafts may differ in rounding, so only their range is checked.
+    {
+        std::vector<PinnedBuffer> stage(tp);
+        for (uint32_t r = 0; r < tp; ++r) ST(devs[r]->alloc_pinned(1u << 16, &stage[r]));
+        enum class Mode { Full, KvOnly, TwoChunks, Stash, Chain };
+        auto export_mtp_kv = [&](uint32_t S, Mode mode, std::vector<uint8_t>* out) {
+            std::vector<uint32_t>             slots(S);
+            std::vector<NcSeqInput>           in(S);
+            std::vector<std::vector<int32_t>> toks(S);
+            std::vector<NcMtpSeq>             q(S);
+            uint32_t                          off = 0;
+            for (uint32_t i = 0; i < S; ++i) {
+                ST(pool.acquire_any_slot(&slots[i]));
+                in[i].slot   = slots[i];
+                in[i].tokens = std::span<const int32_t>(prompts[i].data(), prompts[i].size());
+                toks[i].assign(prompts[i].begin() + 1, prompts[i].end());
+                toks[i].push_back(int32_t(3u + 5u * i));
+                q[i].slot = slots[i], q[i].pos0 = 0, q[i].h_row = int32_t(off), q[i].want_draft = true;
+                q[i].tokens = std::span<const int32_t>(toks[i].data(), toks[i].size());
+                off += uint32_t(prompts[i].size());
+            }
+            NcForwardRequest fr;
+            fr.seqs = std::span<const NcSeqInput>(in.data(), in.size());
+            NcForwardResult res;
+            ST(graph->forward(fr, &res));
+            NcMtpRequest         mr;
+            std::vector<int32_t> d(size_t(K) * S, 0);
+            mr.kv_only = mode != Mode::Full;
+            if (mode == Mode::TwoChunks) {   // only the 2nd chunk drafts
+                std::vector<NcMtpSeq> c = q;
+                for (NcMtpSeq& m : c) {
+                    m.tokens     = m.tokens.first(m.tokens.size() / 2u);
+                    m.want_draft = false;
+                }
+                mr.seqs = std::span<const NcMtpSeq>(c.data(), c.size());
+                ST(graph->mtp_forward(mr, d));
+                for (uint32_t i = 0; i < S; ++i) {
+                    const size_t h = c[i].tokens.size();
+                    q[i].tokens    = q[i].tokens.subspan(h);
+                    q[i].pos0      = uint32_t(h);
+                    q[i].h_row += int32_t(h);
+                }
+            } else if (mode == Mode::Stash) {
+                std::vector<NcMtpStash> st;
+                for (NcMtpSeq& m : q) {
+                    const uint32_t n = std::min<uint32_t>(3u, uint32_t(m.tokens.size()) - 1u);
+                    st.push_back({m.slot, uint32_t(m.h_row), n, 0u});
+                    m.stash_rows = n;
+                    m.h_row += int32_t(n);
+                }
+                ST(graph->mtp_stash(st));
+            }
+            mr.seqs = std::span<const NcMtpSeq>(q.data(), q.size());
+            if (mode == Mode::Chain) {
+                ST(graph->mtp_forward_chain(mr, K, d));
+            } else {
+                ST(graph->mtp_forward(mr, d));
+            }
+            for (int32_t t : d) CHECK(t >= 0 && uint32_t(t) < D.vocab_size, "tp=%u kv_only: draft id out of range", tp);
+            for (uint32_t i = 0; i < S; ++i) {
+                const uint32_t       len = pool.seq_len(slots[i]);
+                std::vector<uint8_t> pl(pool.prefix_payload_bytes(len));
+                ST(pool.export_slot_prefix(slots[i], stage, pl));
+                // The MTP layer is the last DSA layer of the payload.
+                const uint64_t layer = (pl.size() - pool.prefix_payload_bytes(0u)) / pool.config().num_dsa_layers;
+                out->insert(out->end(), pl.end() - ptrdiff_t(layer), pl.end());
+                pool.free_slot(slots[i]);
+            }
+        };
+        auto mtp_kv = [&](uint32_t S, Mode mode) {
+            std::vector<uint8_t> v;
+            export_mtp_kv(S, mode, &v);
+            return v;
+        };
+        for (uint32_t S : {1u, 4u}) {
+            const std::vector<uint8_t> ref = mtp_kv(S, Mode::Full);
+            const bool any = std::any_of(ref.begin(), ref.end(), [](uint8_t b) { return b != 0u; });
+            CHECK(any, "tp=%u S=%u: empty MTP KV", tp, S);
+            CHECK(mtp_kv(S, Mode::KvOnly) == ref, "tp=%u S=%u: KV-only MTP KV != full step", tp, S);
+            CHECK(mtp_kv(S, Mode::Stash) == ref, "tp=%u S=%u: KV-only MTP KV from the stash != full step", tp, S);
+            CHECK(mtp_kv(S, Mode::Chain) == ref, "tp=%u S=%u: KV-only chain MTP KV != full step", tp, S);
+            uint32_t rows = 0;
+            for (uint32_t i = 0; i < S; ++i) rows += uint32_t(prompts[i].size());
+            const std::vector<uint8_t> two = mtp_kv(S, Mode::TwoChunks);
+            if (rows <= 16u) {
+                CHECK(two == ref, "tp=%u S=%u: two-chunk KV-only MTP KV != full step", tp, S);
+            }
+        }
+    }
+
     // API validation: out too small, chain_depth 0.
     {
         uint32_t s = 0;

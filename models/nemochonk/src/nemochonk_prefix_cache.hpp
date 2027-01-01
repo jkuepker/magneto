@@ -18,6 +18,7 @@
 // queue so the GPU worker inserts to RAM immediately and never blocks on NVMe writeback (default ON; opt-out
 // via `MAGNETO_NO_NC_W12_ASYNC_SSD=1`). GPU DMA staging buffers (`stage_`) remain single-worker-owned.
 
+#include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_state.hpp"
 
 #include "magneto/hip_ctx.hpp"
@@ -73,6 +74,7 @@ static_assert(sizeof(NcPrefixSsdHeader) == kSsdFileAlign, "NcPrefixSsdHeader mus
 
 struct NcPrefixCacheConfig {
     uint64_t    ram_max_bytes       = 8ULL << 30;
+    bool        pool_payloads       = true;   // [R1] capture into recycled, non-zero-filled host buffers
     std::string ssd_dir;                           // empty = RAM only
     uint64_t    ssd_max_bytes       = 64ULL << 30;
     uint64_t    stage_bytes         = 8ULL << 20;  // per-rank PinnedBuffer, allocated once in create()
@@ -158,7 +160,7 @@ public:
     NcPrefixCacheStats stats() const noexcept;
 
 private:
-    using Payload = std::shared_ptr<const std::vector<uint8_t>>;
+    using Payload = std::shared_ptr<const NcPayloadBytes>;
     struct Entry {
         uint32_t                     token_count    = 0;
         uint32_t                     mtp_rows       = 0;
@@ -202,7 +204,7 @@ private:
     std::string ssd_path(const Hash256& key) const;
     int         open_file(const char* path, int flags, uint32_t mode) noexcept;
     bool        header_ok(const NcPrefixSsdHeader& h) const noexcept;
-    Status      write_ssd_file(const Hash256& key, const std::vector<uint8_t>& data, uint32_t n, uint32_t mtp_rows,
+    Status      write_ssd_file(const Hash256& key, const NcPayloadBytes& data, uint32_t n, uint32_t mtp_rows,
                                bool pinned, uint64_t gen, bool check_gen_under_lock, uint64_t* file_bytes);
     Status      read_ssd(const Hash256& key, uint32_t n, Payload* out, bool* out_pinned, uint64_t* file_bytes);
     bool        persist_ssd_pin(const Hash256& key) noexcept;
@@ -222,6 +224,7 @@ private:
 
     NcPrefixCacheConfig       cfg_;
     std::vector<PinnedBuffer> stage_;
+    NcPayloadPool             payload_pool_;   // reuses dropped capture buffers (cfg_.pool_payloads)
     bool                      ssd_on_      = false;
     bool                      async_ssd_   = false;
     std::atomic<bool>         buffered_io_{false};   // O_DIRECT rejected by the filesystem

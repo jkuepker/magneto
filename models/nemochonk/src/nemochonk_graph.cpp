@@ -4,6 +4,7 @@
 
 #include "nemochonk_graph.hpp"
 #include "nemochonk_spec_helpers.hpp"
+#include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "nemochonk/config.hpp"
@@ -800,6 +801,17 @@ NemoChonkGraphOptions NemoChonkGraphOptions::from_engine(const EngineConfig& e) 
     const bool promote_4k = e.prefill_chunk == 2048u && !e.strict_rows_exact && nc_w10_chunk4k_enabled() &&
                             nc_w10_moe_e4m3_inter_enabled();
     o.max_tokens       = promote_4k ? 4096u : std::max<uint32_t>(16u, e.prefill_chunk);
+    // [R1] Leave room for a <= 128-row prompt tail on top of a 4096-row chunk, so a templated 4K prompt needs one trunk
+    // pass. Only when the grown chunk still is ONE MoE pass inside the unchanged MoE workspace.
+    if (o.max_tokens == kNcR1TailBaseRows && !e.strict_rows_exact && nc_w10_moe_e4m3_inter_enabled() &&
+        nc_r1_tail_absorb_enabled()) {
+        const NemoChonkDims D;   // released geometry
+        o.prefill_base_tokens = o.max_tokens;
+        o.max_tokens += nc_r1_tail_absorb_rows(o.max_tokens, o.moe_workspace_bytes, [&](uint32_t rows) {
+            return mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(rows, D.moe_topk, D.expert_hidden_local(o.tp),
+                                                              D.expert_latent_dim, D.num_experts);
+        });
+    }
     o.logits_rows      = std::max<uint32_t>(64u, o.max_slots);
     o.page_tokens      = e.kv_page_tokens ? e.kv_page_tokens : 256u;
     o.kv_budget_bytes  = uint64_t(e.kv_budget_mb) << 20;
@@ -1012,6 +1024,7 @@ struct NemoChonkGraph::Workspace {
     DeviceView ffn_h, ffn_a;                                          // dense FFN hidden
     DeviceView shared_h, shared_a;                                    // MoE shared-expert hidden (may alias ffn_h/ffn_a)
     DeviceView scratch_slab;                                          // [NC-W10] disjoint phase-shared scratch backing
+    DeviceView mtp_stash;      // [R1 lazy MTP] [max_slots * kNcR1MtpStashRows, dim] BF16 saved trunk hidden rows
     DeviceView router_logits, topk_ids, topk_w, z, moe_ws, moe_yn;                 // MoE (moe_y: Impl::moe_y_at)
     DeviceView xr, lg_in, logits;                                     // head
     DeviceView wdq;                                                   // FP8 -> BF16 dequant scratch (M > 16 GEMMs)
@@ -1066,6 +1079,7 @@ struct NemoChonkGraph::Impl {
     // codes [mp] and the catch-up last-row codes [max_seqs]; blob_ints_all = the whole blob (one chain H2D).
     NcBlobOffs chain_off;
     uint32_t   off_hcodes = 0, off_lcodes = 0, blob_ints_all = 0;
+    uint32_t   off_cpos = 0;   // [R1] positions of a KV-only step's draft rows [max_seqs]
     std::vector<int32_t>    blob_host;
     std::vector<NcLogitRow> rows;
     std::vector<uint32_t>   row_tok;
@@ -1531,11 +1545,42 @@ struct NemoChonkGraph::Impl {
     uint32_t next_reads(uint32_t r, const NcBlock* next, bool head_read, NcWideRead* out, uint32_t T_for_fp8 = 0u);
     uint32_t moe_gemv_segs(uint32_t r, const NcBlockViews& v, NcGemvSeg* sg);
     Status   dsa_mixer(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd, uint32_t T,
-                       const NcGemvSeg* extra, uint32_t n_extra);
+                       const NcGemvSeg* extra, uint32_t n_extra, bool kv_done = false);
+    Status   dsa_kv_rows(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd, uint32_t T);
     Status   moe_routed(uint32_t r, const NcBlockViews& v, uint32_t T, bool gemv_done, const DeviceView& my);
     Status   moe_up_shared(uint32_t r, const NcBlockViews& v, uint32_t T, const DeviceView& my,
                            bool moe_yn_done = false);
-    Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows, bool dev_host_embed = false);
+    // `kv_only` [R1]: all T rows only fill the MTP cache; `kv_tail` describes the n_logit_rows draft rows (rows
+    // off_lcodes of T) the rest of the layer runs on.
+    Status   mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows, bool dev_host_embed = false,
+                      bool kv_only = false, std::span<const NcStepDesc> kv_tail = {});
+    NcStepDesc kv_tail_desc(uint32_t r, uint32_t nd, uint32_t max_ctx, bool sparse) const {
+        NcBlobOffs o = chain_off;
+        o.pos        = off_cpos;
+        return desc_at(r, o, nd, nd, max_ctx, sparse, idx_stride(max_ctx, nd));
+    }
+    // Row k of the one-row-per-sequence descriptor: the chained steps (token / position written on device) and, with
+    // position `pos` (off_cpos), the draft rows of a KV-only step.
+    void put_tail_row(uint32_t k, uint32_t slot, uint32_t pos) {
+        const NcBlobOffs& c      = chain_off;
+        blob_host[c.cu]          = 0;
+        blob_host[c.tok + k]     = 0;
+        blob_host[c.pos + k]     = 0;
+        blob_host[c.slot + k]    = int32_t(slot);
+        blob_host[c.seq + k]     = int32_t(k);
+        blob_host[c.tso + k]     = -1;
+        blob_host[c.cu + k + 1u] = int32_t(k + 1u);
+        blob_host[c.sslot + k]   = int32_t(slot);
+        blob_host[c.sin + k]     = -1;
+        blob_host[off_cpos + k]  = int32_t(pos);
+    }
+    uint32_t stash_rows_total() const noexcept { return max_seqs * kNcR1MtpStashRows; }
+    // The hidden-row sources of a non-chained sequence lie inside the stash / the last trunk forward.
+    bool     mtp_h_ok(const NcMtpSeq& q) const noexcept {
+        return q.h_row >= 0 && q.stash_rows <= q.tokens.size() && q.stash_rows <= kNcR1MtpStashRows &&
+               uint64_t(q.h_row) + q.tokens.size() - q.stash_rows <= last_tokens;
+    }
+    Status   mtp_stash(std::span<const NcMtpStash> copies);
     Status   mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts);
     Status   mtp_forward_chain(const NcMtpRequest& req, uint32_t chain_depth, std::span<int32_t> out_drafts_col_major);
     // Routed MoE latent rows of a T-token step: the T * latent elements IMMEDIATELY BEFORE mix_out inside `mixmoe`,
@@ -1707,10 +1752,11 @@ Status NemoChonkGraph::Impl::init_workspace() {
         *moe_rows_f32_out = uint32_t(mr_f32);
         *score_bytes_out  = sb;
         // blob layout: tok | pos | slot | seq | tok_state_out (M each) | cu (S + 1) | seq_slot | seq_state_in (S each)
-        // | er_seeds (64) [+ MTP chain: chained-step descriptor (8 S + 1) | catch-up h-row codes (M) | last-row codes (S)]
+        // | er_seeds (64) [+ MTP chain: chained-step descriptor (8 S + 1) | catch-up h-row codes (M) | last-row codes (S)
+        // | KV-only draft-row positions (S)]
         const uint64_t ms   = max_seqs;
         const uint64_t blob =
-            (5u * M + 3u * ms + 1u + kNcEarlyRejectMaxSeeds + (mtp_on ? 8u * ms + 1u + M + ms : 0u)) * kI32;
+            (5u * M + 3u * ms + 1u + kNcEarlyRejectMaxSeeds + (mtp_on ? 8u * ms + 1u + M + 2u * ms : 0u)) * kI32;
         const bool alias_wdq = has_moe && moe_alloc >= wdq_bytes;
         *items = {
             {&Workspace::blob, blob},
@@ -1746,6 +1792,7 @@ Status NemoChonkGraph::Impl::init_workspace() {
             {&Workspace::hs_scratch, (has_any_hs && !(has_moe && moe_alloc >= hs_scratch_b)) ? hs_scratch_b : 0u},
             {&Workspace::chain_out, mtp_on ? uint64_t(kNcMtpMaxDepth) * ms * kI32 : 0u},
             {&Workspace::er_ws, 256u},
+            {&Workspace::mtp_stash, mtp_on ? uint64_t(stash_rows_total()) * dim * kBf16 : 0u},
         };
         uint64_t total = 0;
         for (const Item& it : *items) total += align256(it.bytes);
@@ -1795,7 +1842,8 @@ Status NemoChonkGraph::Impl::init_workspace() {
         c.sin         = c.sslot + max_seqs;
         off_hcodes    = c.sin + max_seqs;
         off_lcodes    = off_hcodes + mp;
-        blob_ints_all = off_lcodes + max_seqs;
+        off_cpos      = off_lcodes + max_seqs;
+        blob_ints_all = off_cpos + max_seqs;
     }
     blob_host.assign(blob_ints_all, 0);
     rows.reserve(rows_cap);
@@ -2392,10 +2440,32 @@ uint32_t NemoChonkGraph::Impl::moe_gemv_segs(uint32_t r, const NcBlockViews& v, 
     return 2u;
 }
 
+// [R1] The cache-filling part of dsa_mixer alone: k, v and indexer-k projections of xn -> KV rows. Same kernels, T and
+// (shared) FP8 quantization of xn as the full mixer, whose q / indexer-q / weights outputs never feed these rows.
+Status NemoChonkGraph::Impl::dsa_kv_rows(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd,
+                                         uint32_t T) {
+    const NemoChonkDims& D   = d();
+    const uint32_t       dim = D.dim, hd = D.dsa_head_dim, ihd = D.index_head_dim, kvd = D.dsa_kv_heads * hd;
+    Workspace&           w   = ws[r];
+    HipStream&           s   = stream(r);
+    const NcLinW lk{v.dsa_wk, v.q[kNcLinDsaWk]}, lv{v.dsa_wv, v.q[kNcLinDsaWv]}, lik{v.idx_wk, v.q[kNcLinIdxWk]};
+    if (small(T)) {
+        const std::array<NcGemvSeg, 3> sg{nc_seg(lk, w.dk, kvd), nc_seg(lv, w.dv, kvd), nc_seg(lik, w.ki_raw, ihd)};
+        NC_TRY(gemv(s, w.xn, T, dim, sg.data(), 3u));
+    } else {
+        NC_TRY(mm(r, w.xn, lk, w.dk, T, kvd, dim, false));
+        NC_TRY(mm(r, w.xn, lv, w.dv, T, kvd, dim, false, /*reuse_x=*/true));
+        NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+    }
+    NC_TRY(nck::layernorm_bf16(s, w.ki_raw, v.idx_k_norm_w, v.idx_k_norm_b, w.ki, T, ihd, D.indexer_eps));
+    return nck::dsa_kv_cache_write(s, w.dk, w.dv, w.ki, dsa_cache(r, layer), sd, hd, ihd);
+}
+
 // DSA mixer xn -> mix_out (pre-AllReduce partial) on cache layer `layer`; `extra` GEMV segments ride along the
-// small-T projection launch.
+// small-T projection launch. `kv_done`: this step's cache rows were already written by dsa_kv_rows (never rewrite them
+// here: another T may take another kernel path and change their bits).
 Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32_t layer, const NcStepDesc& sd,
-                                       uint32_t T, const NcGemvSeg* extra, uint32_t n_extra) {
+                                       uint32_t T, const NcGemvSeg* extra, uint32_t n_extra, bool kv_done) {
     const NemoChonkDims& D      = d();
     const uint32_t       t      = tp();
     const uint32_t       dim    = D.dim;
@@ -2421,9 +2491,11 @@ Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32
         std::array<NcGemvSeg, kNcGemvMaxSegs> sg{};
         uint32_t                              n = 0;
         sg[n++] = nc_seg(lq, w.dq, nq * hd);
-        sg[n++] = nc_seg(lk, w.dk, nkv * hd);
-        sg[n++] = nc_seg(lv, w.dv, nkv * hd);
-        sg[n++] = nc_seg(lik, w.ki_raw, ihd);
+        if (!kv_done) {
+            sg[n++] = nc_seg(lk, w.dk, nkv * hd);
+            sg[n++] = nc_seg(lv, w.dv, nkv * hd);
+            sg[n++] = nc_seg(lik, w.ki_raw, ihd);
+        }
         if (sd.sparse) {
             sg[n++] = nc_seg(liw, w.wi, ih);
             sg[n]   = nc_seg(liq, w.qi, ih * ihd);
@@ -2437,9 +2509,11 @@ Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32
         // Back-to-back projections of xn (qi_in was written by the layernorm above, before any of them): reuse fused
         // FP8 quant if present.
         NC_TRY(mm(r, w.xn, lq, w.dq, T, nq * hd, dim, false, /*reuse_x=*/fp8x_matches(r, w.xn, T, dim)));
-        NC_TRY(mm(r, w.xn, lk, w.dk, T, nkv * hd, dim, false, /*reuse_x=*/true));
-        NC_TRY(mm(r, w.xn, lv, w.dv, T, nkv * hd, dim, false, /*reuse_x=*/true));
-        NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+        if (!kv_done) {
+            NC_TRY(mm(r, w.xn, lk, w.dk, T, nkv * hd, dim, false, /*reuse_x=*/true));
+            NC_TRY(mm(r, w.xn, lv, w.dv, T, nkv * hd, dim, false, /*reuse_x=*/true));
+            NC_TRY(mm(r, w.xn, lik, w.ki_raw, T, ihd, dim, false, /*reuse_x=*/true));
+        }
         if (sd.sparse) {
             NC_TRY(mm(r, w.xn, liw, w.wi, T, ih, dim, false, /*reuse_x=*/true));
             NC_TRY(mm(r, w.qi_in, liq, w.qi, T, ih * ihd, dim, false));
@@ -2447,8 +2521,10 @@ Status NemoChonkGraph::Impl::dsa_mixer(uint32_t r, const NcBlockViews& v, uint32
     }
     // Indexer keys are cached for every position (replicated on every rank: identical inputs -> identical top-k on
     // both ranks).
-    NC_TRY(nck::layernorm_bf16(s, w.ki_raw, v.idx_k_norm_w, v.idx_k_norm_b, w.ki, T, ihd, D.indexer_eps));
-    NC_TRY(nck::dsa_kv_cache_write(s, w.dk, w.dv, w.ki, cache, sd, hd, ihd));
+    if (!kv_done) {
+        NC_TRY(nck::layernorm_bf16(s, w.ki_raw, v.idx_k_norm_w, v.idx_k_norm_b, w.ki, T, ihd, D.indexer_eps));
+        NC_TRY(nck::dsa_kv_cache_write(s, w.dk, w.dv, w.ki, cache, sd, hd, ihd));
+    }
     DeviceView sel;   // empty => exact dense attention (every row has pos + 1 <= topk)
     if (sd.sparse) {
         // scores_stride >= max_ctx keeps every causal position (the kernel clamps L to the stride); rows are chunked
@@ -2706,8 +2782,7 @@ Status NemoChonkGraph::Impl::run_body(std::span<const NcStepDesc> dsc, uint32_t 
 // Ends with xr = rmsnorm(h2, mtp_norm) (draft head input) and mtp_hnext = the next depth's normed h for every row.
 // =====================================================================================================================
 Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t T, uint32_t n_logit_rows,
-                                      bool dev_host_embed) {
-    (void)n_logit_rows;
+                                      bool dev_host_embed, bool kv_only, std::span<const NcStepDesc> kv_tail) {
     const NemoChonkDims& D   = d();
     const uint32_t       t   = tp();
     const uint32_t       dim = D.dim;
@@ -2748,6 +2823,30 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
         return launch_nc_add_bf16(s, w.mtp_x0, w.mtp_p, DeviceView{}, w.mtp_x0, uint64_t(T) * dim);
     }));
     NC_TRY(allreduce_shaped(&Workspace::mtp_x0, T, dim));
+    // [R1] KV-only: all T rows fill the MTP cache; steps 3-4 then run on the draft rows alone, compacted to rows
+    // 0 .. nd-1 of mtp_x0 (through lg_in, which the draft head only writes later).
+    if (kv_only) {
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = M(r).blk;
+            NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
+            return dsa_kv_rows(r, v, mtp_layer, dsc[r], T);
+        }));
+        const uint32_t nd = n_logit_rows;
+        if (nd == 0u) return Status::Ok();
+        if (kv_tail.size() < t) return bad("mtp_body: KV-only draft rows need their descriptors");
+        const uint64_t nb = uint64_t(nd) * dim * kBf16;
+        NC_TRY(each([&](uint32_t r) {
+            Workspace& w = ws[r];
+            NC_TRY(launch_nc_mtp_gather_h(stream(r), w.mtp_x0, mp, DeviceView{}, 0u,
+                                          w.blob.slice(uint64_t(off_lcodes) * kI32, uint64_t(nd) * kI32), w.lg_in, nd,
+                                          dim));
+            fp8x[r] = Fp8XKey{};   // xn is rewritten below
+            return stream(r).copy_d2d_async(w.lg_in.slice(0, nb), w.mtp_x0.slice(0, nb), nb);
+        }));
+        dsc = kv_tail;
+        T   = nd;
+    }
     // 3. h1 = x0 + DSA(rmsnorm(x0, attention_norm)); shortcut MoE input from x0 (default) or h1.
     //    [W9] When !mtp_moe_post_attn && mtp_p2p3_w9: sc depends ONLY on x0 (not mix_out), so piggyback
     //    moe_gemv_segs onto dsa_mixer, run moe_routed BEFORE the mixer AllReduce, and collapse [moe_y | mix_out]
@@ -2762,7 +2861,7 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
             NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
             NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
             const uint32_t ne = sm ? moe_gemv_segs(r, v, extra.data()) : 0u;
-            NC_TRY(dsa_mixer(r, v, mtp_layer, dsc[r], T, extra.data(), ne));
+            NC_TRY(dsa_mixer(r, v, mtp_layer, dsc[r], T, extra.data(), ne, /*kv_done=*/kv_only));
             return moe_routed(r, v, T, /*gemv_done=*/sm, moe_y_at(r, T));
         }));
         bool mtp_fused_done = false;
@@ -2812,7 +2911,7 @@ Status NemoChonkGraph::Impl::mtp_body(std::span<const NcStepDesc> dsc, uint32_t 
             const NcBlockViews& v = M(r).blk;
             NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.attention_norm, w.xn, T, dim, eps));
             if (!mtp_moe_post_attn) NC_TRY(nck::rmsnorm_bf16(stream(r), w.mtp_x0, v.moe_pre_norm, w.sc, T, dim, eps));
-            return dsa_mixer(r, v, mtp_layer, dsc[r], T, nullptr, 0u);
+            return dsa_mixer(r, v, mtp_layer, dsc[r], T, nullptr, 0u, /*kv_done=*/kv_only);
         }));
         NC_TRY(allreduce_shaped(&Workspace::mix_out, T, dim));
         NC_TRY(each([&](uint32_t r) {
@@ -2853,10 +2952,11 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     for (uint32_t i = 0; i < S; ++i) {
         const NcMtpSeq& q = req.seqs[i];
         if (!pool.slot_active(q.slot) || q.tokens.empty()) return bad("mtp_forward: inactive slot / empty tokens");
-        if (q.h_row < 0 && (q.tokens.size() != 1u || q.prev_seq >= mtp_prev_last.size())) {
+        if (q.h_row < 0 && (q.tokens.size() != 1u || q.stash_rows != 0u || q.prev_seq >= mtp_prev_last.size() ||
+                            mtp_prev_last[q.prev_seq] == UINT32_MAX)) {
             return bad("mtp_forward: a chained draft row needs exactly 1 token and a valid prev_seq");
         }
-        if (q.h_row >= 0 && uint64_t(q.h_row) + q.tokens.size() > last_tokens) {
+        if (q.h_row >= 0 && !mtp_h_ok(q)) {
             return bad("mtp_forward: h rows outside the last trunk forward");
         }
         const uint64_t end = uint64_t(q.pos0) + q.tokens.size();
@@ -2902,6 +3002,16 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
         blob_host[off_sslot + i]   = int32_t(q.slot);
         blob_host[off_sin + i]     = -1;
     }
+    if (req.kv_only) {
+        std::vector<NcKvOnlySeq> ks(S);
+        for (uint32_t i = 0; i < S; ++i) ks[i] = {req.seqs[i].pos0, seq_lens[i], req.seqs[i].want_draft};
+        NcKvOnlyRows kr = nc_kv_only_rows(ks);
+        for (uint32_t k = 0; k < nd; ++k) {
+            put_tail_row(k, req.seqs[kr.seq[k]].slot, kr.pos[k]);
+            blob_host[off_lcodes + k] = nc_mtp_src_hn(kr.src_row[k]);
+        }
+        last = std::move(kr.draft_of_seq);   // mtp_hnext will hold the draft rows only
+    }
 
 #define NC_TRY_P(expr)                          \
     do {                                        \
@@ -2914,7 +3024,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     exact                 = false;   // drafts only steer speed: any kernel path is fine
     const bool     sparse = max_ctx > D.index_topk;
     const uint32_t stride = idx_stride(max_ctx, T);
-    std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
+    std::array<NcStepDesc, kNcMaxTpRanks> dsc{}, tail_dsc{};
     const uint64_t blob_bytes = uint64_t(nd > 0u ? blob_ints_all : blob_ints) * kI32;
     const uint64_t rb         = uint64_t(D.dim) * kBf16;
     const uint64_t ebytes     = uint64_t(T) * rb;
@@ -2931,6 +3041,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
         HipStream& s = stream(r);
         std::memcpy(w.stage.host_ptr(), blob_host.data(), blob_bytes);
         dsc[r] = desc(r, T, S, max_ctx, sparse, stride);
+        if (req.kv_only && nd > 0u) tail_dsc[r] = kv_tail_desc(r, nd, max_ctx, sparse);
         NC_TRY(s.upload_async(w.stage.view(), w.blob, blob_bytes));
         if (embed_host) {
             NC_TRY(s.upload_async(w.embed_stage.view(0, ebytes), w.x_embed, ebytes));
@@ -2939,9 +3050,17 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
         uint32_t t0 = 0;
         for (uint32_t i = 0; i < S; ++i) {
             const NcMtpSeq& q = req.seqs[i];
-            const uint64_t  n = uint64_t(q.tokens.size()) * rb;
+            const uint64_t  p = uint64_t(q.stash_rows) * rb;
+            const uint64_t  n = uint64_t(q.tokens.size()) * rb - p;
             if (q.h_row >= 0) {
-                NC_TRY(s.copy_d2d_async(w.mtp_hn.slice(uint64_t(q.h_row) * rb, n), w.mtp_hin.slice(uint64_t(t0) * rb, n), n));
+                const uint64_t o = uint64_t(t0) * rb;
+                if (p > 0u) {
+                    NC_TRY(s.copy_d2d_async(w.mtp_stash.slice(uint64_t(q.slot) * kNcR1MtpStashRows * rb, p),
+                                            w.mtp_hin.slice(o, p), p));
+                }
+                if (n > 0u) {
+                    NC_TRY(s.copy_d2d_async(w.mtp_hn.slice(uint64_t(q.h_row) * rb, n), w.mtp_hin.slice(o + p, n), n));
+                }
             } else {
                 NC_TRY(s.copy_d2d_async(w.mtp_hnext.slice(uint64_t(mtp_prev_last[q.prev_seq]) * rb, rb),
                                         w.mtp_hin.slice(uint64_t(t0) * rb, rb), rb));
@@ -2956,9 +3075,9 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     // GEMV -> device argmax). Both uniform and (Wave 12, opt-out MAGNETO_NO_NC_W12_RAGGED_GRAPH=1) ragged steps with
     // max_seq_tokens <= 4 and T <= 256 run as paired HipGraphs; draft-row gathers read `off_lcodes` from device blob.
     const bool uniform     = (min_seq_tokens == max_seq_tokens);
-    const bool head_direct = uniform && min_seq_tokens == 1u && nd == S;
+    const bool head_direct = req.kv_only || (uniform && min_seq_tokens == 1u && nd == S);
     const bool mtp_graph_ok =
-        graphs_on && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && ((uniform && nd == S) || ragged_graph_on);
+        graphs_on && !req.kv_only && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && ((uniform && nd == S) || ragged_graph_on);
     NcPairedGraph* pg = nullptr;
     if (mtp_graph_ok) {
         const NcMtpGraphKey gk =
@@ -2969,7 +3088,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     const uint64_t ab   = uint64_t(rows_capp) * kI32;
     const uint32_t Vl   = D.vocab_local(tp());
     auto           body = [&]() -> Status {
-        NC_TRY(mtp_body(dspan, T, nd));
+        NC_TRY(mtp_body(dspan, T, nd, false, req.kv_only, std::span<const NcStepDesc>(tail_dsc.data(), tp())));
         if (nd == 0u) return Status::Ok();
         return each([&](uint32_t r) {
             Workspace& w = ws[r];
@@ -3034,6 +3153,30 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     return Status::Ok();
 }
 
+// [R1 lazy MTP] Saves trunk hidden rows for a later catch-up (device copies only, stream-ordered after the forward).
+Status NemoChonkGraph::Impl::mtp_stash(std::span<const NcMtpStash> copies) {
+    if (!mtp_on) return bad("mtp_stash: MTP is not enabled");
+    if (poisoned) return Status::Err(ErrorCode::BackendError, "nemochonk_graph: poisoned by an earlier failed TP=2 step");
+    for (const NcMtpStash& c : copies) {
+        if (c.slot >= max_seqs || c.n == 0u || uint64_t(c.h_row) + c.n > last_tokens ||
+            uint64_t(c.dst_row) + c.n > kNcR1MtpStashRows) {
+            return bad("mtp_stash: row range out of bounds");
+        }
+    }
+    const uint64_t rb = uint64_t(d().dim) * kBf16;
+    const Status   st = each([&](uint32_t r) {
+        Workspace& w = ws[r];
+        for (const NcMtpStash& c : copies) {
+            const uint64_t n = uint64_t(c.n) * rb;
+            const uint64_t o = (uint64_t(c.slot) * kNcR1MtpStashRows + c.dst_row) * rb;
+            NC_TRY(stream(r).copy_d2d_async(w.mtp_hn.slice(uint64_t(c.h_row) * rb, n), w.mtp_stash.slice(o, n), n));
+        }
+        return Status::Ok();
+    });
+    if (!st.ok()) poisoned = poisoned || tp() > 1u;
+    return st;
+}
+
 // [nc-w4-mtp-chain] catch-up + (K - 1) chained one-row draft steps entirely on device (nemochonk_mtp_ops.hpp wiring):
 // one H2D blob upload, one D2H of the K * S drafts, one sync. Every per-depth body / head / argmax is the exact kernel
 // sequence of the equivalent mtp_forward call (same descriptors, sparse / stride, head path and row count), so the
@@ -3062,7 +3205,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         const NcMtpSeq& q = req.seqs[i];
         if (!pool.slot_active(q.slot) || q.tokens.empty()) return bad("mtp_forward_chain: inactive slot / empty tokens");
         if (q.h_row < 0 || !q.want_draft) return bad("mtp_forward_chain: every sequence needs h_row >= 0 and want_draft");
-        if (uint64_t(q.h_row) + q.tokens.size() > last_tokens) {
+        if (!mtp_h_ok(q)) {
             return bad("mtp_forward_chain: h rows outside the last trunk forward");
         }
         const uint64_t last_pos = uint64_t(q.pos0) + q.tokens.size() - 1u;
@@ -3088,7 +3231,6 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     std::vector<uint32_t>                 last(S);
     uint32_t                              tok = 0, min_seq_tokens = ~0u, max_seq_tokens = 0u;
     blob_host[off_cu] = 0;
-    blob_host[c.cu]   = 0;
     for (uint32_t i = 0; i < S; ++i) {
         const NcMtpSeq& q = req.seqs[i];
         const uint32_t  n = uint32_t(q.tokens.size());
@@ -3101,21 +3243,16 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
             blob_host[off_slot + tok]   = int32_t(q.slot);
             blob_host[off_seq + tok]    = int32_t(i);
             blob_host[off_tso + tok]    = -1;
-            blob_host[off_hcodes + tok] = nc_mtp_src_hn(uint32_t(q.h_row) + j);
+            blob_host[off_hcodes + tok] =
+                j < q.stash_rows ? nc_mtp_src_hnext(q.slot * kNcR1MtpStashRows + j)   // 2nd gather source = the stash
+                                 : nc_mtp_src_hn(uint32_t(q.h_row) + j - q.stash_rows);
         }
         last[i]                    = tok - 1u;
         blob_host[off_lcodes + i]  = nc_mtp_src_hn(tok - 1u);
         blob_host[off_cu + i + 1u] = int32_t(tok);
         blob_host[off_sslot + i]   = int32_t(q.slot);
         blob_host[off_sin + i]     = -1;
-        blob_host[c.tok + i]       = 0;
-        blob_host[c.pos + i]       = 0;
-        blob_host[c.slot + i]      = int32_t(q.slot);
-        blob_host[c.seq + i]       = int32_t(i);
-        blob_host[c.tso + i]       = -1;
-        blob_host[c.cu + i + 1u]   = int32_t(i + 1u);
-        blob_host[c.sslot + i]     = int32_t(q.slot);
-        blob_host[c.sin + i]       = -1;
+        put_tail_row(i, q.slot, q.pos0 + n - 1u);
     }
 
 #define NC_TRY_P(expr)                          \
@@ -3135,13 +3272,14 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         sparse[dd]        = mc > D.index_topk;
         stride[dd]        = idx_stride(mc, dd == 0u ? T : S);
     }
-    std::array<NcStepDesc, kNcMaxTpRanks>                                   dsc0{};
+    std::array<NcStepDesc, kNcMaxTpRanks>                                   dsc0{}, tail0{};
     std::array<std::array<NcStepDesc, kNcMaxTpRanks>, kNcMtpMaxDepth>       dscc{};
     const uint64_t blob_bytes = uint64_t(blob_ints_all) * kI32;
     NC_TRY_P(each([&](uint32_t r) {
         Workspace& w = ws[r];
         std::memcpy(w.stage.host_ptr(), blob_host.data(), blob_bytes);
         dsc0[r] = desc(r, T, S, max_ctx0, sparse[0], stride[0]);
+        if (req.kv_only) tail0[r] = kv_tail_desc(r, S, max_ctx0, sparse[0]);
         for (uint32_t dd = 1; dd < K; ++dd) dscc[dd][r] = desc_at(r, c, S, S, max_ctx0 + dd, sparse[dd], stride[dd]);
         return stream(r).upload_async(w.stage.view(), w.blob, blob_bytes);
     }));
@@ -3153,7 +3291,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     const uint64_t sb  = uint64_t(S) * kI32;
     // mtp_forward's head: one row per sequence (T == S) reads xr in place, else the last rows are gathered via lcodes.
     const bool uniform     = (min_seq_tokens == max_seq_tokens);
-    const bool head_direct = (T == S);
+    const bool head_direct = (T == S) || req.kv_only;
     // Draft depth `depth` from the step just run (`prev` rows): head (S rows) -> argmax -> [TP = 2 2-rank exchange on
     // the main P2P channel, global ids in place] -> chain_advance (draft store + next step's ids / positions / h rows).
     auto draft = [&](uint32_t depth, uint32_t prev) -> Status {
@@ -3183,8 +3321,8 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
             a.out_drafts   = w.chain_out.slice(0, uint64_t(K) * sb);
             a.tok_ids_next = w.blob.slice(uint64_t(c.tok) * kI32, sb);
             a.tok_pos_next = w.blob.slice(uint64_t(c.pos) * kI32, sb);
-            a.tok_pos      = depth == 0u ? dsc0[r].tok_pos : DeviceView{};
-            a.cu_seqlens   = depth == 0u ? dsc0[r].cu_seqlens : DeviceView{};
+            a.tok_pos      = depth == 0u ? (req.kv_only ? tail0[r].tok_pos : dsc0[r].tok_pos) : DeviceView{};
+            a.cu_seqlens   = depth == 0u && !req.kv_only ? dsc0[r].cu_seqlens : DeviceView{};   // KV-only: row i = seq i
             a.hnext        = w.mtp_hnext.slice(0, uint64_t(prev) * rb);
             a.hin          = w.mtp_hin.slice(0, uint64_t(S) * rb);
             a.S            = S;
@@ -3199,12 +3337,13 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         // depth 0: h rows of the trunk forward (one gather launch) -> catch-up MTP layer -> draft 0
         NC_TRY(each([&](uint32_t r) {
             Workspace& w = ws[r];
-            return launch_nc_mtp_gather_h(stream(r), w.mtp_hn, mp, DeviceView{}, 0u,
+            return launch_nc_mtp_gather_h(stream(r), w.mtp_hn, mp, w.mtp_stash, stash_rows_total(),
                                           w.blob.slice(uint64_t(off_hcodes) * kI32, uint64_t(T) * kI32), w.mtp_hin, T,
                                           dim);
         }));
-        NC_TRY(mtp_body(std::span<const NcStepDesc>(dsc0.data(), tp()), T, S, dev_host_embed));
-        NC_TRY(draft(0u, T));
+        NC_TRY(mtp_body(std::span<const NcStepDesc>(dsc0.data(), tp()), T, S, dev_host_embed, req.kv_only,
+                        std::span<const NcStepDesc>(tail0.data(), tp())));
+        NC_TRY(draft(0u, req.kv_only ? S : T));
         // depth d >= 1: one row per sequence (token / position / h row written by the previous advance)
         for (uint32_t dd = 1; dd < K; ++dd) {
             NC_TRY(mtp_body(std::span<const NcStepDesc>(dscc[dd].data(), tp()), S, S, dev_host_embed));
@@ -3216,7 +3355,8 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     // Uniform and (Wave 12, default ON) ragged catch-ups with every seq <= 4 rows run the whole chain as ONE paired
     // HipGraph keyed by (T, S, K, ragged, sparse[], stride[]); bounded LRU cache (<= 64 entries).
     NcPairedGraph* pg = nullptr;
-    if (graphs_on && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && (uniform || ragged_graph_on)) {
+    if (graphs_on && !req.kv_only && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows &&
+        (uniform || ragged_graph_on)) {
         const NcMtpChainGraphKey gk = nc_make_mtp_chain_graph_key(
             std::span<const uint32_t>(seq_lens.data(), S), K,
             std::span<const bool>(sparse.data(), K), std::span<const uint32_t>(stride.data(), K));
@@ -3239,7 +3379,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     am_on_host     = false;
     rows.clear();
     row_tok.clear();
-    if (K == 1u) {
+    if (K == 1u && !req.kv_only) {
         mtp_prev_last = std::move(last);
     } else {
         mtp_prev_last.resize(S);
@@ -4082,6 +4222,11 @@ Status NemoChonkGraph::mtp_forward_chain(const NcMtpRequest& req, uint32_t chain
                                          std::span<int32_t> out_drafts_col_major) {
     if (!impl_) return bad("mtp_forward_chain: graph not initialised");
     return impl_->mtp_forward_chain(req, chain_depth, out_drafts_col_major);
+}
+
+Status NemoChonkGraph::mtp_stash(std::span<const NcMtpStash> copies) {
+    if (!impl_) return bad("mtp_stash: graph not initialised");
+    return impl_->mtp_stash(copies);
 }
 
 // =====================================================================================================================
