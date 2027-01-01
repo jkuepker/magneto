@@ -286,9 +286,9 @@ void test_r3_env_switches() {
     check_no_env("MAGNETO_NO_NC_R3_SHARED_AR_OVL", &nc_r3_shared_ar_ovl_enabled);
     check_no_env("MAGNETO_NO_NC_R3_CATCHUP_PRICE", &nc_r3_catchup_price_enabled);
 
-    // Kernel-level rollback hooks with test overrides.
+    // Kernel-level rollback hooks are latched once on first call in HIP builds; verify default ON + test overrides.
     nc_set_r3_mqa_hg16_override_for_test(-1);
-    check_no_env("MAGNETO_NO_NC_R3_MQA_HG16", &nc_r3_mqa_hg16_enabled);
+    CHECK(nc_r3_mqa_hg16_enabled() == true);
     nc_set_r3_mqa_hg16_override_for_test(0);
     CHECK(!nc_r3_mqa_hg16_enabled());
     nc_set_r3_mqa_hg16_override_for_test(1);
@@ -296,7 +296,7 @@ void test_r3_env_switches() {
     nc_set_r3_mqa_hg16_override_for_test(-1);
 
     nc_set_r3_moe_opt_override_for_test(-1);
-    check_no_env("MAGNETO_NO_NC_R3_MOE_OPT", &nc_r3_moe_opt_enabled);
+    CHECK(nc_r3_moe_opt_enabled() == true);
     nc_set_r3_moe_opt_override_for_test(0);
     CHECK(!nc_r3_moe_opt_enabled());
     nc_set_r3_moe_opt_override_for_test(1);
