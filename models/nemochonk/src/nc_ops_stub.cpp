@@ -416,6 +416,10 @@ Status launch_split_qkv_bf16(HipStream&, DeviceView, DeviceView, DeviceView, Dev
                              uint32_t) {
     return no_hip("launch_split_qkv_bf16");
 }
+Status launch_split_cols4_bf16(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t,
+                               uint32_t, uint32_t, uint32_t, uint32_t) {
+    return no_hip("launch_split_cols4_bf16");
+}
 Status launch_gdp_householder_step(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                    DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t,
                                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t) {

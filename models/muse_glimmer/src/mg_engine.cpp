@@ -332,6 +332,8 @@ private:
         MgStepOutput last_prefill;
         uint32_t pos = 0;
         const uint32_t chunk_sz = graph_->prefill_chunk();
+        // [C2R1] DFlash-2 never reads prompt rows older than its sliding window: skip tapping / ingesting them.
+        const bool tap_clip = mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_TAP_CLIP");
         while (pos < P) {
             if (is_cancelled()) {
                 TokenStreamEvent ev;
@@ -342,16 +344,19 @@ private:
             const uint32_t n       = std::min<uint32_t>(chunk_sz, P - pos);
             const bool     is_last = (pos + n == P);
             const bool     need_logits = is_last && (finite_pos_temp || !sp.logit_bias.empty());
+            const MgTapClip clip = mg_c2r1_tap_clip(P, graph_->dflash_window(), pos, n, tap_clip);
+            const bool      taps = use_spec && clip.count > 0u;
             Status st = graph_->forward_rows(
                 0u, std::span<const int32_t>(req.prompt_tokens.data() + pos, n), pos,
                 /*commit_kv=*/true, /*want_logits_all=*/false, /*want_logits_last=*/need_logits,
-                /*want_argmax_all=*/false, /*want_taps=*/use_spec, is_last ? &last_prefill : nullptr);
+                /*want_argmax_all=*/false, /*want_taps=*/taps, is_last ? &last_prefill : nullptr,
+                /*tree_depths=*/{}, /*tree_ancestors=*/{}, /*tap_row_begin=*/taps ? clip.skip : 0u);
             if (!st.ok()) {
                 emit_error(st.message);
                 return;
             }
-            if (use_spec) {
-                st = graph_->dflash_ingest(0u, pos, n);
+            if (taps) {
+                st = graph_->dflash_ingest(0u, pos + clip.skip, clip.count);
                 if (!st.ok()) {
                     emit_error(st.message);
                     return;
@@ -645,7 +650,9 @@ Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engin
     MgGraphOptions gopts;
     gopts.max_slots       = mg_effective_max_slots(cfg.max_num_seqs, /*multi_slot_active=*/false);
     gopts.max_model_len   = std::max(cfg.max_model_len, ckpt.config.sliding_window);
-    gopts.prefill_chunk   = std::clamp(cfg.prefill_chunk, 16u, 1024u);
+    // [C2R1] 4096-row prefill chunks (MAGNETO_NO_MG_C2R1_CHUNK4K=1: cap 1024); the graph VRAM-guards the final value.
+    gopts.prefill_chunk   = mg_c2r1_engine_prefill_chunk(cfg.prefill_chunk, EngineConfig{}.prefill_chunk,
+                                                         mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_CHUNK4K"));
     gopts.max_verify_rows = 16u;
 
     std::unique_ptr<HipDevice>        dev1;

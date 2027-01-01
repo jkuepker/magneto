@@ -6,6 +6,8 @@
 // Both are read once, at graph construction.
 #pragma once
 
+#include "mg_c2r1_plan.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 
@@ -33,8 +35,9 @@ inline MgW7Flags mg_w7_flags_from_env() noexcept {
 
 // GEMV variant choice (split-K BN=16 tile vs BN=64 tile). It fixes the FP32 accumulation order, so the fused and
 // unfused paths MUST share it. It depends on the weight shape only, never on the row count.
-constexpr bool mg_w7_gemv_uses_splitk(uint32_t out_n, uint32_t in_k) noexcept {
-    return out_n <= 4096u && in_k >= 512u;
+// [C2R1] out_n <= 8192 by default (MAGNETO_NO_MG_C2R1_DECODE_SK=1 restores 4096).
+inline bool mg_w7_gemv_uses_splitk(uint32_t out_n, uint32_t in_k) noexcept {
+    return mg_c2r1_gemv_splitk(out_n, in_k, mg_c2r1_decode_sk_enabled());
 }
 
 constexpr bool mg_w7_fuse_rows(const MgW7Flags& f, uint32_t rows) noexcept {
@@ -42,7 +45,7 @@ constexpr bool mg_w7_fuse_rows(const MgW7Flags& f, uint32_t rows) noexcept {
 }
 
 // The fused gate/up/SwiGLU kernel mirrors the BN=64 tile only.
-constexpr bool mg_w7_fuse_gate_up(const MgW7Flags& f, uint32_t rows, uint32_t out_n, uint32_t in_k) noexcept {
+inline bool mg_w7_fuse_gate_up(const MgW7Flags& f, uint32_t rows, uint32_t out_n, uint32_t in_k) noexcept {
     return mg_w7_fuse_rows(f, rows) && !mg_w7_gemv_uses_splitk(out_n, in_k);
 }
 

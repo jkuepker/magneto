@@ -32,6 +32,13 @@ inline constexpr bool q4_sf_parse_default_on(const char* pos_env, const char* no
     return true;
 }
 
+// [C2R1] SP2 Reduce-Scatter wire format selection. Default is the exact-precision BF16 wire (same as the SP2
+// AllGather of `mixed`); the lossy per-64 INT8 wire is opt-in (`MAGNETO_Q4_PF_SP2_RS_INT8=1`) and additionally needs
+// the prefill P2P wire knob on and a hidden size that is a multiple of the 64-element INT8 group.
+inline constexpr bool sp2_rs_use_int8_wire(const char* int8_env, bool prefill_wire_enabled, uint32_t hidden) noexcept {
+    return q4_sf_parse_optin(int8_env) && prefill_wire_enabled && hidden != 0u && (hidden & 63u) == 0u;
+}
+
 inline constexpr uint64_t q4_sf_align256(uint64_t bytes) noexcept {
     return (bytes + 255ull) & ~255ull;
 }
@@ -43,6 +50,10 @@ static_assert(q4_sf_parse_default_on(nullptr, nullptr) && q4_sf_parse_default_on
                   q4_sf_parse_default_on(nullptr, "0") && !q4_sf_parse_default_on("0", nullptr) &&
                   !q4_sf_parse_default_on(nullptr, "1") && !q4_sf_parse_default_on("1", "1"),
               "Promoted Wave 11 levers default ON with MAGNETO_NO_*=1 or =0 rollback");
+static_assert(!sp2_rs_use_int8_wire(nullptr, true, 2048u) && sp2_rs_use_int8_wire("1", true, 2048u) &&
+                  !sp2_rs_use_int8_wire("1", false, 2048u) && !sp2_rs_use_int8_wire("1", true, 2000u) &&
+                  !sp2_rs_use_int8_wire("0", true, 2048u),
+              "SP2 Reduce-Scatter defaults to the BF16 wire; INT8_G64 is opt-in only");
 
 // ============================================================================
 // 1. Persistent Planar Sequence-Parallel (SP2) Prefill Partition Planner

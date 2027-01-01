@@ -1674,8 +1674,8 @@ private:
         }
 
         // ---- 2. prefill forward (own forward: prompt rows never share a forward with decode rows, so decode stays
-        //         rows-exact / scheduling-independent). Default OFF: single oldest prefilling slot; opt-in
-        //         MAGNETO_NC_W12_PACKED_PREFILL=1: pack multiple waiting prefill sequences into one <= 4096-token
+        //         rows-exact / scheduling-independent). One prefilling slot: the oldest only. Default ON
+        //         (MAGNETO_NO_NC_W12_PACKED_PREFILL=1 rolls back): with two or more, pack them into one <= 4096-token
         //         forward in deterministic (order, slot) TP=2 lockstep order. ----
         std::vector<Seq*> waiting_pf;
         waiting_pf.reserve(seqs_.size());
@@ -1687,19 +1687,20 @@ private:
             return a->order < b->order || (a->order == b->order && a->slot < b->slot);
         });
 
-        uint32_t pf_budget = prefill_base_;
+        const bool pack_now  = nc_w12_pack_this_step(packed_prefill_on_, waiting_pf.size());
+        uint32_t   pf_budget = prefill_base_;
         {
             Seq& s = *waiting_pf.front();   // the sequence an unpacked step prefills
             if (!s.looked_up) restore_prefix(s);
             const uint32_t L   = uint32_t(s.req.prompt_tokens.size());
             const uint32_t end = s.system_end > s.prefill_pos ? s.system_end : L;
-            pf_budget          = nc_r1_prefill_budget(prefill_base_, packed_prefill_on_ ? 0u : prefill_absorb_,
+            pf_budget          = nc_r1_prefill_budget(prefill_base_, pack_now ? 0u : prefill_absorb_,
                                                       end - s.prefill_pos, decoding_seqs() > 0u, busy_chunk_);
         }
         const uint32_t eff_budget =
-            packed_prefill_on_ ? std::min<uint32_t>(pf_budget, kNcW12PackedPrefillMaxTokens) : pf_budget;
+            pack_now ? std::min<uint32_t>(pf_budget, kNcW12PackedPrefillMaxTokens) : pf_budget;
         std::vector<NcPrefillCandidate> cands;
-        cands.reserve(packed_prefill_on_ ? waiting_pf.size() : 1u);
+        cands.reserve(pack_now ? waiting_pf.size() : 1u);
         uint32_t rem_scan_budget = eff_budget;
         for (Seq* s : waiting_pf) {
             if (rem_scan_budget == 0u) break;
@@ -1718,10 +1719,10 @@ private:
                 take = s->system_end - s->prefill_pos;
             }
             rem_scan_budget -= take;
-            if (!packed_prefill_on_) break;
+            if (!pack_now) break;
         }
         const std::vector<NcPrefillSlice> slices =
-            nc_plan_packed_prefill(cands, pf_budget, row_cap, kNcMaxBatchSeqs, packed_prefill_on_);
+            nc_plan_packed_prefill(cands, pf_budget, row_cap, kNcMaxBatchSeqs, pack_now);
         if (slices.empty()) return Status::Ok();
 
         std::vector<NcSeqInput> in(slices.size());
@@ -1921,7 +1922,7 @@ private:
     bool                            recycler_on_          = false; // MAGNETO_NC_TOKEN_RECYCLER (default 0)
     bool                            morph_spec_on_        = false; // MAGNETO_NC_W9_MORPH_SPEC (default 0)
     bool                            ragged_graph_on_      = true;  // !MAGNETO_NO_NC_W12_RAGGED_GRAPH (default 1)
-    bool                            packed_prefill_on_    = false; // MAGNETO_NC_W12_PACKED_PREFILL (default 0)
+    bool                            packed_prefill_on_    = true;  // !MAGNETO_NO_NC_W12_PACKED_PREFILL (default 1)
     bool                            kv_only_mtp_on_       = true;  // !MAGNETO_NO_NC_R1_KV_ONLY_MTP_PF
     bool                            lazy_mtp_on_          = true;  // !MAGNETO_NO_NC_R1_LAZY_MTP
     bool                            defer_capture_on_     = true;  // !MAGNETO_NO_NC_R1_DEFER_CAPTURE

@@ -3,6 +3,7 @@
 // tiny-model GPU vs CPU oracle parity, and optional live 30B checkpoint + DFlash-2 T=0 bitwise parity.
 
 #include "check.hpp"
+#include "mg_c2r1_plan.hpp"
 #include "mg_device_weights.hpp"
 #include "mg_dflash_ops.hpp"
 #include "mg_graph.hpp"
@@ -20,7 +21,9 @@
 #include "muse_glimmer/weights_muse_glimmer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +33,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace magneto;
@@ -914,6 +918,82 @@ void test_w7_ar_norm(HipDevice& dev) {
     std::printf("[mg_gpu] W7 fused P2P AllReduce + Residual-RMSNorm (0-bit vs unfused, loopback) PASS\n");
 }
 
+// [C2R1] Split-K for 4096 < out_n <= 8192: R=1 == row r of the R=16 tile (0-bit), fused multi == single (0-bit), and
+// agreement with the rollback BN=64 tile within FP32 accumulation-order noise. Plus the 64-block prefill AllReduce
+// state vs the 8-block one on a 4096-row BF16 payload (0-bit, loopback).
+void test_c2r1_splitk_and_prefill_p2p(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xC251u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const uint32_t M = 16, N = 6656;
+
+    for (uint32_t K : {2048u, 9984u}) {
+        std::vector<uint16_t> bx(static_cast<size_t>(M) * K);
+        for (auto& v : bx) v = f32_to_bf16(dist(rng));
+        DeviceBuffer dx, y16, y1, yoff;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        W7Linear lin;
+        w7_make_linear(dev, rng, N, K, &lin);
+        for (DeviceBuffer* b : {&y16, &y1, &yoff}) CHECK_OK(dev.alloc_device(uint64_t{M} * N * 2u, b));
+
+        g_mg_c2r1_decode_sk_override.store(1);
+        CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), lin.w.view(), lin.sc.view(), lin.scale_2, y16.view(), M, N, K,
+                                      false));
+        const auto all = download_vec<uint16_t>(dev, y16, size_t{M} * N);
+        for (uint32_t r = 0; r < M; ++r) {
+            CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(uint64_t{r} * K * 2u, uint64_t{K} * 2u), lin.w.view(),
+                                          lin.sc.view(), lin.scale_2, y1.view(), 1u, N, K, false));
+            const auto one = download_vec<uint16_t>(dev, y1, N);
+            CHECK(std::equal(one.begin(), one.end(), all.begin() + static_cast<std::ptrdiff_t>(size_t{r} * N)));
+        }
+        std::array<DeviceBuffer, 4> multi;
+        std::array<MgGemvTarget, 4> t;
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK_OK(dev.alloc_device(uint64_t{M} * N * 2u, &multi[i]));
+            t[i] = MgGemvTarget{lin.w.view(), lin.sc.view(), lin.scale_2, multi[i].view(), N};
+        }
+        CHECK_OK(launch_mg_nvfp4_gemv_multi(s, dx.view(), t, M, K));
+        for (size_t i = 0; i < 4; ++i) CHECK(download_vec<uint16_t>(dev, multi[i], size_t{M} * N) == all);
+
+        g_mg_c2r1_decode_sk_override.store(0);
+        CHECK_OK(launch_mg_nvfp4_gemv(s, dx.view(), lin.w.view(), lin.sc.view(), lin.scale_2, yoff.view(), M, N, K,
+                                      false));
+        const auto off = from_bf16(download_vec<uint16_t>(dev, yoff, size_t{M} * N));
+        const auto on  = from_bf16(all);
+        double diff = 0.0, norm = 0.0;
+        for (size_t i = 0; i < on.size(); ++i) {
+            diff += double(on[i] - off[i]) * double(on[i] - off[i]);
+            norm += double(off[i]) * double(off[i]);
+        }
+        CHECK(std::sqrt(diff / std::max(norm, 1e-30)) < 1e-2);
+        g_mg_c2r1_decode_sk_override.store(-1);
+    }
+
+    const uint64_t elems = uint64_t{4096} * N;
+    std::vector<uint16_t> in(elems);
+    for (auto& v : in) v = f32_to_bf16(dist(rng));
+    DeviceBuffer din, o8, o64;
+    upload_vec(dev, in.data(), elems * 2u, &din);
+    CHECK_OK(dev.alloc_device(elems * 2u, &o8));
+    CHECK_OK(dev.alloc_device(elems * 2u, &o64));
+    for (const auto& [blocks, out] : {std::pair<uint32_t, DeviceBuffer*>{8u, &o8},
+                                      std::pair<uint32_t, DeviceBuffer*>{64u, &o64}}) {
+        k_p2p::P2PAllReduceState st;
+        CHECK_OK(k_p2p::p2p_allreduce_create(dev, 0, elems * 2u, blocks, &st));
+        CHECK_OK(k_p2p::p2p_allreduce_connect_loopback(st));
+        st.spin_limit = 1ULL << 26;
+        CHECK_OK(k_p2p::p2p_allreduce_reset(s, st, s, st));
+        k_p2p::P2PAllReduceArgs p{};
+        p.input = din.view();  p.output = out->view();  p.num_elems = elems;
+        p.in_dtype = k_p2p::P2PDType::BF16;  p.out_dtype = k_p2p::P2PDType::BF16;
+        CHECK_OK(k_p2p::launch_p2p_allreduce(s, st, p));
+        // The state must outlive the kernel, so drain the stream before it is destroyed.
+        CHECK(download_vec<uint16_t>(dev, *out, 16).size() == 16u);
+    }
+    CHECK(download_vec<uint16_t>(dev, o8, elems) == download_vec<uint16_t>(dev, o64, elems));
+    std::printf("[mg_gpu] C2R1 split-K rows-exact + 64-block prefill AllReduce PASS\n");
+}
+
 // Two activation sets: (a) every value is FP8-exact after per-row scaling, which checks the kernel arithmetic and
 // lane layout (rel_l2 < 5e-3); (b) random values, where E4M3's 3-bit mantissa bounds accuracy to a few percent.
 void test_w7_fp8_prefill(HipDevice& dev) {
@@ -1211,6 +1291,7 @@ int main() {
     test_phase3_kernels(*dev);
     test_w7_fused_gemv(*dev);
     test_w7_ar_norm(*dev);
+    test_c2r1_splitk_and_prefill_p2p(*dev);
     test_w7_fp8_prefill(*dev);
     test_real_checkpoint_if_configured();
 

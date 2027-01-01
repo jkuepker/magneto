@@ -260,6 +260,7 @@ struct NcBlockViews {
     // DSA
     DeviceView dsa_wq;                          // [nq_local * hd, dim]
     DeviceView dsa_wk;                          // [hd, dim] (replicated)
+    NcQuantView dsa_wqkvik_q;                   // [C2R1] OPTIONAL concatenated FP8 [qd + 2 hd + ihd, dim]
     DeviceView dsa_wv;                          // [hd, dim] (replicated)
     DeviceView dsa_wo;                          // [dim, nq_local * hd]
     DeviceView idx_wq_b;                        // [ih * ihd, dim] (replicated)

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -1191,6 +1192,21 @@ void test_verify_key_canonicalization() {
 
 }  // namespace
 
+// [C2R1] SP2 Reduce-Scatter wire selection: BF16 unless the exact opt-in string "1" is set AND the INT8 wire is legal.
+static void test_sp2_rs_wire_selection_property() {
+    using magneto::qwen4::sp2_rs_use_int8_wire;
+    const char* envs[] = {nullptr, "", "0", "1", "true", "on", "10", "2"};
+    std::mt19937 rng(0xC2A10001u);
+    for (int it = 0; it < 4000; ++it) {
+        const char*    e    = envs[rng() % 8u];
+        const bool     wire = (rng() & 1u) != 0u;
+        const uint32_t H    = (rng() & 1u) ? 64u * (rng() % 64u) : uint32_t(rng() % 4097u);
+        const bool     opt  = e != nullptr && std::string_view(e) == "1";
+        CHECK(sp2_rs_use_int8_wire(e, wire, H) == (opt && wire && H != 0u && H % 64u == 0u));
+    }
+    CHECK(!sp2_rs_use_int8_wire(nullptr, true, 2048u));  // default for Qwen4-35B: BF16
+}
+
 int main() {
     std::printf("[qwen4-subframe-sp] Running CPU unit & randomized property tests...\n");
     test_all_optin_flags_default_off();
@@ -1202,6 +1218,7 @@ int main() {
     test_dual_channel_p2p_interleaving_property();
     test_int8_g64_wire_oracle();
     test_verify_key_canonicalization();
+    test_sp2_rs_wire_selection_property();
     if (g_failures == 0) {
         std::printf("[qwen4-subframe-sp] ALL PASS (0 failures)\n");
         return 0;

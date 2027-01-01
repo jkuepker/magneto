@@ -9567,7 +9567,9 @@ Status Qwen4Graph::sp2_rs_and_collapse(uint32_t T, const HcWeights& hw_r0, const
     const auto&    p0  = tl_hc_fuse.sp2.plan[0];
     const auto&    p1  = tl_hc_fuse.sp2.plan[1];
     const uint64_t max_rs_elems = uint64_t(p0.half_cap) * H_;
-    const bool     use_i8_wire  = p2p_prefill_wire_bf16_enabled() && ((H_ & 63u) == 0u);
+    // [C2R1] BF16 wire by default (matches the step-3 AllGather); MAGNETO_Q4_PF_SP2_RS_INT8=1 restores INT8_G64.
+    const bool use_i8_wire = sp2_rs_use_int8_wire(std::getenv("MAGNETO_Q4_PF_SP2_RS_INT8"),
+                                                  p2p_prefill_wire_bf16_enabled(), H_);
     const k_p2p::P2PSfWire rs_wire = use_i8_wire ? k_p2p::P2PSfWire::INT8_G64 : k_p2p::P2PSfWire::BF16;
 
     // 1. Reduce-Scatter of pending partial (half the wire volume of AllReduce).

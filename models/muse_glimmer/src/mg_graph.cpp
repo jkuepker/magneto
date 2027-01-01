@@ -31,6 +31,7 @@ namespace {
 
 constexpr uint32_t kGemmRowThreshold  = 16u;    // M <= 16 (incl. all verify rows) -> exact NVFP4 GEMV; M > 16 -> WMMA prefill
 [[maybe_unused]] constexpr uint32_t kMgP2pBlocks = 8u; // 8 blocks/CUs per AllReduce -> low latency & zero deadlock
+[[maybe_unused]] constexpr uint32_t kMgP2pPrefillBlocks = 64u; // [C2R1] one block per CU for the bulk prefill payloads
 constexpr uint32_t kUploadRingDepth   = 16u;    // 16 x 512 B pinned slots -> race-free back-to-back async H2D
 constexpr uint64_t kUploadSlotBytes   = 512u;   // [0..3]=pos0, [16..79]=tokens, [80..143]=depth, [144..207]=anc, [208..279]=path
 constexpr uint64_t kUploadTokensOff   = 16u;
@@ -88,7 +89,8 @@ Status MuseGlimmerGraph::create(HipDevice& device, MgDeviceTargetWeights weights
     }
     MgGraphOptions eff = opts;
     eff.max_slots       = std::max(1u, eff.max_slots);
-    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 1024u);
+    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, kMgPrefillChunkMin,
+                                     mg_c2r1_prefill_chunk_cap(mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_CHUNK4K")));
     eff.max_verify_rows = std::clamp(eff.max_verify_rows, 1u, 16u);
     eff.max_model_len   = std::max(eff.max_model_len, weights.cfg.sliding_window);
 
@@ -124,7 +126,8 @@ Status MuseGlimmerGraph::create_tp2(HipDevice& dev0, HipDevice& dev1,
     }
     MgGraphOptions eff = opts;
     eff.max_slots       = std::max(1u, eff.max_slots);
-    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, 16u, 1024u);
+    eff.prefill_chunk   = std::clamp(eff.prefill_chunk, kMgPrefillChunkMin,
+                                     mg_c2r1_prefill_chunk_cap(mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_CHUNK4K")));
     eff.max_verify_rows = std::clamp(eff.max_verify_rows, 1u, 16u);
     eff.max_model_len   = std::max(eff.max_model_len, weights0.cfg.sliding_window);
 
@@ -146,8 +149,31 @@ Status MuseGlimmerGraph::init_buffers() {
     const uint64_t Hq_local = cfg.num_heads / tp_;
     const uint64_t Q_local  = cfg.q_dim() / tp_;
     const uint64_t KV_local = cfg.kv_dim() / tp_;
-    const uint64_t P        = opts_.prefill_chunk;
     const uint64_t MVR      = opts_.max_verify_rows;
+
+    // [C2R1] VRAM guard for the larger prefill chunk: shrink it (never below 1024) unless the row-sized buffers of a
+    // chunk leave room for one full KV slot and the allocator margin on every rank.
+    if (opts_.prefill_chunk > kMgPrefillChunkLegacy) {
+        const uint64_t taps = df_w_ ? df_w_->cfg.target_layer_ids.size() : 0u;
+        // Worst rank (rank 0): activations, MLP halves, FP8 scratch, DFlash taps/conv/KV and the P2P receive ring.
+        const uint64_t row_bytes =
+            2u * (4u * H + 3u * Q_local + 2u * KV_local + 2u * I_local) + std::max<uint64_t>(H, I_local) + 4u +
+            (df_w_ ? 2u * H * (taps + 3u) + 4u * uint64_t(df_w_->cfg.num_kv_heads) * df_w_->cfg.head_dim : 0u) +
+            (tp_ == 2u ? 8u * H : 0u);
+        uint64_t kv_slot_bytes = 0u;
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            kv_slot_bytes += 2ULL * (cfg.is_full(l) ? opts_.max_model_len : cfg.sliding_window) * KV_local * 2u;
+        }
+        for (uint32_t r = 0; r < tp_; ++r) {
+            MGG_TRY(devs_[r]->set_current());
+            HipMemInfo mem{};
+            if (devs_[r]->mem_info(&mem).ok()) {
+                opts_.prefill_chunk = mg_c2r1_fit_prefill_chunk(opts_.prefill_chunk, mem.free_bytes, row_bytes,
+                                                                kv_slot_bytes + (1536ULL << 20));
+            }
+        }
+    }
+    const uint64_t P = opts_.prefill_chunk;
 
     total_vram_bytes_ = (df_w_ ? df_w_->total_bytes : 0ULL);
     for (uint32_t r = 0; r < tp_; ++r) {
@@ -256,8 +282,10 @@ Status MuseGlimmerGraph::init_buffers() {
     // Initialize PCIe P2P AllReduce states when TP=2.
 #if defined(MAGNETO_ENABLE_HIP)
     if (tp_ == 2u) {
+        // [C2R1] With the prefill state, chunks above MVR rows go through `ar_pf_` and `ar_` only carries small steps.
+        const bool     pf_state = P > MVR && mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_PF_P2P");
         const uint64_t max_payload = std::max<uint64_t>(
-            std::max<uint64_t>(P, MVR) * H * sizeof(float),
+            (pf_state ? MVR : std::max<uint64_t>(P, MVR)) * H * sizeof(float),
             4u * 15u * kMgDfTopK * sizeof(float));
         for (uint32_t r = 0; r < 2u; ++r) {
             MGG_TRY(devs_[r]->set_current());
@@ -268,6 +296,17 @@ Status MuseGlimmerGraph::init_buffers() {
         MGG_TRY(k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]));
         MGG_TRY(k_p2p::p2p_allreduce_reset(devs_[0]->compute_stream(), ar_[0],
                                            devs_[1]->compute_stream(), ar_[1]));
+        if (pf_state) {
+            for (uint32_t r = 0; r < 2u; ++r) {
+                MGG_TRY(devs_[r]->set_current());
+                MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), P * H * sizeof(uint16_t),
+                                                    kMgP2pPrefillBlocks, &ar_pf_[r]));
+                total_vram_bytes_ += ar_pf_[r].recv.size() + ar_pf_[r].flags.size() + ar_pf_[r].ctrl.size();
+            }
+            MGG_TRY(k_p2p::p2p_allreduce_connect(ar_pf_[0], ar_pf_[1]));
+            MGG_TRY(k_p2p::p2p_allreduce_reset(devs_[0]->compute_stream(), ar_pf_[0],
+                                               devs_[1]->compute_stream(), ar_pf_[1]));
+        }
         if (w7_.decode_fuse) {
             const uint64_t w7_payload = kMgW7ExactMaxRows * mg_w7_ar_row_stride(static_cast<uint32_t>(H));
             for (uint32_t r = 0; r < 2u; ++r) {
@@ -492,10 +531,14 @@ Status MuseGlimmerGraph::p2p_allreduce_bf16(DeviceView in0, DeviceView out0,
     a1.in_dtype  = k_p2p::P2PDType::BF16;
     a1.out_dtype = k_p2p::P2PDType::BF16;
 
+    // Both ranks pick by element count, so they always agree. `ar_pf_` is connected only when enabled at init.
+    const bool bulk = ar_pf_[0].connected() &&
+                      num_elems > static_cast<uint64_t>(opts_.max_verify_rows) * ranks_[0].w.cfg.hidden_size;
+    auto&      ar   = bulk ? ar_pf_ : ar_;
     MGG_TRY(devs_[0]->set_current());
-    MGG_TRY(k_p2p::launch_p2p_allreduce(devs_[0]->compute_stream(), ar_[0], a0));
+    MGG_TRY(k_p2p::launch_p2p_allreduce(devs_[0]->compute_stream(), ar[0], a0));
     Status st1 = devs_[1]->set_current();
-    if (st1.ok()) st1 = k_p2p::launch_p2p_allreduce(devs_[1]->compute_stream(), ar_[1], a1);
+    if (st1.ok()) st1 = k_p2p::launch_p2p_allreduce(devs_[1]->compute_stream(), ar[1], a1);
     if (!st1.ok()) {
         p2p_poisoned_ = true;
         return st1;
@@ -661,7 +704,7 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                                       bool commit_kv, bool want_logits_all, bool want_logits_last,
                                       bool want_argmax_all, bool want_taps, MgStepOutput* out,
                                       std::span<const uint32_t> tree_depths,
-                                      std::span<const uint32_t> tree_ancestors) {
+                                      std::span<const uint32_t> tree_ancestors, uint32_t tap_row_begin) {
     if (slot_id >= opts_.max_slots) {
         return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: slot_id out of range");
     }
@@ -671,6 +714,12 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     }
     if (!commit_kv && rows > opts_.max_verify_rows) {
         return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: verify rows exceed cap");
+    }
+    if (tap_row_begin >= rows) {
+        if (want_taps) {
+            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: tap_row_begin >= rows");
+        }
+        tap_row_begin = 0u;
     }
     const bool is_tree = !tree_depths.empty() || !tree_ancestors.empty();
     if (is_tree) {
@@ -704,7 +753,8 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
 
     const bool use_dh128_fast = (cfg.head_dim == 128u);
     const bool is_prefill_wmma = commit_kv && (rows > kGemmRowThreshold) && use_dh128_fast;
-    const bool can_graph = graphs_enabled_ && use_dh128_fast && (rows <= opts_.max_verify_rows);
+    const bool can_graph = graphs_enabled_ && use_dh128_fast && (rows <= opts_.max_verify_rows) &&
+                           (!want_taps || tap_row_begin == 0u);
     const bool need_head = (out != nullptr);
     const bool all_rows  = want_logits_all || want_argmax_all;
     const uint32_t head_rows   = all_rows ? rows : 1u;
@@ -901,9 +951,13 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
                 }
 
                 if (r == 0u && want_taps && df_w_ && tap_slot_for_layer_[l] >= 0) {
-                    MGG_TRY(launch_mg_df_capture_tap(s, rs.d_h.view(), rs.d_taps.view(), rows, H,
-                                                     static_cast<uint32_t>(tap_slot_for_layer_[l]),
-                                                     static_cast<uint32_t>(df_w_->cfg.target_layer_ids.size())));
+                    // [C2R1] Rows [tap_row_begin, rows) land in taps[0, rows - tap_row_begin).
+                    const uint64_t skip_b = static_cast<uint64_t>(tap_row_begin) * H * sizeof(uint16_t);
+                    const uint32_t n_tap  = rows - tap_row_begin;
+                    MGG_TRY(launch_mg_df_capture_tap(
+                        s, rs.d_h.view(skip_b, static_cast<uint64_t>(n_tap) * H * sizeof(uint16_t)), rs.d_taps.view(),
+                        n_tap, H, static_cast<uint32_t>(tap_slot_for_layer_[l]),
+                        static_cast<uint32_t>(df_w_->cfg.target_layer_ids.size())));
                 }
             }
         }

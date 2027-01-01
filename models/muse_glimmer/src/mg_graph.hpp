@@ -29,7 +29,7 @@ namespace magneto::muse_glimmer {
 struct MgGraphOptions {
     uint32_t max_slots       = 1;
     uint32_t max_model_len   = 8192;
-    uint32_t prefill_chunk   = 512; // <= 512 rows per GPU chunk (fused NVFP4 WMMA + FlashAttention)
+    uint32_t prefill_chunk   = 512; // rows per GPU chunk (fused NVFP4 WMMA + FlashAttention); <= 4096, VRAM-guarded
     uint32_t max_verify_rows = 16;  // 1 anchor + up to 15 DFlash-2 draft tokens
 };
 
@@ -72,7 +72,8 @@ public:
                         bool commit_kv, bool want_logits_all, bool want_logits_last,
                         bool want_argmax_all, bool want_taps, MgStepOutput* out,
                         std::span<const uint32_t> tree_depths = {},
-                        std::span<const uint32_t> tree_ancestors = {});
+                        std::span<const uint32_t> tree_ancestors = {},
+                        uint32_t tap_row_begin = 0u);
 
     // Commits the first `n_commit` rows (`1..last_verify_rows_`) of the staged verify K/V buffers into
     // `slot_id`'s SWA rings and Full caches starting at `pos0`.
@@ -114,6 +115,7 @@ public:
         return std::min<uint32_t>({kDflashMaxDraftK, df_w_->cfg.block_size - 1u, opts_.max_verify_rows - 1u});
     }
     bool                     has_dflash() const noexcept { return df_w_ != nullptr; }
+    uint32_t                 dflash_window() const noexcept { return df_w_ ? df_w_->cfg.sliding_window : 0u; }
     bool                     hip_graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t                 graph_hits() const noexcept { return graph_hits_; }
     uint64_t                 graph_misses() const noexcept { return graph_misses_; }
@@ -241,6 +243,7 @@ private:
 #if defined(MAGNETO_ENABLE_HIP)
     std::array<k_p2p::P2PAllReduceState, 2> ar_{};
     std::array<k_p2p::P2PAllReduceState, 2> ar_w7_{}; // used only by `mg_ar_norm_kernel`
+    std::array<k_p2p::P2PAllReduceState, 2> ar_pf_{}; // [C2R1] 64-block BF16 state for prefill chunks (> MVR rows)
 #endif
 };
 
