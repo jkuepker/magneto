@@ -245,6 +245,148 @@ inline void sp2_planar_mhc_oracle() {
     }
 }
 
+// Multi-layer oracle: 3 chained SP2 sublayers with carried planar `h` / `inj`, then both end-of-chunk handoffs
+// (1-row final and full materialization), vs the interleaved read_f -> write_read_f -> write_read_f -> write chain.
+// Kernel-level: the graph's 2-GPU orchestration is covered by the CPU mirror in test_qwen4_subframe_sp.cpp.
+inline void sp2_planar_multilayer_oracle() {
+    using namespace ::magneto::qwen4;
+    Rng              rg(0x5F2003ULL);
+    const size_t     H = kQ4Hidden, HC = kQ4HcCount, LR = kQ4HcLowrank, N = HC * H;
+    constexpr size_t L = 3u;
+    struct Mats {
+        std::vector<uint16_t> nw, wd, wu, wi;
+    };
+    std::vector<Mats> mats(L);
+    for (Mats& m : mats) {
+        m.nw = uni_bf16(rg, N, -0.5, 1.0);
+        m.wd = rand_bf16(rg, LR * N, 3.0 / std::sqrt(static_cast<double>(N)));
+        m.wu = rand_bf16(rg, N * LR, 3.0 / std::sqrt(static_cast<double>(LR)));
+        m.wi = rand_bf16(rg, HC * N, 3.0 / std::sqrt(static_cast<double>(N)));
+    }
+    HipBlasLtContext& bl = gpu.dev->blaslt();
+    auto rel_bf16        = [](const uint16_t* a, const uint16_t* b, size_t n) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0u; i < n; ++i) {
+            const double r = double(sf_bf16_to_f32(b[i])), d = double(sf_bf16_to_f32(a[i])) - r;
+            d2 += d * d;
+            r2 += r * r;
+        }
+        return std::sqrt(d2 / std::max(r2, 1e-12));
+    };
+
+    // Per-layer weights (kept alive for the whole chain).
+    auto dnw0 = dup(mats[0].nw), dnw1 = dup(mats[1].nw), dnw2 = dup(mats[2].nw);
+    auto dwd0 = dup(mats[0].wd), dwd1 = dup(mats[1].wd), dwd2 = dup(mats[2].wd);
+    auto dwu0 = dup(mats[0].wu), dwu1 = dup(mats[1].wu), dwu2 = dup(mats[2].wu);
+    auto dwi0 = dup(mats[0].wi), dwi1 = dup(mats[1].wi), dwi2 = dup(mats[2].wi);
+    auto qd0 = dalloc(LR * N), qd1 = dalloc(LR * N), qd2 = dalloc(LR * N);
+    auto ds0 = dalloc(LR * 4u), ds1 = dalloc(LR * 4u), ds2 = dalloc(LR * 4u);
+    auto qu0 = dalloc(N * LR), qu1 = dalloc(N * LR), qu2 = dalloc(N * LR);
+    auto us0 = dalloc(N * 4u), us1 = dalloc(N * 4u), us2 = dalloc(N * 4u);
+    const HcWeights hw[L] = {
+        {dnw0.view(), dwd0.view(), dwu0.view(), dwi0.view(), qd0.view(), ds0.view(), qu0.view(), us0.view(),
+         uint32_t(H), uint32_t(HC), uint32_t(LR)},
+        {dnw1.view(), dwd1.view(), dwu1.view(), dwi1.view(), qd1.view(), ds1.view(), qu1.view(), us1.view(),
+         uint32_t(H), uint32_t(HC), uint32_t(LR)},
+        {dnw2.view(), dwd2.view(), dwu2.view(), dwi2.view(), qd2.view(), ds2.view(), qu2.view(), us2.view(),
+         uint32_t(H), uint32_t(HC), uint32_t(LR)}};
+    for (const HcWeights& w : hw) {
+        CHECK_OK(launch_hc_quantize_i8(*gpu.st, w.w_down, w.w_down_i8, w.w_down_s, uint32_t(LR), uint32_t(N)));
+        CHECK_OK(launch_hc_quantize_i8(*gpu.st, w.w_up, w.w_up_i8, w.w_up_s, uint32_t(N), uint32_t(LR)));
+    }
+    sync();
+
+    for (const uint32_t T : {256u, 257u}) {
+        const auto                      h0 = rand_bf16(rg, size_t(T) * N, 1.2);
+        std::vector<std::vector<float>> y(L, std::vector<float>(size_t(T) * H));
+        for (auto& v : y) {
+            for (float& f : v) f = static_cast<float>(rg.gauss() * 0.5);
+        }
+        // Reference: interleaved, one rank.
+        auto dh_r = dup(h0);
+        auto di_r = dalloc(size_t(T) * HC * 4u);
+        auto dx_r = dalloc(size_t(T) * H * 2u);
+        auto ws_r = dalloc(hc_class_f_workspace_bytes(T, uint32_t(H), uint32_t(HC), uint32_t(LR)));
+        std::vector<std::vector<uint16_t>> ref_x;
+        for (size_t l = 0u; l < L; ++l) {
+            if (l == 0u) {
+                CHECK_OK(launch_hc_read_f(*gpu.st, bl, hw[l], dh_r.view(), dx_r.view(), di_r.view(), ws_r.view(), T,
+                                          kQ4RmsEps));
+                sync();
+            } else {
+                auto dy = dup(y[l - 1u]);
+                CHECK_OK(launch_hc_write_read_f(*gpu.st, bl, hw[l], dh_r.view(), dy.view(), Q4DType::F32, di_r.view(),
+                                                dx_r.view(), ws_r.view(), T, kQ4RmsEps));
+                sync();
+            }
+            ref_x.push_back(dl<uint16_t>(dx_r.view(), size_t(T) * H));
+        }
+        {
+            auto dy = dup(y[L - 1u]);
+            CHECK_OK(launch_hc_write(*gpu.st, dh_r.view(), dy.view(), Q4DType::F32, di_r.view(), T, uint32_t(H),
+                                     uint32_t(HC)));
+            sync();
+        }
+        const auto ref_h = dl<uint16_t>(dh_r.view(), size_t(T) * N);
+
+        double worst_x = 0.0, h_err = 0.0, row_err = 0.0;
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            const Sp2Partition p = make_sp2_partition(T, 2u, r, true);
+            auto local_y         = [&](size_t l) {
+                return std::vector<float>(y[l].begin() + size_t(p.local_off) * H,
+                                          y[l].begin() + size_t(p.local_off + p.local_rows) * H);
+            };
+            auto dh_in   = dup(std::vector<uint16_t>(h0.begin() + size_t(p.local_off) * N,
+                                                     h0.begin() + size_t(p.local_off + p.local_rows) * N));
+            auto dplanar = dalloc(p.planar_total_bytes);
+            auto drinv   = dalloc(uint64_t(p.half_cap) * HC * 4u);
+            auto dinj    = dalloc(uint64_t(p.half_cap) * HC * 4u);
+            auto dx_l    = dalloc(uint64_t(p.local_rows) * H * 2u);
+            auto dws     = dalloc(uint64_t(p.half_cap) * LR * 4u);
+            auto dh_out  = dalloc(uint64_t(p.local_rows) * N * 2u);
+            CHECK_OK(launch_hc_interleaved_to_planar_sp2(*gpu.st, dh_in.view(), dplanar.view(), drinv.view(),
+                                                         p.local_rows, p.half_cap, kQ4RmsEps));
+            const DeviceView injv = dinj.view();
+            for (size_t l = 0u; l < L; ++l) {
+                auto             dy = dup(local_y(l == 0u ? 0u : l - 1u));
+                const DeviceView yv = dy.view();
+                CHECK_OK(launch_hc_planar_collapse_sp2(*gpu.st, hw[l], dplanar.view(), drinv.view(),
+                                                       l == 0u ? nullptr : &yv, Q4DType::F32,
+                                                       l == 0u ? nullptr : &injv, &injv, dx_l.view(), dws.view(), 0u,
+                                                       p.local_rows, p.half_cap, kQ4RmsEps));
+                sync();
+                const auto xl = dl<uint16_t>(dx_l.view(), size_t(p.local_rows) * H);
+                worst_x = std::max(worst_x, rel_bf16(xl.data(), ref_x[l].data() + size_t(p.local_off) * H, xl.size()));
+            }
+            auto             dy = dup(local_y(L - 1u));
+            const DeviceView yv = dy.view();
+            if (r == 1u) {  // 1-row final handoff: reads the planar state BEFORE the full inject below
+                const uint32_t   lr   = p.last_row_local;
+                auto             drow = dalloc(N * 2u);
+                const DeviceView y1   = yv.slice(uint64_t(lr) * H * 4u, H * 4u);
+                const DeviceView i1   = injv.slice(uint64_t(lr) * HC * 4u, HC * 4u);
+                CHECK_OK(launch_hc_planar_1row_final_sp2(*gpu.st, dplanar.view(), &y1, Q4DType::F32, &i1, drow.view(),
+                                                         lr, p.half_cap));
+                sync();
+                const auto row = dl<uint16_t>(drow.view(), N);
+                row_err        = rel_bf16(row.data(), ref_h.data() + size_t(T - 1u) * N, N);
+            }
+            CHECK_OK(launch_hc_planar_inject_rinv_sp2(*gpu.st, dplanar.view(), yv, Q4DType::F32, injv, drinv.view(), 0u,
+                                                      p.local_rows, p.half_cap, kQ4RmsEps));
+            CHECK_OK(launch_hc_planar_to_interleaved_sp2(*gpu.st, dplanar.view(), dh_out.view(), p.local_rows,
+                                                         p.half_cap));
+            sync();
+            const auto hl = dl<uint16_t>(dh_out.view(), size_t(p.local_rows) * N);
+            h_err         = std::max(h_err, rel_bf16(hl.data(), ref_h.data() + size_t(p.local_off) * N, hl.size()));
+        }
+        // `h` after the later writes depends on the earlier `inj_out`, which the single-layer oracle never reads.
+        const bool ok = worst_x < 1e-2 && h_err < 1e-2 && row_err < 1e-2;
+        CHECK(ok);
+        std::printf("  subframe SP2 3-layer chain T=%u x_rel_l2=%.3e h_rel_l2=%.3e last_row_rel_l2=%.3e: %s\n", T,
+                    worst_x, h_err, row_err, ok ? "PASS" : "FAIL");
+    }
+}
+
 inline void pf_router_f16_wmma_oracle() {
     using namespace ::magneto::qwen4;
     Rng                rg(0x5F3003ULL);
@@ -312,6 +454,7 @@ inline void pf_router_f16_wmma_oracle() {
     subframe_sp_q4t::OverrideGuard guard;
     subframe_sp_q4t::single_flag_p2p_oracle();
     subframe_sp_q4t::sp2_planar_mhc_oracle();
+    subframe_sp_q4t::sp2_planar_multilayer_oracle();
     subframe_sp_q4t::pf_router_f16_wmma_oracle();
     return g_failures == before;
 }
