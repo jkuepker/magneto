@@ -69,6 +69,8 @@ Knob g_w10_mqa_grouped;
 Knob g_w10_idx_wmma;
 Knob g_w10_wide_fp8;
 Knob g_w10_trunk_opt;
+Knob g_r3_mqa_hg16;
+Knob g_r3_moe_opt;
 std::atomic<int> g_gemv_w4_rw{-1};
 
 bool env_no_flag(const char* name) noexcept {
@@ -135,6 +137,11 @@ bool nc_w10_moe_e4m3_inter_enabled() noexcept {
     return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_MOE_E4M3_INTER");
 }
 void nc_set_w10_moe_e4m3_inter_override_for_test(int m) noexcept { g_w10_moe_e4m3_inter.set(m); }
+bool nc_r3_moe_opt_enabled() noexcept {
+    const int v = g_r3_moe_opt.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_R3_MOE_OPT");
+}
+void nc_set_r3_moe_opt_override_for_test(int m) noexcept { g_r3_moe_opt.set(m); }
 Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView,
                                                        DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) {
@@ -185,12 +192,13 @@ uint32_t nc_w10_gdp_vsplits(uint32_t num_heads, uint32_t num_seqs) noexcept {
 Status launch_gdp_householder_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                            DeviceView, DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView,
                                            DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                           float) {
+                                           float, uint32_t, uint32_t) {
     return no_hip("launch_gdp_householder_prefill_wmma");
 }
 Status launch_nc_gdp_prefill_wmma_w5(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                      DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView, DeviceView,
-                                     DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) {
+                                     DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float,
+                                     uint32_t, uint32_t) {
     return no_hip("launch_nc_gdp_prefill_wmma_w5");
 }
 
@@ -254,6 +262,11 @@ bool nc_w10_idx_wmma_enabled() noexcept {
     return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_W10_IDX_WMMA");
 }
 void nc_set_w10_idx_wmma_override_for_test(int m) noexcept { g_w10_idx_wmma.set(m); }
+bool nc_r3_mqa_hg16_enabled() noexcept {
+    const int v = g_r3_mqa_hg16.ov.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : env_no_flag("MAGNETO_NO_NC_R3_MQA_HG16");
+}
+void nc_set_r3_mqa_hg16_override_for_test(int m) noexcept { g_r3_mqa_hg16.set(m); }
 Status launch_dsa_mqa_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                    DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                    float, DeviceView, DeviceView, bool) {
@@ -392,7 +405,7 @@ Status launch_gdp_conv1d_silu(HipStream&, DeviceView, DeviceView, DeviceView, De
 }
 Status launch_gdp_conv1d_silu_split(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                     DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t,
-                                    uint32_t, uint32_t, uint32_t, uint32_t) {
+                                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
     return no_hip("launch_gdp_conv1d_silu_split");
 }
 Status launch_pack_qkv_bf16(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t,
@@ -405,11 +418,11 @@ Status launch_split_qkv_bf16(HipStream&, DeviceView, DeviceView, DeviceView, Dev
 }
 Status launch_gdp_householder_step(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView,
                                    DeviceView, SlotStateView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t,
-                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) {
+                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t) {
     return no_hip("launch_gdp_householder_step");
 }
 Status launch_gdp_gated_rmsnorm(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t,
-                                uint32_t, float) {
+                                uint32_t, float, uint32_t) {
     return no_hip("launch_gdp_gated_rmsnorm");
 }
 

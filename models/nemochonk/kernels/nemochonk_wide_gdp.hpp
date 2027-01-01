@@ -143,11 +143,14 @@ Status launch_gdp_conv1d_silu(HipStream& stream, DeviceView in_qkv_bf16, DeviceV
 // Same conv, but the output is written straight into dense q [T, q_dim], k [T, k_dim], v [T, v_dim] (the
 // launch_gdp_householder_step layouts) instead of a packed [T, C] row: bit-identical values to launch_gdp_conv1d_silu
 // + launch_split_qkv_bf16, one launch and zero copies. Outputs must not overlap the input or each other.
+// [R3] `in_row_stride` (BF16 elements between consecutive input rows; 0 => C = q_dim + k_dim + v_dim) allows reading
+// `[q|k|v]` directly from a wider concatenated `[q|k|v|gate]` projection output with zero copy.
 Status launch_gdp_conv1d_silu_split(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_bf16, DeviceView w_k_bf16,
                                     DeviceView w_v_bf16, DeviceView out_q_bf16, DeviceView out_k_bf16,
                                     DeviceView out_v_bf16, SlotStateView conv_state, DeviceView cu_seqlens_i32,
                                     DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, uint32_t num_tokens,
-                                    uint32_t num_seqs, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t conv_k);
+                                    uint32_t num_seqs, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t conv_k,
+                                    uint32_t in_row_stride = 0u);
 
 // Packs dense q [T, q_dim] | k [T, k_dim] | v [T, v_dim] (BF16) into one [T, q_dim + k_dim + v_dim] row per token (the
 // launch_gdp_conv1d_silu input layout). Bit-exact copy; out must not overlap any input. One 256-thread block per token,
@@ -183,14 +186,17 @@ Status launch_gdp_householder_step(HipStream& stream, DeviceView q_bf16, DeviceV
                                    DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
                                    DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
                                    uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
-                                   uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps);
+                                   uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps,
+                                   uint32_t decay_row_stride = 0u, uint32_t beta_row_stride = 0u);
 
 // Gated RMSNorm, norm_before_gate = False (mamba-style RMSNormGated, group = one head):
 //   g = x * silu(gate);  out = bf16( (g * 1/sqrtf(mean_head(g^2) + eps)) * weight[...] )   (FP32)
 // x / gate / out BF16 [T, nh, head_dim] (out may alias x). weight BF16 is per-channel [nh * head_dim] when
 // weight.size >= nh * head_dim * 2 bytes, otherwise shared across heads [head_dim]. One wave per (token, head).
+// [R3] `gate_row_stride` (BF16 elements between consecutive gate token rows; 0 => num_heads * head_dim) allows
+// reading `gate` directly from a wider concatenated `[q|k|v|gate]` projection output with zero copy.
 Status launch_gdp_gated_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceView gate_bf16, DeviceView weight_bf16,
                                 DeviceView out_bf16, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
-                                float eps);
+                                float eps, uint32_t gate_row_stride = 0u);
 
 } // namespace magneto::nemochonk

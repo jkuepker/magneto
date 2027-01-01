@@ -58,6 +58,10 @@ void nc_set_w10_mqa_grouped_override_for_test(int mode) noexcept;
 bool nc_w10_idx_wmma_enabled() noexcept;
 void nc_set_w10_idx_wmma_override_for_test(int mode) noexcept;
 
+// [R3] Sparse MQA kHG=16 + indexer Q-hoist rollback knob (default ON; MAGNETO_NO_NC_R3_MQA_HG16=1 disables).
+bool nc_r3_mqa_hg16_enabled() noexcept;
+void nc_set_r3_mqa_hg16_override_for_test(int mode) noexcept;
+
 // True iff launch_dsa_indexer_scores_wmma supports this indexer geometry (1 <= H <= 8, D % 16 == 0, 16 <= D <= 128).
 inline constexpr bool dsa_indexer_scores_wmma_supported(uint32_t idx_n_heads, uint32_t idx_head_dim) noexcept {
     return idx_n_heads >= 1u && idx_n_heads <= 8u && idx_head_dim >= 16u && idx_head_dim <= 128u &&

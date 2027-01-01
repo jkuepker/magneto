@@ -128,6 +128,11 @@ inline constexpr uint32_t mxfp4_moe_plan_chunk_rows(uint32_t max_tokens, uint64_
 bool nc_w10_moe_e4m3_inter_enabled() noexcept;
 void nc_set_w10_moe_e4m3_inter_override_for_test(int mode) noexcept;
 
+// [R3] Grouped FP8 MoE optimizations (multi-CTA bucket + ReLU^2 zero-subblock skip + float4 reduce) rollback knob
+// (default ON; MAGNETO_NO_NC_R3_MOE_OPT=1 disables).
+bool nc_r3_moe_opt_enabled() noexcept;
+void nc_set_r3_moe_opt_override_for_test(int mode) noexcept;
+
 // [NC-W5] Exact scratch bytes for Split-K DSA decode MQA (`launch_dsa_sparse_mqa_splitk`), every region 256 B aligned:
 //   partial_o F32 [T, Hq, S, hd] | partial_m F32 [T, Hq, S] | partial_l F32 [T, Hq, S]   (S = kNcMqaSplitkSplits = 16)
 // For T=16, Hq=8, S=16, hd=256: 2,097,152 + 8,192 + 8,192 = 2,113,536 B (~2.02 MiB).

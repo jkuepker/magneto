@@ -32,6 +32,11 @@ inline bool nc_r2_deep_morph_enabled() noexcept { return !detail::w12_env_true("
 inline bool nc_r2_pf_overlap_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R2_PF_OVERLAP", false); }
 inline bool nc_profile_enabled() noexcept { return detail::w12_env_true("MAGNETO_NC_PROFILE", false); }
 
+// Round 3 env switches (read once at init; default ON, rolled back individually).
+inline bool nc_r3_gdp_concat_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_GDP_CONCAT", false); }
+inline bool nc_r3_shared_ar_ovl_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_SHARED_AR_OVL", false); }
+inline bool nc_r3_catchup_price_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_CATCHUP_PRICE", false); }
+
 // =========================================================================================================
 // 2. Step cost model
 // =========================================================================================================
@@ -39,15 +44,19 @@ inline bool nc_profile_enabled() noexcept { return detail::w12_env_true("MAGNETO
 inline constexpr double kNcR2VerifyBaseMs  = 10.6;
 inline constexpr double kNcR2VerifyRowMs   = 0.22;
 inline constexpr double kNcR2MtpPerDepthMs = 1.40;
+inline constexpr double kNcR3CatchupRowMs  = 0.08;
 inline constexpr double kNcR2CostAlpha     = 0.10;
 // One observation moves a prediction by at most this factor (page-ins, a descheduled host thread).
 inline constexpr double kNcR2MaxOutlier    = 3.0;
 
 struct NcStepCostModel {
     armature::cache::VerifyLatencyCurve verify;
-    double                              mtp_per_depth_ms = kNcR2MtpPerDepthMs;
-    uint64_t                            verify_samples   = 0;
-    uint64_t                            mtp_samples      = 0;
+    armature::cache::DraftLatencyEma    draft;
+    double                              mtp_per_depth_ms   = kNcR2MtpPerDepthMs;
+    double                              catchup_ms_per_row = kNcR3CatchupRowMs;
+    uint64_t                            verify_samples     = 0;
+    uint64_t                            mtp_samples        = 0;
+    uint64_t                            catchup_samples    = 0;
 
     NcStepCostModel() {
         verify.reset();
@@ -55,6 +64,10 @@ struct NcStepCostModel {
         verify.default_anchor_ms = kNcR2VerifyBaseMs;
         verify.default_slot_ms   = kNcR2VerifyRowMs;   // one more sequence = one more row
         verify.default_slope_ms  = kNcR2VerifyRowMs;
+        draft.reset();
+        draft.ema_alpha            = kNcR2CostAlpha;
+        draft.default_base_ms      = 0.0;
+        draft.default_per_depth_ms = kNcR2MtpPerDepthMs;
     }
 
     // `clean`: the step neither captured nor warmed up a HipGraph.
@@ -66,17 +79,30 @@ struct NcStepCostModel {
     }
     void observe_mtp(uint32_t depth, double ms, bool clean) noexcept {
         if (!clean || depth == 0u || !(ms > 0.0) || !std::isfinite(ms)) return;
+        const double pd = draft.predict_ms(depth);
+        draft.observe(depth, std::clamp(ms, pd / kNcR2MaxOutlier, pd * kNcR2MaxOutlier));
         const double x = std::clamp(ms / double(depth), mtp_per_depth_ms / kNcR2MaxOutlier, mtp_per_depth_ms * kNcR2MaxOutlier);
         mtp_per_depth_ms += kNcR2CostAlpha * (x - mtp_per_depth_ms);
         ++mtp_samples;
     }
+    // [R3] Online cost of a decode-sized KV-only MTP catch-up forward (pricing NcLazyMtpState deferred debt).
+    void observe_kv_catchup(uint32_t rows, double ms, bool clean) noexcept {
+        if (!clean || rows == 0u || !(ms > 0.0) || !std::isfinite(ms)) return;
+        const double x = std::clamp(ms / double(rows), catchup_ms_per_row / kNcR2MaxOutlier,
+                                    catchup_ms_per_row * kNcR2MaxOutlier);
+        catchup_ms_per_row += kNcR2CostAlpha * (x - catchup_ms_per_row);
+        ++catchup_samples;
+    }
 
-    armature::cache::DraftPlannerConfig planner(uint32_t max_total_rows, uint32_t max_depth) const noexcept {
+    armature::cache::DraftPlannerConfig planner(uint32_t max_total_rows, uint32_t max_depth,
+                                                bool charge_catchup = false) const noexcept {
         armature::cache::DraftPlannerConfig c;
-        c.neural_draft_ms           = 0.0;
-        c.neural_draft_ms_per_depth = mtp_per_depth_ms;
-        c.max_total_rows            = max_total_rows;
-        c.max_per_slot_depth        = max_depth;
+        c.neural_draft_ms                   = 0.0;
+        c.neural_draft_ms_per_depth         = mtp_per_depth_ms;
+        draft.apply(c);
+        c.max_total_rows                    = max_total_rows;
+        c.max_per_slot_depth                = max_depth;
+        c.neural_catchup_ms_per_skipped_row = charge_catchup ? catchup_ms_per_row : 0.0;
         return c;
     }
 };

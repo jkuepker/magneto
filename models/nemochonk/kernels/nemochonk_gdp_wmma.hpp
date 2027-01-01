@@ -71,7 +71,8 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
                                            DeviceView seq_state_in_i32, DeviceView tok_state_out_i32,
                                            DeviceView out_bf16, uint32_t num_tokens, uint32_t num_seqs,
                                            uint32_t num_heads, uint32_t num_householder, uint32_t dk, uint32_t dv,
-                                           float l2_eps);
+                                           float l2_eps, uint32_t decay_row_stride = 0u,
+                                           uint32_t beta_row_stride = 0u);
 
 // =====================================================================================================================
 // [NC-W5] 2-pass chunk-parallel WY prefill (H_r = 3, dk = 128, dv = 64)
@@ -145,6 +146,7 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
                                      DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
                                      DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
                                      DeviceView workspace, uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
-                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps);
+                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps,
+                                     uint32_t decay_row_stride = 0u, uint32_t beta_row_stride = 0u);
 
 } // namespace magneto::nemochonk

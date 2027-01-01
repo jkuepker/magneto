@@ -597,7 +597,7 @@ __global__ __launch_bounds__(256) void k_nc_gdp_conv(const uint16_t* __restrict_
                                                      const int32_t* __restrict__ cu_seqlens,
                                                      const int32_t* __restrict__ seq_in,
                                                      const int32_t* __restrict__ tok_out, uint32_t qd, uint32_t kd,
-                                                     uint32_t C) {
+                                                     uint32_t C, uint32_t in_stride) {
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     const uint32_t s = blockIdx.y;
     if (c >= C) return;
@@ -614,12 +614,12 @@ __global__ __launch_bounds__(256) void k_nc_gdp_conv(const uint16_t* __restrict_
     }
     const ConvW w = conv_weights(wq, wk, wv, c, qd, kd);
     for (int32_t t = t0; t < t1; ++t) {
-        const uint16_t xr          = in[uint64_t(t) * C + c];
+        const uint16_t xr                 = in[uint64_t(t) * in_stride + c];
         *conv_dst(out, uint64_t(t), c, C) = conv_step(w, h0, h1, h2, xr);
-        h0                         = h1;
-        h1                         = h2;
-        h2                         = xr;
-        const int32_t ro           = tok_out[t];
+        h0                                = h1;
+        h1                                = h2;
+        h2                                = xr;
+        const int32_t ro                  = tok_out[t];
         if (ro >= 0) {
             uint16_t* op   = state + uint64_t(ro) * rec_elems;
             op[c]          = h0;
@@ -656,7 +656,8 @@ __device__ __forceinline__ bool locate_conv_chunk(const int32_t* __restrict__ cu
 // before the chunk (c0 - t0 >= kConvChunk >= 3).
 __device__ __forceinline__ void conv_chunk_hist(const uint16_t* __restrict__ in, const uint16_t* state,
                                                 uint64_t rec_elems, int32_t rin, int32_t t0, int32_t c0, uint32_t C,
-                                                uint32_t c, uint16_t& h0, uint16_t& h1, uint16_t& h2) {
+                                                uint32_t in_stride, uint32_t c, uint16_t& h0, uint16_t& h1,
+                                                uint16_t& h2) {
     h0 = 0u;
     h1 = 0u;
     h2 = 0u;
@@ -668,9 +669,9 @@ __device__ __forceinline__ void conv_chunk_hist(const uint16_t* __restrict__ in,
             h2                 = sp[2u * C + c];
         }
     } else {
-        h0 = in[uint64_t(c0 - 3) * C + c];
-        h1 = in[uint64_t(c0 - 2) * C + c];
-        h2 = in[uint64_t(c0 - 1) * C + c];
+        h0 = in[uint64_t(c0 - 3) * in_stride + c];
+        h1 = in[uint64_t(c0 - 2) * in_stride + c];
+        h2 = in[uint64_t(c0 - 1) * in_stride + c];
     }
 }
 
@@ -682,20 +683,20 @@ __global__ __launch_bounds__(256) void k_nc_gdp_conv_parallel(const uint16_t* __
                                                               const uint16_t* __restrict__ state, uint64_t rec_elems,
                                                               const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
                                                               const int32_t* __restrict__ seq_in, uint32_t qd,
-                                                              uint32_t kd, uint32_t C) {
+                                                              uint32_t kd, uint32_t C, uint32_t in_stride) {
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (c >= C) return;
     int32_t s = 0, t0 = 0, c0 = 0, c1 = 0;
     if (!locate_conv_chunk(cu_seqlens, num_seqs, blockIdx.y, s, t0, c0, c1)) return;
     uint16_t h0, h1, h2;
-    conv_chunk_hist(in, state, rec_elems, seq_in[s], t0, c0, C, c, h0, h1, h2);
+    conv_chunk_hist(in, state, rec_elems, seq_in[s], t0, c0, C, in_stride, c, h0, h1, h2);
     const ConvW w = conv_weights(wq, wk, wv, c, qd, kd);
     for (int32_t t = c0; t < c1; ++t) {
-        const uint16_t xr        = in[uint64_t(t) * C + c];
+        const uint16_t xr                 = in[uint64_t(t) * in_stride + c];
         *conv_dst(out, uint64_t(t), c, C) = conv_step(w, h0, h1, h2, xr);
-        h0                       = h1;
-        h1                       = h2;
-        h2                       = xr;
+        h0                                = h1;
+        h1                                = h2;
+        h2                                = xr;
     }
 }
 
@@ -709,7 +710,8 @@ __global__ __launch_bounds__(256) void k_nc_gdp_conv_state_update(const uint16_t
                                                                   uint64_t rec_elems,
                                                                   const int32_t* __restrict__ cu_seqlens,
                                                                   const int32_t* __restrict__ seq_in,
-                                                                  const int32_t* __restrict__ tok_out, uint32_t C) {
+                                                                  const int32_t* __restrict__ tok_out, uint32_t C,
+                                                                  uint32_t in_stride) {
     const uint32_t c      = blockIdx.x * 256u + threadIdx.x;
     const uint32_t lane   = threadIdx.x & 31u;
     const uint32_t s      = blockIdx.y;
@@ -733,9 +735,9 @@ __global__ __launch_bounds__(256) void k_nc_gdp_conv_state_update(const uint16_t
             mask &= mask - 1ull;
             if (!active) continue;
             const int32_t  ro = tok_out[t];
-            const uint16_t h2 = in[uint64_t(t) * C + c];
-            const uint16_t h1 = (t - 1 >= t0) ? in[uint64_t(t - 1) * C + c] : r2;
-            const uint16_t h0 = (t - 2 >= t0) ? in[uint64_t(t - 2) * C + c] : ((t - 2 == t0 - 1) ? r2 : r1);
+            const uint16_t h2 = in[uint64_t(t) * in_stride + c];
+            const uint16_t h1 = (t - 1 >= t0) ? in[uint64_t(t - 1) * in_stride + c] : r2;
+            const uint16_t h0 = (t - 2 >= t0) ? in[uint64_t(t - 2) * in_stride + c] : ((t - 2 == t0 - 1) ? r2 : r1);
             uint16_t*      op = state + uint64_t(ro) * rec_elems;
             op[c]             = h0;
             op[C + c]         = h1;
@@ -789,7 +791,7 @@ __global__ __launch_bounds__(256 / kRG) void k_nc_gdp_householder(
     const uint16_t* __restrict__ decay, const uint16_t* __restrict__ beta, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* state, uint64_t rec_f32, const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ seq_in, const int32_t* __restrict__ tok_out, uint16_t* __restrict__ out, uint32_t nh,
-    float eps) {
+    float eps, uint32_t dec_stride, uint32_t beta_stride) {
     static_assert(kHr >= 1u && kHr <= kGdpMaxHr, "num_householder must be in [1, 3]");
     static_assert(kGdpDv % kRG == 0u && (kGdpDv / kRG) * 4u >= 32u, "row groups must keep >= 1 full wave");
     const uint32_t h  = blockIdx.x / kRG;
@@ -827,7 +829,7 @@ __global__ __launch_bounds__(256 / kRG) void k_nc_gdp_householder(
 
     for (int32_t t = t0; t < t1; ++t) {
         const uint64_t th = uint64_t(t) * nh + h;  // [T, nh] index
-        const float    ld = neg_a * softplus_f32(bf2f(decay[th]) + dtb);
+        const float    ld = neg_a * softplus_f32(bf2f(decay[uint64_t(t) * dec_stride + h]) + dtb);
         const float    eg = expf(ld);
 
 #pragma unroll
@@ -836,7 +838,7 @@ __global__ __launch_bounds__(256 / kRG) void k_nc_gdp_householder(
             uint32_t       kw[16];
             load_bf32(k + thr * kGdpDk + kc, kw);
             const float vt = bf2f(v[thr * kGdpDv + vr]);
-            const float bt = sigmoid_f32(bf2f(beta[thr]));
+            const float bt = sigmoid_f32(bf2f(beta[uint64_t(t) * beta_stride + uint64_t(h) * kHr + r]));
             const float rk = quad_l2_rnorm(kw, eps);
 
             if (r == 0u) {
@@ -878,22 +880,25 @@ __global__ __launch_bounds__(256 / kRG) void k_nc_gdp_householder(
 __global__ __launch_bounds__(256) void k_nc_gdp_gated_rmsnorm(const uint16_t* x, const uint16_t* __restrict__ gate,
                                                               const uint16_t* __restrict__ w, uint16_t* y,
                                                               uint64_t groups, uint32_t nh, uint32_t hd, float eps,
-                                                              uint32_t w_per_channel) {
+                                                              uint32_t w_per_channel, uint32_t gate_stride) {
     const uint64_t g = uint64_t(blockIdx.x) * 8u + (threadIdx.x >> 5);
     if (g >= groups) return;  // wave-uniform
     const uint32_t lane  = threadIdx.x & 31u;
     const uint64_t base  = g * hd;
-    const uint64_t wbase = w_per_channel ? uint64_t(g % nh) * hd : 0u;
+    const uint64_t t     = g / nh;
+    const uint64_t h     = g - t * nh;
+    const uint64_t gbase = t * gate_stride + h * hd;
+    const uint64_t wbase = w_per_channel ? h * hd : 0u;
 
     float ss = 0.0f;
     for (uint32_t c = lane; c < hd; c += 32u) {
-        const float gv = bf2f(x[base + c]) * silu_f32(bf2f(gate[base + c]));
+        const float gv = bf2f(x[base + c]) * silu_f32(bf2f(gate[gbase + c]));
         ss             = fmaf(gv, gv, ss);
     }
     ss            = wave32_sum(ss);
     const float r = 1.0f / sqrtf(ss / float(hd) + eps);
     for (uint32_t c = lane; c < hd; c += 32u) {
-        const float gv = bf2f(x[base + c]) * silu_f32(bf2f(gate[base + c]));
+        const float gv = bf2f(x[base + c]) * silu_f32(bf2f(gate[gbase + c]));
         y[base + c]    = f2bf_rne((gv * r) * bf2f(w[wbase + c]));
     }
 }
@@ -1375,20 +1380,24 @@ namespace {
 Status gdp_conv_impl(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_bf16, DeviceView w_k_bf16,
                      DeviceView w_v_bf16, const ConvOut& out, SlotStateView conv_state, DeviceView cu_seqlens_i32,
                      DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, uint32_t num_tokens, uint32_t num_seqs,
-                     uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t C);
+                     uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t C, uint32_t in_stride);
 } // namespace
 
 Status launch_gdp_conv1d_silu_split(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_bf16, DeviceView w_k_bf16,
                                     DeviceView w_v_bf16, DeviceView out_q_bf16, DeviceView out_k_bf16,
                                     DeviceView out_v_bf16, SlotStateView conv_state, DeviceView cu_seqlens_i32,
                                     DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, uint32_t num_tokens,
-                                    uint32_t num_seqs, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t conv_k) {
+                                    uint32_t num_seqs, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t conv_k,
+                                    uint32_t in_row_stride) {
     if (num_tokens == 0u) return Status::Ok();
     if (conv_k != kGdpConvK) return bad("gdp_conv: conv_k must be 4");
     if (q_dim == 0u || k_dim == 0u || v_dim == 0u) return bad("gdp_conv: q_dim / k_dim / v_dim must be > 0");
     const uint64_t C64 = uint64_t(q_dim) + k_dim + v_dim;
     if (C64 > (uint64_t(1) << 24)) return bad("gdp_conv: too many channels");
-    const uint64_t T = num_tokens, ib = T * C64 * 2u, qb = T * q_dim * 2u, kb = T * k_dim * 2u, vb = T * v_dim * 2u;
+    const uint32_t in_stride = in_row_stride == 0u ? uint32_t(C64) : in_row_stride;
+    if (uint64_t(in_stride) < C64) return bad("gdp_conv: in_row_stride < q_dim + k_dim + v_dim");
+    const uint64_t T = num_tokens, ib = ((T - 1u) * in_stride + C64) * 2u, qb = T * q_dim * 2u, kb = T * k_dim * 2u,
+                   vb = T * v_dim * 2u;
     if (!fits(in_qkv_bf16, ib)) return bad("gdp_conv: in too small");
     if (!fits(out_q_bf16, qb) || !fits(out_k_bf16, kb) || !fits(out_v_bf16, vb)) return bad("gdp_conv: q / k / v too small");
     if (overlap(in_qkv_bf16, ib, out_q_bf16, qb) || overlap(in_qkv_bf16, ib, out_k_bf16, kb) ||
@@ -1399,7 +1408,8 @@ Status launch_gdp_conv1d_silu_split(HipStream& stream, DeviceView in_qkv_bf16, D
     ConvOut o{static_cast<uint16_t*>(out_q_bf16.dev_ptr), static_cast<uint16_t*>(out_k_bf16.dev_ptr),
               static_cast<uint16_t*>(out_v_bf16.dev_ptr), q_dim, k_dim, v_dim, 1u};
     return gdp_conv_impl(stream, in_qkv_bf16, w_q_bf16, w_k_bf16, w_v_bf16, o, conv_state, cu_seqlens_i32,
-                         seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs, q_dim, k_dim, v_dim, uint32_t(C64));
+                         seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs, q_dim, k_dim, v_dim, uint32_t(C64),
+                         in_stride);
 }
 
 Status launch_gdp_conv1d_silu(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_bf16, DeviceView w_k_bf16,
@@ -1417,14 +1427,15 @@ Status launch_gdp_conv1d_silu(HipStream& stream, DeviceView in_qkv_bf16, DeviceV
     if (overlap(in_qkv_bf16, bytes, out_qkv_bf16, bytes)) return bad("gdp_conv: out overlaps in");
     ConvOut o{static_cast<uint16_t*>(out_qkv_bf16.dev_ptr), nullptr, nullptr, q_dim, k_dim, v_dim, 0u};
     return gdp_conv_impl(stream, in_qkv_bf16, w_q_bf16, w_k_bf16, w_v_bf16, o, conv_state, cu_seqlens_i32,
-                         seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs, q_dim, k_dim, v_dim, uint32_t(C64));
+                         seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs, q_dim, k_dim, v_dim, uint32_t(C64),
+                         uint32_t(C64));
 }
 
 namespace {
 Status gdp_conv_impl(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_bf16, DeviceView w_k_bf16,
                      DeviceView w_v_bf16, const ConvOut& out, SlotStateView conv_state, DeviceView cu_seqlens_i32,
                      DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, uint32_t num_tokens, uint32_t num_seqs,
-                     uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t C) {
+                     uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t C, uint32_t in_stride) {
     Status s = check_ragged(cu_seqlens_i32, seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs);
     if (!s.ok()) return s;
     if (!fits(w_q_bf16, uint64_t(q_dim) * kGdpConvK * 2u) || !fits(w_k_bf16, uint64_t(k_dim) * kGdpConvK * 2u) ||
@@ -1452,15 +1463,15 @@ Status gdp_conv_impl(HipStream& stream, DeviceView in_qkv_bf16, DeviceView w_q_b
     if (num_tokens >= 64u && gy <= kMaxGridY) {
         // Pass 1 never writes state; pass 2 (stream-ordered after it) is the only state writer.
         hipLaunchKernelGGL(k_nc_gdp_conv_parallel, dim3(gc, gy), dim3(256), 0, st, ip, wq, wk, wv, out,
-                           static_cast<const uint16_t*>(stp), rec, cu, num_seqs, sin, q_dim, k_dim, C);
+                           static_cast<const uint16_t*>(stp), rec, cu, num_seqs, sin, q_dim, k_dim, C, in_stride);
         s = hip_err(hipGetLastError(), "launch_gdp_conv1d_silu(parallel)");
         if (!s.ok()) return s;
         hipLaunchKernelGGL(k_nc_gdp_conv_state_update, dim3(gx, num_seqs), dim3(256), 0, st, ip, stp, rec, cu, sin, tot,
-                           C);
+                           C, in_stride);
         return hip_err(hipGetLastError(), "launch_gdp_conv1d_silu(state_update)");
     }
     hipLaunchKernelGGL(k_nc_gdp_conv, dim3(gx, num_seqs), dim3(256), 0, st, ip, wq, wk, wv, out, stp, rec, cu, sin, tot,
-                       q_dim, k_dim, C);
+                       q_dim, k_dim, C, in_stride);
     return hip_err(hipGetLastError(), "launch_gdp_conv1d_silu");
 }
 } // namespace
@@ -1470,7 +1481,8 @@ Status launch_gdp_householder_step(HipStream& stream, DeviceView q_bf16, DeviceV
                                    DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
                                    DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
                                    uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
-                                   uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps) {
+                                   uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps,
+                                   uint32_t decay_row_stride, uint32_t beta_row_stride) {
     if (num_tokens == 0u) return Status::Ok();
     if (dk != kGdpDk || dv != kGdpDv) return bad("gdp_householder: requires dk == 128 and dv == 64");
     if (num_householder == 0u || num_householder > kGdpMaxHr) return bad("gdp_householder: num_householder must be in [1, 3]");
@@ -1478,13 +1490,20 @@ Status launch_gdp_householder_step(HipStream& stream, DeviceView q_bf16, DeviceV
     if (!(l2_eps > 0.0f) || !finite_f32(l2_eps)) return bad("gdp_householder: l2_eps must be finite and > 0");
     Status s = check_ragged(cu_seqlens_i32, seq_state_in_i32, tok_state_out_i32, num_tokens, num_seqs);
     if (!s.ok()) return s;
+    const uint32_t dec_stride  = decay_row_stride == 0u ? num_heads : decay_row_stride;
+    const uint32_t b_stride    = beta_row_stride == 0u ? (num_heads * num_householder) : beta_row_stride;
+    if (dec_stride < num_heads || b_stride < num_heads * num_householder) {
+        return bad("gdp_householder: decay / beta row stride too small");
+    }
     const uint64_t th  = uint64_t(num_tokens) * num_heads;
     const uint64_t thr = th * num_householder;
+    const uint64_t dec_bytes  = ((uint64_t(num_tokens) - 1u) * dec_stride + num_heads) * 2u;
+    const uint64_t beta_bytes = ((uint64_t(num_tokens) - 1u) * b_stride + uint64_t(num_heads) * num_householder) * 2u;
     if (!fits(q_bf16, th * kGdpDk * 2u)) return bad("gdp_householder: q too small");
     if (!fits(k_bf16, thr * kGdpDk * 2u)) return bad("gdp_householder: k too small");
     if (!fits(v_bf16, thr * kGdpDv * 2u)) return bad("gdp_householder: v too small");
-    if (!fits(decay_bf16, th * 2u)) return bad("gdp_householder: decay too small");
-    if (!fits(beta_bf16, thr * 2u)) return bad("gdp_householder: beta too small");
+    if (!fits(decay_bf16, dec_bytes)) return bad("gdp_householder: decay too small");
+    if (!fits(beta_bf16, beta_bytes)) return bad("gdp_householder: beta too small");
     if (!fits(a_log_f32, uint64_t(num_heads) * 4u) || !fits(dt_bias_f32, uint64_t(num_heads) * 4u)) {
         return bad("gdp_householder: a_log / dt_bias too small");
     }
@@ -1504,7 +1523,7 @@ Status launch_gdp_householder_step(HipStream& stream, DeviceView q_bf16, DeviceV
                        ssm_state.stride_bytes / 4u, static_cast<const int32_t*>(cu_seqlens_i32.dev_ptr),                 \
                        static_cast<const int32_t*>(seq_state_in_i32.dev_ptr),                                            \
                        static_cast<const int32_t*>(tok_state_out_i32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr), \
-                       num_heads, l2_eps)
+                       num_heads, l2_eps, dec_stride, b_stride)
     if (num_householder == 1u) {
         NC_GDP_HH_LAUNCH(1u);
     } else if (num_householder == 2u) {
@@ -1518,19 +1537,22 @@ Status launch_gdp_householder_step(HipStream& stream, DeviceView q_bf16, DeviceV
 
 Status launch_gdp_gated_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceView gate_bf16, DeviceView weight_bf16,
                                 DeviceView out_bf16, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
-                                float eps) {
+                                float eps, uint32_t gate_row_stride) {
     if (num_tokens == 0u) return Status::Ok();
     if (num_heads == 0u || head_dim == 0u) return bad("gdp_gated_rmsnorm: num_heads / head_dim == 0");
     if (!(eps > 0.0f) || !finite_f32(eps)) return bad("gdp_gated_rmsnorm: eps must be finite and > 0");
+    const uint32_t gstride = gate_row_stride == 0u ? (num_heads * head_dim) : gate_row_stride;
+    if (gstride < num_heads * head_dim) return bad("gdp_gated_rmsnorm: gate_row_stride too small");
     const uint64_t groups = uint64_t(num_tokens) * num_heads;
     const uint64_t bytes  = groups * head_dim * 2u;
-    if (!fits(x_bf16, bytes) || !fits(gate_bf16, bytes) || !fits(out_bf16, bytes)) {
+    const uint64_t gbytes = ((uint64_t(num_tokens) - 1u) * gstride + uint64_t(num_heads) * head_dim) * 2u;
+    if (!fits(x_bf16, bytes) || !fits(gate_bf16, gbytes) || !fits(out_bf16, bytes)) {
         return bad("gdp_gated_rmsnorm: x / gate / out too small");
     }
     if (x_bf16.dev_ptr != out_bf16.dev_ptr && overlap(x_bf16, bytes, out_bf16, bytes)) {
         return bad("gdp_gated_rmsnorm: out must equal x or not overlap it");
     }
-    if (overlap(gate_bf16, bytes, out_bf16, bytes)) return bad("gdp_gated_rmsnorm: out overlaps gate");
+    if (overlap(gate_bf16, gbytes, out_bf16, bytes)) return bad("gdp_gated_rmsnorm: out overlaps gate");
     const uint64_t wfull = uint64_t(num_heads) * head_dim * 2u;
     uint32_t       w_per_channel = 0u;
     if (fits(weight_bf16, wfull)) {
@@ -1545,7 +1567,7 @@ Status launch_gdp_gated_rmsnorm(HipStream& stream, DeviceView x_bf16, DeviceView
     hipLaunchKernelGGL(k_nc_gdp_gated_rmsnorm, dim3(gx), dim3(256), 0, native(stream),
                        static_cast<const uint16_t*>(x_bf16.dev_ptr), static_cast<const uint16_t*>(gate_bf16.dev_ptr),
                        static_cast<const uint16_t*>(weight_bf16.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       groups, num_heads, head_dim, eps, w_per_channel);
+                       groups, num_heads, head_dim, eps, w_per_channel, gstride);
     return hip_err(hipGetLastError(), "launch_gdp_gated_rmsnorm");
 }
 

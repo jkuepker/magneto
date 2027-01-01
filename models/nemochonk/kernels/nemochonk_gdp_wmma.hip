@@ -199,7 +199,7 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_wmma(
     const uint16_t* __restrict__ decay, const uint16_t* __restrict__ beta, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* state, uint64_t rec_f32, const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ seq_in, const int32_t* __restrict__ tok_out, uint16_t* __restrict__ out, uint32_t nh,
-    float eps) {
+    float eps, uint32_t dec_stride, uint32_t beta_stride) {
     using Lds                 = GdpLds<kHr>;
     constexpr uint32_t kM     = Lds::kM;
     constexpr uint32_t kMS    = Lds::kMS;
@@ -276,10 +276,11 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_wmma(
                 const float rn = 1.0f / sqrtf(ss + eps);
                 if (is_k) {
                     sm.rk[row] = ok ? rn : 0.0f;
-                    sm.bt[row] = ok ? sigmoid_f(bf2f(beta[th * kHr + rr])) : 0.0f;
-                    float g    = 0.0f;
+                    sm.bt[row] =
+                        ok ? sigmoid_f(bf2f(beta[uint64_t(cu0 + tl) * beta_stride + uint64_t(h) * kHr + rr])) : 0.0f;
+                    float g = 0.0f;
                     if (ok && rr == 0u) {
-                        const float ld = neg_a * softplus_f(bf2f(decay[th]) + dtb);
+                        const float ld = neg_a * softplus_f(bf2f(decay[uint64_t(cu0 + tl) * dec_stride + h]) + dtb);
                         g              = (ld > kMinLogDecay) ? ld : kMinLogDecay;
                     }
                     sm.gs[row] = g;
@@ -634,7 +635,8 @@ static_assert(sizeof(W5PrepLds) <= 32768u, "pass 1 must stay within half of the 
 __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_prep(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ decay,
     const uint16_t* __restrict__ beta, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-    const int32_t* __restrict__ cu_seqlens, float* __restrict__ ws, uint32_t num_seqs, uint32_t nh, float eps) {
+    const int32_t* __restrict__ cu_seqlens, float* __restrict__ ws, uint32_t num_seqs, uint32_t nh, float eps,
+    uint32_t dec_stride, uint32_t beta_stride) {
     __shared__ W5PrepLds sm;
     const uint32_t       h  = blockIdx.y;
     uint32_t             c0 = 0u, n_tok = 0u;
@@ -674,8 +676,9 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_prep(
     if (w == 0u) {
         float g = 0.0f;
         if (lane < n_tok) {
-            const float ld = -expf(a_log[h]) * softplus_f(bf2f(decay[uint64_t(c0 + lane) * nh + h]) + dt_bias[h]);
-            g              = (ld > kMinLogDecay) ? ld : kMinLogDecay;
+            const float ld =
+                -expf(a_log[h]) * softplus_f(bf2f(decay[uint64_t(c0 + lane) * dec_stride + h]) + dt_bias[h]);
+            g = (ld > kMinLogDecay) ? ld : kMinLogDecay;
         }
 #pragma unroll
         for (uint32_t d = 1u; d < kW5Ct; d <<= 1) {  // inclusive scan over the 16 tokens (all 32 lanes shuffle)
@@ -687,7 +690,9 @@ __global__ __launch_bounds__(kThreads, 1) void k_nc_gdp_wy_prep(
     if (tid < kW5M) {
         const uint32_t tl = tid / kW5Hr;
         float          b  = 0.0f;
-        if (tl < n_tok) b = sigmoid_f(bf2f(beta[(uint64_t(c0 + tl) * nh + h) * kW5Hr + (tid - tl * kW5Hr)]));
+        if (tl < n_tok) {
+            b = sigmoid_f(bf2f(beta[uint64_t(c0 + tl) * beta_stride + uint64_t(h) * kW5Hr + (tid - tl * kW5Hr)]));
+        }
         sm.bt[tid] = b;
     }
     gdp_lds_barrier();
@@ -1236,7 +1241,7 @@ Status check_prefill_args(const char* fn, const DeviceView& q, const DeviceView&
                           const DeviceView& dt_bias, const SlotStateView& ssm_state, const DeviceView& cu_seqlens,
                           const DeviceView& seq_state_in, const DeviceView& tok_state_out, const DeviceView& out,
                           uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads, uint32_t num_householder,
-                          float l2_eps) {
+                          float l2_eps, uint32_t dec_stride, uint32_t beta_stride) {
     auto bad = [fn](const char* what) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(fn) + ": " + what);
     };
@@ -1247,13 +1252,18 @@ Status check_prefill_args(const char* fn, const DeviceView& q, const DeviceView&
     if (!fits(cu_seqlens, uint64_t(num_seqs + 1u) * 4u)) return bad("cu_seqlens too small");
     if (!fits(seq_state_in, uint64_t(num_seqs) * 4u)) return bad("seq_state_in too small");
     if (!fits(tok_state_out, uint64_t(num_tokens) * 4u)) return bad("tok_state_out too small");
-    const uint64_t th  = uint64_t(num_tokens) * num_heads;
-    const uint64_t thr = th * num_householder;
+    if (dec_stride < num_heads || beta_stride < num_heads * num_householder) {
+        return bad("decay / beta row stride too small");
+    }
+    const uint64_t th         = uint64_t(num_tokens) * num_heads;
+    const uint64_t thr        = th * num_householder;
+    const uint64_t dec_bytes  = ((uint64_t(num_tokens) - 1u) * dec_stride + num_heads) * 2u;
+    const uint64_t beta_bytes = ((uint64_t(num_tokens) - 1u) * beta_stride + uint64_t(num_heads) * num_householder) * 2u;
     if (!fits(q, th * kDk * 2u)) return bad("q too small");
     if (!fits(k, thr * kDk * 2u)) return bad("k too small");
     if (!fits(v, thr * kDv * 2u)) return bad("v too small");
-    if (!fits(decay, th * 2u)) return bad("decay too small");
-    if (!fits(beta, thr * 2u)) return bad("beta too small");
+    if (!fits(decay, dec_bytes)) return bad("decay too small");
+    if (!fits(beta, beta_bytes)) return bad("beta too small");
     if (!fits(a_log, uint64_t(num_heads) * 4u) || !fits(dt_bias, uint64_t(num_heads) * 4u)) {
         return bad("a_log / dt_bias too small");
     }
@@ -1313,15 +1323,18 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
                                            DeviceView seq_state_in_i32, DeviceView tok_state_out_i32,
                                            DeviceView out_bf16, uint32_t num_tokens, uint32_t num_seqs,
                                            uint32_t num_heads, uint32_t num_householder, uint32_t dk, uint32_t dv,
-                                           float l2_eps) {
+                                           float l2_eps, uint32_t decay_row_stride, uint32_t beta_row_stride) {
     if (num_tokens == 0u) return Status::Ok();
     if (!gdp_householder_prefill_wmma_supported(num_householder, dk, dv)) {
         return Status::Err(ErrorCode::Unsupported,
                            "launch_gdp_householder_prefill_wmma: requires dk == 128, dv == 64, num_householder in [1, 3]");
     }
-    if (Status s = check_prefill_args("launch_gdp_householder_prefill_wmma", q_bf16, k_bf16, v_bf16, decay_bf16, beta_bf16,
-                                      a_log_f32, dt_bias_f32, ssm_state, cu_seqlens_i32, seq_state_in_i32,
-                                      tok_state_out_i32, out_bf16, num_tokens, num_seqs, num_heads, num_householder, l2_eps);
+    const uint32_t dec_stride = decay_row_stride == 0u ? num_heads : decay_row_stride;
+    const uint32_t b_stride   = beta_row_stride == 0u ? (num_heads * num_householder) : beta_row_stride;
+    if (Status s = check_prefill_args("launch_gdp_householder_prefill_wmma", q_bf16, k_bf16, v_bf16, decay_bf16,
+                                      beta_bf16, a_log_f32, dt_bias_f32, ssm_state, cu_seqlens_i32, seq_state_in_i32,
+                                      tok_state_out_i32, out_bf16, num_tokens, num_seqs, num_heads, num_householder,
+                                      l2_eps, dec_stride, b_stride);
         !s.ok()) {
         return s;
     }
@@ -1337,7 +1350,7 @@ Status launch_gdp_householder_prefill_wmma(HipStream& stream, DeviceView q_bf16,
                        ssm_state.stride_bytes / 4u, static_cast<const int32_t*>(cu_seqlens_i32.dev_ptr),                 \
                        static_cast<const int32_t*>(seq_state_in_i32.dev_ptr),                                            \
                        static_cast<const int32_t*>(tok_state_out_i32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr), \
-                       num_heads, l2_eps)
+                       num_heads, l2_eps, dec_stride, b_stride)
     if (num_householder == 1u) {
         NC_GDP_WY_LAUNCH(1u);
     } else if (num_householder == 2u) {
@@ -1380,7 +1393,8 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
                                      DeviceView dt_bias_f32, SlotStateView ssm_state, DeviceView cu_seqlens_i32,
                                      DeviceView seq_state_in_i32, DeviceView tok_state_out_i32, DeviceView out_bf16,
                                      DeviceView workspace, uint32_t num_tokens, uint32_t num_seqs, uint32_t num_heads,
-                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps) {
+                                     uint32_t num_householder, uint32_t dk, uint32_t dv, float l2_eps,
+                                     uint32_t decay_row_stride, uint32_t beta_row_stride) {
     constexpr const char* kFn = "launch_nc_gdp_prefill_wmma_w5";
     if (num_tokens == 0u) return Status::Ok();
     if (!nc_gdp_wmma_w5_enabled()) {
@@ -1390,9 +1404,11 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
         return Status::Err(ErrorCode::Unsupported,
                            std::string(kFn) + ": requires dk == 128, dv == 64, num_householder == 3");
     }
-    if (Status s = check_prefill_args(kFn, q_bf16, k_bf16, v_bf16, decay_bf16, beta_bf16, a_log_f32, dt_bias_f32, ssm_state,
-                                      cu_seqlens_i32, seq_state_in_i32, tok_state_out_i32, out_bf16, num_tokens, num_seqs,
-                                      num_heads, num_householder, l2_eps);
+    const uint32_t dec_stride = decay_row_stride == 0u ? num_heads : decay_row_stride;
+    const uint32_t b_stride   = beta_row_stride == 0u ? (num_heads * num_householder) : beta_row_stride;
+    if (Status s = check_prefill_args(kFn, q_bf16, k_bf16, v_bf16, decay_bf16, beta_bf16, a_log_f32, dt_bias_f32,
+                                      ssm_state, cu_seqlens_i32, seq_state_in_i32, tok_state_out_i32, out_bf16,
+                                      num_tokens, num_seqs, num_heads, num_householder, l2_eps, dec_stride, b_stride);
         !s.ok()) {
         return s;
     }
@@ -1417,7 +1433,7 @@ Status launch_nc_gdp_prefill_wmma_w5(HipStream& stream, DeviceView q_bf16, Devic
     hipLaunchKernelGGL(k_nc_gdp_wy_prep, dim3(gx1, num_heads), dim3(kThreads), 0, st, q, k,
                        static_cast<const uint16_t*>(decay_bf16.dev_ptr), static_cast<const uint16_t*>(beta_bf16.dev_ptr),
                        static_cast<const float*>(a_log_f32.dev_ptr), static_cast<const float*>(dt_bias_f32.dev_ptr), cu, ws,
-                       num_seqs, num_heads, l2_eps);
+                       num_seqs, num_heads, l2_eps, dec_stride, b_stride);
     if (Status s = hip_err(hipGetLastError(), "launch_nc_gdp_prefill_wmma_w5 (prep)"); !s.ok()) return s;
     const auto*    vp   = static_cast<const uint16_t*>(v_bf16.dev_ptr);
     const auto*    wsp  = static_cast<const float*>(ws);

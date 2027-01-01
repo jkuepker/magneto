@@ -57,6 +57,7 @@ constexpr uint32_t kIdxWmmaBK      = 64u;   // [NC-W10] WMMA indexer keys per bl
 constexpr uint32_t kIdxWmmaMaxD    = 128u;  // [NC-W10] WMMA indexer max head dim
 constexpr uint32_t kIdxWmmaStride  = kIdxWmmaMaxD + 8u;  // padded BF16 row stride (272 B)
 constexpr uint32_t kIdxWmmaThreads = 256u;  // [NC-W10] 8 waves = 2 Q-tiles x 4 K-tiles
+constexpr uint32_t kIdxHoistKSteps = 4u;    // [R3] 4 x 64 = 256 keys per CTA with all H=4 Q heads hoisted in LDS
 constexpr uint32_t kNoRow    = 0xFFFFFFFFu;
 constexpr float    kNeg      = -1.0e30f;  // finite "minus infinity"
 constexpr float    kNegHalf  = -1.0e29f;
@@ -400,20 +401,23 @@ __global__ __launch_bounds__(kDThreads, 1) void k_nc_mqa_dense_wmma(
 }
 
 // =====================================================================================================================
-// Sparse prefill: one token x 8 heads per block (heads = rows 0..7 of a 16-row tile), 32 gathered keys per tile.
-// Waves: sub = w >> 2 (keys 0..15 | 16..31) x wg = w & 3 (64-dim slice of q . k) for S^T; all 8 waves split O^T over d
-// (32 dims / wave). Every wave reduces the 4 slices of S^T in the same fixed order -> identical softmax in every wave.
+// Sparse prefill: one token x kHeadGroup (8 or 16) heads per block (heads = rows 0..kHeadGroup-1 of a 16-row WMMA tile),
+// 32 gathered keys per tile. Waves: sub = w >> 2 (keys 0..15 | 16..31) x wg = w & 3 (64-dim slice of q . k) for S^T;
+// all 8 waves split O^T over d (32 dims / wave). Every wave reduces the 4 slices of S^T in the same fixed order ->
+// identical softmax in every wave. [R3] kHeadGroup = 16 uses lanes qr = 8..15 (0 extra VGPRs, 45.25 KiB LDS <= 64 KiB,
+// 2x fewer CTAs / scattered K,V gathers / WMMAs, 0-bit identical to kHeadGroup = 8).
 // =====================================================================================================================
-template <bool kFp8>
+template <bool kFp8, uint32_t kHeadGroup>
 __global__ __launch_bounds__(kThreads) void k_nc_mqa_sparse_wmma(
     const uint16_t* __restrict__ q, const void* __restrict__ k_slab, const void* __restrict__ v_slab,
     const float* __restrict__ k_scale, const float* __restrict__ v_scale, const int32_t* __restrict__ page_table,
     const int32_t* __restrict__ tok_slot, const int32_t* __restrict__ tok_pos, const int32_t* __restrict__ topk_pos,
     uint16_t* __restrict__ out, uint32_t T, uint32_t maxp, uint32_t ptok, uint32_t Hq, uint32_t topk,
     float attn_scale, uint32_t num_pages, uint32_t num_slots) {
+    static_assert(kHeadGroup == 8u || kHeadGroup == 16u, "sparse MQA head group must be 8 or 16");
     __shared__ __attribute__((aligned(16))) uint16_t s_k[kBK * kKStride];
     __shared__ __attribute__((aligned(16))) uint16_t s_vt[kHd * kVStride];
-    __shared__ float    s_part[2][4][kHG][16];
+    __shared__ float    s_part[2][4][kHeadGroup][16];
     __shared__ uint32_t s_row[2][kBK];
     __shared__ float    s_ks[2][kBK];
     __shared__ float    s_vs[2][kBK];
@@ -432,8 +436,8 @@ __global__ __launch_bounds__(kThreads) void k_nc_mqa_sparse_wmma(
     const uint32_t wg   = w & 3u;
     const uint32_t qr   = lane & 15u;
     const uint32_t hh   = lane >> 4;
-    const bool     q_in = qr < kHG;
-    const uint32_t h0   = blockIdx.y * kHG;
+    const bool     q_in = (kHeadGroup == 16u) ? true : (qr < kHeadGroup);
+    const uint32_t h0   = blockIdx.y * kHeadGroup;
 
     uint4           q_reg[4];
     const uint16_t* qbase = q + (uint64_t(t) * Hq + h0 + (q_in ? qr : 0u)) * kHd + wg * 64u;
@@ -979,6 +983,162 @@ __global__ __launch_bounds__(kIdxWmmaThreads, 2) void k_nc_idx_scores_wmma(
 }
 
 // =====================================================================================================================
+// [R3] Q-Hoisted BF16 WMMA Lightning Indexer scoring (H == 4, D == 128):
+// Hoists all 4 Q heads [4][32][136] (34,816 B) into LDS ONCE per CTA before looping over kIdxHoistKSteps = 4
+// consecutive 64-key tiles (256 keys/CTA): 4x fewer Q HBM loads, 0 barriers between the 4 heads (2 barriers per
+// 64-key tile vs 9), 53.3 KiB LDS <= 64 KiB, ~36 VGPRs (PRIV=0), 0-bit identical scores to k_nc_idx_scores_wmma.
+// =====================================================================================================================
+template <bool kFp8>
+__global__ __launch_bounds__(kIdxWmmaThreads, 1) void k_nc_idx_scores_wmma_qhoist(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ wq, const void* __restrict__ ik_slab,
+    const float* __restrict__ ik_scale, const int32_t* __restrict__ page_table, const int32_t* __restrict__ tok_slot,
+    const int32_t* __restrict__ tok_pos, float* __restrict__ scratch, uint32_t T, uint32_t stride, uint32_t maxp,
+    uint32_t ptok, uint32_t topk, float ws, uint32_t num_pages, uint32_t num_slots) {
+    constexpr uint32_t kH  = 4u;
+    constexpr uint32_t kD  = 128u;
+    constexpr uint32_t kD8 = kD >> 3;  // 16
+    __shared__ __attribute__((aligned(16))) uint16_t s_k[kIdxWmmaBK * kIdxWmmaStride];
+    __shared__ __attribute__((aligned(16))) uint16_t s_q[kH][kIdxWmmaBQ * kIdxWmmaStride];
+    __shared__ uint32_t s_row[2][kIdxWmmaBK];
+    __shared__ float    s_ks[2][kIdxWmmaBK];
+    __shared__ uint32_t s_L[kIdxWmmaBQ];
+
+    const uint32_t tq0     = blockIdx.x * kIdxWmmaBQ;
+    const uint32_t j0_base = blockIdx.y * (kIdxWmmaBK * kIdxHoistKSteps);
+    if (tq0 >= T || j0_base >= stride) return;  // block-uniform, before any barrier
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t w    = tid >> 5;
+    const uint32_t mq   = w >> 2;
+    const uint32_t kj   = w & 3u;
+    const uint32_t r16  = lane & 15u;
+    const uint32_t hh   = lane >> 4;
+
+    const uint32_t t  = tq0 + lane;
+    const bool     in = t < T;
+    const int32_t  sl = in ? tok_slot[t] : -1;
+    const int32_t  ps = in ? tok_pos[t] : -1;
+    uint32_t       L  = 0u;
+    if (in && ps >= 0 && sl >= 0 && uint32_t(sl) < num_slots) {
+        const uint32_t l = uint32_t(ps) + 1u;
+        L                = l < stride ? l : stride;
+    }
+    const bool     elig      = (L > topk) && (j0_base < L);
+    const uint32_t elig_mask = static_cast<uint32_t>(__ballot(elig));
+    if (elig_mask == 0u) return;  // block-uniform
+
+    if (tid < kIdxWmmaBQ) s_L[tid] = L;
+
+    // Hoist all H = 4 heads of Q for this 32-query tile into LDS ONCE (coalesced sequential uint4 loads).
+#pragma unroll 1
+    for (uint32_t idx = tid; idx < kH * kIdxWmmaBQ * kD8; idx += kIdxWmmaThreads) {
+        const uint32_t c  = idx & (kD8 - 1u);
+        const uint32_t qh = idx >> 4;
+        const uint32_t h  = qh & 3u;
+        const uint32_t qq = qh >> 2;
+        const bool     ok = ((elig_mask >> qq) & 1u) != 0u;
+        const uint4    u  = ok ? *reinterpret_cast<const uint4*>(q + ((uint64_t(tq0 + qq) * kH + h) * kD + c * 8u))
+                               : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&s_q[h][qq * kIdxWmmaStride + c * 8u]) = u;
+    }
+
+    const uint32_t ql   = mq * 16u + r16;
+    uint32_t       done = 0u;
+    while ((elig_mask & ~done) != 0u) {
+        const uint32_t r0       = uint32_t(__builtin_ctz(elig_mask & ~done));
+        const int32_t  gslot    = __shfl(sl, static_cast<int>(r0), 32);
+        const bool     ing_lane = elig && (sl == gslot);
+        const uint32_t grp      = static_cast<uint32_t>(__ballot(ing_lane));
+        uint32_t       Lmax     = ing_lane ? L : 0u;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) Lmax = max(Lmax, __shfl_xor(Lmax, off, 32));
+        const uint32_t lim      = Lmax < stride ? Lmax : stride;
+        const bool     q_active = ((grp >> ql) & 1u) != 0u;
+
+        auto fill_row = [&](uint32_t j0, uint32_t b) {
+            if (tid < kIdxWmmaBK) {
+                const uint32_t j   = j0 + tid;
+                const uint32_t row = (j < Lmax) ? kv_row(page_table, maxp, uint32_t(gslot), j, ptok, num_pages) : kNoRow;
+                s_row[b][tid]      = row;
+                if constexpr (kFp8) s_ks[b][tid] = (row != kNoRow) ? ik_scale[row] : 0.0f;
+            }
+        };
+        fill_row(j0_base, 0u);
+        mqa_lds_barrier();  // s_q, s_L, s_row[0], s_ks[0] visible
+
+        for (uint32_t kt = 0u; kt < kIdxHoistKSteps; ++kt) {
+            const uint32_t j0 = j0_base + kt * kIdxWmmaBK;
+            if (j0 >= lim) break;  // block-uniform
+            const uint32_t b = kt & 1u;
+
+            // Stage K [64][128] for this 64-key tile.
+#pragma unroll 1
+            for (uint32_t idx = tid; idx < kIdxWmmaBK * kD8; idx += kIdxWmmaThreads) {
+                const uint32_t r = idx >> 4;
+                const uint32_t c = idx & (kD8 - 1u);
+                *reinterpret_cast<uint4*>(&s_k[r * kIdxWmmaStride + c * 8u]) =
+                    ik_load8<kFp8>(ik_slab, s_row[b][r], c, kD);
+            }
+            mqa_lds_barrier();  // s_k visible; readers of s_row[b^1] finished before previous trailing barrier
+
+            if (kt + 1u < kIdxHoistKSteps && j0 + kIdxWmmaBK < lim) {
+                fill_row(j0 + kIdxWmmaBK, b ^ 1u);
+            }
+
+            v8f32 score;
+#pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) score[v] = 0.0f;
+
+            const uint16_t* krow = &s_k[(kj * 16u + r16) * kIdxWmmaStride];
+#pragma unroll 1
+            for (uint32_t h = 0u; h < kH; ++h) {
+                v8f32 acc;
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) acc[v] = 0.0f;
+                const uint16_t* qrow = &s_q[h][ql * kIdxWmmaStride];
+#pragma unroll 1
+                for (uint32_t d0 = 0u; d0 < kD; d0 += 16u) {
+                    const uint4 ka = *reinterpret_cast<const uint4*>(krow + d0 + hh * 8u);
+                    const uint4 qb = *reinterpret_cast<const uint4*>(qrow + d0 + hh * 8u);
+                    acc            = wmma_bf16(u4_bf(ka), u4_bf(qb), acc);
+                }
+                const float wh = q_active ? (kernels::bf2f(wq[uint64_t(tq0 + ql) * kH + h]) * ws) : 0.0f;
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) {
+                    const uint32_t jl = kj * 16u + hh * 8u + v;
+                    const float    dv = kFp8 ? (acc[v] * s_ks[b][jl]) : acc[v];
+                    score[v]          = score[v] + wh * fmaxf(0.0f, dv);
+                }
+            }
+
+            if (q_active) {
+                const uint32_t Lq   = s_L[ql];
+                const uint32_t jl0  = kj * 16u + hh * 8u;
+                const uint32_t jb   = j0 + jl0;
+                const float    ninf = __uint_as_float(0xFF800000u);
+#pragma unroll
+                for (uint32_t v = 0u; v < 8u; ++v) {
+                    if (s_row[b][jl0 + v] == kNoRow) score[v] = ninf;
+                }
+                float* dst = scratch + uint64_t(tq0 + ql) * stride + jb;
+                if (jb + 8u <= Lq && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+                    *reinterpret_cast<float4*>(dst)      = make_float4(score[0], score[1], score[2], score[3]);
+                    *reinterpret_cast<float4*>(dst + 4u) = make_float4(score[4], score[5], score[6], score[7]);
+                } else {
+#pragma unroll
+                    for (uint32_t v = 0u; v < 8u; ++v) {
+                        if (jb + v < Lq) dst[v] = score[v];
+                    }
+                }
+            }
+            mqa_lds_barrier();  // s_k / s_row[b] reads done; prefetched s_row[b^1] visible
+        }
+        done |= grp;
+    }
+}
+
+// =====================================================================================================================
 // Host helpers
 // =====================================================================================================================
 Status mqa_hip(hipError_t err, const char* op) {
@@ -1019,6 +1179,7 @@ uint32_t mqa_num_pages(const DeviceView& slab, const DeviceView* scale, uint32_t
 
 std::atomic<int> g_nc_w10_mqa_grouped_override{-1};
 std::atomic<int> g_nc_w10_idx_wmma_override{-1};
+std::atomic<int> g_nc_r3_mqa_hg16_override{-1};
 
 template <bool kFp8>
 Status mqa_launch(hipStream_t st, bool sparse, bool grouped_sparse, uint32_t T, uint32_t Hq, const DeviceView& q,
@@ -1049,10 +1210,19 @@ Status mqa_launch(hipStream_t st, bool sparse, bool grouped_sparse, uint32_t T, 
                            num_slots);
         return mqa_hip(hipGetLastError(), "launch_dsa_mqa_prefill_wmma(sparse_grouped)");
     }
+    if ((Hq % 16u) == 0u && nc_r3_mqa_hg16_enabled()) {
+        const uint32_t gys = Hq / 16u;
+        const uint32_t gxs = kernels::avoid_2048_wave_stall(T, gys, kThreads);
+        if (uint64_t(gxs) > kMaxGridX) return mqa_bad("sparse grid too large");
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_mqa_sparse_wmma<kFp8, 16u>), dim3(gxs, gys), dim3(kThreads), 0, st, qp,
+                           kp, vp, ksp, vsp, ptp, slp, psp, tkp, op, T, maxp, ptok, Hq, topk, scale, num_pages,
+                           num_slots);
+        return mqa_hip(hipGetLastError(), "launch_dsa_mqa_prefill_wmma(sparse_hg16)");
+    }
     const uint32_t gxs = kernels::avoid_2048_wave_stall(T, gy, kThreads);
     if (uint64_t(gxs) > kMaxGridX) return mqa_bad("sparse grid too large");
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_mqa_sparse_wmma<kFp8>), dim3(gxs, gy), dim3(kThreads), 0, st, qp, kp, vp, ksp,
-                       vsp, ptp, slp, psp, tkp, op, T, maxp, ptok, Hq, topk, scale, num_pages, num_slots);
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_mqa_sparse_wmma<kFp8, 8u>), dim3(gxs, gy), dim3(kThreads), 0, st, qp, kp,
+                       vp, ksp, vsp, ptp, slp, psp, tkp, op, T, maxp, ptok, Hq, topk, scale, num_pages, num_slots);
     return mqa_hip(hipGetLastError(), "launch_dsa_mqa_prefill_wmma(sparse)");
 }
 
@@ -1091,6 +1261,21 @@ bool nc_w10_idx_wmma_enabled() noexcept {
 
 void nc_set_w10_idx_wmma_override_for_test(int mode) noexcept {
     g_nc_w10_idx_wmma_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool nc_r3_mqa_hg16_enabled() noexcept {
+    const int ov = g_nc_r3_mqa_hg16_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NO_NC_R3_MQA_HG16");
+        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                  std::string_view(e) == "on"));
+    }();
+    return on;
+}
+
+void nc_set_r3_mqa_hg16_override_for_test(int mode) noexcept {
+    g_nc_r3_mqa_hg16_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 Status launch_dsa_mqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceView k_slab, DeviceView v_slab,
@@ -1185,8 +1370,6 @@ Status launch_dsa_indexer_scores_wmma(HipStream& stream, DeviceView q_idx_bf16, 
         return Status::Err(ErrorCode::InvalidArgument,
                            std::string(fn) + ": alignment (q_idx 16 B, idx_k 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
     }
-    const uint32_t    gx  = kernels::avoid_2048_wave_stall(static_cast<uint32_t>(qtiles), static_cast<uint32_t>(ktiles),
-                                                           kIdxWmmaThreads);
     const hipStream_t st  = static_cast<hipStream_t>(stream.native_handle());
     const auto*       qp  = static_cast<const uint16_t*>(q_idx_bf16.dev_ptr);
     const auto*       wp  = static_cast<const uint16_t*>(w_idx_bf16.dev_ptr);
@@ -1195,6 +1378,26 @@ Status launch_dsa_indexer_scores_wmma(HipStream& stream, DeviceView q_idx_bf16, 
     const auto*       slp = static_cast<const int32_t*>(tok_slot_i32.dev_ptr);
     const auto*       psp = static_cast<const int32_t*>(tok_pos_i32.dev_ptr);
     auto*             sop = static_cast<float*>(scores_scratch_f32.dev_ptr);
+    if (idx_n_heads == 4u && idx_head_dim == 128u && nc_r3_mqa_hg16_enabled()) {
+        const uint64_t hktiles = (uint64_t(scores_stride) + kIdxWmmaBK * kIdxHoistKSteps - 1u) /
+                                 (kIdxWmmaBK * kIdxHoistKSteps);
+        const uint32_t hgx     = kernels::avoid_2048_wave_stall(static_cast<uint32_t>(qtiles),
+                                                                static_cast<uint32_t>(hktiles), kIdxWmmaThreads);
+        if (fp8) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_idx_scores_wmma_qhoist<true>),
+                               dim3(hgx, static_cast<uint32_t>(hktiles)), dim3(kIdxWmmaThreads), 0, st, qp, wp,
+                               idx_k_slab.dev_ptr, ksp, ptp, slp, psp, sop, num_tokens, scores_stride,
+                               max_pages_per_slot, page_tokens, topk, weights_scale, num_pages, num_slots);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_idx_scores_wmma_qhoist<false>),
+                               dim3(hgx, static_cast<uint32_t>(hktiles)), dim3(kIdxWmmaThreads), 0, st, qp, wp,
+                               idx_k_slab.dev_ptr, ksp, ptp, slp, psp, sop, num_tokens, scores_stride,
+                               max_pages_per_slot, page_tokens, topk, weights_scale, num_pages, num_slots);
+        }
+        return mqa_hip(hipGetLastError(), "launch_dsa_indexer_scores_wmma(qhoist)");
+    }
+    const uint32_t gx = kernels::avoid_2048_wave_stall(static_cast<uint32_t>(qtiles), static_cast<uint32_t>(ktiles),
+                                                       kIdxWmmaThreads);
     if (fp8) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_idx_scores_wmma<true>), dim3(gx, static_cast<uint32_t>(ktiles)),
                            dim3(kIdxWmmaThreads), 0, st, qp, wp, idx_k_slab.dev_ptr, ksp, ptp, slp, psp, sop,

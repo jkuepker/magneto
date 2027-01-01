@@ -162,35 +162,38 @@ inline Status pack_qkv(HipStream& st, const DeviceView& q, const DeviceView& k, 
 inline Status gdp_householder(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
                               const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
                               const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out, uint32_t nh,
-                              uint32_t hr) {
+                              uint32_t hr, uint32_t dec_stride = 0u, uint32_t beta_stride = 0u) {
     return launch_gdp_householder_step(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
                                        d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, d.num_tokens, d.num_seqs, nh,
-                                       hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+                                       hr, kNcGdpDk, kNcGdpDv, kNcL2Eps, dec_stride, beta_stride);
 }
 
 // [NC-W4] chunked WY prefill on BF16 WMMA: drop-in for gdp_householder (same contract, prefill gates).
 inline Status gdp_householder_wmma(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
                                    const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
                                    const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out, uint32_t nh,
-                                   uint32_t hr) {
+                                   uint32_t hr, uint32_t dec_stride = 0u, uint32_t beta_stride = 0u) {
     return launch_gdp_householder_prefill_wmma(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
                                                d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, d.num_tokens,
-                                               d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+                                               d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps, dec_stride,
+                                               beta_stride);
 }
 
 // [NC-W5] 2-pass chunk-parallel WY prefill on BF16 WMMA (drop-in for gdp_householder; needs scratch workspace).
 inline Status gdp_householder_wmma_w5(HipStream& st, const DeviceView& q, const DeviceView& k, const DeviceView& v,
                                       const DeviceView& decay, const DeviceView& beta, const NcBlockViews& b,
                                       const NcRecordView& ss, const NcStepDesc& d, const DeviceView& out,
-                                      const DeviceView& workspace, uint32_t nh, uint32_t hr) {
+                                      const DeviceView& workspace, uint32_t nh, uint32_t hr,
+                                      uint32_t dec_stride = 0u, uint32_t beta_stride = 0u) {
     return launch_nc_gdp_prefill_wmma_w5(st, q, k, v, decay, beta, b.gdp_A_log, b.gdp_dt_bias, slot_state(ss),
                                          d.cu_seqlens, d.seq_state_in, d.tok_state_out, out, workspace, d.num_tokens,
-                                         d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps);
+                                         d.num_seqs, nh, hr, kNcGdpDk, kNcGdpDv, kNcL2Eps, dec_stride, beta_stride);
 }
 
 inline Status gdp_gated_rmsnorm(HipStream& st, const DeviceView& o, const DeviceView& gate, const DeviceView& w,
-                                const DeviceView& out, uint32_t T, uint32_t nh, uint32_t hd, float eps) {
-    return launch_gdp_gated_rmsnorm(st, o, gate, w, out, T, nh, hd, eps);
+                                const DeviceView& out, uint32_t T, uint32_t nh, uint32_t hd, float eps,
+                                uint32_t gate_stride = 0u) {
+    return launch_gdp_gated_rmsnorm(st, o, gate, w, out, T, nh, hd, eps, gate_stride);
 }
 
 inline Status clamped_relu2(HipStream& st, const DeviceView& x, const DeviceView& out, uint64_t n, float c) {
@@ -256,10 +259,10 @@ inline Status dsa_kv_cache_write(HipStream& st, const DeviceView& k, const Devic
 
 inline Status gdp_conv1d_silu_split(HipStream& st, const DeviceView& qkv, const NcBlockViews& b, const NcRecordView& cs,
                                     const NcStepDesc& d, const DeviceView& q, const DeviceView& k, const DeviceView& v,
-                                    uint32_t qd, uint32_t kd, uint32_t vd, uint32_t K) {
+                                    uint32_t qd, uint32_t kd, uint32_t vd, uint32_t K, uint32_t in_stride = 0u) {
     return launch_gdp_conv1d_silu_split(st, qkv, b.gdp_q_conv, b.gdp_k_conv, b.gdp_v_conv, q, k, v, slot_state(cs),
                                         d.cu_seqlens, d.seq_state_in, d.tok_state_out, d.num_tokens, d.num_seqs, qd,
-                                        kd, vd, K);
+                                        kd, vd, K, in_stride);
 }
 
 // Rows [r0, r0 + n) of the step (q_idx / w_idx / tok_slot / tok_pos / out_topk_pos are row-sliced by the caller).
@@ -1020,7 +1023,7 @@ struct NemoChonkGraph::Workspace {
     DeviceView blob;                                                  // I32 step descriptor (fixed address)
     DeviceView x_embed, streams, xn, sc, xf, mix_out, ffn_out, shared_out, routed;
     DeviceView mixmoe;                                                // [mp * latent | mp * dim] (mix_out = tail)
-    DeviceView qkv, gq, gk, gv, gate, dec, beta, o, y;                // GDP
+    DeviceView qkv, qkvg, gq, gk, gv, gate, dec, beta, db, o, y;      // GDP
     DeviceView dq, dk, dv, qi_in, qi, ki_raw, ki, wi, topk_pos, scores, attn_o;   // DSA
     DeviceView ffn_h, ffn_a;                                          // dense FFN hidden
     DeviceView shared_h, shared_a;                                    // MoE shared-expert hidden (may alias ffn_h/ffn_a)
@@ -1154,8 +1157,11 @@ struct NemoChonkGraph::Impl {
     // ---- Round 2 (latched ONCE at create(); MAGNETO_NO_NC_R2_*=1 rolls back) ----
     bool mtp_kv_graph_r2 = true;    // !MAGNETO_NO_NC_R2_CAL_GATE: KV-only MTP catch-ups of T <= 16 rows run as HipGraphs
     bool pf_overlap_r2   = true;    // !MAGNETO_NO_NC_R2_PF_OVERLAP: prefill MoE AllReduces on the auxiliary stream
+    // ---- Round 3 (latched ONCE at create(); MAGNETO_NO_NC_R3_*=1 rolls back) ----
+    bool gdp_concat_r3    = true;   // !MAGNETO_NO_NC_R3_GDP_CONCAT: [wq|wk|wv|wo_gate] FP8 + [w_decay|w_beta] BF16 concat
+    bool shared_ar_ovl_r3 = true;   // !MAGNETO_NO_NC_R3_SHARED_AR_OVL: overlap MoE shared_out AR on aux_stream
     struct PfOverlapEvents {
-        std::unique_ptr<HipEvent> mix_in, mix_out, y_in, y_out;   // partial ready (main) / reduced (aux)
+        std::unique_ptr<HipEvent> mix_in, mix_out, y_in, y_out, sh_in, sh_out;  // partial ready (main) / reduced (aux)
     };
     std::array<PfOverlapEvents, kNcMaxTpRanks> pf_ev{};           // empty unless init_overlap() succeeded on both ranks
     uint64_t pf_overlap_blocks = 0;
@@ -1512,9 +1518,9 @@ struct NemoChonkGraph::Impl {
         const uint32_t dim = d().dim, lat = d().expert_latent_dim;
         for (uint32_t r = 0; r < tp(); ++r) {
             const Workspace& w = ws[r];
-            if (pf_ev[r].y_out == nullptr || stream(r).is_capturing()) return false;
+            if (pf_ev[r].y_out == nullptr || pf_ev[r].sh_out == nullptr || stream(r).is_capturing()) return false;
             if (w.ar.copy_stream != nullptr && w.ar.copy_stream->native_handle() == aux_stream(r).native_handle()) return false;
-            if (!aligned16(w.mix_out) || !aligned16(moe_y_at(r, T)) ||
+            if (!aligned16(w.mix_out) || !aligned16(w.shared_out) || !aligned16(moe_y_at(r, T)) ||
                 !nc_p2p_bulk_bf16_supported(aux_stream(r), w.ar, T, dim) ||
                 !nc_p2p_bulk_bf16_supported(aux_stream(r), w.ar, T, lat)) {
                 return false;
@@ -1976,16 +1982,22 @@ Status NemoChonkGraph::Impl::init_workspace() {
             }
             // GDP mixer (never runs in MTP)
             if (has_gdp) {
-                uint64_t off = 0u;
-                w.qkv        = carve(off, uint64_t(mp) * C * kBf16);
-                w.gq         = carve(off, uint64_t(mp) * qd * kBf16);
-                w.gk         = carve(off, uint64_t(mp) * kd * kBf16);
-                w.gv         = carve(off, uint64_t(mp) * vd * kBf16);
-                w.gate       = carve(off, uint64_t(mp) * odim * kBf16);
-                w.dec        = carve(off, uint64_t(mp) * nh * kBf16);
-                w.beta       = carve(off, uint64_t(mp) * nh * hr * kBf16);
-                w.o          = carve(off, uint64_t(mp) * odim * kBf16);
-                w.y          = carve(off, uint64_t(mp) * odim * kBf16);
+                uint64_t       off    = 0u;
+                const uint64_t qkv_b  = align256(uint64_t(mp) * C * kBf16);
+                const uint64_t gate_b = align256(uint64_t(mp) * odim * kBf16);
+                w.qkvg                = w.scratch_slab.slice(off, qkv_b + gate_b);
+                w.qkv                 = carve(off, uint64_t(mp) * C * kBf16);
+                w.gate                = carve(off, uint64_t(mp) * odim * kBf16);
+                w.gq                  = carve(off, uint64_t(mp) * qd * kBf16);
+                w.gk                  = carve(off, uint64_t(mp) * kd * kBf16);
+                w.gv                  = carve(off, uint64_t(mp) * vd * kBf16);
+                const uint64_t dec_b  = align256(uint64_t(mp) * nh * kBf16);
+                const uint64_t beta_b = align256(uint64_t(mp) * nh * hr * kBf16);
+                w.db                  = w.scratch_slab.slice(off, dec_b + beta_b);
+                w.dec                 = carve(off, uint64_t(mp) * nh * kBf16);
+                w.beta                = carve(off, uint64_t(mp) * nh * hr * kBf16);
+                w.o                   = carve(off, uint64_t(mp) * odim * kBf16);
+                w.y                   = carve(off, uint64_t(mp) * odim * kBf16);
             }
             // DSA mixer (trunk + MTP; sits past mtp_h1 / mtp_x0)
             if (has_dsa || mtp_on) {
@@ -2128,7 +2140,9 @@ Status NemoChonkGraph::Impl::init_allreduce() {
 void NemoChonkGraph::Impl::init_overlap() {
     if (!pf_overlap_r2 || tp() != 2u || d().num_moe_layers() == 0u) return;
     const Status st = each([&](uint32_t r) {
-        for (std::unique_ptr<HipEvent>* e : {&pf_ev[r].mix_in, &pf_ev[r].mix_out, &pf_ev[r].y_in, &pf_ev[r].y_out}) {
+        for (std::unique_ptr<HipEvent>* e :
+             {&pf_ev[r].mix_in, &pf_ev[r].mix_out, &pf_ev[r].y_in, &pf_ev[r].y_out, &pf_ev[r].sh_in,
+              &pf_ev[r].sh_out}) {
             NC_TRY(stream(r).create_event(false, e));
         }
         return Status::Ok();
@@ -2198,6 +2212,9 @@ Status NemoChonkGraph::Impl::prepin() {
                 add(v.gdp_wo_gate, D.gdp_o_dim_local(t), dim, false, mp, &v.q[kNcLinGdpWoGate]);
                 add(v.gdp_w_decay, D.gdp_heads_local(t), dim, false, mp);
                 add(v.gdp_w_beta, D.gdp_heads_local(t) * D.gdp_householder, dim, false, mp);
+                if (v.gdp_w_db.valid()) {
+                    add(v.gdp_w_db, D.gdp_heads_local(t) * (1u + D.gdp_householder), dim, false, mp);
+                }
                 add(v.gdp_wo, dim, D.gdp_o_dim_local(t), false, mp, &v.q[kNcLinGdpWo]);
             } else {
                 add(v.dsa_wq, D.dsa_heads_local(t) * D.dsa_head_dim, dim, false, mp, &v.q[kNcLinDsaWq]);
@@ -2360,6 +2377,8 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             const NcRecordView  ss = g.pool_->gdp_state(r, b.mixer_ordinal);
             const NcLinW        lq{v.gdp_wq, v.q[kNcLinGdpWq]}, lk{v.gdp_wk, v.q[kNcLinGdpWk]};
             const NcLinW        lv{v.gdp_wv, v.q[kNcLinGdpWv]}, lg{v.gdp_wo_gate, v.q[kNcLinGdpWoGate]};
+            bool use_qkvg = false;
+            bool use_db   = false;
             if (sm) {
                 // ONE grouped GEMV: q | k | v straight into the packed qkv rows (no pack_qkv), gate, decay, beta
                 // (+ MoE router gate and latent down-projection over sc).
@@ -2380,7 +2399,14 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             } else {
                 // Back-to-back projections of xn (nothing writes xn in between): reuse fused FP8 quant if present.
                 const bool xn_hit = fp8x_matches(r, w.xn, T, dim);
-                if (v.gdp_wqkv.valid()) {
+                use_qkvg          = gdp_concat_r3 && !v.gdp_wqkv.valid() && v.gdp_wqkvg_q.valid() &&
+                           fp8_wmma_w5_ok(NcLinW{{}, v.gdp_wqkvg_q}, r, T, C + od, dim, false);
+                use_db = gdp_concat_r3 && v.gdp_w_db.valid() && !exact;
+                if (use_qkvg) {
+                    // [R3] Single concatenated FP8 WMMA [wq|wk|wv|wo_gate] -> w.qkvg [T, C + od] (eliminates 3 GEMMs +
+                    // pack_qkv; 0-bit identical when qd, kd, vd, od % 128 == 0).
+                    NC_TRY(mm(r, w.xn, NcLinW{{}, v.gdp_wqkvg_q}, w.qkvg, T, C + od, dim, false, /*reuse_x=*/xn_hit));
+                } else if (v.gdp_wqkv.valid()) {
                     NC_TRY(gemm(r, w.xn, v.gdp_wqkv, w.qkv, M, C, dim, false));
                     NC_TRY(mm(r, w.xn, lg, w.gate, T, od, dim, false, /*reuse_x=*/xn_hit));
                 } else {
@@ -2390,28 +2416,45 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
                     NC_TRY(mm(r, w.xn, lg, w.gate, T, od, dim, false, /*reuse_x=*/true));
                     NC_TRY(nck::pack_qkv(s, w.gq, w.gk, w.gv, w.qkv, T, qd, kd, vd));
                 }
-                NC_TRY(gemm(r, w.xn, v.gdp_w_decay, w.dec, M, nh, dim, false));
-                NC_TRY(gemm(r, w.xn, v.gdp_w_beta, w.beta, M, nh * hr, dim, false));
+                if (use_db) {
+                    NC_TRY(gemm(r, w.xn, v.gdp_w_db, w.db, M, nh + nh * hr, dim, false));
+                } else {
+                    NC_TRY(gemm(r, w.xn, v.gdp_w_decay, w.dec, M, nh, dim, false));
+                    NC_TRY(gemm(r, w.xn, v.gdp_w_beta, w.beta, M, nh * hr, dim, false));
+                }
             }
-            // conv1d + SiLU writes q / k / v straight into the Householder layouts (no split_qkv copy).
-            NC_TRY(nck::gdp_conv1d_silu_split(s, w.qkv, v, cs, dsc[r], w.gq, w.gk, w.gv, qd, kd, vd, D.gdp_conv_kernel));
+            // conv1d + SiLU writes q / k / v straight into the Householder layouts (no split_qkv copy; reads strided
+            // [q|k|v] directly from w.qkvg when use_qkvg is active).
+            const DeviceView conv_in = use_qkvg ? w.qkvg : w.qkv;
+            const uint32_t   conv_ld = use_qkvg ? (C + od) : 0u;
+            NC_TRY(nck::gdp_conv1d_silu_split(s, conv_in, v, cs, dsc[r], w.gq, w.gk, w.gv, qd, kd, vd,
+                                              D.gdp_conv_kernel, conv_ld));
+            const DeviceView dec_v  = use_db ? w.db : w.dec;
+            const DeviceView beta_v = use_db ? tail(w.db, uint64_t(nh) * kBf16) : w.beta;
+            const uint32_t   db_ld  = use_db ? (nh + nh * hr) : 0u;
             // Prefill (never rows-exact): [NC-W5] 2-pass parallel chunked WY on BF16 WMMA, else [NC-W4] 1-pass,
             // else exact recurrent step (falling back cleanly before enqueuing anything).
             bool wy = false;
             if (gdp_wmma5 && !sm && !exact && w.gdp_wy_ws.valid()) {
                 fp8x[r] = Fp8XKey{};   // gdp_wy_ws may alias x_fp8 via moe_ws
-                const Status gst = nck::gdp_householder_wmma_w5(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o,
-                                                                w.gdp_wy_ws, nh, hr);
+                const Status gst = nck::gdp_householder_wmma_w5(s, w.gq, w.gk, w.gv, dec_v, beta_v, v, ss, dsc[r], w.o,
+                                                                w.gdp_wy_ws, nh, hr, db_ld, db_ld);
                 if (!gst.ok() && gst.code != ErrorCode::InvalidArgument && gst.code != ErrorCode::Unsupported) return gst;
                 wy = gst.ok();
             }
             if (!wy && gdp_wmma && !sm && !exact) {
-                const Status gst = nck::gdp_householder_wmma(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o, nh, hr);
+                const Status gst = nck::gdp_householder_wmma(s, w.gq, w.gk, w.gv, dec_v, beta_v, v, ss, dsc[r], w.o, nh,
+                                                             hr, db_ld, db_ld);
                 if (!gst.ok() && gst.code != ErrorCode::InvalidArgument && gst.code != ErrorCode::Unsupported) return gst;
                 wy = gst.ok();
             }
-            if (!wy) NC_TRY(nck::gdp_householder(s, w.gq, w.gk, w.gv, w.dec, w.beta, v, ss, dsc[r], w.o, nh, hr));
-            NC_TRY(nck::gdp_gated_rmsnorm(s, w.o, w.gate, v.gdp_o_norm, w.y, T, nh, D.gdp_v_head_dim, eps));
+            if (!wy) {
+                NC_TRY(nck::gdp_householder(s, w.gq, w.gk, w.gv, dec_v, beta_v, v, ss, dsc[r], w.o, nh, hr, db_ld,
+                                            db_ld));
+            }
+            const DeviceView gate_v  = use_qkvg ? tail(w.qkvg, uint64_t(C) * kBf16) : w.gate;
+            const uint32_t   gate_ld = use_qkvg ? (C + od) : 0u;
+            NC_TRY(nck::gdp_gated_rmsnorm(s, w.o, gate_v, v.gdp_o_norm, w.y, T, nh, D.gdp_v_head_dim, eps, gate_ld));
             return mm(r, w.y, NcLinW{v.gdp_wo, v.q[kNcLinGdpWo]}, w.mix_out, T, dim, od, false);
         }));
     } else {
@@ -2509,6 +2552,7 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
 
     // ---- 5. FFN ----
     (void)prof_phase(b.ffn == NcFfnKind::Dense ? NcPfPhase::Dense : NcPfPhase::MoeShared);
+    const bool shared_ovl = overlap && shared_ar_ovl_r3;
     if (b.ffn == NcFfnKind::Dense) {
         const uint32_t hl = D.hidden_local(t);
         NC_TRY(each([&](uint32_t r) {
@@ -2525,6 +2569,30 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
             NC_TRY(nck::clamped_relu2(s, w.ffn_h, w.ffn_a, uint64_t(T) * hl, D.tanh_clamp));
             return mm(r, w.ffn_a, l2, w.ffn_out, T, dim, hl, false);
         }));
+    } else if (shared_ovl) {
+        // [R3] Overlap shared_out PCIe AllReduce on aux_stream behind rmsnorm_bf16 + moe_up_proj.
+        // Strict FIFO on aux_stream: mix_out -> moe_y -> shared_out (rank-symmetric, deadlock-free, 0-bit exact).
+        const uint32_t sl = D.shared_hidden_local(t);
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = V(r);
+            HipStream&          s = stream(r);
+            NC_TRY(mm(r, w.xf, NcLinW{v.shared_w1, v.q[kNcLinSharedW1]}, w.shared_h, T, sl, dim, false,
+                      /*reuse_x=*/fp8x_matches(r, w.xf, T, dim)));
+            NC_TRY(nck::clamped_relu2(s, w.shared_h, w.shared_a, uint64_t(T) * sl, D.tanh_clamp));
+            return mm(r, w.shared_a, NcLinW{v.shared_w2, v.q[kNcLinSharedW2]}, w.shared_out, T, dim, sl, false);
+        }));
+        NC_TRY(allreduce_aux({ws[0].shared_out, ws[1].shared_out}, T, dim, &PfOverlapEvents::sh_in,
+                             &PfOverlapEvents::sh_out));
+        NC_TRY(each([&](uint32_t r) {
+            Workspace&          w = ws[r];
+            const NcBlockViews& v = V(r);
+            HipStream&          s = stream(r);
+            NC_TRY(s.wait_event(*pf_ev[r].y_out));
+            NC_TRY(nck::rmsnorm_bf16(s, moe_y_at(r, T), v.moe_expert_norm, w.moe_yn, T, lat, eps));
+            NC_TRY(mm(r, w.moe_yn, NcLinW{v.moe_up_proj, v.q[kNcLinMoeUp]}, w.routed, T, dim, lat, false));
+            return s.wait_event(*pf_ev[r].sh_out);
+        }));
     } else {
         // routed up-projection (replicated) + shared expert on the POST-mixer streams (xf).
         NC_TRY(each([&](uint32_t r) {
@@ -2536,7 +2604,8 @@ Status NemoChonkGraph::Impl::run_block(const NcBlock& b, std::span<const NcStepD
     //      fused with the next consumer's reads (next block's xn [+ sc], or the head readout) ----
     const bool moe = b.ffn == NcFfnKind::Moe;
     (void)prof_phase(NcPfPhase::Residual);
-    return wide_write_ar(moe ? &Workspace::shared_out : &Workspace::ffn_out, T,
+    DeviceView Workspace::*ffn_ar = moe ? (shared_ovl ? nullptr : &Workspace::shared_out) : &Workspace::ffn_out;
+    return wide_write_ar(ffn_ar, T,
                          [&](uint32_t r, NcWideWrite* wr, NcWideRead* rd) -> uint32_t {
                              Workspace&          w = ws[r];
                              const NcBlockViews& v = V(r);
@@ -4057,9 +4126,12 @@ Status NemoChonkGraph::init() {
     impl_->idx_wmma_w10       = nc_w10_idx_wmma_enabled();
     impl_->wide_fp8_w10       = nc_w10_wide_fp8_enabled();
     // Round 2 (latched ONCE at create()).
-    impl_->mtp_kv_graph_r2 = nc_r2_cal_gate_enabled();
-    impl_->pf_overlap_r2   = nc_r2_pf_overlap_enabled();
-    impl_->profile_env     = nc_profile_enabled();
+    impl_->mtp_kv_graph_r2  = nc_r2_cal_gate_enabled();
+    impl_->pf_overlap_r2    = nc_r2_pf_overlap_enabled();
+    // Round 3 (latched ONCE at create()).
+    impl_->gdp_concat_r3    = nc_r3_gdp_concat_enabled();
+    impl_->shared_ar_ovl_r3 = nc_r3_shared_ar_ovl_enabled();
+    impl_->profile_env      = nc_profile_enabled();
     impl_->gemv_on             = opts_.use_gemv;
     impl_->embed_host          = has_host_embed;
     impl_->embed_host_chain_on = nc_w8_embed_host_chain_enabled();
@@ -4289,10 +4361,83 @@ Status NemoChonkGraph::quantize_trunk(std::vector<NemoChonkDeviceWeights>* wv) {
             if (b.mixer == NcMixerKind::Gdp) {
                 const uint32_t qd = D.gdp_q_dim_local(t), kd = D.gdp_k_dim_local(t), vd = D.gdp_v_dim_local(t);
                 const uint32_t od = D.gdp_o_dim_local(t);
-                NC_TRY(quant(v.gdp_wq, bw.slot(S::GdpWq), qd, dm, &v.q[kNcLinGdpWq]));
-                NC_TRY(quant(v.gdp_wk, bw.slot(S::GdpWk), kd, dm, &v.q[kNcLinGdpWk]));
-                NC_TRY(quant(v.gdp_wv, bw.slot(S::GdpWv), vd, dm, &v.q[kNcLinGdpWv]));
-                NC_TRY(quant(v.gdp_wo_gate, bw.slot(S::GdpWoGate), od, dm, &v.q[kNcLinGdpWoGate]));
+                const uint32_t C  = qd + kd + vd;
+                const uint32_t nh = D.gdp_heads_local(t), hr = D.gdp_householder;
+                // [R3] Concatenate [wq|wk|wv|wo_gate] into one FP8 weight + row-scale buffer (0 B net VRAM) and slice
+                // the 4 individual views onto it so decode GEMV and MAGNETO_NO_NC_R3_GDP_CONCAT=1 rollback stay exact.
+                NemoChonkTensor* tq = bw.slot(S::GdpWq);
+                NemoChonkTensor* tk = bw.slot(S::GdpWk);
+                NemoChonkTensor* tv = bw.slot(S::GdpWv);
+                NemoChonkTensor* tg = bw.slot(S::GdpWoGate);
+                const bool can_cat_qkvg =
+                    !v.gdp_wqkv.valid() && dm % 16u == 0u && v.gdp_wq.valid() && tq != nullptr && tq->buf.valid() &&
+                    v.gdp_wq.size == uint64_t(qd) * dm * kBf16 && v.gdp_wk.valid() && tk != nullptr &&
+                    tk->buf.valid() && v.gdp_wk.size == uint64_t(kd) * dm * kBf16 && v.gdp_wv.valid() &&
+                    tv != nullptr && tv->buf.valid() && v.gdp_wv.size == uint64_t(vd) * dm * kBf16 &&
+                    v.gdp_wo_gate.valid() && tg != nullptr && tg->buf.valid() &&
+                    v.gdp_wo_gate.size == uint64_t(od) * dm * kBf16;
+                if (can_cat_qkvg) {
+                    const uint64_t Ntot = uint64_t(C) + od;
+                    const uint64_t qb   = align256(Ntot * dm), sb = align256(Ntot * kF32);
+                    DeviceBuffer   buf;
+                    NC_TRY(dev.alloc_device(qb + sb, &buf));
+                    const DeviceView q_all = buf.view(0, Ntot * dm);
+                    const DeviceView s_all = buf.view(qb, Ntot * kF32);
+                    const uint64_t   o_q = 0u, o_k = qd, o_v = uint64_t(qd) + kd, o_g = C;
+                    NC_TRY(launch_nc_fp8_quantize_rows(st, v.gdp_wq, q_all.slice(o_q * dm, uint64_t(qd) * dm),
+                                                       s_all.slice(o_q * kF32, uint64_t(qd) * kF32), qd, dm));
+                    NC_TRY(launch_nc_fp8_quantize_rows(st, v.gdp_wk, q_all.slice(o_k * dm, uint64_t(kd) * dm),
+                                                       s_all.slice(o_k * kF32, uint64_t(kd) * kF32), kd, dm));
+                    NC_TRY(launch_nc_fp8_quantize_rows(st, v.gdp_wv, q_all.slice(o_v * dm, uint64_t(vd) * dm),
+                                                       s_all.slice(o_v * kF32, uint64_t(vd) * kF32), vd, dm));
+                    NC_TRY(launch_nc_fp8_quantize_rows(st, v.gdp_wo_gate, q_all.slice(o_g * dm, uint64_t(od) * dm),
+                                                       s_all.slice(o_g * kF32, uint64_t(od) * kF32), od, dm));
+                    NC_TRY(st.synchronize());
+                    if (r == 0u) {
+                        fp8_bytes_ += buf.size();
+                        bf16_freed_ += tq->buf.size() + tk->buf.size() + tv->buf.size() + tg->buf.size();
+                    }
+                    tq->buf.reset();
+                    tk->buf.reset();
+                    tv->buf.reset();
+                    tg->buf.reset();
+                    v.gdp_wq = v.gdp_wk = v.gdp_wv = v.gdp_wo_gate = DeviceView{};
+                    v.gdp_wqkvg_q       = NcQuantView{q_all, s_all};
+                    v.q[kNcLinGdpWq]    = NcQuantView{q_all.slice(o_q * dm, uint64_t(qd) * dm),
+                                                      s_all.slice(o_q * kF32, uint64_t(qd) * kF32)};
+                    v.q[kNcLinGdpWk]    = NcQuantView{q_all.slice(o_k * dm, uint64_t(kd) * dm),
+                                                      s_all.slice(o_k * kF32, uint64_t(kd) * kF32)};
+                    v.q[kNcLinGdpWv]    = NcQuantView{q_all.slice(o_v * dm, uint64_t(vd) * dm),
+                                                      s_all.slice(o_v * kF32, uint64_t(vd) * kF32)};
+                    v.q[kNcLinGdpWoGate] = NcQuantView{q_all.slice(o_g * dm, uint64_t(od) * dm),
+                                                       s_all.slice(o_g * kF32, uint64_t(od) * kF32)};
+                    store->push_back(std::move(buf));
+                    n_quant += 4u;
+                } else {
+                    NC_TRY(quant(v.gdp_wq, tq, qd, dm, &v.q[kNcLinGdpWq]));
+                    NC_TRY(quant(v.gdp_wk, tk, kd, dm, &v.q[kNcLinGdpWk]));
+                    NC_TRY(quant(v.gdp_wv, tv, vd, dm, &v.q[kNcLinGdpWv]));
+                    NC_TRY(quant(v.gdp_wo_gate, tg, od, dm, &v.q[kNcLinGdpWoGate]));
+                }
+                // [R3] Concatenate [w_decay | w_beta] BF16 -> [nh + nh * hr, dim] (0 B net VRAM).
+                NemoChonkTensor* td   = bw.slot(S::GdpWDecay);
+                NemoChonkTensor* tb   = bw.slot(S::GdpWBeta);
+                const uint64_t   db_d = uint64_t(nh) * dm * kBf16;
+                const uint64_t   db_b = uint64_t(nh) * hr * dm * kBf16;
+                if (v.gdp_w_decay.valid() && v.gdp_w_beta.valid() && td != nullptr && tb != nullptr &&
+                    td->buf.valid() && tb->buf.valid() && v.gdp_w_decay.size == db_d && v.gdp_w_beta.size == db_b) {
+                    DeviceBuffer db_buf;
+                    NC_TRY(dev.alloc_device(align256(db_d + db_b), &db_buf));
+                    NC_TRY(st.copy_d2d_async(v.gdp_w_decay, db_buf.view(0, db_d), db_d));
+                    NC_TRY(st.copy_d2d_async(v.gdp_w_beta, db_buf.view(db_d, db_b), db_b));
+                    NC_TRY(st.synchronize());
+                    td->buf.reset();
+                    tb->buf.reset();
+                    v.gdp_w_db    = db_buf.view(0, db_d + db_b);
+                    v.gdp_w_decay = v.gdp_w_db.slice(0, db_d);
+                    v.gdp_w_beta  = v.gdp_w_db.slice(db_d, db_b);
+                    store->push_back(std::move(db_buf));
+                }
                 NC_TRY(quant(v.gdp_wo, bw.slot(S::GdpWo), dm, od, &v.q[kNcLinGdpWo]));
             } else {
                 const uint32_t qd = D.dsa_heads_local(t) * D.dsa_head_dim, hd = D.dsa_kv_heads * D.dsa_head_dim;

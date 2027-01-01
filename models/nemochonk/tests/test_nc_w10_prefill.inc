@@ -533,6 +533,299 @@ void ncw10_trunk_opt(Gpu& g) {
     }
 }
 
+// ---- 7. [R3] M1: Sparse MQA kHG=16 + Indexer Q-Hoist (0-bit identical) ----------------------------------------------
+void ncr3_mqa_hg16_case(Gpu& g, Rng& rng, uint32_t Hq, bool fp8) {
+    constexpr uint32_t T = 35u, hd = 256u, ihd = 16u, ptok = 16u, topk = 64u, kSlots = 2u;
+    const float        scale      = 1.0f / 16.0f;
+    const uint32_t     hist[2]    = {144u, 112u};
+    const uint32_t     maxp       = 10u;
+    const uint32_t     NP         = 20u;
+    std::vector<int32_t> pt(size_t(kSlots) * maxp, -1);
+    uint32_t             pg = 0u;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        for (uint32_t lp = 0; lp < (hist[s] + ptok - 1u) / ptok; ++lp) pt[size_t(s) * maxp + lp] = int32_t(pg++);
+    }
+    std::vector<int32_t> hs, hp;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        for (uint32_t p = 0; p < hist[s]; ++p) {
+            hs.push_back(int32_t(s));
+            hp.push_back(int32_t(p));
+        }
+    }
+    const uint32_t   Hn   = uint32_t(hs.size());
+    const uint64_t   rows = uint64_t(NP) * ptok;
+    const DeviceView dk   = up_bf(g, randn_bf(rng, size_t(Hn) * hd, 1.0));
+    const DeviceView dv   = up_bf(g, randn_bf(rng, size_t(Hn) * hd, 1.0));
+    const DeviceView dik  = galloc(g, uint64_t(Hn) * ihd * 2u);
+    const DeviceView dpt  = up_i32(g, pt), dhs = up_i32(g, hs), dhp = up_i32(g, hp);
+    const uint64_t   eb   = fp8 ? 1u : 2u;
+    const DeviceView kc   = galloc(g, rows * hd * eb), vc = galloc(g, rows * hd * eb), ikc = galloc(g, rows * ihd * eb);
+    const DeviceView ks   = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    const DeviceView vs   = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    const DeviceView iks  = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    ST(launch_dsa_kv_cache_write(g.st(), dk, dv, dik, kc, vc, ikc, dpt, dhs, dhp, Hn, maxp, ptok, hd, ihd, ks, vs, iks));
+
+    std::vector<int32_t> tslot(T), tpos(T), tk(size_t(T) * topk, -1);
+    for (uint32_t t = 0; t < T; ++t) {
+        if (t == 11u) {
+            tslot[t] = -1;
+            tpos[t]  = -1;
+            continue;
+        }
+        const uint32_t s = t < 20u ? 0u : 1u;
+        tslot[t]         = int32_t(s);
+        tpos[t]          = int32_t(s == 0u ? (56u + t * 4u) : (72u + (t - 20u) * 2u));
+        if (tpos[t] >= int32_t(hist[s])) tpos[t] = int32_t(hist[s] - 1u);
+        int32_t* row = tk.data() + size_t(t) * topk;
+        for (uint32_t i = 0; i < topk && int32_t(i) <= tpos[t]; ++i) {
+            row[i] = int32_t((i * 7u + t * 3u) % uint32_t(tpos[t] + 1));
+        }
+    }
+    const size_t     on  = size_t(T) * Hq * hd;
+    const DeviceView dq  = up_bf(g, randn_bf(rng, on, 1.0));
+    const DeviceView dsl = up_i32(g, tslot), dps = up_i32(g, tpos), dtk = up_i32(g, tk);
+    const DeviceView o8  = galloc(g, on * 2u), o16 = galloc(g, on * 2u);
+
+    nc_set_w10_mqa_grouped_override_for_test(0);
+    nc_set_r3_mqa_hg16_override_for_test(0);
+    ST(launch_dsa_mqa_prefill_wmma(g.st(), dq, kc, vc, dpt, dsl, dps, dtk, o8, T, maxp, ptok, Hq, hd, topk, scale, ks,
+                                   vs, false));
+    nc_set_r3_mqa_hg16_override_for_test(1);
+    ST(launch_dsa_mqa_prefill_wmma(g.st(), dq, kc, vc, dpt, dsl, dps, dtk, o16, T, maxp, ptok, Hq, hd, topk, scale, ks,
+                                   vs, false));
+    nc_set_r3_mqa_hg16_override_for_test(-1);
+    nc_set_w10_mqa_grouped_override_for_test(-1);
+
+    const std::vector<uint16_t> h8  = ncw6_dn_u16(g, o8, on);
+    const std::vector<uint16_t> h16 = ncw6_dn_u16(g, o16, on);
+    uint64_t                    d   = 0u;
+    for (size_t i = 0; i < on; ++i) d += h8[i] != h16[i];
+    std::printf("  r3 mqa hg16 Hq=%u %s: diff words vs hg8=%llu\n", Hq, fp8 ? "fp8" : "bf16", (unsigned long long)d);
+    CHECK(d == 0u, "r3 mqa hg16 Hq=%u %s: not 0-bit identical to hg8", Hq, fp8 ? "fp8" : "bf16");
+}
+
+void ncr3_idx_qhoist_case(Gpu& g, Rng& rng, bool fp8) {
+    constexpr uint32_t T = 65u, H = 4u, D = 128u, ptok = 16u, topk = 64u, kSlots = 2u, stride = 512u;
+    const float        ws      = 1.0f / std::sqrt(float(H * D));
+    const uint32_t     hist[2] = {448u, 384u};
+    const uint32_t     maxp    = 28u;
+    const uint32_t     NP      = 56u;
+    std::vector<int32_t> pt(size_t(kSlots) * maxp, -1);
+    uint32_t             pg = 0u;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        for (uint32_t lp = 0; lp < (hist[s] + ptok - 1u) / ptok; ++lp) {
+            if (s == 1u && lp == 5u) continue;  // unmapped page -> -inf
+            pt[size_t(s) * maxp + lp] = int32_t(pg++);
+        }
+    }
+    std::vector<int32_t> hs, hp;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        for (uint32_t p = 0; p < hist[s]; ++p) {
+            hs.push_back(int32_t(s));
+            hp.push_back(int32_t(p));
+        }
+    }
+    const uint32_t   Hn   = uint32_t(hs.size());
+    const uint64_t   rows = uint64_t(NP) * ptok;
+    const DeviceView dk   = galloc(g, uint64_t(Hn) * 16u * 2u);
+    const DeviceView dv   = galloc(g, uint64_t(Hn) * 16u * 2u);
+    const DeviceView dik  = up_bf(g, randn_bf(rng, size_t(Hn) * D, 1.0));
+    const DeviceView dpt  = up_i32(g, pt), dhs = up_i32(g, hs), dhp = up_i32(g, hp);
+    const uint64_t   eb   = fp8 ? 1u : 2u;
+    const DeviceView kc   = galloc(g, rows * 16u * eb), vc = galloc(g, rows * 16u * eb), ikc = galloc(g, rows * D * eb);
+    const DeviceView ks   = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    const DeviceView vs   = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    const DeviceView iks  = fp8 ? galloc(g, rows * 4u) : DeviceView{};
+    ST(launch_dsa_kv_cache_write(g.st(), dk, dv, dik, kc, vc, ikc, dpt, dhs, dhp, Hn, maxp, ptok, 16u, D, ks, vs, iks));
+
+    std::vector<int32_t> tslot(T), tpos(T);
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t s = t < 35u ? 0u : 1u;
+        tslot[t]         = int32_t(s);
+        tpos[t]          = int32_t(s == 0u ? (40u + t * 12u) : (70u + (t - 35u) * 10u));
+        if (tpos[t] >= int32_t(hist[s])) tpos[t] = int32_t(hist[s] - 1u);
+    }
+    const DeviceView dqi    = up_bf(g, randn_bf(rng, size_t(T) * H * D, 1.0));
+    const DeviceView dwi    = up_bf(g, randn_bf(rng, size_t(T) * H, 1.0));
+    const DeviceView dsl    = up_i32(g, tslot), dps = up_i32(g, tpos);
+    const uint64_t   sc_b   = uint64_t(T) * stride * 4u;
+    const DeviceView sc_ref = galloc(g, sc_b), sc_qh = galloc(g, sc_b);
+    ST(g.st().memset_async(sc_ref, 0u, sc_b));
+    ST(g.st().memset_async(sc_qh, 0u, sc_b));
+
+    nc_set_r3_mqa_hg16_override_for_test(0);
+    ST(launch_dsa_indexer_scores_wmma(g.st(), dqi, dwi, ikc, dpt, dsl, dps, sc_ref, stride, T, maxp, ptok, H, D, topk,
+                                      ws, iks));
+    nc_set_r3_mqa_hg16_override_for_test(1);
+    ST(launch_dsa_indexer_scores_wmma(g.st(), dqi, dwi, ikc, dpt, dsl, dps, sc_qh, stride, T, maxp, ptok, H, D, topk,
+                                      ws, iks));
+    nc_set_r3_mqa_hg16_override_for_test(-1);
+
+    std::vector<uint32_t> a(size_t(T) * stride), b(size_t(T) * stride);
+    ST(g.st().download_sync(sc_ref, a.data(), sc_b));
+    ST(g.st().download_sync(sc_qh, b.data(), sc_b));
+    uint64_t d = 0u;
+    for (size_t i = 0; i < a.size(); ++i) d += a[i] != b[i];
+    std::printf("  r3 idx qhoist T=%u stride=%u %s: diff words vs unhoisted=%llu\n", T, stride, fp8 ? "fp8" : "bf16",
+                (unsigned long long)d);
+    CHECK(d == 0u, "r3 idx qhoist %s: not 0-bit identical to unhoisted", fp8 ? "fp8" : "bf16");
+}
+
+void ncr3_mqa_hg16(Gpu& g) {
+    Rng rng(0x52334D51ull);
+    ncr3_mqa_hg16_case(g, rng, 16u, false);
+    ncr3_mqa_hg16_case(g, rng, 32u, true);
+    ncr3_mqa_hg16_case(g, rng, 8u, false);  // Hq % 16 != 0 fallback
+    ncr3_idx_qhoist_case(g, rng, false);
+    ncr3_idx_qhoist_case(g, rng, true);
+    (void)g.st().synchronize();
+    g.keep.clear();
+}
+
+// ---- 8. [R3] M2: GDP Strided Concat Kernels (0-bit identical to dense) ----------------------------------------------
+void ncr3_gdp_strided(Gpu& g) {
+    Rng                rng(0x52334744ull);
+    constexpr uint32_t nh = 4u, hr = 3u, dk = 128u, dv = 64u, K = 4u;
+    constexpr uint32_t qd = nh * dk, kd = nh * hr * dk, vd = nh * hr * dv, od = nh * dv;
+    constexpr uint32_t C = qd + kd + vd, Cg = C + od, DB = nh + nh * hr;
+    constexpr uint32_t T = 131u, S = 2u;
+    const std::vector<int32_t> cu = {0, 73, int32_t(T)}, seq_in = {0, 1};
+    std::vector<int32_t>       tok_out(T, -1);
+    tok_out[72] = 2;
+    tok_out[130] = 3;
+
+    const std::vector<float> qkvg = randn_bf(rng, size_t(T) * Cg, 0.5);
+    std::vector<float>       qkv(size_t(T) * C), gate(size_t(T) * od);
+    for (uint32_t t = 0; t < T; ++t) {
+        std::copy_n(qkvg.data() + size_t(t) * Cg, C, qkv.data() + size_t(t) * C);
+        std::copy_n(qkvg.data() + size_t(t) * Cg + C, od, gate.data() + size_t(t) * od);
+    }
+    const std::vector<float> db = randn_bf(rng, size_t(T) * DB, 0.5);
+    std::vector<float>       dec(size_t(T) * nh), beta(size_t(T) * nh * hr);
+    for (uint32_t t = 0; t < T; ++t) {
+        std::copy_n(db.data() + size_t(t) * DB, nh, dec.data() + size_t(t) * nh);
+        std::copy_n(db.data() + size_t(t) * DB + nh, nh * hr, beta.data() + size_t(t) * nh * hr);
+    }
+
+    const DeviceView dqkvg = up_bf(g, qkvg), dqkv = up_bf(g, qkv), dgate = up_bf(g, gate);
+    const DeviceView ddb   = up_bf(g, db), ddec = up_bf(g, dec), dbeta = up_bf(g, beta);
+    const DeviceView dwq   = up_bf(g, randn_bf(rng, size_t(qd) * K, 0.5));
+    const DeviceView dwk   = up_bf(g, randn_bf(rng, size_t(kd) * K, 0.5));
+    const DeviceView dwv   = up_bf(g, randn_bf(rng, size_t(vd) * K, 0.5));
+    const DeviceView dA    = up_f32(g, randn_f32(rng, nh, 0.2));
+    const DeviceView ddt   = up_f32(g, randn_f32(rng, nh, 0.2));
+    const DeviceView don   = up_bf(g, randn_bf(rng, od, 0.5, 1.0));
+    const DeviceView dcu   = up_i32(g, cu), dsin = up_i32(g, seq_in), dto = up_i32(g, tok_out);
+
+    const uint64_t           cs_rec = uint64_t(K - 1u) * C * 2u;
+    const std::vector<float> cs_init = randn_bf(rng, size_t(4u * (K - 1u) * C), 0.3);
+    const DeviceView         cs0 = up_bf(g, cs_init), cs1 = up_bf(g, cs_init);
+    const DeviceView         q0 = galloc(g, uint64_t(T) * qd * 2u), k0 = galloc(g, uint64_t(T) * kd * 2u),
+                     v0 = galloc(g, uint64_t(T) * vd * 2u);
+    const DeviceView q1 = galloc(g, uint64_t(T) * qd * 2u), k1 = galloc(g, uint64_t(T) * kd * 2u),
+                     v1 = galloc(g, uint64_t(T) * vd * 2u);
+
+    ST(launch_gdp_conv1d_silu_split(g.st(), dqkv, dwq, dwk, dwv, q0, k0, v0, SlotStateView{cs0, cs_rec}, dcu, dsin, dto,
+                                    T, S, qd, kd, vd, K));
+    ST(launch_gdp_conv1d_silu_split(g.st(), dqkvg, dwq, dwk, dwv, q1, k1, v1, SlotStateView{cs1, cs_rec}, dcu, dsin,
+                                    dto, T, S, qd, kd, vd, K, Cg));
+    CHECK(ncw6_dn_u16(g, q0, size_t(T) * qd) == ncw6_dn_u16(g, q1, size_t(T) * qd) &&
+              ncw6_dn_u16(g, k0, size_t(T) * kd) == ncw6_dn_u16(g, k1, size_t(T) * kd) &&
+              ncw6_dn_u16(g, v0, size_t(T) * vd) == ncw6_dn_u16(g, v1, size_t(T) * vd) &&
+              ncw6_dn_u16(g, cs0, size_t(4u * (K - 1u) * C)) == ncw6_dn_u16(g, cs1, size_t(4u * (K - 1u) * C)),
+          "r3 gdp conv1d strided != dense");
+
+    const uint64_t           ss_rec = uint64_t(nh) * dv * dk * 4u;
+    const std::vector<float> ss_init = randn_f32(rng, size_t(4u * nh * dv * dk), 0.1);
+    const DeviceView         ss0 = up_f32(g, ss_init), ss1 = up_f32(g, ss_init);
+    const DeviceView         o0 = galloc(g, uint64_t(T) * od * 2u), o1 = galloc(g, uint64_t(T) * od * 2u);
+    const DeviceView         ws = galloc(g, nc_gdp_wy_w5_workspace_bytes(T, nh, S));
+    const DeviceView         ddb_beta = ddb.slice(uint64_t(nh) * 2u, ddb.size - uint64_t(nh) * 2u);
+
+    ST(launch_nc_gdp_prefill_wmma_w5(g.st(), q0, k0, v0, ddec, dbeta, dA, ddt, SlotStateView{ss0, ss_rec}, dcu, dsin,
+                                     dto, o0, ws, T, S, nh, hr, dk, dv, 1e-6f));
+    ST(launch_nc_gdp_prefill_wmma_w5(g.st(), q1, k1, v1, ddb, ddb_beta, dA, ddt, SlotStateView{ss1, ss_rec}, dcu, dsin,
+                                     dto, o1, ws, T, S, nh, hr, dk, dv, 1e-6f, DB, DB));
+    CHECK(ncw6_dn_u16(g, o0, size_t(T) * od) == ncw6_dn_u16(g, o1, size_t(T) * od), "r3 gdp wy w5 strided != dense");
+
+    const DeviceView y0 = galloc(g, uint64_t(T) * od * 2u), y1 = galloc(g, uint64_t(T) * od * 2u);
+    const DeviceView dqkvg_gate = dqkvg.slice(uint64_t(C) * 2u, dqkvg.size - uint64_t(C) * 2u);
+    ST(launch_gdp_gated_rmsnorm(g.st(), o0, dgate, don, y0, T, nh, dv, 1e-5f));
+    ST(launch_gdp_gated_rmsnorm(g.st(), o1, dqkvg_gate, don, y1, T, nh, dv, 1e-5f, Cg));
+    CHECK(ncw6_dn_u16(g, y0, size_t(T) * od) == ncw6_dn_u16(g, y1, size_t(T) * od),
+          "r3 gdp gated_rmsnorm strided != dense");
+    std::printf("  r3 gdp strided conv1d + wy_w5 + gated_rmsnorm vs dense: 0-bit identical\n");
+    (void)g.st().synchronize();
+    g.keep.clear();
+}
+
+// ---- 9. [R3] M3: Multi-CTA MoE Bucket + ReLU^2 Zero-Subblock Skip + Float4 Reduce (0-bit identical) -----------------
+void ncr3_moe_opt_case(Gpu& g, Rng& rng, uint32_t T, uint32_t lat, uint32_t I, uint32_t E, uint32_t k) {
+    const float clamp = 16.0f;
+    std::vector<uint8_t> w1b, w1s, w2b, w2s;
+    // Bias W1 negative on half of output rows so Stage-1 ReLU^2 emits many all-zero 32-col sub-blocks.
+    std::vector<float> w1_raw = randn_f32(rng, size_t(E) * I * lat, 0.5 / std::sqrt(double(lat)));
+    for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t r = 0; r < I; ++r) {
+            if (((r >> 5) & 1u) == 0u) {
+                for (uint32_t c = 0; c < lat; ++c) w1_raw[(size_t(e) * I + r) * lat + c] = -std::fabs(w1_raw[(size_t(e) * I + r) * lat + c]);
+            }
+        }
+    }
+    mxfp4_quant(w1_raw, E * I, lat, &w1b, &w1s);
+    mxfp4_quant(randn_f32(rng, size_t(E) * lat * I, 0.5 / std::sqrt(double(I))), E * lat, I, &w2b, &w2s);
+
+    // Positive x ensures negative W1 rows yield strictly negative pre-activations -> exact 0.0f after ReLU^2!
+    std::vector<float> z(size_t(T) * lat);
+    for (float& v : z) v = float(rb(0.2 + std::fabs(rng.normal())));
+
+    std::vector<int32_t> ids(size_t(T) * k, 0);
+    std::vector<float>   wts(size_t(T) * k);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t j = 0; j < k; ++j) {
+            const size_t p = size_t(t) * k + j;
+            ids[p]         = (p % 23u == 5u) ? -1 : int32_t((t * 3u + j * 5u) % E);
+            wts[p]         = float(0.1 + rng.uni());
+        }
+    }
+    const DeviceView dw1b = up_u8(g, w1b), dw1s = up_u8(g, w1s), dw2b = up_u8(g, w2b), dw2s = up_u8(g, w2s);
+    const DeviceView dz = up_bf(g, z), did = up_i32(g, ids), dwt = up_f32(g, wts);
+    const uint64_t   ws_b = mxfp4_moe_grouped_fp8_e4m3_workspace_bytes(T, k, I, lat, E);
+    const DeviceView ws0 = galloc(g, ws_b), ws1 = galloc(g, ws_b);
+    const size_t     n = size_t(T) * lat, P = size_t(T) * k;
+    const DeviceView y0 = galloc(g, n * 2u), y1 = galloc(g, n * 2u);
+    ST(g.st().memset_async(ws0, 0u, ws_b));
+    ST(g.st().memset_async(ws1, 0u, ws_b));
+
+    nc_set_r3_moe_opt_override_for_test(0);
+    ST(launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(g.st(), dz, dw1b, dw1s, dw2b, dw2s, did, dwt, ws0, y0, T, E, k,
+                                                       lat, I, clamp));
+    nc_set_r3_moe_opt_override_for_test(1);
+    ST(launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(g.st(), dz, dw1b, dw1s, dw2b, dw2s, did, dwt, ws1, y1, T, E, k,
+                                                       lat, I, clamp));
+    nc_set_r3_moe_opt_override_for_test(-1);
+
+    const uint64_t        part_off = nc_moe_align256(uint64_t(P) * I) + nc_moe_align256(uint64_t(P) * (I / 32u) * 4u);
+    std::vector<uint32_t> p0(P * lat), p1(P * lat);
+    ST(g.st().download_sync(ws0.slice(part_off, uint64_t(P) * lat * 4u), p0.data(), P * lat * 4u));
+    ST(g.st().download_sync(ws1.slice(part_off, uint64_t(P) * lat * 4u), p1.data(), P * lat * 4u));
+    const std::vector<uint16_t> hy0 = ncw6_dn_u16(g, y0, n), hy1 = ncw6_dn_u16(g, y1, n);
+    uint64_t                    dy = 0u, dp = 0u;
+    for (size_t i = 0; i < n; ++i) dy += hy0[i] != hy1[i];
+    for (size_t i = 0; i < p0.size(); ++i) dp += p0[i] != p1[i];
+    std::printf("  r3 moe opt T=%u E=%u k=%u lat=%u I=%u (P=%zu): diff y=%llu, part=%llu\n", T, E, k, lat, I, P,
+                (unsigned long long)dy, (unsigned long long)dp);
+    CHECK(dy == 0u && dp == 0u, "r3 moe opt T=%u I=%u: not 0-bit identical to baseline", T, I);
+}
+
+void ncr3_moe_opt(Gpu& g) {
+    Rng rng(0x52334D4Full);
+    ncr3_moe_opt_case(g, rng, 256u, 768u, 2048u, 32u, 10u);  // P = 2560 -> multi-CTA bucket + W6 ReLU^2 skip + vec4 reduce
+    ncr3_moe_opt_case(g, rng, 256u, 384u, 384u, 16u, 8u);    // P = 2048 -> W4 fallback ReLU^2 skip
+    (void)g.st().synchronize();
+    g.keep.clear();
+}
+
 void test_nc_w10_prefill(Gpu& g) {
     ncw10_moe_e4m3(g);
     ncw10_gdp_vsplit(g);
@@ -540,6 +833,9 @@ void test_nc_w10_prefill(Gpu& g) {
     ncw10_idx_wmma(g);
     ncw10_wide_fp8(g);
     ncw10_trunk_opt(g);
+    ncr3_mqa_hg16(g);
+    ncr3_gdp_strided(g);
+    ncr3_moe_opt(g);
 }
 
 } // namespace

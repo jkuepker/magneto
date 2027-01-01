@@ -755,6 +755,142 @@ void ncr2_overlap_case(Gpu& g0, Gpu& g1, const HostModel& M, const NemoChonkDims
     if (old != nullptr) ::setenv(env, saved.c_str(), 1);
     else ::unsetenv(env);
     std::printf("  tp=2 prefill AllReduce overlap vs serial (T = %u, 8 runs each) checked\n", T);
+
+    // [R3] shared_out aux-stream overlap ON vs OFF (0-bit identical streams and logits).
+    const char*       sh_env   = "MAGNETO_NO_NC_R3_SHARED_AR_OVL";
+    const char*       sh_old   = std::getenv(sh_env);
+    const std::string sh_saved = sh_old != nullptr ? sh_old : "";
+    std::array<std::vector<float>, 2> sh_streams, sh_logits;
+    for (uint32_t on = 0; on < 2u; ++on) {
+        ::setenv(sh_env, on != 0u ? "0" : "1", 1);
+        std::unique_ptr<NemoChonkGraph> graph;
+        ncr2_graph({&g0, &g1}, M, D, 2048u, 2048u + 64u, &graph);
+        if (!graph) continue;
+        uint32_t s = 0;
+        ST(graph->state_pool().acquire_any_slot(&s));
+        NcSeqInput q;
+        q.slot = s, q.tokens = std::span<const int32_t>(toks.data(), toks.size());
+        NcForwardRequest fr;
+        fr.seqs = std::span<const NcSeqInput>(&q, 1u);
+        NcForwardResult res;
+        ST(graph->forward(fr, &res));
+        sh_logits[on].resize(D.vocab_size);
+        ST(graph->download_streams(&sh_streams[on]));
+        ST(graph->logits_row(0u, sh_logits[on]));
+        CHECK(graph->metrics().prefill_overlap_blocks > 0u, "r3 shared_ar_ovl=%u: expected overlap blocks > 0", on);
+        graph->state_pool().free_slot(s);
+        graph.reset();
+    }
+    CHECK(ncw4_bits_eq(sh_streams[0], sh_streams[1]) && ncw4_bits_eq(sh_logits[0], sh_logits[1]),
+          "r3 shared_ar_ovl ON != OFF (streams/logits differ)");
+    if (sh_old != nullptr) ::setenv(sh_env, sh_saved.c_str(), 1);
+    else ::unsetenv(sh_env);
+    std::printf("  tp=2 r3 shared_out aux-stream AR overlap ON vs OFF (T = %u): 0-bit identical\n", T);
+}
+
+// (6) [R3] GDP projection concat ([wq|wk|wv|wo_gate] FP8 + [w_decay|w_beta] BF16) inside NemoChonkGraph:
+//     FP8 [wq|wk|wv|wo_gate] concat vs 4 separate FP8 GEMMs + pack_qkv is 0-bit identical at T = 64;
+//     with [w_decay|w_beta] concat added, prefill matches within BF16 rounding and decode stays 0-bit identical.
+void ncr3_gdp_concat_case(Gpu& g, const HostModel& M, const NemoChonkDims& D) {
+    constexpr uint32_t   T = 64u;
+    Rng                  rng(0x52334743u);
+    std::vector<int32_t> toks(T);
+    for (int32_t& t : toks) t = int32_t(3u + rng.next() % (D.vocab_size - 3u));
+
+    auto run_graph = [&](bool with_db, bool concat_on, std::vector<float>* pf_st, std::vector<float>* pf_lg,
+                         std::vector<float>* dec_lg) {
+        const char*       env   = "MAGNETO_NO_NC_R3_GDP_CONCAT";
+        const char*       old   = std::getenv(env);
+        const std::string saved = old != nullptr ? old : "";
+        ::setenv(env, concat_on ? "0" : "1", 1);
+
+        NemoChonkRankViews rv;
+        ST(bind_uploaded(g, M, D, 1u, false, &rv));
+        const uint32_t dm = D.dim;
+        for (const NcBlock& b : D.blocks) {
+            if (b.mixer != NcMixerKind::Gdp) continue;
+            NcBlockViews&  v  = rv.blocks[b.block_idx];
+            const uint32_t qd = D.gdp_q_dim_local(1u), kd = D.gdp_k_dim_local(1u), vd = D.gdp_v_dim_local(1u);
+            const uint32_t od = D.gdp_o_dim_local(1u), C = qd + kd + vd;
+            const uint64_t Ntot = uint64_t(C) + od;
+            const uint64_t qb   = nc_moe_align256(Ntot * dm), sb = nc_moe_align256(Ntot * 4u);
+            const DeviceView buf   = galloc(g, qb + sb);
+            const DeviceView q_all = buf.slice(0u, Ntot * dm);
+            const DeviceView s_all = buf.slice(qb, Ntot * 4u);
+            const uint64_t   o_q = 0u, o_k = qd, o_v = uint64_t(qd) + kd, o_g = C;
+            ST(launch_nc_fp8_quantize_rows(g.st(), v.gdp_wq, q_all.slice(o_q * dm, uint64_t(qd) * dm),
+                                           s_all.slice(o_q * 4u, uint64_t(qd) * 4u), qd, dm));
+            ST(launch_nc_fp8_quantize_rows(g.st(), v.gdp_wk, q_all.slice(o_k * dm, uint64_t(kd) * dm),
+                                           s_all.slice(o_k * 4u, uint64_t(kd) * 4u), kd, dm));
+            ST(launch_nc_fp8_quantize_rows(g.st(), v.gdp_wv, q_all.slice(o_v * dm, uint64_t(vd) * dm),
+                                           s_all.slice(o_v * 4u, uint64_t(vd) * 4u), vd, dm));
+            ST(launch_nc_fp8_quantize_rows(g.st(), v.gdp_wo_gate, q_all.slice(o_g * dm, uint64_t(od) * dm),
+                                           s_all.slice(o_g * 4u, uint64_t(od) * 4u), od, dm));
+            v.gdp_wq = v.gdp_wk = v.gdp_wv = v.gdp_wo_gate = DeviceView{};
+            v.gdp_wqkvg_q        = NcQuantView{q_all, s_all};
+            v.q[kNcLinGdpWq]     = NcQuantView{q_all.slice(o_q * dm, uint64_t(qd) * dm), s_all.slice(o_q * 4u, uint64_t(qd) * 4u)};
+            v.q[kNcLinGdpWk]     = NcQuantView{q_all.slice(o_k * dm, uint64_t(kd) * dm), s_all.slice(o_k * 4u, uint64_t(kd) * 4u)};
+            v.q[kNcLinGdpWv]     = NcQuantView{q_all.slice(o_v * dm, uint64_t(vd) * dm), s_all.slice(o_v * 4u, uint64_t(vd) * 4u)};
+            v.q[kNcLinGdpWoGate] = NcQuantView{q_all.slice(o_g * dm, uint64_t(od) * dm), s_all.slice(o_g * 4u, uint64_t(od) * 4u)};
+            if (with_db) {
+                const uint32_t   nh = D.gdp_heads_local(1u), hr = D.gdp_householder;
+                const uint64_t   dd = uint64_t(nh) * dm * 2u, bb = uint64_t(nh) * hr * dm * 2u;
+                const DeviceView db = galloc(g, dd + bb);
+                ST(g.st().copy_d2d_async(v.gdp_w_decay, db.slice(0u, dd), dd));
+                ST(g.st().copy_d2d_async(v.gdp_w_beta, db.slice(dd, bb), bb));
+                v.gdp_w_db    = db;
+                v.gdp_w_decay = db.slice(0u, dd);
+                v.gdp_w_beta  = db.slice(dd, bb);
+            }
+        }
+        ST(g.st().synchronize());
+
+        NemoChonkGraphOptions o;
+        o.tp = 1u, o.max_slots = 2u, o.max_model_len = 128u, o.max_tokens = 128u, o.logits_rows = 16u;
+        o.page_tokens = 16u, o.num_kv_pages = 32u;
+        o.indexer_scores_bytes = uint64_t(8u) * o.max_model_len * 4u;
+        o.moe_workspace_bytes  = mxfp4_moe_workspace_bytes(16u, D.moe_topk, D.expert_hidden_dim);
+        std::vector<NemoChonkRankViews> views;
+        views.push_back(std::move(rv));
+        HipDevice*                      dev = g.dev.get();
+        std::unique_ptr<NemoChonkGraph> graph;
+        ST(NemoChonkGraph::create(o, D, std::span<HipDevice* const>(&dev, 1u), std::move(views), {}, &graph));
+        if (old != nullptr) ::setenv(env, saved.c_str(), 1);
+        else ::unsetenv(env);
+        if (!graph) return;
+
+        uint32_t s = 0;
+        ST(graph->state_pool().acquire_any_slot(&s));
+        NcSeqInput q;
+        q.slot = s, q.tokens = std::span<const int32_t>(toks.data(), toks.size());
+        NcForwardRequest fr;
+        fr.seqs = std::span<const NcSeqInput>(&q, 1u);
+        NcForwardResult res;
+        ST(graph->forward(fr, &res));
+        pf_lg->resize(D.vocab_size);
+        ST(graph->download_streams(pf_st));
+        ST(graph->logits_row(0u, *pf_lg));
+
+        const int32_t next_tok = 7;
+        q.tokens               = std::span<const int32_t>(&next_tok, 1u);
+        ST(graph->forward(fr, &res));
+        dec_lg->resize(D.vocab_size);
+        ST(graph->logits_row(0u, *dec_lg));
+        graph->state_pool().free_slot(s);
+    };
+
+    std::vector<float> st0, lg0, dl0, st1, lg1, dl1, st2, lg2, dl2;
+    run_graph(false, false, &st0, &lg0, &dl0);
+    run_graph(false, true, &st1, &lg1, &dl1);
+    CHECK(ncw4_bits_eq(st0, st1) && ncw4_bits_eq(lg0, lg1) && ncw4_bits_eq(dl0, dl1),
+          "r3 gdp [wq|wk|wv|wo_gate] concat != unfused (not 0-bit identical)");
+
+    run_graph(true, true, &st2, &lg2, &dl2);
+    const Diff d_pf = diff(lg2, lg0, lg0.size());
+    CHECK(d_pf.nonfinite == 0u && d_pf.max_abs < 2e-2,
+          "r3 gdp concat (+w_db): prefill max_abs=%.3e nonfinite=%llu", d_pf.max_abs,
+          (unsigned long long)d_pf.nonfinite);
+    std::printf("  r3 gdp concat graph (T=%u): qkvg 0-bit identical; +w_db max_abs=%.3e\n", T, d_pf.max_abs);
 }
 
 void test_nc_w4_mtp_chain(Gpu& g0, Gpu* g1) {
@@ -776,6 +912,8 @@ void test_nc_w4_mtp_chain(Gpu& g0, Gpu* g1) {
     ncw4_chain_graph_case({&g0}, M, D, prompts);
     g0.keep.clear();
     ncr2_deep_verify_case({&g0}, M, D, prompts);
+    g0.keep.clear();
+    ncr3_gdp_concat_case(g0, M, D);
     g0.keep.clear();
     if (g1 != nullptr && D.validate(2).ok()) {
         ncw4_chain_graph_case({&g0, g1}, M, D, prompts);

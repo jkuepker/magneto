@@ -250,6 +250,8 @@ struct NcBlockViews {
     DeviceView gdp_wo_gate;                     // [nv_local * 64, dim]
     DeviceView gdp_w_decay;                     // [nv_local, dim]
     DeviceView gdp_w_beta;                      // [nv_local * Hr, dim]
+    NcQuantView gdp_wqkvg_q;                    // [R3] OPTIONAL concatenated FP8 [q_dim + k_dim + v_dim + o_dim, dim]
+    DeviceView gdp_w_db;                        // [R3] OPTIONAL concatenated BF16 [nv_local + nv_local * Hr, dim]
     DeviceView gdp_q_conv, gdp_k_conv, gdp_v_conv; // [q|k|v_dim_local, K]
     DeviceView gdp_A_log;                       // F32 [nv_local]
     DeviceView gdp_dt_bias;                     // F32 [nv_local]

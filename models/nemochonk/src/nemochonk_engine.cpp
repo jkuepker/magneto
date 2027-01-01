@@ -321,6 +321,7 @@ public:
         cal_gate_on_          = nc_r2_cal_gate_enabled() && lazy_mtp_on_ && ragged_depth_on_;
         deep_chain_on_        = nc_r2_deep_morph_enabled() && cal_gate_on_ && spec_k_ > 0u &&
                                 graph_->logits_rows_capacity() >= kNcVerifyMaxRows;
+        catchup_price_r3_     = nc_r3_catchup_price_enabled();
         busy_chunk_           = nc_r1_busy_chunk_rows();
         {
             const uint32_t mt   = graph_->max_tokens();
@@ -345,6 +346,10 @@ public:
         }
         seqs_.resize(graph_->options().max_slots);
         slot_view_.resize(seqs_.size());
+        plan_slots_.reserve(seqs_.size());
+        plan_in_.reserve(seqs_.size());
+        plan_scratch_.reserve(seqs_.size(), kNcR2MaxStepRows);
+        plan_out_.slots.reserve(seqs_.size());
         if (morph_spec_on_ && spec_k_ > 0u) {
             morph_slots_.resize(seqs_.size());
             const armature::cache::MorphSpecConfig mcfg = armature::cache::MorphSpecConfig::compact_slot_preset();
@@ -925,9 +930,14 @@ private:
         return !try_context_copy(s, free_depth) && !try_recycler(s, free_depth) && depth > 0u;
     }
 
-    // [R2] The best train-free chain of `s` with per-step acceptance probabilities: MorphSpec reports its own, ContextCopy
-    // and the recycler use what this request measured so far. The chain with the most expected accepted tokens wins.
+    // [R2/R3] The best train-free chain of `s` with per-step acceptance probabilities: MorphSpec reports its own
+    // via zero-alloc `propose_chain_with_probs`, ContextCopy and the recycler use what this request measured so far.
     enum class ChainSource : uint8_t { None, Morph, Copy, Recycler };
+    struct PlanSlot {
+        size_t           job = 0;
+        ChainSource      src = ChainSource::None;
+        NcTrainFreeChain chain;
+    };
     ChainSource best_chain(Seq& s, uint32_t max_k, NcTrainFreeChain* out) {
         ChainSource    src   = ChainSource::None;
         double         best  = 0.0;
@@ -939,11 +949,13 @@ private:
             if (e > best) best = e, src = from, *out = c;
         };
         if (morph_spec_on_ && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
-            armature::cache::MorphGraft g;
-            NcTrainFreeChain            c;
-            if (morph_slots_[s.slot]->propose_multi_grafts(std::span<armature::cache::MorphGraft>(&g, 1u), max_k) > 0u) {
-                for (uint32_t j = 0; j < g.length && c.push(g.tokens[j], g.probs[j], vocab); ++j) {}
-            }
+            std::array<int32_t, kNcTrainFreeMaxDepth> tbuf{};
+            std::array<float, kNcTrainFreeMaxDepth>   pbuf{};
+            const uint32_t cap = std::min<uint32_t>(max_k, kNcTrainFreeMaxDepth);
+            const uint32_t k   = morph_slots_[s.slot]->propose_chain_with_probs(
+                std::span<int32_t>(tbuf.data(), cap), std::span<float>(pbuf.data(), cap));
+            NcTrainFreeChain c;
+            for (uint32_t j = 0; j < k && c.push(tbuf[j], pbuf[j], vocab); ++j) {}
             offer(c, ChainSource::Morph);
         }
         if (context_copy_on_ && s.context_copy) {
@@ -963,64 +975,60 @@ private:
         return src;
     }
 
-    // [R2] One plan for the whole next step: every slot's source (train-free chain, MTP, nothing) and depth maximize the
-    // expected tokens per ms under the measured verify / MTP cost. Same contract as plan_drafts. Every slot gets its base
-    // lease before any deep chain borrows more records, so one slot never costs another its drafts of this step.
+    // [R2/R3] One plan for the whole next step: every slot's source (train-free chain, MTP, nothing) and depth
+    // maximize the expected tokens per ms under the measured verify / MTP / KV-catchup cost. Zero steady-state heap
+    // allocations via persistent `plan_slots_`, `plan_in_`, `plan_scratch_`, and `plan_out_`.
     uint32_t plan_drafts_calibrated(std::vector<MtpJob>& jobs, const std::vector<uint8_t>& may_draft) {
         const uint32_t B = decoding_seqs();
         for (MtpJob& j : jobs) j.want = false, j.s->plan_k = 0u;
         if (!depth_planner_.batch_allows_spec(B)) return 0u;
-        struct Slot {
-            size_t           job = 0;
-            ChainSource      src = ChainSource::None;
-            NcTrainFreeChain chain;
-        };
-        std::vector<Slot> slots;
-        slots.reserve(jobs.size());
+        plan_slots_.clear();
         const uint32_t free_k = nc_r2_train_free_depth(B, spec_k_, deep_chain_on_);
         for (size_t i = 0; i < jobs.size(); ++i) {
             Seq& s = *jobs[i].s;
             if (may_draft[i] == 0u || s.think.bias() > 0.0f || !graph_->state_pool().acquire_spec(s.slot)) continue;
-            Slot           x;
+            PlanSlot       x;
             const uint32_t len = graph_->state_pool().seq_len(s.slot);
             x.job              = i;
             x.src = best_chain(s, std::min(free_k, cfg_.max_model_len > len + 1u ? cfg_.max_model_len - len - 1u : 0u), &x.chain);
-            slots.push_back(std::move(x));
+            plan_slots_.push_back(x);
         }
-        if (slots.empty()) return 0u;
+        if (plan_slots_.empty()) return 0u;
         // Decoding sequences that get no new draft here still verify their rows in the same step.
-        std::vector<armature::cache::DraftSlotInput> in(std::max<size_t>(slots.size(), B));
-        uint32_t                                     rows = kNcR2MaxStepRows;
-        for (size_t i = 0; i < slots.size(); ++i) {
-            const Seq& s           = *jobs[slots[i].job].s;
-            in[i].p_chain          = slots[i].chain.p_chain();
-            in[i].neural_ema       = s.neural_depth.step_prob(s.neural_ema.value());
-            in[i].neural_max_depth = spec_k_;
+        plan_in_.assign(std::max<size_t>(plan_slots_.size(), B), armature::cache::DraftSlotInput{});
+        uint32_t rows = kNcR2MaxStepRows;
+        for (size_t i = 0; i < plan_slots_.size(); ++i) {
+            const Seq& s                = *jobs[plan_slots_[i].job].s;
+            plan_in_[i].p_chain         = plan_slots_[i].chain.p_chain();
+            plan_in_[i].neural_ema      = s.neural_depth.step_prob(s.neural_ema.value());
+            plan_in_[i].neural_max_depth = spec_k_;
         }
         for (const Seq& s : seqs_) {
             if (s.active && !s.prefilling) rows -= std::min(rows, s.ndraft);
         }
-        const armature::cache::BatchedDraftPlan plan =
-            armature::cache::plan_batched_draft_depths(in, cost_.verify, cost_.planner(rows, std::max(free_k, spec_k_)));
+        armature::cache::plan_batched_draft_depths_into(
+            plan_in_, cost_.verify,
+            cost_.planner(rows, std::max(free_k, spec_k_), lazy_mtp_on_ && catchup_price_r3_),
+            &plan_scratch_, &plan_out_);
         uint32_t max_k = 0u;
-        for (size_t i = 0; i < slots.size() && i < plan.slots.size(); ++i) {
-            const armature::cache::DraftSourceDecision& d = plan.slots[i];
-            MtpJob&                                     j = jobs[slots[i].job];
+        for (size_t i = 0; i < plan_slots_.size() && i < plan_out_.slots.size(); ++i) {
+            const armature::cache::DraftSourceDecision& d = plan_out_.slots[i];
+            MtpJob&                                     j = jobs[plan_slots_[i].job];
             Seq&                                        s = *j.s;
             if (d.source == armature::cache::DraftSource::Neural) {
                 s.plan_k = std::min(d.depth, spec_k_);
                 j.want   = s.plan_k > 0u;
                 max_k    = std::max(max_k, s.plan_k);
             } else if (d.source == armature::cache::DraftSource::TrainFree) {
-                const uint32_t k = std::min({d.depth, slots[i].chain.length, graph_->state_pool().extend_spec(s.slot, d.depth)});
+                const uint32_t k = std::min({d.depth, plan_slots_[i].chain.length, graph_->state_pool().extend_spec(s.slot, d.depth)});
                 for (uint32_t t = 0; t < k; ++t) {
-                    s.vin[1u + t] = slots[i].chain.tokens[t];
-                    if (spec_sampled(s)) s.draft_dists[t] = NcSparseDist::deterministic(slots[i].chain.tokens[t]);
+                    s.vin[1u + t] = plan_slots_[i].chain.tokens[t];
+                    if (spec_sampled(s)) s.draft_dists[t] = NcSparseDist::deterministic(plan_slots_[i].chain.tokens[t]);
                 }
                 s.ndraft              = k;
-                s.draft_from_morph    = slots[i].src == ChainSource::Morph;
-                s.draft_from_copy     = slots[i].src == ChainSource::Copy;
-                s.draft_from_recycler = slots[i].src == ChainSource::Recycler;
+                s.draft_from_morph    = plan_slots_[i].src == ChainSource::Morph;
+                s.draft_from_copy     = plan_slots_[i].src == ChainSource::Copy;
+                s.draft_from_recycler = plan_slots_[i].src == ChainSource::Recycler;
                 s.window_armed        = false;
             }
         }
@@ -1242,19 +1250,28 @@ private:
         return st;
     }
 
-    // [R2] run_mtp_jobs + the cost of one drafting chain (decode-sized catch-ups only: a prompt's rows are not draft cost).
+    // [R2/R3] run_mtp_jobs + the cost of one drafting chain or decode-sized KV-only catch-up.
     Status run_mtp_jobs(std::vector<MtpJob>& jobs, uint32_t depth_k, bool kv_only = false) {
         if (jobs.empty()) return Status::Ok();
         const bool drafting = depth_k > 0u && !kv_only && std::all_of(jobs.begin(), jobs.end(), [](const MtpJob& j) {
             return j.toks.size() <= kNcExactMaxRows;
         });
+        uint32_t kv_rows = 0u;
+        if (kv_only) {
+            for (const MtpJob& j : jobs) kv_rows += uint32_t(j.toks.size());
+        }
+        const bool catchup_timing = kv_only && kv_rows > 0u && kv_rows <= (kNcR1MtpStashRows + kNcVerifyMaxRows) * jobs.size();
         sync_graph_metrics();
         const uint64_t settling = graph_settling_;
         const auto     t0       = Clock::now();
         const Status   st       = run_mtp_jobs_impl(jobs, depth_k, kv_only);
         const double   ms       = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         sync_graph_metrics();
-        if (st.ok() && drafting) cost_.observe_mtp(depth_k, ms, graph_settling_ == settling);
+        if (st.ok()) {
+            const bool clean = graph_settling_ == settling;
+            if (drafting) cost_.observe_mtp(depth_k, ms, clean);
+            else if (catchup_timing) cost_.observe_kv_catchup(kv_rows, ms, clean);
+        }
         return st;
     }
 
@@ -1846,7 +1863,12 @@ private:
     bool                            ragged_depth_on_      = true;  // !MAGNETO_NO_NC_R1_RAGGED_C4 (needs ragged graphs)
     bool                            cal_gate_on_          = true;  // !MAGNETO_NO_NC_R2_CAL_GATE (needs lazy MTP + ragged depths)
     bool                            deep_chain_on_        = true;  // !MAGNETO_NO_NC_R2_DEEP_MORPH (needs the calibrated gate)
-    NcStepCostModel                 cost_;                         // [R2] online verify / MTP cost; worker thread only
+    bool                            catchup_price_r3_     = true;  // !MAGNETO_NO_NC_R3_CATCHUP_PRICE (deferred KV-only debt)
+    NcStepCostModel                 cost_;                         // [R2/R3] online verify / MTP / catch-up cost; worker only
+    std::vector<PlanSlot>                        plan_slots_;      // [R3] persistent zero-alloc planner buffers
+    std::vector<armature::cache::DraftSlotInput> plan_in_;
+    armature::cache::DraftPlannerScratch         plan_scratch_;
+    armature::cache::BatchedDraftPlan            plan_out_;
     uint64_t                        graph_settling_       = 0;     // HipGraph warm-up runs + captures so far
     uint32_t                        busy_chunk_           = 0;     // MAGNETO_NC_R1_BUSY_CHUNK (default 0 = no cap)
     uint32_t                        prefill_base_ = 0, prefill_absorb_ = 0;   // regular chunk + tail rows on top of it

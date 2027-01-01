@@ -1091,6 +1091,17 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s1(
     }
 }
 
+__device__ __forceinline__ uint32_t nc_wave_nz_mask(bool is_scale_lane, uint32_t sj, float sc) {
+    uint32_t m = (is_scale_lane && ((__builtin_bit_cast(uint32_t, sc) & 0x7FFFFFFFu) != 0u)) ? (1u << sj) : 0u;
+    m |= __shfl_xor(m, 1, 32);
+    m |= __shfl_xor(m, 2, 32);
+    m |= __shfl_xor(m, 4, 32);
+    m |= __shfl_xor(m, 8, 32);
+    m |= __shfl_xor(m, 16, 32);
+    return m;
+}
+
+template <bool kSkipZero>
 __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s2(
     const uint8_t* __restrict__ inter_q, const float* __restrict__ inter_s, const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ s, const uint32_t* __restrict__ cnt, const uint32_t* __restrict__ offs,
@@ -1099,6 +1110,7 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s2(
     __shared__ __attribute__((aligned(16))) uint8_t s_x[2u][kBM * kXS8];
     __shared__ __attribute__((aligned(16))) float   s_xs[2u][kMxBlk][kBM];
     __shared__ uint32_t                              s_pair[kBM];
+    [[maybe_unused]] __shared__ uint32_t             s_nz_w[2u][16u];
 
     const uint32_t tile = blockIdx.y;
     if (tile >= scal[1]) return;
@@ -1135,6 +1147,10 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s2(
         const float sc = (ars != nullptr) ? ars[0] : 0.0f;
         *reinterpret_cast<uint2*>(&s_x[0][so]) = q;
         if ((sub & 3u) == 0u) s_xs[0][sj][sr] = sc;
+        if constexpr (kSkipZero) {
+            const uint32_t wm = nc_wave_nz_mask((sub & 3u) == 0u, sj, sc);
+            if (lane == 0u) s_nz_w[0][wave] = wm;
+        }
     }
     uint2 wc[kMxBlk];
 #pragma unroll
@@ -1154,10 +1170,25 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s2(
         for (uint32_t j = 0u; j < kMxBlk; ++j) wn[j] = wp[2u * (kMxBlk * kn + j)];
         const uint32_t scn = sp[kn];
 
+        uint32_t nz = 0xFu;
+        if constexpr (kSkipZero) {
+            nz = s_nz_w[kb & 1u][l16];
+            nz |= __shfl_xor(nz, 1, 32);
+            nz |= __shfl_xor(nz, 2, 32);
+            nz |= __shfl_xor(nz, 4, 32);
+            nz |= __shfl_xor(nz, 8, 32);
+        }
+
         const uint8_t* sx  = s_x[kb & 1u];
         const float*   sxs = &s_xs[kb & 1u][0][0];
 #pragma unroll
         for (uint32_t j = 0u; j < kMxBlk; ++j) {
+            if constexpr (kSkipZero) {
+                if (((nz & (1u << j)) == 0u) &&
+                    (static_cast<uint32_t>(__ballot(((scw >> (8u * j)) & 0xFFu) == 0xFFu)) == 0u)) {
+                    continue;
+                }
+            }
             const v2i32    b0 = nc_e2m1x8_e4m3(wc[j].x);
             const v2i32    b1 = nc_e2m1x8_e4m3(wc[j].y);
             const uint32_t ko = 32u * j + 16u * h;
@@ -1178,6 +1209,10 @@ __global__ __launch_bounds__(kW6Threads) void k_nc_moe_fp8_w6_e4m3_s2(
             const uint32_t st                      = (kb & 1u) ^ 1u;
             *reinterpret_cast<uint2*>(&s_x[st][so]) = qn;
             if ((sub & 3u) == 0u) s_xs[st][sj][sr] = scn_a;
+            if constexpr (kSkipZero) {
+                const uint32_t wm = nc_wave_nz_mask((sub & 3u) == 0u, sj, scn_a);
+                if (lane == 0u) s_nz_w[st][wave] = wm;
+            }
             nc_lds_barrier();
         }
 #pragma unroll
@@ -1316,6 +1351,7 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s1(
     }
 }
 
+template <bool kSkipZero>
 __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s2(
     const uint8_t* __restrict__ inter_q, const float* __restrict__ inter_s, const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ s, const uint32_t* __restrict__ cnt, const uint32_t* __restrict__ offs,
@@ -1324,6 +1360,7 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s2(
     __shared__ __attribute__((aligned(16))) uint8_t s_x[2u][kBM * kXS8];
     __shared__ __attribute__((aligned(16))) float   s_xs[2u][kMxBlk][kBM];
     __shared__ uint32_t                              s_pair[kBM];
+    [[maybe_unused]] __shared__ uint32_t             s_nz_w[2u][8u];
 
     const uint32_t tile = blockIdx.y;
     if (tile >= scal[1]) return;
@@ -1360,6 +1397,10 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s2(
         const float sc = (ars != nullptr) ? ars[0] : 0.0f;
         *reinterpret_cast<uint4*>(&s_x[0][so]) = q;
         if ((sub & 1u) == 0u) s_xs[0][sj][sr] = sc;
+        if constexpr (kSkipZero) {
+            const uint32_t wm = nc_wave_nz_mask((sub & 1u) == 0u, sj, sc);
+            if (lane == 0u) s_nz_w[0][wave] = wm;
+        }
     }
     uint2 wc[kMxBlk];
 #pragma unroll
@@ -1380,10 +1421,25 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s2(
         for (uint32_t j = 0u; j < kMxBlk; ++j) wn[j] = wp[2u * (kMxBlk * kn + j)];
         const uint32_t scn = sp[kn];
 
+        uint32_t nz = 0xFu;
+        if constexpr (kSkipZero) {
+            nz = (l16 < 8u) ? s_nz_w[kb & 1u][l16] : 0u;
+            nz |= __shfl_xor(nz, 1, 32);
+            nz |= __shfl_xor(nz, 2, 32);
+            nz |= __shfl_xor(nz, 4, 32);
+            nz |= __shfl_xor(nz, 8, 32);
+        }
+
         const uint8_t* sx  = s_x[kb & 1u];
         const float*   sxs = &s_xs[kb & 1u][0][0];
 #pragma unroll
         for (uint32_t j = 0u; j < kMxBlk; ++j) {
+            if constexpr (kSkipZero) {
+                if (((nz & (1u << j)) == 0u) &&
+                    (static_cast<uint32_t>(__ballot(((scw >> (8u * j)) & 0xFFu) == 0xFFu)) == 0u)) {
+                    continue;
+                }
+            }
             const v2i32    b0 = nc_e2m1x8_e4m3(wc[j].x);
             const v2i32    b1 = nc_e2m1x8_e4m3(wc[j].y);
             const uint32_t ko = 32u * j + 16u * h;
@@ -1404,6 +1460,10 @@ __global__ __launch_bounds__(kThreads) void k_nc_moe_fp8_e4m3_s2(
             const uint32_t st                      = (kb & 1u) ^ 1u;
             *reinterpret_cast<uint4*>(&s_x[st][so]) = qn;
             if ((sub & 1u) == 0u) s_xs[st][sj][sr] = scn_a;
+            if constexpr (kSkipZero) {
+                const uint32_t wm = nc_wave_nz_mask((sub & 1u) == 0u, sj, scn_a);
+                if (lane == 0u) s_nz_w[st][wave] = wm;
+            }
             nc_lds_barrier();
         }
 #pragma unroll
@@ -1493,6 +1553,106 @@ __global__ __launch_bounds__(kBkThreads) void k_nc_moe_fp8_bucket(const int32_t*
     }
 }
 
+// ---- [R3] Multi-CTA deterministic bucketing (histogram -> prefix-sum/tile-emit -> scatter).
+// Uses `blk_hist [B][E]` temporarily inside the dead `inter` / `inter_q` region (0 B extra workspace).
+// Produces bit-identical `cnt`, `offs`, `scal`, `tiles` and a valid expert-grouped `sorted` permutation -> 0-bit
+// identical Stage 1, Stage 2, and Reduce outputs. ----
+constexpr uint32_t kBkMultiMinP = 1024u;
+constexpr uint32_t kBkMaxBlocks = 64u;
+
+__global__ __launch_bounds__(kBkThreads) void k_nc_moe_fp8_hist(const int32_t* __restrict__ ids, uint32_t P, uint32_t E,
+                                                                 uint32_t chunk, uint32_t* __restrict__ pair_pos,
+                                                                 uint32_t* __restrict__ blk_hist) {
+    __shared__ uint32_t s_cnt[kBkThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b   = blockIdx.x;
+    s_cnt[tid]         = 0u;
+    nc_lds_barrier();
+    const uint64_t p0_64 = uint64_t(b) * chunk;
+    const uint32_t p0    = p0_64 < P ? static_cast<uint32_t>(p0_64) : P;
+    const uint32_t p1    = (p0_64 + chunk) < P ? static_cast<uint32_t>(p0_64 + chunk) : P;
+    for (uint32_t p = p0 + tid; p < p1; p += kBkThreads) {
+        const uint32_t e = static_cast<uint32_t>(ids[p]);
+        pair_pos[p]      = e < E ? atomicAdd(&s_cnt[e], 1u) : kNoIdx;
+    }
+    nc_lds_barrier();
+    if (tid < E) blk_hist[uint64_t(b) * E + tid] = s_cnt[tid];
+}
+
+__global__ __launch_bounds__(kBkThreads) void k_nc_moe_fp8_scan_tiles(uint32_t E, uint32_t B,
+                                                                       uint32_t* __restrict__ blk_hist,
+                                                                       uint32_t* __restrict__ cnt,
+                                                                       uint32_t* __restrict__ offs,
+                                                                       uint32_t* __restrict__ scal,
+                                                                       uint2* __restrict__ tiles) {
+    __shared__ uint32_t s_wt[2][kBkWaves];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid  = tid >> 5;
+
+    uint32_t c = 0u;
+    if (tid < E) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint64_t idx = uint64_t(b) * E + tid;
+            const uint32_t h   = blk_hist[idx];
+            blk_hist[idx]      = c;
+            c += h;
+        }
+    }
+    const uint32_t tc = (c + kNcMoeTileM - 1u) / kNcMoeTileM;
+    const uint32_t ic = nc_wave_incl_scan(c);
+    const uint32_t it = nc_wave_incl_scan(tc);
+    if (lane == 31u) {
+        s_wt[0][wid] = ic;
+        s_wt[1][wid] = it;
+    }
+    nc_lds_barrier();
+    uint32_t bc = 0u, bt = 0u, tot_c = 0u, tot_t = 0u;
+#pragma unroll
+    for (uint32_t wv = 0u; wv < kBkWaves; ++wv) {
+        if (wv < wid) {
+            bc += s_wt[0][wv];
+            bt += s_wt[1][wv];
+        }
+        tot_c += s_wt[0][wv];
+        tot_t += s_wt[1][wv];
+    }
+    const uint32_t ex_c = bc + ic - c;
+    const uint32_t ex_t = bt + it - tc;
+    if (tid < E) {
+        cnt[tid]  = c;
+        offs[tid] = ex_c;
+        for (uint32_t b = 0u; b < B; ++b) blk_hist[uint64_t(b) * E + tid] += ex_c;
+    }
+    for (uint32_t j = 0u; j < tc; ++j) tiles[ex_t + j] = make_uint2(tid, j * kNcMoeTileM);
+    if (tid == 0u) {
+        offs[E] = tot_c;
+        scal[0] = tot_c;
+        scal[1] = tot_t;
+        scal[2] = 0u;
+        scal[3] = 0u;
+    }
+}
+
+__global__ __launch_bounds__(kBkThreads) void k_nc_moe_fp8_scatter(const int32_t* __restrict__ ids, uint32_t P,
+                                                                    uint32_t E, uint32_t chunk,
+                                                                    const uint32_t* __restrict__ pair_pos,
+                                                                    const uint32_t* __restrict__ blk_hist,
+                                                                    uint32_t* __restrict__ sorted) {
+    __shared__ uint32_t s_base[kBkThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b   = blockIdx.x;
+    if (tid < E) s_base[tid] = blk_hist[uint64_t(b) * E + tid];
+    nc_lds_barrier();
+    const uint64_t p0_64 = uint64_t(b) * chunk;
+    const uint32_t p0    = p0_64 < P ? static_cast<uint32_t>(p0_64) : P;
+    const uint32_t p1    = (p0_64 + chunk) < P ? static_cast<uint32_t>(p0_64 + chunk) : P;
+    for (uint32_t p = p0 + tid; p < p1; p += kBkThreads) {
+        const uint32_t pos = pair_pos[p];
+        if (pos != kNoIdx) sorted[s_base[static_cast<uint32_t>(ids[p])] + pos] = p;
+    }
+}
+
 // BF16 RNE store (NaN -> quiet NaN by an integer test).
 __device__ __forceinline__ uint16_t nc_f2bf16(float f) {
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
@@ -1518,6 +1678,34 @@ __global__ __launch_bounds__(kRdThreads) void k_nc_moe_fp8_reduce(const float* _
         acc = fmaf(wts[p], part[uint64_t(p) * k_in + j], acc);
     }
     out[i] = nc_f2bf16(acc);
+}
+
+// [R3] Vectorized float4-load / uint2-store reduce (4 contiguous j columns per thread, k_in % 4 == 0, 0-bit identical).
+__global__ __launch_bounds__(kRdThreads) void k_nc_moe_fp8_reduce_vec4(const float* __restrict__ part,
+                                                                        const int32_t* __restrict__ ids,
+                                                                        const float* __restrict__ wts,
+                                                                        uint16_t* __restrict__ out, uint32_t T,
+                                                                        uint32_t E, uint32_t topk, uint32_t k_in) {
+    const uint32_t k4 = k_in >> 2;
+    const uint64_t i  = uint64_t(blockIdx.x) * kRdThreads + threadIdx.x;
+    if (i >= uint64_t(T) * k4) return;
+    const uint32_t t  = static_cast<uint32_t>(i / k4);
+    const uint32_t j4 = static_cast<uint32_t>(i - uint64_t(t) * k4);
+    float          a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const uint32_t p   = t * topk + k;
+        const int32_t  eid = ids[p];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= E) continue;
+        const float  w = wts[p];
+        const float4 v = reinterpret_cast<const float4*>(part + uint64_t(p) * k_in)[j4];
+        a0             = fmaf(w, v.x, a0);
+        a1             = fmaf(w, v.y, a1);
+        a2             = fmaf(w, v.z, a2);
+        a3             = fmaf(w, v.w, a3);
+    }
+    const uint32_t lo = uint32_t(nc_f2bf16(a0)) | (uint32_t(nc_f2bf16(a1)) << 16);
+    const uint32_t hi = uint32_t(nc_f2bf16(a2)) | (uint32_t(nc_f2bf16(a3)) << 16);
+    reinterpret_cast<uint2*>(out + uint64_t(t) * k_in)[j4] = make_uint2(lo, hi);
 }
 
 Status nc_hip(hipError_t err, const char* op) {
@@ -1554,6 +1742,49 @@ constexpr uint64_t kMaxGridY = 65535u;
 
 std::atomic<int> g_nc_moe_fp8_w6_override{-1};
 std::atomic<int> g_nc_w10_moe_e4m3_inter_override{-1};
+std::atomic<int> g_nc_r3_moe_opt_override{-1};
+
+Status nc_launch_moe_fp8_bucket(hipStream_t st, const int32_t* ids, uint32_t P, uint32_t E, uint32_t* cnt,
+                                uint32_t* offs, uint32_t* scal, uint2* tiles, uint32_t* pair_pos, uint32_t* sorted,
+                                uint32_t* blk_hist, uint64_t blk_hist_bytes, const char* op) {
+    if (nc_r3_moe_opt_enabled() && P > kBkMultiMinP && blk_hist != nullptr) {
+        uint32_t B = (P + kBkMultiMinP - 1u) / kBkMultiMinP;
+        if (B > kBkMaxBlocks) B = kBkMaxBlocks;
+        if (B > 1u && uint64_t(B) * E * 4u <= blk_hist_bytes) {
+            const uint32_t chunk = (P + B - 1u) / B;
+            hipLaunchKernelGGL(k_nc_moe_fp8_hist, dim3(B), dim3(kBkThreads), 0, st, ids, P, E, chunk, pair_pos,
+                               blk_hist);
+            Status s = nc_hip(hipGetLastError(), op);
+            if (!s.ok()) return s;
+            hipLaunchKernelGGL(k_nc_moe_fp8_scan_tiles, dim3(1), dim3(kBkThreads), 0, st, E, B, blk_hist, cnt, offs,
+                               scal, tiles);
+            s = nc_hip(hipGetLastError(), op);
+            if (!s.ok()) return s;
+            hipLaunchKernelGGL(k_nc_moe_fp8_scatter, dim3(B), dim3(kBkThreads), 0, st, ids, P, E, chunk, pair_pos,
+                               blk_hist, sorted);
+            return nc_hip(hipGetLastError(), op);
+        }
+    }
+    hipLaunchKernelGGL(k_nc_moe_fp8_bucket, dim3(1), dim3(kBkThreads), 0, st, ids, P, E, cnt, offs, scal, tiles,
+                       pair_pos, sorted);
+    return nc_hip(hipGetLastError(), op);
+}
+
+Status nc_launch_moe_fp8_reduce(hipStream_t st, const float* part, const int32_t* ids, const float* wts, uint16_t* out,
+                                bool out_aligned8, uint32_t T, uint32_t E, uint32_t topk, uint32_t k_in,
+                                const char* op) {
+    if (nc_r3_moe_opt_enabled() && out_aligned8 && (k_in & 3u) == 0u) {
+        const uint64_t rd_blocks = (uint64_t(T) * (k_in >> 2) + kRdThreads - 1u) / kRdThreads;
+        const uint32_t rgx       = nc_avoid_2048_y(1u, static_cast<uint32_t>(rd_blocks));
+        hipLaunchKernelGGL(k_nc_moe_fp8_reduce_vec4, dim3(rgx), dim3(kRdThreads), 0, st, part, ids, wts, out, T, E,
+                           topk, k_in);
+        return nc_hip(hipGetLastError(), op);
+    }
+    const uint64_t rd_blocks = (uint64_t(T) * k_in + kRdThreads - 1u) / kRdThreads;
+    const uint32_t rgx       = nc_avoid_2048_y(1u, static_cast<uint32_t>(rd_blocks));
+    hipLaunchKernelGGL(k_nc_moe_fp8_reduce, dim3(rgx), dim3(kRdThreads), 0, st, part, ids, wts, out, T, E, topk, k_in);
+    return nc_hip(hipGetLastError(), op);
+}
 
 // One FP8 grouped stage: the W6 kernel when enabled and N is a multiple of its block width, else W4.
 template <bool kS1>
@@ -1603,16 +1834,31 @@ Status nc_moe_grouped_fp8_e4m3_inter_wmma_run(const NcMoeGroupedArgs& a) {
     }
     const Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(stage1)");
     if (!s.ok()) return s;
+    const bool skip_zero = nc_r3_moe_opt_enabled();
     if (nc_moe_fp8_w6_enabled() && a.k_in % kW6BN == 0u) {
         const uint32_t gx = a.k_in / kW6BN;
         const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles, kW6Threads);
-        hipLaunchKernelGGL(k_nc_moe_fp8_w6_e4m3_s2, dim3(gx, gy), dim3(kW6Threads), 0, st, a.inter_q, a.inter_s, a.w2,
-                           a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part, a.n_inter, a.k_in);
+        if (skip_zero) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_moe_fp8_w6_e4m3_s2<true>), dim3(gx, gy), dim3(kW6Threads), 0, st,
+                               a.inter_q, a.inter_s, a.w2, a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part,
+                               a.n_inter, a.k_in);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_moe_fp8_w6_e4m3_s2<false>), dim3(gx, gy), dim3(kW6Threads), 0, st,
+                               a.inter_q, a.inter_s, a.w2, a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part,
+                               a.n_inter, a.k_in);
+        }
     } else {
         const uint32_t gx = a.k_in / kBN;
         const uint32_t gy = nc_avoid_2048_y(gx, a.max_tiles);
-        hipLaunchKernelGGL(k_nc_moe_fp8_e4m3_s2, dim3(gx, gy), dim3(kThreads), 0, st, a.inter_q, a.inter_s, a.w2, a.s2,
-                           a.cnt, a.offs, a.sorted, tiles, a.scal, a.part, a.n_inter, a.k_in);
+        if (skip_zero) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_moe_fp8_e4m3_s2<true>), dim3(gx, gy), dim3(kThreads), 0, st,
+                               a.inter_q, a.inter_s, a.w2, a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part,
+                               a.n_inter, a.k_in);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(k_nc_moe_fp8_e4m3_s2<false>), dim3(gx, gy), dim3(kThreads), 0, st,
+                               a.inter_q, a.inter_s, a.w2, a.s2, a.cnt, a.offs, a.sorted, tiles, a.scal, a.part,
+                               a.n_inter, a.k_in);
+        }
     }
     return nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(stage2)");
 }
@@ -1667,6 +1913,21 @@ bool nc_w10_moe_e4m3_inter_enabled() noexcept {
 
 void nc_set_w10_moe_e4m3_inter_override_for_test(int mode) noexcept {
     detail::g_nc_w10_moe_e4m3_inter_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool nc_r3_moe_opt_enabled() noexcept {
+    const int ov = detail::g_nc_r3_moe_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("MAGNETO_NO_NC_R3_MOE_OPT");
+        return !(e != nullptr && (std::string_view(e) == "1" || std::string_view(e) == "true" ||
+                                  std::string_view(e) == "on"));
+    }();
+    return on;
+}
+
+void nc_set_r3_moe_opt_override_for_test(int mode) noexcept {
+    detail::g_nc_r3_moe_opt_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 // FP8 grouped prefill MoE: same validation, workspace carve and launch sequence (bucket -> stage 1 -> stage 2 ->
@@ -1728,10 +1989,10 @@ Status launch_mxfp4_moe_forward_grouped_fp8(HipStream& stream, DeviceView x_bf16
     uint2*    tiles    = reinterpret_cast<uint2*>(take(max_tiles * 8u));
 
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    hipLaunchKernelGGL(k_nc_moe_fp8_bucket, dim3(1), dim3(kBkThreads), 0, st,
-                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr), static_cast<uint32_t>(P), num_experts, cnt,
-                       offs, scal, tiles, pair_pos, sorted);
-    Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8(bucket)");
+    Status s = nc_launch_moe_fp8_bucket(st, static_cast<const int32_t*>(topk_ids_i32.dev_ptr), static_cast<uint32_t>(P),
+                                        num_experts, cnt, offs, scal, tiles, pair_pos, sorted,
+                                        reinterpret_cast<uint32_t*>(inter), P * N * 4u,
+                                        "launch_mxfp4_moe_forward_grouped_fp8(bucket)");
     if (!s.ok()) return s;
 
     NcMoeGroupedArgs a;
@@ -1756,13 +2017,11 @@ Status launch_mxfp4_moe_forward_grouped_fp8(HipStream& stream, DeviceView x_bf16
     s             = nc_moe_grouped_fp8_wmma_run(a);
     if (!s.ok()) return s;
 
-    // Reduce: surplus blocks early-exit on `i >= T * k_in`, so the grid may grow out of the 2048-wave window.
-    const uint32_t rgx = nc_avoid_2048_y(1u, static_cast<uint32_t>(rd_blocks));
-    hipLaunchKernelGGL(k_nc_moe_fp8_reduce, dim3(rgx), dim3(kRdThreads), 0, st, static_cast<const float*>(part),
-                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr),
-                       static_cast<const float*>(topk_weights_f32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       num_tokens, num_experts, topk, k_in);
-    return nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8(reduce)");
+    return nc_launch_moe_fp8_reduce(st, static_cast<const float*>(part),
+                                    static_cast<const int32_t*>(topk_ids_i32.dev_ptr),
+                                    static_cast<const float*>(topk_weights_f32.dev_ptr),
+                                    static_cast<uint16_t*>(out_bf16.dev_ptr), nc_aligned(out_bf16, 8u), num_tokens,
+                                    num_experts, topk, k_in, "launch_mxfp4_moe_forward_grouped_fp8(reduce)");
 }
 
 Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream& stream, DeviceView x_bf16, DeviceView w1_packed_u8,
@@ -1823,10 +2082,10 @@ Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream& stream, Device
     uint2*    tiles    = reinterpret_cast<uint2*>(take(max_tiles * 8u));
 
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    hipLaunchKernelGGL(k_nc_moe_fp8_bucket, dim3(1), dim3(kBkThreads), 0, st,
-                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr), static_cast<uint32_t>(P), num_experts, cnt,
-                       offs, scal, tiles, pair_pos, sorted);
-    Status s = nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(bucket)");
+    Status s = nc_launch_moe_fp8_bucket(st, static_cast<const int32_t*>(topk_ids_i32.dev_ptr), static_cast<uint32_t>(P),
+                                        num_experts, cnt, offs, scal, tiles, pair_pos, sorted,
+                                        reinterpret_cast<uint32_t*>(inter_q), P * N,
+                                        "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(bucket)");
     if (!s.ok()) return s;
 
     NcMoeGroupedArgs a;
@@ -1852,12 +2111,11 @@ Status launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(HipStream& stream, Device
     s             = nc_moe_grouped_fp8_e4m3_inter_wmma_run(a);
     if (!s.ok()) return s;
 
-    const uint32_t rgx = nc_avoid_2048_y(1u, static_cast<uint32_t>(rd_blocks));
-    hipLaunchKernelGGL(k_nc_moe_fp8_reduce, dim3(rgx), dim3(kRdThreads), 0, st, static_cast<const float*>(part),
-                       static_cast<const int32_t*>(topk_ids_i32.dev_ptr),
-                       static_cast<const float*>(topk_weights_f32.dev_ptr), static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       num_tokens, num_experts, topk, k_in);
-    return nc_hip(hipGetLastError(), "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(reduce)");
+    return nc_launch_moe_fp8_reduce(st, static_cast<const float*>(part),
+                                    static_cast<const int32_t*>(topk_ids_i32.dev_ptr),
+                                    static_cast<const float*>(topk_weights_f32.dev_ptr),
+                                    static_cast<uint16_t*>(out_bf16.dev_ptr), nc_aligned(out_bf16, 8u), num_tokens,
+                                    num_experts, topk, k_in, "launch_mxfp4_moe_forward_grouped_fp8_e4m3_inter(reduce)");
 }
 
 } // namespace magneto::nemochonk
