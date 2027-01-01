@@ -211,6 +211,7 @@ void w6_case(std::vector<Gpu*> gpus, const HostModel& M, const NemoChonkDims& D,
         }
         warm(*cache, toks, N, false, &ram);
         CHECK(ram == cold, "tp=%u %s %s N=%u: RAM restore differs from cold", tp, kv, spec, N);
+        cache->flush();
         ST(make_cache(&reopened));
         CHECK(reopened->ssd_cache_on(), "ssd tier off");
         warm(*reopened, toks, N, true, &ssd);
@@ -260,6 +261,7 @@ void w6_case(std::vector<Gpu*> gpus, const HostModel& M, const NemoChonkDims& D,
         w6_decode(c, slot, next, draft, &cold);
         pool.free_slot(slot);
         warm(*cache, toks, N2, false, &ram);
+        cache->flush();
         ST(make_cache(&reopened));
         warm(*reopened, toks, N2, true, &ssd);
         CHECK(ram == cold && ssd == cold, "tp=%u %s %s multi-turn: restore differs from cold", tp, kv, spec);

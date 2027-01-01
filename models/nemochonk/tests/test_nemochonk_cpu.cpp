@@ -2071,6 +2071,7 @@ void test_short_chat_min_unpinned_tokens_property(const fs::path& root) {
         CHECK_OK(pc->put_raw_for_test(sys, std::vector<uint8_t>(1024u, uint8_t(len & 0xFFu)), 8u, /*pinned=*/true));
         CHECK(pc->contains(sys, 8u) && pc->in_ram(sys) && pc->is_pinned(sys));
     }
+    pc->flush();
     CHECK(pc->stats().short_skips == 4u);
     CHECK(pc->stats().ssd_writes == 3u);
 
