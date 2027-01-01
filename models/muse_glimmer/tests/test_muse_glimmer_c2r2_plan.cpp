@@ -127,7 +127,10 @@ void test_step_planner() {
         const uint32_t S         = 1u + rng() % 4u;
         const bool     can_batch = (S > 1u) && (rng() % 4u != 0u);
         std::vector<Req> queue(1u + rng() % 12u);
-        for (auto& q : queue) q = Req{1u + rng() % 4u, 1u + rng() % 12u, (rng() & 1u) != 0u};
+        for (auto& q : queue) {
+            q = Req{static_cast<uint32_t>(1u + rng() % 4u), static_cast<uint32_t>(1u + rng() % 12u),
+                    (rng() & 1u) != 0u};
+        }
 
         std::vector<MgSlotView> v(S);
         std::vector<Req>        cur(S);
