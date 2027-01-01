@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
 
 namespace magneto::qwen4 {
 
@@ -142,6 +143,30 @@ inline constexpr bool sp2_should_activate_after_ple(const Sp2Partition& p, uint3
 inline constexpr bool sp2_can_use_final_1row_handoff(const Sp2Partition& p, uint32_t num_logit_rows,
                                                      uint32_t first_logit_row, bool want_hc_states) noexcept {
     return p.active && !want_hc_states && num_logit_rows == 1u && p.M >= 2u && first_logit_row == (p.M - 1u);
+}
+
+// Rows whose final `h` is read by a logits head. A host-logits request (`prompt_logprobs`, host-side sampling) hands
+// `run_body` an EMPTY `body_rows` and runs the head from `h` after the body returns, so its rows travel separately in
+// `host_rows`. SP2 must materialize `h` for either kind.
+inline constexpr std::span<const uint32_t> sp2_head_rows(std::span<const uint32_t> body_rows,
+                                                         std::span<const uint32_t> host_rows) noexcept {
+    return host_rows.empty() ? body_rows : host_rows;
+}
+
+// What the end of an SP2 chunk owes the consumers of interleaved `h`.
+enum class Sp2Handoff : uint8_t {
+    Skip,         // no head and no hc_states: nothing reads `h`, the final Reduce-Scatter is dropped
+    FinalOneRow,  // only row M - 1 is read
+    Full,         // materialize all M rows on both ranks
+};
+
+inline constexpr Sp2Handoff sp2_head_handoff(const Sp2Partition& p, std::span<const uint32_t> head_rows,
+                                             bool want_hc_states) noexcept {
+    if (head_rows.empty()) return want_hc_states ? Sp2Handoff::Full : Sp2Handoff::Skip;
+    if (sp2_can_use_final_1row_handoff(p, static_cast<uint32_t>(head_rows.size()), head_rows[0], want_hc_states)) {
+        return Sp2Handoff::FinalOneRow;
+    }
+    return Sp2Handoff::Full;
 }
 
 // Returns true iff a DFlash-2 tap config reads interleaved `ws_[0].h` inside the decoder layer loop,

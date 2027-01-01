@@ -8399,6 +8399,8 @@ Status Qwen4Graph::project_lm_head_argmax_fitq_rank0_short(const DeviceView& hid
 
 Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logit_rows, uint32_t logit_offset) {
     const uint32_t T = bp.ex.num_tokens;
+    // A forward abandoned between the layer loop and materialization must not leave this graph in planar mode.
+    if (tl_hc_fuse.sp2.owner == this) tl_hc_fuse.sp2 = HcSp2RuntimeState{};
     Q4_TRY(enter_residual(T));
     // [12-3] mlp_reduce(l) -> attn_collapse(l + 1) fusion: layer l may leave its MLP hc_write pending only when the
     // very next launch on the residual is the attn hc_collapse of layer l + 1, i.e. there IS a next layer, it has no
@@ -8494,7 +8496,8 @@ Status Qwen4Graph::run_body(const BodyParams& bp, std::span<const uint32_t> logi
         }
     }
     if (tl_hc_fuse.sp2.owner == this && tl_hc_fuse.sp2.active) {
-        if (Status s = sp2_materialize_for_head(T, logit_rows, bp.want_hc_states); !s.ok()) {
+        const std::span<const uint32_t> head_rows = sp2_head_rows(logit_rows, bp.host_head_rows);
+        if (Status s = sp2_materialize_for_head(T, head_rows, bp.want_hc_states); !s.ok()) {
             hc_drop_deferred(this);
             const Status e = wrap(s, "sp2_materialize_for_head");
             return stream(0).is_capturing() ? e : mark_poisoned(e);
@@ -8990,6 +8993,8 @@ Status Qwen4Graph::forward_tokens(const Qwen4ForwardRequest& req, Qwen4ForwardRe
         bp.ex.dense_attn     = !graph_ok && (!has_qsa_ || max_ctx <= kQ4QsaMaxSelected);
         bp.ex.tree           = tree_active_;  // [P25] (a verify window is one sub-batch)
         bp.want_hc_states    = req.want_hc_states;
+        // run_host_logits reads `h` after the body, which gets no `body_rows` of its own for such requests.
+        if (req.host_logits) bp.host_head_rows = sub_logit_rows_;
         // Greedy HeadScreen head: only when this sub-batch is the whole request (logits row offset 0, one result
         // buffer), the exact head path applies (same predicate as head_rank), and <= 16 rows need ids.
         {
@@ -9664,7 +9669,7 @@ Status Qwen4Graph::sp2_rs_and_collapse(uint32_t T, const HcWeights& hw_r0, const
     return Status::Ok();
 }
 
-Status Qwen4Graph::sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> logit_rows, bool want_hc_states) {
+Status Qwen4Graph::sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> head_rows, bool want_hc_states) {
     const uint64_t H2   = uint64_t(H_) * 2u;
     const uint64_t H4   = uint64_t(H_) * 4u;
     const uint64_t C2   = uint64_t(C_) * 2u;
@@ -9676,8 +9681,8 @@ Status Qwen4Graph::sp2_materialize_for_head(uint32_t T, std::span<const uint32_t
     const bool     round_bf16 = tl_hc_fuse.sp2.rs_round_bf16;
 
     // Fast path: final single-row logits handoff (row M - 1 owned by rank 1) -> transfers only 16 KiB!
-    if (!logit_rows.empty() &&
-        sp2_can_use_final_1row_handoff(p0, uint32_t(logit_rows.size()), logit_rows[0], want_hc_states)) {
+    const Sp2Handoff handoff = sp2_head_handoff(p0, head_rows, want_hc_states);
+    if (handoff == Sp2Handoff::FinalOneRow) {
         const uint32_t last_row = T - 1u;
         const auto&    st0      = p2p_state(0u, uint64_t(C_));
         const auto&    st1      = p2p_state(1u, uint64_t(C_));
@@ -9734,7 +9739,7 @@ Status Qwen4Graph::sp2_materialize_for_head(uint32_t T, std::span<const uint32_t
     }
 
     // Intermediate prefill chunk (no logits, no hc_states): skip final RS and materialization completely.
-    if (logit_rows.empty() && !want_hc_states) {
+    if (handoff == Sp2Handoff::Skip) {
         tl_hc_fuse.sp2.has_pending_rs = false;
         return Status::Ok();
     }

@@ -982,6 +982,8 @@ private:
         Qwen4LayerExec ex;               // ex.tree: [P25] tree verify step (graph key flags bit 3)
         bool           want_hc_states = false;
         bool           greedy_hs      = false;  // logits head runs the exact HeadScreen (argmax ids/vals, no logits)
+        // Rows a host-logits head reads from `h` after run_body returns (its body gets no `logit_rows`).
+        std::span<const uint32_t> host_head_rows{};
         bool           allow_hook     = false;
         const Qwen4LayerHookFn* hook  = nullptr;
     };
@@ -1013,7 +1015,7 @@ private:
     Status sp2_activate_chunk(uint32_t T, uint32_t last_ple_layer);
     Status sp2_rs_and_collapse(uint32_t T, const HcWeights& hw_r0, const HcWeights& hw_r1, bool has_pending_rs,
                                bool rs_from_moe, bool round_bf16, bool want_inj_out, bool do_ag);
-    Status sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> logit_rows, bool want_hc_states);
+    Status sp2_materialize_for_head(uint32_t T, std::span<const uint32_t> head_rows, bool want_hc_states);
     Status carve_workspace(uint32_t r, DeviceView base, uint64_t* out_bytes);
     Status init_workspaces();
     Status init_state_pool();

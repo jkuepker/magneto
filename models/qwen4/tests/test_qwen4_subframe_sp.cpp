@@ -8,12 +8,14 @@
 #include "qwen4_subframe_sp_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -507,6 +509,334 @@ void test_planar_sp2_hc_cpu_oracle() {
                 max_err_all);
 }
 
+// ---- 3b. Multi-layer SP2 orchestration == interleaved reference (PLE boundary, single-flag slots, head handoff) ----
+// CPU mirror of run_body / sp2_rs_and_collapse / sp2_materialize_for_head. Partitioning, activation and the end-of-chunk
+// handoff use the SAME plan-header functions as the graph; the HC math is the exact scalar oracle above.
+struct SfLink {  // one P2P state's single-flag channel on both ranks: a two-slot receive ring per rank
+    struct Rank {
+        std::vector<float> slot[2];
+        bool               unread[2] = {false, false};
+        uint64_t           pushed = 0u, arrived = 0u, waited = 0u;
+    };
+    Rank     r[2];
+    uint64_t hazards = 0u;
+
+    void push(uint32_t rank, std::vector<float> data) {
+        const uint64_t ep   = ++r[rank].pushed;
+        Rank&          peer = r[1u - rank];
+        if (peer.unread[ep & 1u]) ++hazards;  // overwrote a slot the peer never consumed
+        peer.slot[ep & 1u]   = std::move(data);
+        peer.unread[ep & 1u] = true;
+        peer.arrived         = ep;
+    }
+    std::vector<float> wait(uint32_t rank) {
+        Rank&          me = r[rank];
+        const uint64_t ep = ++me.waited;
+        if (ep != me.pushed || me.arrived < ep || !me.unread[ep & 1u]) ++hazards;  // epochs out of lockstep / hang
+        me.unread[ep & 1u] = false;
+        return me.slot[ep & 1u];
+    }
+};
+
+enum class HeadUse { DeviceLastRow, DeviceRows, HostLastRow, HostRows, HcStates, Intermediate };
+
+constexpr uint32_t kMlLayers = 4u;  // 8 alternating attention / MoE sublayers
+constexpr float    kMlEps    = 1e-6f;
+
+struct MlModel {
+    MiniHcWeights w[kMlLayers][2];
+    uint32_t      ple_layer = kSp2NoPleLayer;
+};
+
+void ml_ple(std::vector<uint16_t>& h, uint32_t M, size_t row_width) {
+    for (uint32_t t = 0u; t < M; ++t) {
+        for (size_t i = 0u; i < row_width; ++i) {
+            const size_t idx = size_t(t) * row_width + i;
+            h[idx]           = f32_to_bf16_rne(bf16_to_f32(h[idx]) + 0.01f * float((t * 7u + i) % 11u));
+        }
+    }
+}
+
+// Tensor-parallel partial of rank `r`. Reads the neighbouring row of `x`, so a missing AllGather half changes it.
+std::vector<float> ml_partial(const std::vector<uint16_t>& x, uint32_t M, uint32_t H, uint32_t r, uint32_t step) {
+    std::vector<float> y(size_t(M) * H);
+    for (uint32_t t = 0u; t < M; ++t) {
+        const uint32_t n = r == 0u ? (t + M - 1u) % M : (t + 1u) % M;
+        for (uint32_t c = 0u; c < H; ++c) {
+            y[size_t(t) * H + c] = (0.25f + 0.05f * float(r) + 0.01f * float(step)) * bf16_to_f32(x[size_t(t) * H + c]) +
+                                   0.125f * bf16_to_f32(x[size_t(n) * H + c]);
+        }
+    }
+    return y;
+}
+
+// h[rows] += inj * y (y already reduced; `round_bf16` is the MoE rounding of the sum).
+void ml_write(uint16_t* h, const float* inj, const float* y, uint32_t rows, uint32_t HC, uint32_t H, bool round_bf16) {
+    for (uint32_t t = 0u; t < rows; ++t) {
+        for (uint32_t s = 0u; s < HC; ++s) {
+            for (uint32_t c = 0u; c < H; ++c) {
+                const size_t idx = (size_t(t) * HC + s) * H + c;
+                float        yv  = y[size_t(t) * H + c];
+                if (round_bf16) yv = bf16_to_f32(f32_to_bf16_rne(yv));
+                h[idx] = f32_to_bf16_rne(bf16_to_f32(h[idx]) + inj[size_t(t) * HC + s] * yv);
+            }
+        }
+    }
+}
+
+template <class T>
+std::vector<T> ml_rows(const std::vector<T>& v, uint32_t off, uint32_t cnt, size_t width) {
+    return std::vector<T>(v.begin() + size_t(off) * width, v.begin() + size_t(off + cnt) * width);
+}
+
+// Final interleaved h[M, hc, H] of the non-SP2 path.
+std::vector<uint16_t> ml_reference(const MlModel& m, std::vector<uint16_t> h, uint32_t M) {
+    const uint32_t     H = m.w[0][0].H, HC = m.w[0][0].hc;
+    std::vector<float> inj(size_t(M) * HC, 0.0f), y0(size_t(M) * H, 0.0f), y1(y0);
+    bool               round = false;
+    for (uint32_t l = 0u; l < kMlLayers; ++l) {
+        if (l == m.ple_layer) {  // PLE reads h, so the pending write lands first
+            std::vector<float> y(y0.size());
+            for (size_t i = 0u; i < y.size(); ++i) y[i] = y0[i] + y1[i];
+            ml_write(h.data(), inj.data(), y.data(), M, HC, H, round);
+            ml_ple(h, M, size_t(HC) * H);
+            y0.assign(y0.size(), 0.0f);
+            y1.assign(y1.size(), 0.0f);
+        }
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            HcStepOut o = run_full_1rank_hc(m.w[l][sub], h, inj, y0, y1, M, round, kMlEps);
+            h           = std::move(o.h);
+            inj         = std::move(o.inj);
+            y0          = ml_partial(o.mixed, M, H, 0u, 2u * l + sub);
+            y1          = ml_partial(o.mixed, M, H, 1u, 2u * l + sub);
+            round       = sub == 1u;
+        }
+    }
+    for (size_t i = 0u; i < y0.size(); ++i) y0[i] += y1[i];
+    ml_write(h.data(), inj.data(), y0.data(), M, HC, H, round);
+    return h;
+}
+
+struct MlRankState {
+    std::vector<uint16_t> h;        // interleaved, full M (stale once SP2 is active, until materialized)
+    std::vector<uint16_t> h_local;  // "planar" state: local rows only
+    std::vector<float>    inj;      // pre-activation: full M; active: local rows
+    std::vector<float>    partial;  // full-M tensor-parallel partial of the last sublayer
+};
+
+// Runs one chunk through the SP2 schedule and returns each rank's interleaved h afterwards.
+std::array<std::vector<uint16_t>, 2> ml_sp2(const MlModel& m, const std::vector<uint16_t>& h0, uint32_t M,
+                                            std::span<const uint32_t> head_rows, bool want_hc, SfLink& large,
+                                            SfLink& tiny) {
+    const uint32_t     H = m.w[0][0].H, HC = m.w[0][0].hc;
+    const size_t       RW   = size_t(HC) * H;  // values per row of h
+    const Sp2Partition p[2] = {make_sp2_partition(M, 2u, 0u, true, kSp2MinRows, m.ple_layer),
+                               make_sp2_partition(M, 2u, 1u, true, kSp2MinRows, m.ple_layer)};
+    CHECK(p[0].active && p[1].active);
+    MlRankState rk[2];
+    for (MlRankState& s : rk) {
+        s.h = h0;
+        s.inj.assign(size_t(M) * HC, 0.0f);
+        s.partial.assign(size_t(M) * H, 0.0f);
+    }
+    bool     active = false, pending = false, round = false;
+    uint32_t activations = 0u;
+
+    auto activate = [&] {
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            rk[r].h_local = ml_rows(rk[r].h, p[r].local_off, p[r].local_rows, RW);
+            rk[r].inj     = ml_rows(rk[r].inj, p[r].local_off, p[r].local_rows, HC);
+        }
+        active  = true;
+        pending = false;
+        ++activations;
+    };
+    // Symmetric push-then-wait; returns what each rank received.
+    auto exchange = [&](SfLink& link, std::vector<float> from0, std::vector<float> from1) {
+        link.push(0u, std::move(from0));
+        link.push(1u, std::move(from1));
+        std::array<std::vector<float>, 2> got;
+        for (uint32_t r = 0u; r < 2u; ++r) got[r] = link.wait(r);
+        return got;
+    };
+    auto reduce_scatter = [&] {
+        auto got = exchange(large, ml_rows(rk[0].partial, p[0].peer_off, p[0].peer_rows, H),
+                            ml_rows(rk[1].partial, p[1].peer_off, p[1].peer_rows, H));
+        std::array<std::vector<float>, 2> y;
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            y[r] = ml_rows(rk[r].partial, p[r].local_off, p[r].local_rows, H);
+            CHECK(got[r].size() == y[r].size());
+            for (size_t i = 0u; i < std::min(y[r].size(), got[r].size()); ++i) y[r][i] += got[r][i];
+        }
+        return y;
+    };
+
+    if (sp2_should_activate_before_layer(p[0], 0u)) activate();
+    for (uint32_t l = 0u; l < kMlLayers; ++l) {
+        if (l == m.ple_layer) {  // pre-activation layers run replicated: both ranks apply the full reduced partial
+            std::vector<float> y(rk[0].partial.size());
+            for (size_t i = 0u; i < y.size(); ++i) y[i] = rk[0].partial[i] + rk[1].partial[i];
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                ml_write(rk[r].h.data(), rk[r].inj.data(), y.data(), M, HC, H, round);
+                ml_ple(rk[r].h, M, RW);
+            }
+            pending = false;
+        }
+        if (!active && sp2_should_activate_after_ple(p[0], l)) activate();
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            const MiniHcWeights&  w = m.w[l][sub];
+            std::vector<uint16_t> mixed[2];
+            if (!active) {
+                const std::vector<float> zero(size_t(M) * H, 0.0f);
+                const std::vector<float> y0 = pending ? rk[0].partial : zero;
+                const std::vector<float> y1 = pending ? rk[1].partial : zero;
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    HcStepOut o = run_full_1rank_hc(w, rk[r].h, rk[r].inj, y0, y1, M, round, kMlEps);
+                    rk[r].h     = std::move(o.h);
+                    rk[r].inj   = std::move(o.inj);
+                    mixed[r]    = std::move(o.mixed);
+                }
+            } else {
+                std::array<std::vector<float>, 2> y;
+                if (pending) y = reduce_scatter();
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    const uint32_t n = p[r].local_rows;
+                    if (!pending) y[r].assign(size_t(n) * H, 0.0f);
+                    const std::vector<float> zero(size_t(n) * H, 0.0f);
+                    HcStepOut o = run_full_1rank_hc(w, rk[r].h_local, rk[r].inj, y[r], zero, n, pending && round, kMlEps);
+                    rk[r].h_local = std::move(o.h);
+                    rk[r].inj     = std::move(o.inj);
+                    mixed[r].assign(size_t(M) * H, 0u);
+                    std::copy(o.mixed.begin(), o.mixed.end(), mixed[r].begin() + size_t(p[r].local_off) * H);
+                }
+                // AllGather `mixed` (BF16 values travel exactly as floats)
+                std::array<std::vector<float>, 2> send;
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    for (size_t i = size_t(p[r].local_off) * H; i < size_t(p[r].local_off + p[r].local_rows) * H; ++i) {
+                        send[r].push_back(bf16_to_f32(mixed[r][i]));
+                    }
+                }
+                auto got = exchange(large, send[0], send[1]);
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    CHECK(got[r].size() == size_t(p[r].peer_rows) * H);
+                    for (size_t i = 0u; i < got[r].size(); ++i) {
+                        mixed[r][size_t(p[r].peer_off) * H + i] = f32_to_bf16_rne(got[r][i]);
+                    }
+                }
+            }
+            CHECK(mixed[0] == mixed[1]);
+            for (uint32_t r = 0u; r < 2u; ++r) rk[r].partial = ml_partial(mixed[r], M, H, r, 2u * l + sub);
+            pending = true;
+            round   = sub == 1u;
+        }
+    }
+    CHECK(activations == 1u);
+
+    // sp2_materialize_for_head
+    const Sp2Handoff handoff = sp2_head_handoff(p[0], head_rows, want_hc);
+    if (handoff == Sp2Handoff::FinalOneRow) {
+        const uint32_t     last = M - 1u;
+        auto               got  = exchange(tiny, ml_rows(rk[0].partial, last, 1u, H), ml_rows(rk[1].partial, 0u, 1u, H));
+        std::vector<float> y    = ml_rows(rk[1].partial, last, 1u, H);
+        for (size_t i = 0u; i < y.size(); ++i) y[i] += got[1][i];
+        std::vector<uint16_t>    row = ml_rows(rk[1].h_local, p[1].last_row_local, 1u, RW);
+        const std::vector<float> inj = ml_rows(rk[1].inj, p[1].last_row_local, 1u, HC);
+        ml_write(row.data(), inj.data(), y.data(), 1u, HC, H, round);
+        std::vector<float> send;
+        for (uint16_t v : row) send.push_back(bf16_to_f32(v));
+        auto back = exchange(tiny, std::vector<float>(RW, 0.0f), send);
+        std::copy(row.begin(), row.end(), rk[1].h.begin() + size_t(last) * RW);
+        for (size_t i = 0u; i < RW; ++i) rk[0].h[size_t(last) * RW + i] = f32_to_bf16_rne(back[0][i]);
+    } else if (handoff == Sp2Handoff::Full) {
+        auto                              y = reduce_scatter();
+        std::array<std::vector<float>, 2> send;
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            ml_write(rk[r].h_local.data(), rk[r].inj.data(), y[r].data(), p[r].local_rows, HC, H, round);
+            std::copy(rk[r].h_local.begin(), rk[r].h_local.end(), rk[r].h.begin() + size_t(p[r].local_off) * RW);
+            for (uint16_t v : rk[r].h_local) send[r].push_back(bf16_to_f32(v));
+        }
+        auto got = exchange(large, send[0], send[1]);
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            for (size_t i = 0u; i < got[r].size(); ++i) {
+                rk[r].h[size_t(p[r].peer_off) * RW + i] = f32_to_bf16_rne(got[r][i]);
+            }
+        }
+    }
+    return {std::move(rk[0].h), std::move(rk[1].h)};
+}
+
+void test_sp2_multilayer_equivalence() {
+    std::mt19937_64 rng(0x5B2F1A7EULL);
+    auto            uni = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); };
+
+    SfLink         large, tiny;  // persist across chunks, like the graph's P2P states
+    uint32_t       chunks = 0u, stale_detected = 0u, stale_expected = 0u;
+    const uint32_t sizes[] = {128u, 129u, 191u, 256u, 257u};
+    for (uint32_t ple : {1u, kSp2NoPleLayer}) {
+        MlModel m;
+        m.ple_layer = ple;
+        for (auto& layer : m.w) {
+            for (MiniHcWeights& w : layer) {
+                w.H              = 8u;
+                w.lowrank        = 4u;
+                const uint32_t K = w.hc * w.H;
+                w.norm_w.resize(K);
+                for (auto& v : w.norm_w) v = f32_to_bf16_rne(uni(-0.3f, 0.3f));
+                w.w_down.resize(size_t(w.lowrank) * K);
+                for (auto& v : w.w_down) v = uni(-0.4f, 0.4f);
+                w.w_inj.resize(size_t(w.hc) * K);
+                for (auto& v : w.w_inj) v = uni(-0.4f, 0.4f);
+                w.w_up.resize(size_t(K) * w.lowrank);
+                for (auto& v : w.w_up) v = uni(-0.8f, 0.8f);
+            }
+        }
+        const uint32_t H  = m.w[0][0].H;
+        const size_t   RW = size_t(m.w[0][0].hc) * H;
+        for (uint32_t M : sizes) {
+            std::vector<uint16_t> h0(size_t(M) * RW);
+            for (auto& v : h0) v = f32_to_bf16_rne(uni(-1.0f, 1.0f));
+            const std::vector<uint16_t> ref = ml_reference(m, h0, M);
+
+            std::vector<uint32_t> all(M);
+            std::iota(all.begin(), all.end(), 0u);
+            const std::vector<uint32_t> last{M - 1u}, some{0u, M / 2u, M - 1u};
+            for (HeadUse use : {HeadUse::Intermediate, HeadUse::DeviceLastRow, HeadUse::HostRows, HeadUse::DeviceRows,
+                                HeadUse::HostLastRow, HeadUse::HcStates}) {
+                std::span<const uint32_t> body, host;
+                if (use == HeadUse::DeviceLastRow) body = last;
+                if (use == HeadUse::DeviceRows) body = some;
+                if (use == HeadUse::HostLastRow) host = last;
+                if (use == HeadUse::HostRows) host = all;
+                const bool want_hc = use == HeadUse::HcStates;
+                const auto rows    = sp2_head_rows(body, host);
+                const auto got     = ml_sp2(m, h0, M, rows, want_hc, large, tiny);
+                ++chunks;
+                const std::span<const uint32_t> check = want_hc ? std::span<const uint32_t>(all) : rows;
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    for (uint32_t row : check) {
+                        CHECK(std::equal(ref.begin() + size_t(row) * RW, ref.begin() + size_t(row + 1u) * RW,
+                                         got[r].begin() + size_t(row) * RW));
+                    }
+                }
+                // Negative control (the shipped defect): ignoring the host-head rows leaves `h` stale.
+                if (!host.empty()) {
+                    const auto bad = ml_sp2(m, h0, M, body, want_hc, large, tiny);
+                    ++chunks;
+                    ++stale_expected;
+                    if (!std::equal(ref.end() - std::ptrdiff_t(RW), ref.end(), bad[0].end() - std::ptrdiff_t(RW))) {
+                        ++stale_detected;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(large.hazards == 0u && tiny.hazards == 0u);
+    CHECK(large.r[0].pushed == large.r[1].pushed && tiny.r[0].pushed == tiny.r[1].pushed);
+    CHECK(stale_expected > 0u && stale_detected == stale_expected);
+    std::printf("  [PASS] SP2 multi-layer equivalence (%u chunks, 8 sublayers, PLE boundary, %u/%u stale-head controls)\n",
+                chunks, stale_detected, stale_expected);
+}
+
 // ---- 4. Single-Flag P2P Completion-Counter State Machine Property Test ----
 void test_single_flag_p2p_state_machine() {
     std::mt19937_64 rng(0xD00DFACEULL);
@@ -867,6 +1197,7 @@ int main() {
     test_sp2_partition_property_10k();
     test_sp2_dflash_tap_gate();
     test_planar_sp2_hc_cpu_oracle();
+    test_sp2_multilayer_equivalence();
     test_single_flag_p2p_state_machine();
     test_dual_channel_p2p_interleaving_property();
     test_int8_g64_wire_oracle();
