@@ -22619,29 +22619,33 @@ namespace {
 std::atomic<int>      g_pf_sp2_override{-1};
 std::atomic<uint64_t> g_pf_sp2_launches{0u};
 
+constexpr uint32_t kSp2RinvThreads = kSp2HcCount * 32u;  // one wave per HC stream
+
+// [C2R2] Both SP2 r_inv producers below use ONE wave per (row, stream): lane `l` accumulates columns l * 8 + i * 256 for
+// i = 0..7 in ascending order, then wave32_sum. That is the FP32 order of the SP2=OFF pass (hc_write_norm_token_row and the
+// bm64 pass 1), so r_inv is 0-bit identical to it. Splitting a stream across 8 waves changes the sum order and every later
+// `mixed` with it.
+
 // Convert interleaved h_in[0..local_rows, 4, 2048] BF16 -> planar h_planar[4, half_cap, 2176] BF16 + r_inv[local_rows, 4] F32.
-__global__ __launch_bounds__(kThreads) void k_hc_interleaved_to_planar_sp2(
+__global__ __launch_bounds__(kSp2RinvThreads) void k_hc_interleaved_to_planar_sp2(
     const uint16_t* __restrict__ h_in, uint16_t* __restrict__ h_planar, float* __restrict__ r_inv, uint32_t local_rows,
     uint64_t plane_stride, float eps) {
-    __shared__ float s_wave[8];
-    const uint32_t s   = blockIdx.x;  // 0..3
-    const uint32_t r   = blockIdx.y;  // 0..local_rows-1
-    const uint32_t tid = threadIdx.x;
-    if (s >= kSp2HcCount || r >= local_rows) return;
+    const uint32_t r    = blockIdx.x;  // 0..local_rows-1
+    const uint32_t s    = threadIdx.x >> 5;  // 0..3
+    const uint32_t lane = threadIdx.x & 31u;
+    if (r >= local_rows) return;
 
-    const uint32_t d0 = tid * 8u;
-    const uint4    rh = *reinterpret_cast<const uint4*>(h_in + (uint64_t(r) * kSp2HcCount + s) * kFH + d0);
-    *reinterpret_cast<uint4*>(h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + d0) = rh;
-
-    float ss = hc_acc_ss8(rh, 0.0f);
-    ss       = wave32_sum(ss);
-    if ((tid & 31u) == 0u) s_wave[tid >> 5] = ss;
-    q4_lds_barrier();
-    if (tid == 0u) {
-        const float tot = (s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) +
-                          (s_wave[4] + s_wave[5] + s_wave[6] + s_wave[7]);
-        r_inv[uint64_t(r) * kSp2HcCount + s] = rsqrtf(tot * (1.0f / float(kFH)) + eps);
+    const uint16_t* src = h_in + (uint64_t(r) * kSp2HcCount + s) * kFH + lane * 8u;
+    uint16_t*       dst = h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + lane * 8u;
+    float           ss  = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint4 hv = *reinterpret_cast<const uint4*>(src + i * 256u);
+        *reinterpret_cast<uint4*>(dst + i * 256u) = hv;
+        ss = hc_acc_ss8(hv, ss);
     }
+    ss = wave32_sum(ss);
+    if (lane == 0u) r_inv[uint64_t(r) * kSp2HcCount + s] = rsqrtf(ss * (1.0f / float(kFH)) + eps);
 }
 
 // Convert planar h_planar[4, half_cap, 2176] BF16 -> interleaved h_out[0..local_rows, 4, 2048] BF16.
@@ -22659,44 +22663,39 @@ __global__ __launch_bounds__(kThreads) void k_hc_planar_to_interleaved_sp2(
 
 // In-place planar inject (h_planar += inj * y) + recompute r_inv for local rows [row_off, row_off + row_cnt).
 template <bool kYBf16>
-__global__ __launch_bounds__(kThreads) void k_hc_planar_inject_rinv_sp2(
+__global__ __launch_bounds__(kSp2RinvThreads) void k_hc_planar_inject_rinv_sp2(
     uint16_t* __restrict__ h_planar, const void* __restrict__ y_local, const float* __restrict__ inj_local,
     float* __restrict__ r_inv, uint32_t row_off, uint32_t row_cnt, uint64_t plane_stride, float eps) {
-    __shared__ float s_wave[4][8];
-    const uint32_t loc_r = blockIdx.y;
+    const uint32_t loc_r = blockIdx.x;
     if (loc_r >= row_cnt) return;
-    const uint32_t r   = row_off + loc_r;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t d0  = tid * 8u;
+    const uint32_t r    = row_off + loc_r;
+    const uint32_t s    = threadIdx.x >> 5;  // 0..3
+    const uint32_t lane = threadIdx.x & 31u;
 
-    float4 y0, y1;
-    if constexpr (kYBf16) {
-        const uint4 yv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y_local) + uint64_t(r) * kFH + d0);
-        y0             = make_float4(bf_lo(yv.x), bf_hi(yv.x), bf_lo(yv.y), bf_hi(yv.y));
-        y1             = make_float4(bf_lo(yv.z), bf_hi(yv.z), bf_lo(yv.w), bf_hi(yv.w));
-    } else {
-        const float4* yp = reinterpret_cast<const float4*>(static_cast<const float*>(y_local) + uint64_t(r) * kFH + d0);
-        y0               = yp[0];
-        y1               = yp[1];
+    const float    ws = inj_local[uint64_t(r) * 4u + s];
+    const uint64_t y0_off = uint64_t(r) * kFH + lane * 8u;
+    uint16_t*      hp = h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + lane * 8u;
+    float          ss = 0.0f;
+#pragma unroll 1
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t col = i * 256u;
+        float4         y0, y1;
+        if constexpr (kYBf16) {
+            const uint4 yv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(y_local) + y0_off + col);
+            y0             = make_float4(bf_lo(yv.x), bf_hi(yv.x), bf_lo(yv.y), bf_hi(yv.y));
+            y1             = make_float4(bf_lo(yv.z), bf_hi(yv.z), bf_lo(yv.w), bf_hi(yv.w));
+        } else {
+            const float4* yp = reinterpret_cast<const float4*>(static_cast<const float*>(y_local) + y0_off + col);
+            y0               = yp[0];
+            y1               = yp[1];
+        }
+        uint4* const hq = reinterpret_cast<uint4*>(hp + col);
+        const uint4  nh = hc_write8(*hq, ws, y0, y1);
+        *hq             = nh;
+        ss              = hc_acc_ss8(nh, ss);
     }
-
-#pragma unroll
-    for (uint32_t s = 0u; s < 4u; ++s) {
-        const float ws     = inj_local[uint64_t(r) * 4u + s];
-        uint16_t*   hp_row = h_planar + uint64_t(s) * plane_stride + uint64_t(r) * kSp2PlanarRowStride + d0;
-        const uint4 hv     = *reinterpret_cast<const uint4*>(hp_row);
-        const uint4 nh     = hc_write8(hv, ws, y0, y1);
-        *reinterpret_cast<uint4*>(hp_row) = nh;
-        float ss = hc_acc_ss8(nh, 0.0f);
-        ss       = wave32_sum(ss);
-        if ((tid & 31u) == 0u) s_wave[s][tid >> 5] = ss;
-    }
-    q4_lds_barrier();
-    if (tid < 4u) {
-        const float tot = (s_wave[tid][0] + s_wave[tid][1] + s_wave[tid][2] + s_wave[tid][3]) +
-                          (s_wave[tid][4] + s_wave[tid][5] + s_wave[tid][6] + s_wave[tid][7]);
-        r_inv[uint64_t(r) * 4u + tid] = rsqrtf(tot * (1.0f / float(kFH)) + eps);
-    }
+    ss = wave32_sum(ss);
+    if (lane == 0u) r_inv[uint64_t(r) * 4u + s] = rsqrtf(ss * (1.0f / float(kFH)) + eps);
 }
 
 // Planar INT8 WMMA down (+ exact F32 inj when kWithInj): BM = 32, BN = 256, BK = 128, 256 threads (8 waves).
@@ -23102,8 +23101,8 @@ Status launch_hc_interleaved_to_planar_sp2(HipStream& stream, const DeviceView& 
         return bad("sp2 interleaved_to_planar: views too small");
     }
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    const uint32_t    gy = detail::moe_grid_avoid_stall(kSp2HcCount, local_rows, kThreads / 32u);
-    hipLaunchKernelGGL(k_hc_interleaved_to_planar_sp2, dim3(kSp2HcCount, gy, 1u), dim3(kThreads), 0, st,
+    const uint32_t    gx = detail::moe_grid_avoid_stall(1u, local_rows, kSp2RinvThreads / 32u);
+    hipLaunchKernelGGL(k_hc_interleaved_to_planar_sp2, dim3(gx), dim3(kSp2RinvThreads), 0, st,
                        static_cast<const uint16_t*>(h_interleaved.dev_ptr), static_cast<uint16_t*>(h_planar.dev_ptr),
                        static_cast<float*>(r_inv.dev_ptr), local_rows, ps, eps);
     return hip_err(hipGetLastError(), "launch_hc_interleaved_to_planar_sp2");
@@ -23140,14 +23139,14 @@ Status launch_hc_planar_inject_rinv_sp2(HipStream& stream, const DeviceView& h_p
         return bad("sp2 planar_inject_rinv: views too small");
     }
     const hipStream_t st = static_cast<hipStream_t>(stream.native_handle());
-    const uint32_t    gy = detail::moe_grid_avoid_stall(1u, row_cnt, kThreads / 32u);
+    const uint32_t    gx = detail::moe_grid_avoid_stall(1u, row_cnt, kSp2RinvThreads / 32u);
     if (y_dtype == Q4DType::BF16) {
-        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<true>), dim3(1u, gy, 1u), dim3(kThreads), 0, st,
+        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<true>), dim3(gx), dim3(kSp2RinvThreads), 0, st,
                            static_cast<uint16_t*>(h_planar.dev_ptr), y_local.dev_ptr,
                            static_cast<const float*>(inj_local.dev_ptr), static_cast<float*>(r_inv.dev_ptr),
                            row_off, row_cnt, ps, eps);
     } else {
-        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<false>), dim3(1u, gy, 1u), dim3(kThreads), 0, st,
+        hipLaunchKernelGGL((k_hc_planar_inject_rinv_sp2<false>), dim3(gx), dim3(kSp2RinvThreads), 0, st,
                            static_cast<uint16_t*>(h_planar.dev_ptr), y_local.dev_ptr,
                            static_cast<const float*>(inj_local.dev_ptr), static_cast<float*>(r_inv.dev_ptr),
                            row_off, row_cnt, ps, eps);

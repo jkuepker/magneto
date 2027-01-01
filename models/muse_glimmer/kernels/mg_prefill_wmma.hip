@@ -9,6 +9,8 @@
 
 #include "mg_prefill_wmma.hpp"
 
+#include "mg_c2r2_plan.hpp"
+
 #include "common.cuh"
 
 #include <hip/hip_runtime.h>
@@ -338,19 +340,23 @@ __global__ __launch_bounds__(128) void mg_nvfp4_prefill_wmma_kernel(
 // ============================================================================
 // 2. Online-Softmax BF16 WMMA FlashAttention Prefill (`BM=64, BN=32, Dh=128`)
 // ============================================================================
-// 4 waves (128 threads): each wave owns 16 query rows x 128 dims (`Q` & `O` resident in registers).
+// kHg heads of one KV group per workgroup, 4 waves per head: each wave owns 16 query rows x 128 dims (`Q` & `O` resident in
+// registers). All waves read the same 32-key K / V tile, so kHg = 4 ([C2R2], 512 threads) does one K / V load and transpose
+// for 4 heads in the same LDS. The per-row tile sequence and arithmetic do not depend on kHg.
 // `s_k[32][136]` (8.7 KiB) + `s_vt[128][40]` (10.2 KiB) = 18.9 KiB LDS -> high occupancy, PRIV=0.
 // Softmax & P fragments stay 100% in registers using 1 `__shfl_xor(..., 16, 32)` per row.
-__global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
+template <uint32_t kHg>
+__global__ __launch_bounds__(kHg * 128u) void mg_gqa_prefill_wmma_dh128_kernel(
     const uint16_t* __restrict__ q_buf, const uint16_t* __restrict__ gate_buf,
     const uint16_t* __restrict__ k_step, const uint16_t* __restrict__ v_step,
     const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
     uint16_t* __restrict__ out_buf, uint32_t rows, uint32_t num_heads, uint32_t num_kv_heads,
     uint32_t pos0, uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
     constexpr uint32_t kDh = 128u;
-    const uint32_t h     = blockIdx.x;
+    static_assert(kHg == 1u || kHg == 4u);
+    const uint32_t h0    = blockIdx.x * kHg;
     const uint32_t q_blk = blockIdx.y * 64u;
-    if (h >= num_heads || q_blk >= rows) return;
+    if (h0 >= num_heads || q_blk >= rows) return;
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t wave  = tid >> 5;
@@ -358,14 +364,16 @@ __global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
     const uint32_t h_hlf = lane >> 4;
     const uint32_t l_idx = lane & 15u;
 
-    const uint32_t kvh    = h / (num_heads / num_kv_heads);
+    const uint32_t h      = h0 + (wave >> 2);
+    const bool     h_ok   = (h < num_heads);
+    const uint32_t kvh    = h0 / (num_heads / num_kv_heads);  // the launcher guarantees one KV head per group
     const size_t   kv_dim = static_cast<size_t>(num_kv_heads) * kDh;
     const float    scale  = 0.08838834764831844f; // 1.0f / sqrtf(128.0f)
 
-    const uint32_t q_r     = q_blk + wave * 16u + l_idx;
-    const bool     q_valid = (q_r < rows);
+    const uint32_t q_r     = q_blk + (wave & 3u) * 16u + l_idx;
+    const bool     q_valid = h_ok && (q_r < rows);
     const uint32_t q_pos   = pos0 + q_r;
-    const size_t   q_base  = (static_cast<size_t>(q_valid ? q_r : 0u) * num_heads + h) * kDh;
+    const size_t   q_base  = (static_cast<size_t>(q_valid ? q_r : 0u) * num_heads + (h_ok ? h : h0)) * kDh;
 
     // Load Q fragment for this wave's 16 query rows into registers (8 x uint4 = 32 VGPRs).
     mgp_v8bf16 q_frag[8];
@@ -394,8 +402,11 @@ __global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
     const uint32_t kp_min    = is_full ? 0u : ((q_min_pos + 1u > sliding_window) ? (q_min_pos + 1u - sliding_window) : 0u);
     const uint32_t kp_max    = pos0 + q_blk_end - 1u;
 
-    const uint32_t kv_row_loc = tid >> 2;         // 0..31
-    const uint32_t kv_d_base  = (tid & 3u) * 32u; // 0, 32, 64, 96
+    // 32 keys x 16 uint4 of K and V, spread over all threads.
+    constexpr uint32_t kTpk   = 4u * kHg;         // threads per key
+    constexpr uint32_t kVec   = 16u / kTpk;       // uint4 per thread
+    const uint32_t kv_row_loc = tid / kTpk;       // 0..31
+    const uint32_t kv_d_base  = (tid % kTpk) * kVec * 8u;
 
     for (uint32_t k0 = kp_min; k0 <= kp_max; k0 += 32u) {
         // Cooperative load of 32 K rows (row-major) and 32 V rows (transposed) into LDS.
@@ -415,7 +426,7 @@ __global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
             }
 
             #pragma unroll
-            for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t c = 0u; c < kVec; ++c) {
                 const uint32_t d8 = kv_d_base + c * 8u;
                 *reinterpret_cast<uint4*>(&s_k[kv_row_loc][d8]) = *reinterpret_cast<const uint4*>(k_ptr + d8);
                 const uint4 vv = *reinterpret_cast<const uint4*>(v_ptr + d8);
@@ -431,7 +442,7 @@ __global__ __launch_bounds__(128) void mg_gqa_prefill_wmma_dh128_kernel(
         } else {
             const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
             #pragma unroll
-            for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t c = 0u; c < kVec; ++c) {
                 const uint32_t d8 = kv_d_base + c * 8u;
                 *reinterpret_cast<uint4*>(&s_k[kv_row_loc][d8]) = z4;
                 #pragma unroll
@@ -801,8 +812,12 @@ Status launch_mg_gqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceVi
                                   DeviceView k_cache_bf16, DeviceView v_cache_bf16,
                                   DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
                                   uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
-                                  uint32_t cache_cap, uint32_t sliding_window, bool is_full) {
+                                  uint32_t cache_cap, uint32_t sliding_window, bool is_full,
+                                  uint32_t head_group) {
     if (rows == 0u) return Status::Ok();
+    if (head_group != 1u && head_group != mg_c2r2_prefill_head_group(true, num_heads, num_kv_heads)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_prefill_wmma: heads do not form KV groups of 4");
+    }
     if (head_dim != 128u || num_heads == 0u || num_kv_heads == 0u || (num_heads % num_kv_heads) != 0u ||
         cache_cap == 0u) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_prefill_wmma: requires head_dim==128");
@@ -830,16 +845,20 @@ Status launch_mg_gqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceVi
         return Status::Err(ErrorCode::InvalidArgument, "launch_mg_gqa_prefill_wmma: buffers must be 16-byte aligned");
     }
     const uint32_t gy = (rows + 63u) / 64u;
-    const uint32_t gx = kernels::avoid_2048_wave_stall(num_heads, gy, 128u);
-    hipLaunchKernelGGL(mg_gqa_prefill_wmma_dh128_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
-                       static_cast<const uint16_t*>(q_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(gate_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(k_step_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(v_step_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(k_cache_bf16.dev_ptr),
-                       static_cast<const uint16_t*>(v_cache_bf16.dev_ptr),
-                       static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       rows, num_heads, num_kv_heads, pos0, cache_cap, sliding_window, is_full);
+    auto launch = [&]<uint32_t kHg>() {
+        const uint32_t gx = kernels::avoid_2048_wave_stall((num_heads + kHg - 1u) / kHg, gy, kHg * 128u);
+        hipLaunchKernelGGL(mg_gqa_prefill_wmma_dh128_kernel<kHg>, dim3(gx, gy), dim3(kHg * 128u), 0, raw_stream(stream),
+                           static_cast<const uint16_t*>(q_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(gate_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(k_step_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(v_step_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(k_cache_bf16.dev_ptr),
+                           static_cast<const uint16_t*>(v_cache_bf16.dev_ptr),
+                           static_cast<uint16_t*>(out_bf16.dev_ptr),
+                           rows, num_heads, num_kv_heads, pos0, cache_cap, sliding_window, is_full);
+    };
+    if (head_group == 4u) launch.template operator()<4u>();
+    else                  launch.template operator()<1u>();
     return hip_check_launch("mg_gqa_prefill_wmma_dh128_kernel");
 }
 

@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -809,8 +810,8 @@ void test_w7_fused_gemv(HipDevice& dev) {
     }
 
     // gate + up + SwiGLU, including R=1 decode == row r of the R=16 verify tile.
-    // Use N = 8256 (> kMgSplitKMaxOutC2r1 = 8192) so this exercises the non-split-K BN=64 fused gate_up path.
-    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{8256, 640}, {200, 128}}) {
+    // N = 9984 (30B TP=2) and 8256: BN=32 SK=2 tile. N = 10304 and the small shape: BN=64 tile.
+    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{9984, 640}, {8256, 640}, {10304, 640}, {200, 128}}) {
         std::vector<uint16_t> bx(max_M * K);
         for (auto& v : bx) v = f32_to_bf16(dist(rng));
         DeviceBuffer dx, dfused, dg, du;
@@ -997,6 +998,147 @@ void test_c2r1_splitk_and_prefill_p2p(HipDevice& dev) {
 
 // Two activation sets: (a) every value is FP8-exact after per-row scaling, which checks the kernel arithmetic and
 // lane layout (rel_l2 < 5e-3); (b) random values, where E4M3's 3-bit mantissa bounds accuracy to a few percent.
+// [C2R2] SK=2 tile (out_n = 9984): R=1 == row r of R=16 (0-bit), fused == unfused with the tile forced on and off, multi
+// routing, and agreement with the BN=64 tile up to the FP32 sum order.
+void test_c2r2_sk2(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xC252u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const uint32_t M = 16, N = 9984, K = 6656;
+    std::vector<uint16_t> bx(size_t{M} * K);
+    for (auto& v : bx) v = f32_to_bf16(dist(rng));
+    DeviceBuffer dx, dg, du, df;
+    upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+    W7Linear gate, up;
+    w7_make_linear(dev, rng, N, K, &gate);
+    w7_make_linear(dev, rng, N, K, &up);
+    for (DeviceBuffer* b : {&dg, &du, &df}) CHECK_OK(dev.alloc_device(uint64_t{M} * N * 2u, b));
+    const MgGemvTarget tg{gate.w.view(), gate.sc.view(), gate.scale_2, dg.view(), N};
+    const MgGemvTarget tu{up.w.view(), up.sc.view(), up.scale_2, du.view(), N};
+    auto gemv = [&](const MgGemvTarget& t, DeviceView x, uint32_t rows) {
+        CHECK_OK(launch_mg_nvfp4_gemv(s, x, t.weight_u8, t.block_scale_f8, t.weight_scale_2, t.out_bf16, rows, N, K, false));
+    };
+
+    std::array<std::vector<uint16_t>, 2> raw;
+    for (int on : {0, 1}) {
+        g_mg_c2r2_gu_sk2_override.store(on);
+        CHECK(mg_w7_gemv_split_k(N, K) == (on ? 2u : 1u));
+        gemv(tg, dx.view(), M);
+        gemv(tu, dx.view(), M);
+        raw[on] = download_vec<uint16_t>(dev, dg, size_t{M} * N);
+        const auto raw_up = download_vec<uint16_t>(dev, du, size_t{M} * N);
+        const std::array<MgGemvTarget, 2> multi = {tg, tu};
+        CHECK_OK(launch_mg_nvfp4_gemv_multi(s, dx.view(), multi, M, K));
+        CHECK(download_vec<uint16_t>(dev, dg, size_t{M} * N) == raw[on]);
+        CHECK(download_vec<uint16_t>(dev, du, size_t{M} * N) == raw_up);
+
+        CHECK_OK(launch_mg_nvfp4_gate_up_swiglu(s, dx.view(), tg, tu, df.view(), M, K));
+        const auto fused = download_vec<uint16_t>(dev, df, size_t{M} * N);
+        CHECK_OK(launch_mg_swiglu(s, dg.view(), du.view(), dg.view(), M * N));
+        CHECK(download_vec<uint16_t>(dev, dg, size_t{M} * N) == fused);
+        for (uint32_t r = 0; r < M; ++r) {
+            const DeviceView x_row = dx.view(uint64_t{r} * K * 2u, uint64_t{K} * 2u);
+            const auto       off   = static_cast<std::ptrdiff_t>(size_t{r} * N);
+            gemv(tg, x_row, 1u);
+            auto one = download_vec<uint16_t>(dev, dg, N);
+            CHECK(std::equal(one.begin(), one.end(), raw[on].begin() + off));
+            CHECK_OK(launch_mg_nvfp4_gate_up_swiglu(s, x_row, tg, tu, df.view(), 1u, K));
+            one = download_vec<uint16_t>(dev, df, N);
+            CHECK(std::equal(one.begin(), one.end(), fused.begin() + off));
+        }
+    }
+    g_mg_c2r2_gu_sk2_override.store(-1);
+    const auto a = from_bf16(raw[0]), b = from_bf16(raw[1]);
+    for (size_t i = 0; i < a.size(); ++i) CHECK(std::isfinite(b[i]) && approx(a[i], b[i], 1e-2f));
+    std::printf("[mg_gpu] C2R2 SK=2 gate/up tile (rows-exact, fused == unfused, vs BN=64) PASS\n");
+}
+
+// [C2R2] Four heads per workgroup against one head per workgroup, over ring wrap, partial rows and 1 or 2 KV heads. The
+// kernel is a fast-math TU, so the bound is a tolerance; the count of differing BF16 values is printed (0 expected).
+void test_c2r2_gqa_prefill(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xC26Au);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const uint32_t Dh = 128, window = 2048, max_cap = 4608, max_r = 1024;
+    auto rnd = [&](size_t n, DeviceBuffer* dst) {
+        std::vector<uint16_t> v(n);
+        for (auto& e : v) e = f32_to_bf16(dist(rng));
+        upload_vec(dev, v.data(), v.size() * 2, dst);
+    };
+    size_t diff = 0, total = 0;
+    for (auto [Hq, Hkv] : std::vector<std::pair<uint32_t, uint32_t>>{{16, 1}, {32, 2}}) {
+        CHECK(mg_c2r2_prefill_head_group(true, Hq, Hkv) == 4u);
+        DeviceBuffer dq, dg, dks, dvs, dkc, dvc, o1, o4;
+        rnd(size_t{max_r} * Hq * Dh, &dq);
+        rnd(size_t{max_r} * Hq * Dh, &dg);
+        rnd(size_t{max_r} * Hkv * Dh, &dks);
+        rnd(size_t{max_r} * Hkv * Dh, &dvs);
+        rnd(size_t{max_cap} * Hkv * Dh, &dkc);
+        rnd(size_t{max_cap} * Hkv * Dh, &dvc);
+        for (DeviceBuffer* b : {&o1, &o4}) CHECK_OK(dev.alloc_device(uint64_t{max_r} * Hq * Dh * 2u, b));
+        for (bool is_full : {false, true}) {
+            const uint32_t cap = is_full ? max_cap : window;
+            for (uint32_t pos0 : {0u, 100u, 2050u}) {
+                for (uint32_t R : {17u, 97u, 1024u}) {
+                    for (auto [hg, out] : {std::pair<uint32_t, DeviceBuffer*>{1u, &o1}, {4u, &o4}}) {
+                        CHECK_OK(launch_mg_gqa_prefill_wmma(s, dq.view(), dg.view(), dks.view(), dvs.view(), dkc.view(),
+                                                            dvc.view(), out->view(), R, Hq, Hkv, Dh, pos0, cap, window,
+                                                            is_full, hg));
+                    }
+                    const auto b1 = download_vec<uint16_t>(dev, o1, size_t{R} * Hq * Dh);
+                    const auto b4 = download_vec<uint16_t>(dev, o4, size_t{R} * Hq * Dh);
+                    for (size_t i = 0; i < b1.size(); ++i) {
+                        diff += (b1[i] != b4[i]) ? 1u : 0u;
+                        CHECK(std::isfinite(bf16_to_f32(b4[i])));
+                        CHECK(approx(bf16_to_f32(b1[i]), bf16_to_f32(b4[i]), 1e-2f));
+                    }
+                    total += b1.size();
+                }
+            }
+        }
+        // 6 heads per KV head cannot form groups of 4.
+        CHECK(!launch_mg_gqa_prefill_wmma(s, dq.view(), dg.view(), dks.view(), dvs.view(), dkc.view(), dvc.view(),
+                                          o4.view(), 17u, 6u, 1u, Dh, 0u, window, window, false, 4u).ok());
+    }
+    std::printf("[mg_gpu] C2R2 GQA prefill attention, 4 vs 1 heads per group: %zu / %zu BF16 values differ PASS\n", diff,
+                total);
+}
+
+// [C2R2] FP8-activation WMMA on the 30B TP=2 attention projection shapes against the BF16-activation path in use before.
+void test_c2r2_fp8_attn_proj(HipDevice& dev) {
+    HipStream& s = dev.compute_stream();
+    std::mt19937 rng(0xC2F8u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    const uint32_t M = 200;
+    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{2048, 6656}, {128, 6656}, {6656, 2048}}) {
+        W7Linear lin;
+        w7_make_linear(dev, rng, N, K, &lin);
+        std::vector<uint16_t> bx(size_t{M} * K);
+        for (auto& v : bx) v = f32_to_bf16(dist(rng));
+        DeviceBuffer dx, dq, dscale, y8, y16;
+        upload_vec(dev, bx.data(), bx.size() * 2, &dx);
+        CHECK_OK(dev.alloc_device(uint64_t{M} * K, &dq));
+        CHECK_OK(dev.alloc_device(uint64_t{M} * sizeof(float), &dscale));
+        for (DeviceBuffer* b : {&y8, &y16}) CHECK_OK(dev.alloc_device(uint64_t{M} * N * 2u, b));
+        CHECK_OK(launch_mg_fp8_quant_rows(s, dx.view(), dq.view(), dscale.view(), M, K));
+        CHECK_OK(launch_mg_nvfp4_prefill_fp8_wmma(s, dq.view(), dscale.view(), lin.w.view(), lin.sc.view(), lin.scale_2,
+                                                  y8.view(), M, N, K, false));
+        CHECK_OK(launch_mg_nvfp4_prefill_wmma(s, dx.view(), lin.w.view(), lin.sc.view(), lin.scale_2, y16.view(), M, N, K,
+                                              false));
+        const auto got = from_bf16(download_vec<uint16_t>(dev, y8, size_t{M} * N));
+        const auto ref = from_bf16(download_vec<uint16_t>(dev, y16, size_t{M} * N));
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::isfinite(got[i]));
+            num += (double(got[i]) - ref[i]) * (double(got[i]) - ref[i]);
+            den += double(ref[i]) * ref[i];
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        std::printf("[mg_gpu] C2R2 FP8 attention projection %ux%ux%u: rel_l2=%.3e\n", M, N, K, rel);
+        CHECK(rel < 5e-2);
+    }
+}
+
 void test_w7_fp8_prefill(HipDevice& dev) {
     HipStream& s = dev.compute_stream();
     std::mt19937 rng(0xF8u);
@@ -1207,6 +1349,46 @@ void test_real_checkpoint_if_configured() {
                 done.get_future().wait();
                 return out_ids;
             };
+            // [C2R2] c=4 == c=1 at T=0: four different prompts (different lengths and output lengths) alone, then together.
+            {
+                std::array<GenerationRequest, 4> reqs;
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    auto& q = reqs[i];
+                    q.request_id = 31u + i;
+                    for (size_t n = 0; n < 1u + 2u * i; ++n) {
+                        q.prompt_tokens.insert(q.prompt_tokens.end(), prompt_ids.begin(), prompt_ids.end());
+                    }
+                    q.sampling.temperature = 0.0f;
+                    q.sampling.max_tokens  = static_cast<uint32_t>(24u + 16u * i); // batches shrink 4 -> 3 -> 2 -> solo
+                    q.sampling.ignore_eos  = true;
+                }
+                auto run_set = [&](std::span<const GenerationRequest> set) {
+                    std::vector<std::vector<int32_t>> ids(set.size());
+                    std::vector<std::promise<void>>   done(set.size());
+                    for (size_t i = 0; i < set.size(); ++i) {
+                        CHECK_OK(eng2->submit(set[i], [&, i](const TokenStreamEvent& ev) {
+                            ids[i].insert(ids[i].end(), ev.token_ids.begin(), ev.token_ids.end());
+                            if (ev.finish_reason != FinishReason::None) {
+                                CHECK(ev.finish_reason == FinishReason::Length);
+                                done[i].set_value();
+                            }
+                        }));
+                    }
+                    for (auto& d : done) d.get_future().wait();
+                    return ids;
+                };
+                const bool has_df = dflash_dir && dflash_dir[0] != '\0';
+                for (bool spec : {false, true}) {
+                    if (spec && !has_df) continue;
+                    CHECK_OK(eng2->set_runtime_ab_flags(spec, false, 0.0f));
+                    std::vector<std::vector<int32_t>> solo;
+                    for (const auto& q : reqs) solo.push_back(run_set({&q, 1u})[0]);
+                    for (int rep = 0; rep < 2; ++rep) CHECK(run_set(reqs) == solo); // rep 1 replays captured graphs
+                    std::printf("[mg_gpu] TP=2 c=4 vs c=1 T=0 parity (slots=%u, spec=%d) checked\n",
+                                eng2->server_info().max_num_seqs, int(spec));
+                }
+            }
+
             RequestMetrics m2_off{}, m2_df{};
             auto ids2_off = run_tp2(false, 48u, &m2_off);
             CHECK(ids2_off.size() >= 16u);
@@ -1294,6 +1476,9 @@ int main() {
     test_w7_ar_norm(*dev);
     test_c2r1_splitk_and_prefill_p2p(*dev);
     test_w7_fp8_prefill(*dev);
+    test_c2r2_sk2(*dev);
+    test_c2r2_gqa_prefill(*dev);
+    test_c2r2_fp8_attn_proj(*dev);
     test_real_checkpoint_if_configured();
 
     return finish("test_muse_glimmer_kernels_gpu");

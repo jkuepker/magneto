@@ -47,10 +47,11 @@ void test_dispatch_30b() {
         const uint32_t q = kNumHeads / tp * kHeadDim;
         const uint32_t kv = kNumKvHeads / tp * kHeadDim;
         const uint32_t ffn = kIntermediateSize / tp;
-        // q / gate / k / v all use the split-K tile (one fused dispatch); gate / up use the BN=64 tile.
+        // q / gate / k / v all use the split-K tile (one fused dispatch); gate / up fuse.
         CHECK(mg_w7_gemv_uses_splitk(q, H));
         CHECK(mg_w7_gemv_uses_splitk(kv, H));
         CHECK(!mg_w7_gemv_uses_splitk(ffn, H));
+        CHECK(mg_w7_gemv_split_k(ffn, H) == (tp == 2u ? 2u : 1u)); // [C2R2] 9984 per rank: BN=32, SK=2
         for (uint32_t rows : {1u, 16u}) {
             CHECK(mg_w7_fuse_rows(on, rows));
             CHECK(mg_w7_fuse_norm(on, rows, H));

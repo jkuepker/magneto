@@ -1198,7 +1198,7 @@ struct P2PSingleFlagReduceArgs {
     DeviceView residual;             // optional [num_elems] of output dtype
     uint64_t   num_elems   = 0;
     P2PSfWire  wire        = P2PSfWire::BF16;
-    bool       out_bf16    = false;
+    bool       out_bf16    = false;  // BF16 wire + F32 output keeps local_in exact: rank sums differ, use for row-disjoint RS only
     bool       local_is_q8 = false;  // true: local_in holds this rank's INT8_G64 blob -> rank0 == rank1 bit-exact
 };
 

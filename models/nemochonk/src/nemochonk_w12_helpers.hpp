@@ -397,4 +397,31 @@ inline std::vector<NcPrefillSlice> nc_plan_packed_prefill(std::span<const NcPref
     return out;
 }
 
+// Tokens the next prefill step of `c` may consume at most: up to the pinned system checkpoint while it is still ahead,
+// else the whole remaining prompt.
+inline constexpr uint32_t nc_w12_prefill_segment(const NcPrefillCandidate& c) noexcept {
+    const uint32_t end = (c.system_end > c.prefill_pos && c.system_end < c.prompt_len) ? c.system_end : c.prompt_len;
+    return end > c.prefill_pos ? end - c.prefill_pos : 0u;
+}
+
+// [C2R2] Default ON; rollback via MAGNETO_NO_NC_C2R2_PACK_FIT=1 (pack whenever two sequences wait, the C2R1 rule).
+inline bool nc_c2r2_pack_fit_enabled() noexcept {
+    return !detail::w12_env_true("MAGNETO_NO_NC_C2R2_PACK_FIT", false);
+}
+
+// [C2R2] True iff the packed planner would complete the segments of the two oldest candidates in this step. Packing when
+// they do not fit only splits prompts: a 4097..4224-token prompt then loses its single-forward tail absorb and pays a
+// second forward for a handful of rows. `oldest` / `next` are the first two candidates in (order, slot) order, so the
+// decision is a pure function of lockstep state and identical on both TP ranks. Sums are 64-bit.
+inline constexpr bool nc_w12_pack_fits(const NcPrefillCandidate& oldest, const NcPrefillCandidate& next,
+                                       uint32_t token_budget, uint32_t logits_row_cap) noexcept {
+    const uint64_t budget = std::min<uint32_t>(token_budget, kNcW12PackedPrefillMaxTokens);
+    const uint64_t a      = nc_w12_prefill_segment(oldest);
+    const uint64_t b      = nc_w12_prefill_segment(next);
+    if (a == 0u || b == 0u || a + b > budget) return false;
+    const uint32_t rows = (oldest.prefill_pos + a == oldest.prompt_len ? 1u : 0u) +
+                          (next.prefill_pos + b == next.prompt_len ? 1u : 0u);
+    return rows <= logits_row_cap;
+}
+
 } // namespace magneto::nemochonk

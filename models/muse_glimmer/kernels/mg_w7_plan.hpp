@@ -7,6 +7,7 @@
 #pragma once
 
 #include "mg_c2r1_plan.hpp"
+#include "mg_c2r2_plan.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -40,11 +41,17 @@ inline bool mg_w7_gemv_uses_splitk(uint32_t out_n, uint32_t in_k) noexcept {
     return mg_c2r1_gemv_splitk(out_n, in_k, mg_c2r1_decode_sk_enabled());
 }
 
+// K-splits of the GEMV tile for a weight shape: 4 (BN=16), 2 (BN=32, [C2R2] 8192 < out_n <= 10240) or 1 (BN=64).
+inline uint32_t mg_w7_gemv_split_k(uint32_t out_n, uint32_t in_k) noexcept {
+    if (mg_w7_gemv_uses_splitk(out_n, in_k)) return 4u;
+    return mg_c2r2_gemv_sk2(out_n, in_k, mg_c2r2_gu_sk2_enabled()) ? 2u : 1u;
+}
+
 constexpr bool mg_w7_fuse_rows(const MgW7Flags& f, uint32_t rows) noexcept {
     return f.decode_fuse && rows > 0u && rows <= kMgW7ExactMaxRows;
 }
 
-// The fused gate/up/SwiGLU kernel mirrors the BN=64 tile only.
+// The fused gate/up/SwiGLU kernel mirrors the BN=64 and BN=32 (SK=2) tiles.
 inline bool mg_w7_fuse_gate_up(const MgW7Flags& f, uint32_t rows, uint32_t out_n, uint32_t in_k) noexcept {
     return mg_w7_fuse_rows(f, rows) && !mg_w7_gemv_uses_splitk(out_n, in_k);
 }
@@ -57,6 +64,11 @@ constexpr bool mg_w7_fuse_norm(const MgW7Flags& f, uint32_t rows, uint32_t hidde
 // FP8-activation MLP prefill: only where the unfused path would already use the (inexact) WMMA prefill GEMM.
 constexpr bool mg_w7_fp8_mlp(const MgW7Flags& f, bool commit_kv, uint32_t rows) noexcept {
     return f.fp8_prefill && commit_kv && rows > kMgW7ExactMaxRows;
+}
+
+// [C2R2] FP8-activation q / gate / k / v / o prefill projections: same rows as the FP8 MLP, and the same rollback.
+constexpr bool mg_w7_fp8_attn(const MgW7Flags& f, const MgC2r2Flags& c, bool commit_kv, uint32_t rows) noexcept {
+    return c.attn_fp8 && mg_w7_fp8_mlp(f, commit_kv, rows);
 }
 
 } // namespace magneto::muse_glimmer
