@@ -291,7 +291,7 @@ bool NemoChonkPrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
     return wf.fd >= 0 && write_all(wf.fd, hbuf.get(), kSsdFileAlign);
 }
 
-Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const std::vector<uint8_t>& data, uint32_t n,
+Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const NcPayloadBytes& data, uint32_t n,
                                             uint32_t mtp_rows, bool pinned, uint64_t gen, bool check_gen_under_lock,
                                             uint64_t* file_bytes) {
     const uint64_t total = align_file(kSsdFileAlign + data.size());
@@ -404,7 +404,7 @@ Status NemoChonkPrefixCache::read_ssd(const Hash256& key, uint32_t n, Payload* o
     if (std::memcmp(sum.data(), h.payload_checksum, 32) != 0) {
         return err(ErrorCode::FormatError, "payload checksum mismatch");
     }
-    *out = std::make_shared<const std::vector<uint8_t>>(pbuf.get(), pbuf.get() + h.payload_bytes);
+    *out = std::make_shared<const NcPayloadBytes>(pbuf.get(), pbuf.get() + h.payload_bytes);
     if (out_pinned != nullptr) *out_pinned = (h.pinned != 0u);
     *file_bytes = kSsdFileAlign + body;
     return Status::Ok();
@@ -964,9 +964,10 @@ Status NemoChonkPrefixCache::capture(uint32_t slot, std::span<const int32_t> tok
     const bool to_ssd    = ssd_on_ && align_file(kSsdFileAlign + bytes) <= cfg_.ssd_max_bytes;
     if (!to_ram && !to_ssd) return Status::Ok();
 
-    std::shared_ptr<std::vector<uint8_t>> data;
+    std::shared_ptr<NcPayloadBytes> data;   // export_slot_prefix writes every byte (unfilled MTP rows as zeros)
     try {
-        data = std::make_shared<std::vector<uint8_t>>(size_t(bytes));
+        data = cfg_.pool_payloads ? payload_pool_.acquire(size_t(bytes))
+                                  : std::make_shared<NcPayloadBytes>(size_t(bytes), uint8_t(0));
     } catch (const std::bad_alloc&) {
         return err(ErrorCode::OutOfMemory, "payload alloc failed");
     }
@@ -976,7 +977,7 @@ Status NemoChonkPrefixCache::capture(uint32_t slot, std::span<const int32_t> tok
 
 Status NemoChonkPrefixCache::put_raw_for_test(std::span<const int32_t> tokens, std::vector<uint8_t> payload,
                                               uint32_t mtp_rows, bool pinned) {
-    auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
+    auto data = std::make_shared<const NcPayloadBytes>(payload.begin(), payload.end());
     return insert_payload(tokens, std::move(data), mtp_rows, pinned);
 }
 
@@ -1026,7 +1027,7 @@ Status NemoChonkPrefixCache::lookup_raw_for_test(std::span<const int32_t> prompt
             }
         }
         if (m.from_ram) {
-            if (out_payload != nullptr) *out_payload = *data;
+            if (out_payload != nullptr) out_payload->assign(data->begin(), data->end());
             *out = m;
             return Status::Ok();
         }
@@ -1065,7 +1066,7 @@ Status NemoChonkPrefixCache::lookup_raw_for_test(std::span<const int32_t> prompt
                     }
                 }
             }
-            if (out_payload != nullptr) *out_payload = *data;
+            if (out_payload != nullptr) out_payload->assign(data->begin(), data->end());
             *out = m;
             return Status::Ok();
         }

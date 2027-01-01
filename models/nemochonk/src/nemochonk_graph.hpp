@@ -392,6 +392,8 @@ struct NemoChonkGraphOptions {
     // Opt-in host-RAM tok_embeddings (`MAGNETO_NC_EMBED_HOST=1`, default 0): keeps [V, dim] BF16 in host RAM and
     // gathers active step rows asynchronously via PinnedPool (frees ~805 MiB/card at TP = 2, 1.61 GiB at TP = 1).
     bool     embed_host           = false;
+    // [R1 tail absorb] Regular prefill chunk when max_tokens also leaves room for a short prompt tail (0 = max_tokens).
+    uint32_t prefill_base_tokens  = 0;
 
     static NemoChonkGraphOptions from_engine(const EngineConfig& e);
 };
@@ -452,6 +454,18 @@ struct NcMtpSeq {
     int32_t                  h_row       = 0;
     uint32_t                 prev_seq    = 0;
     bool                     want_draft  = true;   // greedy draft from the last row
+    // [R1 lazy MTP] The first `stash_rows` tokens take their hidden rows from the slot's stash rows [0, stash_rows)
+    // (see NemoChonkGraph::mtp_stash) and token stash_rows + j from trunk row h_row + j. Requires h_row >= 0.
+    uint32_t                 stash_rows  = 0;
+};
+
+// [R1 lazy MTP] Saves trunk hidden rows [h_row, h_row + n) of the last forward into rows [dst_row, dst_row + n) of the
+// slot's device stash (capacity kNcR1MtpStashRows), so their MTP KV rows can be written by a later mtp_forward.
+struct NcMtpStash {
+    uint32_t slot    = 0;
+    uint32_t h_row   = 0;
+    uint32_t n       = 0;
+    uint32_t dst_row = 0;
 };
 
 struct NcMtpRequest {
@@ -459,6 +473,11 @@ struct NcMtpRequest {
     // When true (T > 0 sampled MTP drafting), also downloads the full F32 draft logits rows for `want_draft` sequences
     // so the caller can read them via `logits_row(k, ...)` right after `mtp_forward`.
     bool                      want_logits = false;
+    // [R1] KV-only catch-up: every row runs embed / norms / mtp_linear / attention norm / [wk, wv, idx_wk] / KV write with
+    // exactly the kernels and the row count T of the full step (so the MTP KV is bit-identical), but the DSA top-k, MQA,
+    // wo, MoE and head run ONLY for the want_draft rows. Always eager. The draft rows then take the T = #drafts kernel
+    // path, so the draft logits may differ from the full step in rounding (drafts are verified: outputs never change).
+    bool                      kv_only     = false;
 };
 
 struct NcForwardResult {
@@ -529,6 +548,8 @@ public:
     // order). Must follow the trunk forward whose hidden rows it reads (h_row >= 0). Invalidates that forward's
     // logits rows (call greedy / sample_row first).
     Status mtp_forward(const NcMtpRequest& req, std::span<int32_t> out_drafts);
+    // [R1 lazy MTP] Device-to-device copies only (enqueued, no host sync). Must follow the trunk forward of the rows.
+    Status mtp_stash(std::span<const NcMtpStash> copies);
     // [nc-w4-mtp-chain] The catch-up step of `req` (every sequence h_row >= 0 and want_draft) followed by
     // chain_depth - 1 chained one-row draft steps per sequence, entirely on device (nemochonk_mtp_ops.hpp: one H2D, one
     // D2H, one sync). out_drafts_col_major[depth * S + i] = draft `depth` of seq i (S = req.seqs.size(), size >=

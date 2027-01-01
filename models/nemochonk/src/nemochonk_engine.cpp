@@ -36,6 +36,7 @@
 #include "nemochonk_graph.hpp"
 #include "nemochonk_prefix_cache.hpp"
 #include "nemochonk_spec_helpers.hpp"
+#include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
@@ -254,6 +255,11 @@ struct Seq {
     bool              draft_from_recycler = false;
     bool              draft_from_morph    = false;
     bool              window_armed        = false;
+    uint32_t          plan_k              = 0;   // neural draft depth planned for the next step
+    uint32_t          depth_gated         = 0;   // [R1] consecutive steps planned at depth 0 (probe counter)
+    armature::cache::MtpAcceptanceEma        neural_ema;   // [R1] like mtp_ema, MTP drafts only
+    NcLazyMtpState                           lazy;         // [R1] trunk hidden rows waiting for their MTP KV rows
+    NcDeferredCapture                        deferred;     // [R1] prompt-boundary snapshot to export at the end
     armature::cache::MtpAcceptanceEma        mtp_ema;   // drafts proposed / accepted of this request (any drafter)
     std::array<NcSparseDist, kNcMtpMaxDepth> draft_dists{};
     std::optional<NcContextCopy>             context_copy;
@@ -304,6 +310,17 @@ public:
         morph_spec_on_        = nc_w9_morph_spec_enabled();
         ragged_graph_on_      = nc_w12_ragged_graph_enabled();
         packed_prefill_on_    = nc_w12_packed_prefill_enabled();
+        kv_only_mtp_on_       = nc_r1_kv_only_mtp_enabled();
+        lazy_mtp_on_          = nc_r1_lazy_mtp_enabled();
+        defer_capture_on_     = nc_r1_defer_capture_enabled();
+        ragged_depth_on_      = nc_r1_ragged_c4_enabled() && ragged_graph_on_ && depth_planner_.adaptive();
+        busy_chunk_           = nc_r1_busy_chunk_rows();
+        {
+            const uint32_t mt   = graph_->max_tokens();
+            const uint32_t base = graph_->options().prefill_base_tokens;
+            prefill_base_       = base > 0u ? std::min(base, mt) : mt;
+            prefill_absorb_     = mt - prefill_base_;
+        }
         {
             const std::unique_ptr<TekkenTokenizer> tok = load_tekken(probe.root);
             eos_ = default_eos_ids(probe.root, tok.get());
@@ -349,8 +366,8 @@ public:
         server_info_.draft_tier         = spec_k_ > 0u ? (gm0.trunk_fp8 ? "mtp(fp8)" : "mtp(bf16)") : "none";
         server_info_.max_model_len      = cfg_.max_model_len;
         server_info_.max_num_seqs       = graph_->options().max_slots;
-        server_info_.prefill_chunk      = graph_->max_tokens();
-        server_info_.busy_chunk         = graph_->max_tokens();
+        server_info_.prefill_chunk      = prefill_base_;
+        server_info_.busy_chunk         = busy_chunk_ > 0u ? std::min(busy_chunk_, prefill_base_) : prefill_base_;
         server_info_.spec_max_k         = spec_k_;
         server_info_.device_id          = cfg_.device_id;
         server_info_.hip_graphs_enabled = gm0.hip_graphs_enabled;
@@ -397,6 +414,7 @@ public:
         {
             std::lock_guard<std::mutex> g(gpu_mu_);
             for (Seq& s : seqs_) {
+                s.deferred = NcDeferredCapture{};   // no exports while shutting down
                 if (s.active) finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "engine stopped");
             }
             publish_slots();
@@ -526,6 +544,7 @@ private:
         pc.kv_fp8              = sc.kv_fp8;
         pc.mtp_layer           = graph_->mtp_enabled() ? sc.num_dsa_layers - 1u : UINT32_MAX;
         pc.min_unpinned_tokens = min_cache_tokens_;
+        pc.pool_payloads       = defer_capture_on_;
         std::vector<HipDevice*> devs;
         for (uint32_t r = 0; r < graph_->tp(); ++r) devs.push_back(&graph_->device(r));
         NCE_TRY(NemoChonkPrefixCache::create(pc, devs, &prefix_cache_));
@@ -584,6 +603,44 @@ private:
         }
     }
 
+    // [R1] Prompt boundary reached: instead of exporting 50-125 MB between the first two tokens, snapshot the recurrent
+    // record on device (entries preallocated by the state pool; the DSA KV rows are append-only) and export at the end of
+    // the request. Same gates as an immediate capture, which stays the fallback when no snapshot can be taken.
+    void defer_prompt_capture(Seq& s) {
+        if (!prefix_cache_) return;
+        NemoChonkStatePool& pool = graph_->state_pool();
+        const uint32_t      n    = pool.seq_len(s.slot);
+        if (!defer_capture_on_ || n == 0u || n > s.hist.size() ||
+            (min_cache_tokens_ > 0u && n < min_cache_tokens_)) {
+            capture_prefix(s);   // short prompts only update the skip counter
+            return;
+        }
+        if (active_.load(std::memory_order_relaxed) > 2u) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!queue_.empty()) return;
+        }
+        if (prefix_cache_->contains(std::span<const int32_t>(s.hist.data(), n), std::min(s.mtp_len, n))) return;
+        if (!pool.snapshot_recurrent(s.slot).ok()) {
+            capture_prefix(s);
+            return;
+        }
+        s.deferred.len = n;
+    }
+
+    // Post-terminal captures of a finished request (its slot is still reserved).
+    void capture_finished(Seq& s, const NcFinishCapture& c) {
+        if (c.end_state) capture_prefix(s);
+        if (!c.prompt) return;
+        NemoChonkStatePool& pool = graph_->state_pool();
+        if (!pool.has_snapshot(s.slot) || pool.snapshot_len(s.slot) != s.deferred.len) return;
+        if (const Status st = pool.restore_recurrent(s.slot); !st.ok()) {
+            std::fprintf(stderr, "[nemochonk_engine] prompt-boundary restore failed: %s\n", st.message.c_str());
+            return;
+        }
+        capture_prefix(s);   // seq_len is the prompt length again
+    }
+
     static void fire_terminal(const TokenCallback& cb, FinishReason r, const GenerationRequest& req,
                               const std::string& err) {
         if (!cb) return;
@@ -604,7 +661,9 @@ private:
         else s.m.prompt_ms = ms_since(s.t_admit);
         ev.metrics = s.m;
         TokenCallback cb = std::move(s.cb);
-        const bool    cap = (r == FinishReason::Stop || r == FinishReason::Length) && s.completion >= 16u;
+        const bool            end_ok = (r == FinishReason::Stop || r == FinishReason::Length) && s.completion >= 16u;
+        const NcFinishCapture cap    = nc_r1_finish_capture(s.deferred, r != FinishReason::Error, end_ok,
+                                                            graph_->state_pool().seq_len(s.slot), min_cache_tokens_);
         nc_finish_seq_with_post_capture(
             [&] {
                 s.active = false;
@@ -615,8 +674,8 @@ private:
             [&] {
                 if (cb) cb(ev);
             },
-            cap,
-            [&] { capture_prefix(s); },
+            cap.end_state || cap.prompt,
+            [&] { capture_finished(s, cap); },
             [&] {
                 if (morph_spec_on_ && morph_corpus_ &&
                     (r == FinishReason::Stop || r == FinishReason::Length) && s.hist.size() >= 16u) {
@@ -718,7 +777,8 @@ private:
                 stops.insert(stops.end(), s.req.sampling.stop_token_ids.begin(), s.req.sampling.stop_token_ids.end());
                 ms.set_stop_ids(stops);
                 ms.ingest_prompt(s.req.prompt_tokens);
-            } else {
+            }
+            if (!morph_spec_on_ || lazy_mtp_on_) {   // [R1] also the fallback when MorphSpec declines
                 if (context_copy_on_ && spec_k_ > 0u) {
                     s.context_copy.emplace(s.req.prompt_tokens, std::min<uint32_t>(spec_k_, NcContextCopy::kShortest));
                 }
@@ -802,7 +862,8 @@ private:
 
     // Opt-in Wave 9 MorphSpec drafter (`MAGNETO_NC_W9_MORPH_SPEC=1`): bypasses 3-step GPU MTP forward when
     // confident `k >= 2` tokens are proposed; verified by the exact same rows-exact trunk path (0-bit T=0 parity).
-    bool try_morph_spec(Seq& s, uint32_t depth) {
+    // [R1] `neural_k` = MTP drafts the slot would get instead; the chain must beat them (nc_morph_beats_neural).
+    bool try_morph_spec(Seq& s, uint32_t depth, uint32_t neural_k) {
         if (!morph_spec_on_ || s.slot >= morph_slots_.size() || !morph_slots_[s.slot] || !spec_active(s)) return false;
         const uint32_t cur_len = graph_->state_pool().seq_len(s.slot);
         if (cur_len + 1u >= cfg_.max_model_len) return false;
@@ -812,6 +873,9 @@ private:
         double                              expected_acc = 0.0;
         const uint32_t k = morph_slots_[s.slot]->propose_chain(std::span<int32_t>(out.data(), max_k), &expected_acc);
         if (k < 2u) return false;
+        if (lazy_mtp_on_ && !nc_morph_beats_neural(expected_acc, k, neural_k, s.neural_ema.value(), decoding_seqs())) {
+            return false;
+        }
         const uint32_t vocab = graph_->vocab_size();
         for (uint32_t j = 0; j < k; ++j) {
             if (out[j] < 0 || uint32_t(out[j]) >= vocab) return false;
@@ -826,15 +890,56 @@ private:
         return true;
     }
 
+    // One MTP catch-up (+ first draft) job: MTP rows at positions pos0 .. pos0 + toks.size() - 1 pairing toks[j] (the
+    // token at trunk position pos0 + j + 1) with the last trunk forward's hidden row h_row + j.
+    struct MtpJob {
+        Seq*                 s       = nullptr;
+        uint32_t             pos0    = 0;
+        std::vector<int32_t> toks;
+        int32_t              h_row   = 0;
+        bool                 want    = true;
+        bool                 sampled = false;
+        uint32_t             stash_rows = 0;   // [R1] leading rows whose hidden states sit in the slot's stash
+    };
+
     // True when the next draft must come from MTP. No drafts at all while the think guard is biasing (such a step
-    // samples one biased token) or when no speculative records are free; otherwise MorphSpec (if opt-in enabled),
-    // or ContextCopy then the recycler, may supply them. The records are leased BEFORE drafting, so a draft that
-    // exists can always be verified.
-    bool needs_mtp_draft(Seq& s, uint32_t depth) {
-        if (depth == 0u || s.think.bias() > 0.0f) return false;
+    // samples one biased token) or when no speculative records are free; otherwise MorphSpec, ContextCopy and the
+    // recycler may supply them (rollback MAGNETO_NO_NC_R1_LAZY_MTP=1: MorphSpec alone when it is on). The records are
+    // leased BEFORE drafting, so a draft that exists can always be verified. `depth` = MTP drafts of this slot's next
+    // step, `free_depth` >= depth = limit of the train-free drafters.
+    bool needs_mtp_draft(Seq& s, uint32_t depth, uint32_t free_depth) {
+        s.plan_k = depth;
+        if (free_depth == 0u || s.think.bias() > 0.0f) return false;
         if (!graph_->state_pool().acquire_spec(s.slot)) return false;
-        if (morph_spec_on_) return !try_morph_spec(s, depth);
-        return !try_context_copy(s, depth) && !try_recycler(s, depth);
+        if (morph_spec_on_) {
+            if (try_morph_spec(s, free_depth, depth)) return false;
+            if (!lazy_mtp_on_) return depth > 0u;
+        }
+        return !try_context_copy(s, free_depth) && !try_recycler(s, free_depth) && depth > 0u;
+    }
+
+    // [R1] Per-slot form of plan_depth + needs_mtp_draft: fills want / plan_k of every job and returns the largest MTP
+    // depth any of them needs. Without ragged depths every slot gets the batch-wide plan_depth().
+    uint32_t plan_drafts(std::vector<MtpJob>& jobs, const std::vector<uint8_t>& may_draft) {
+        const uint32_t B    = decoding_seqs();
+        uint32_t       uni  = 0u;
+        if (!ragged_depth_on_ && std::any_of(may_draft.begin(), may_draft.end(), [](uint8_t v) { return v != 0u; })) {
+            uni = plan_depth();
+        }
+        uint32_t max_k = 0u;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            MtpJob& j = jobs[i];
+            j.want    = false;
+            if (may_draft[i] == 0u) continue;
+            uint32_t k = uni, free_k = uni;
+            if (ragged_depth_on_) {
+                k      = nc_r1_slot_depth(j.s->neural_ema.value(), B, spec_k_, &j.s->depth_gated);
+                free_k = depth_planner_.batch_allows_spec(B) ? spec_k_ : 0u;
+            }
+            j.want = needs_mtp_draft(*j.s, k, free_k);
+            if (j.want) max_k = std::max(max_k, k);
+        }
+        return max_k;
     }
 
     uint32_t decoding_seqs() const noexcept {
@@ -843,7 +948,7 @@ private:
         return n;
     }
 
-    // Draft depth of the next step, one value for the whole batch: mixed row counts would leave the HipGraph path.
+    // Batch-wide draft depth of the next step (MAGNETO_NO_NC_R1_RAGGED_C4=1 or no ragged graphs; see plan_drafts).
     uint32_t plan_depth() {
         std::array<float, kNcMaxBatchSeqs>   ema{};
         std::array<uint8_t, kNcMaxBatchSeqs> on{};
@@ -853,6 +958,10 @@ private:
             on[i]  = seqs_[i].active && !seqs_[i].prefilling ? 1u : 0u;
         }
         return depth_planner_.plan(std::span<const float>(ema.data(), n), std::span<const uint8_t>(on.data(), n), spec_k_);
+    }
+
+    static bool train_free_draft(const Seq& s) noexcept {
+        return s.draft_from_copy || s.draft_from_recycler || s.draft_from_morph;
     }
 
     static void clear_drafts(Seq& s) noexcept {
@@ -930,17 +1039,6 @@ private:
         return true;
     }
 
-    // One MTP catch-up (+ first draft) job: MTP rows at positions pos0 .. pos0 + toks.size() - 1 pairing toks[j] (the
-    // token at trunk position pos0 + j + 1) with the last trunk forward's hidden row h_row + j.
-    struct MtpJob {
-        Seq*                 s       = nullptr;
-        uint32_t             pos0    = 0;
-        std::vector<int32_t> toks;
-        int32_t              h_row   = 0;
-        bool                 want    = true;
-        bool                 sampled = false;
-    };
-
     // [nc-w4-mtp-chain / Wave 12] The whole catch-up + K - 1 chained drafts can run as ONE graph_->mtp_forward_chain
     // call when at least one job wants greedy MTP drafts and every job is non-sampled and stays inside max_model_len.
     // Under Wave 12 (`ragged_graph_on_`, default ON), slots that already have Morph/ContextCopy/Recycler drafts
@@ -962,8 +1060,50 @@ private:
     // Runs the catch-up forward and, for want-draft jobs, K - 1 chained one-row draft steps; stores the drafts in
     // s.vin[1 ..] / s.ndraft (and s.draft_dists for T > 0). Must directly follow the trunk forward the jobs' h rows
     // come from. `depth_k` (<= spec_k_) = drafts per want-draft job. Leases of sequences left without a draft are returned.
-    Status run_mtp(std::vector<MtpJob>& jobs, uint32_t depth_k) {
-        const Status st = run_mtp_jobs(jobs, depth_k);
+    Status run_mtp(std::vector<MtpJob>& jobs, uint32_t depth_k, bool kv_only = false) {
+        const Status st = run_mtp_jobs(jobs, depth_k, kv_only);
+        sync_graph_metrics();
+        for (const MtpJob& j : jobs) {
+            if (st.ok()) note_mtp_rows(j);
+            if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
+        }
+        return st;
+    }
+
+    // [R1] Decode-step catch-up: slots without a neural draft only park their hidden rows (no MTP forward at all when no
+    // slot wants one); the parked rows are caught up in one KV-only forward right before they are needed.
+    Status run_mtp_lazy(std::vector<MtpJob>& jobs, uint32_t depth_k) {
+        std::vector<NcMtpStash> stash;
+        std::vector<MtpJob>     kv, draft;
+        for (const MtpJob& j : jobs) {
+            const NcLazyMtpPlan p = nc_lazy_mtp_plan(&j.s->lazy, j.pos0, uint32_t(j.toks.size()), j.want);
+            if (p.stash_n > 0u) stash.push_back({j.s->slot, uint32_t(j.h_row), p.stash_n, p.stash_dst});
+            const auto add = [&](const NcLazyMtpRun& run, bool want, std::vector<MtpJob>* out) {
+                if (run.rows == 0u) return;
+                MtpJob m;
+                m.s          = j.s;
+                m.pos0       = run.pos0;
+                m.h_row      = j.h_row + int32_t(run.h_off);
+                m.want       = want;
+                m.sampled    = j.sampled;
+                m.stash_rows = run.stash_rows;
+                // MTP row p pairs hidden state p with token p + 1; hist already holds this step's accepted tokens.
+                const auto t0 = j.s->hist.begin() + std::ptrdiff_t(run.pos0) + 1;
+                m.toks.assign(t0, t0 + std::ptrdiff_t(run.rows));
+                out->push_back(std::move(m));
+            };
+            add(p.kv, false, &kv);
+            add(p.draft, true, &draft);
+        }
+        Status st = stash.empty() ? Status::Ok() : graph_->mtp_stash(stash);
+        if (st.ok() && !kv.empty()) st = run_mtp_jobs(kv, 0u, /*kv_only=*/true);
+        if (st.ok()) {
+            for (const MtpJob& j : kv) note_mtp_rows(j);
+            st = run_mtp_jobs(draft, depth_k);
+        }
+        if (st.ok()) {
+            for (const MtpJob& j : draft) note_mtp_rows(j);
+        }
         sync_graph_metrics();
         for (const MtpJob& j : jobs) {
             if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
@@ -971,7 +1111,7 @@ private:
         return st;
     }
 
-    Status run_mtp_jobs(std::vector<MtpJob>& jobs, uint32_t depth_k) {
+    Status run_mtp_jobs(std::vector<MtpJob>& jobs, uint32_t depth_k, bool kv_only = false) {
         if (jobs.empty()) return Status::Ok();
         const auto            t_mtp_start = Clock::now();
         bool                  any_sampled_want = false;
@@ -982,11 +1122,13 @@ private:
             q[i].tokens     = std::span<const int32_t>(jobs[i].toks.data(), jobs[i].toks.size());
             q[i].h_row      = jobs[i].h_row;
             q[i].want_draft = jobs[i].want;
+            q[i].stash_rows = jobs[i].stash_rows;
             any_sampled_want = any_sampled_want || (jobs[i].want && jobs[i].sampled);
         }
         NcMtpRequest req;
         req.seqs        = std::span<const NcMtpSeq>(q.data(), q.size());
         req.want_logits = any_sampled_want;
+        req.kv_only     = kv_only;
         // MAGNETO_NC_MTP_CHAIN_W4 (default 1): one device-chained call instead of K host round trips (greedy only).
         if (!any_sampled_want && chain_eligible(jobs, depth_k)) {
             const size_t          S = jobs.size();
@@ -999,6 +1141,7 @@ private:
             NcMtpRequest chain_req;
             chain_req.seqs        = std::span<const NcMtpSeq>(chain_q.data(), S);
             chain_req.want_logits = false;
+            chain_req.kv_only     = kv_only;
             std::vector<int32_t> out(size_t(depth_k) * S, 0);
             const Status         cs = graph_->mtp_forward_chain(chain_req, depth_k, out);
             if (cs.ok()) {
@@ -1006,8 +1149,8 @@ private:
                     std::span<const uint8_t>(want_mask.data(), S), std::span<const int32_t>(out.data(), out.size()),
                     depth_k, [&](size_t i, std::span<const int32_t> drafts) {
                         Seq& s = *jobs[i].s;
-                        for (uint32_t depth = 0; depth < drafts.size(); ++depth) s.vin[1u + depth] = drafts[depth];
-                        s.ndraft = uint32_t(drafts.size());
+                        s.ndraft = std::min(uint32_t(drafts.size()), s.plan_k);   // the chain runs to the deepest slot
+                        for (uint32_t depth = 0; depth < s.ndraft; ++depth) s.vin[1u + depth] = drafts[depth];
                     });
                 return Status::Ok();
             }
@@ -1069,6 +1212,7 @@ private:
             std::vector<bool>     next_sampled;
             bool                  any_c_sampled = false;
             for (size_t i = 0; i < live.size(); ++i) {
+                if (depth >= live[i]->plan_k) continue;
                 const uint32_t p = pos[i] + 1u;
                 // The verify of the next step needs positions up to (committed + ndraft) < max_model_len.
                 if (p + 2u >= cfg_.max_model_len) continue;
@@ -1090,6 +1234,7 @@ private:
             std::vector<int32_t> dd(c.size(), 0);
             req.seqs        = std::span<const NcMtpSeq>(c.data(), c.size());
             req.want_logits = any_c_sampled;
+            req.kv_only     = false;
             NCE_TRY(graph_->mtp_forward(req, dd));
             std::vector<Seq*>     cont_live;
             std::vector<uint32_t> cont_prev, cont_pos;
@@ -1239,6 +1384,7 @@ private:
                         s.m.spec_proposed += K;
                         s.m.spec_accepted += a - 1u;
                         s.mtp_ema.observe(K, a - 1u);
+                        if (!train_free_draft(s)) s.neural_ema.observe(K, a - 1u);
                         if (s.draft_from_morph && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
                             morph_slots_[s.slot]->record_outcome(K, a - 1u);
                         } else if (s.draft_from_copy && s.context_copy) {
@@ -1266,6 +1412,7 @@ private:
                             s.m.spec_proposed += R - 1u;
                             s.m.spec_accepted += a - 1u;
                             s.mtp_ema.observe(R - 1u, a - 1u);
+                            if (!train_free_draft(s)) s.neural_ema.observe(R - 1u, a - 1u);
                             if (morph_spec_on_ && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
                                 // Early-reject lm_head only activates when S == 1 and may skip rows >= a.
                                 const uint64_t valid_mask =
@@ -1314,11 +1461,9 @@ private:
                 // Batch too large for speculation: no MTP forward at all (the KV rows it skips only cost later drafts some
                 // accuracy, never output tokens). Depth 0 because of poor acceptance keeps the KV catch-up, otherwise the
                 // planner's probes would draft from a cache with holes and never see acceptance recover.
-                const uint32_t depth_k = plan_depth();
                 if (depth_planner_.batch_allows_spec(decoding_seqs())) {
-                    for (MtpJob& j : jobs) j.want = needs_mtp_draft(*j.s, depth_k);
-                    NCE_TRY(run_mtp(jobs, depth_k));
-                    for (const MtpJob& j : jobs) note_mtp_rows(j);
+                    const uint32_t depth_k = plan_drafts(jobs, std::vector<uint8_t>(jobs.size(), 1u));
+                    NCE_TRY(lazy_mtp_on_ ? run_mtp_lazy(jobs, depth_k) : run_mtp(jobs, depth_k));
                 }
             }
         }
@@ -1337,8 +1482,17 @@ private:
             return a->order < b->order || (a->order == b->order && a->slot < b->slot);
         });
 
+        uint32_t pf_budget = prefill_base_;
+        {
+            Seq& s = *waiting_pf.front();   // the sequence an unpacked step prefills
+            if (!s.looked_up) restore_prefix(s);
+            const uint32_t L   = uint32_t(s.req.prompt_tokens.size());
+            const uint32_t end = s.system_end > s.prefill_pos ? s.system_end : L;
+            pf_budget          = nc_r1_prefill_budget(prefill_base_, packed_prefill_on_ ? 0u : prefill_absorb_,
+                                                      end - s.prefill_pos, decoding_seqs() > 0u, busy_chunk_);
+        }
         const uint32_t eff_budget =
-            packed_prefill_on_ ? std::min<uint32_t>(budget, kNcW12PackedPrefillMaxTokens) : budget;
+            packed_prefill_on_ ? std::min<uint32_t>(pf_budget, kNcW12PackedPrefillMaxTokens) : pf_budget;
         std::vector<NcPrefillCandidate> cands;
         cands.reserve(packed_prefill_on_ ? waiting_pf.size() : 1u);
         uint32_t rem_scan_budget = eff_budget;
@@ -1362,7 +1516,7 @@ private:
             if (!packed_prefill_on_) break;
         }
         const std::vector<NcPrefillSlice> slices =
-            nc_plan_packed_prefill(cands, budget, row_cap, kNcMaxBatchSeqs, packed_prefill_on_);
+            nc_plan_packed_prefill(cands, pf_budget, row_cap, kNcMaxBatchSeqs, packed_prefill_on_);
         if (slices.empty()) return Status::Ok();
 
         std::vector<NcSeqInput> in(slices.size());
@@ -1379,7 +1533,6 @@ private:
         NCE_TRY(run_forward(in, who, &greedy_only));
 
         std::vector<int32_t> first_toks(slices.size(), 0);
-        bool                 any_last_spec = false;
         for (size_t i = 0; i < slices.size(); ++i) {
             const NcPrefillSlice& sl = slices[i];
             Seq*                  pf = who[i];
@@ -1397,36 +1550,37 @@ private:
                 if (pf->recycler) pf->recycler->ingest(&first, 1u);
                 pf->think.observe(first);
                 accept_token(*pf, first);
-                if (pf->active && spec_active(*pf)) any_last_spec = true;
             }
         }
         // MTP catch-up over all packed chunks: row j pairs hidden state at (sl.h_row + j) with token (sl.pos + j + 1);
         // finishing sequences (`sl.last`) also draft (unless Morph / ContextCopy / Recycler hits).
         {
-            const uint32_t      depth_k = any_last_spec ? plan_depth() : 0u;
-            std::vector<MtpJob> jobs;
+            std::vector<MtpJob>  jobs;
+            std::vector<uint8_t> may_draft;
+            bool                 long_rows = false;
             jobs.reserve(slices.size());
             for (size_t i = 0; i < slices.size(); ++i) {
                 const NcPrefillSlice& sl = slices[i];
                 Seq*                  pf = who[i];
                 if (!pf->active || !spec_active(*pf)) continue;
-                const uint32_t L        = uint32_t(pf->req.prompt_tokens.size());
-                const bool     want_mtp = sl.last && needs_mtp_draft(*pf, depth_k);
+                const uint32_t L = uint32_t(pf->req.prompt_tokens.size());
                 MtpJob         job;
                 job.s       = pf;
                 job.pos0    = sl.pos;
                 job.h_row   = int32_t(sl.h_row);
-                job.want    = want_mtp;
                 job.sampled = spec_sampled(*pf);
                 job.toks.resize(sl.n);
                 for (uint32_t j = 0; j < sl.n; ++j) {
                     job.toks[j] = (sl.pos + j + 1u < L) ? pf->req.prompt_tokens[sl.pos + j + 1u] : first_toks[i];
                 }
                 jobs.push_back(std::move(job));
+                may_draft.push_back(sl.last ? 1u : 0u);
+                long_rows = long_rows || sl.n > kNcExactMaxRows;
             }
             if (!jobs.empty()) {
-                NCE_TRY(run_mtp(jobs, depth_k));
-                for (const MtpJob& j : jobs) note_mtp_rows(j);
+                // [R1] Rows before a drafting one only ever serve as MTP KV: skip their attention / MoE / head.
+                const uint32_t depth_k = plan_drafts(jobs, may_draft);
+                NCE_TRY(run_mtp(jobs, depth_k, kv_only_mtp_on_ && long_rows));
             }
         }
         // Pinned system-message checkpoints or prompt-boundary checkpoints (first tokens are already delivered).
@@ -1437,7 +1591,7 @@ private:
             if (pf->system_end > 0u && pf->prefill_pos == pf->system_end) {
                 capture_prefix(*pf, /*pinned=*/true);
             } else if (sl.last) {
-                capture_prefix(*pf, /*pinned=*/false);
+                defer_prompt_capture(*pf);
             }
         }
         return Status::Ok();
@@ -1534,6 +1688,12 @@ private:
     bool                            morph_spec_on_        = false; // MAGNETO_NC_W9_MORPH_SPEC (default 0)
     bool                            ragged_graph_on_      = true;  // !MAGNETO_NO_NC_W12_RAGGED_GRAPH (default 1)
     bool                            packed_prefill_on_    = false; // MAGNETO_NC_W12_PACKED_PREFILL (default 0)
+    bool                            kv_only_mtp_on_       = true;  // !MAGNETO_NO_NC_R1_KV_ONLY_MTP_PF
+    bool                            lazy_mtp_on_          = true;  // !MAGNETO_NO_NC_R1_LAZY_MTP
+    bool                            defer_capture_on_     = true;  // !MAGNETO_NO_NC_R1_DEFER_CAPTURE
+    bool                            ragged_depth_on_      = true;  // !MAGNETO_NO_NC_R1_RAGGED_C4 (needs ragged graphs)
+    uint32_t                        busy_chunk_           = 0;     // MAGNETO_NC_R1_BUSY_CHUNK (default 0 = no cap)
+    uint32_t                        prefill_base_ = 0, prefill_absorb_ = 0;   // regular chunk + tail rows on top of it
     std::shared_ptr<const armature::cache::MorphVocabTable>          morph_vocab_;
     std::shared_ptr<armature::cache::MorphSessionCorpus>             morph_corpus_;
     std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>>  morph_slots_;
