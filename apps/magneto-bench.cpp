@@ -28,6 +28,7 @@
 #include "qwen4/qwen4_tokenizer.hpp"
 #include "qwen4/register_model.hpp"
 #include "../models/inkling2/src/inkling_graph.hpp"
+#include "magneto_cli_parse.hpp"
 
 // `qwen4-check` drives `Qwen4Graph` directly. Its headers include `p2p_allreduce.hpp` / `qwen4_kernels.hpp`, which
 // live in `core/kernels` / `models/qwen4/kernels` and are only on the include path of the model library and its tests.
@@ -52,6 +53,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -151,28 +153,51 @@ bool looks_like_bool(const std::string& v) {
            v == "on" || v == "off" || v == "yes" || v == "no";
 }
 
-std::vector<uint32_t> parse_u32_list(const std::string& csv) {
-    std::vector<uint32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) {
-            out.push_back(static_cast<uint32_t>(std::stoul(item)));
-        }
-    }
-    return out;
+// Strict CLI value parsing (`magneto_cli_parse.hpp`). Each helper throws `std::invalid_argument` naming the flag, the
+// expected form and the rejected value; `main` prints it to stderr and exits with status 2.
+[[noreturn]] void throw_bad_value(const std::string& flag, const std::string& expected, const std::string& value) {
+    throw std::invalid_argument("invalid " + flag + " (expected " + expected + "): '" + value + "'");
 }
 
-std::vector<int32_t> parse_i32_list(const std::string& csv) {
-    std::vector<int32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) {
-            out.push_back(static_cast<int32_t>(std::stol(item)));
-        }
+uint32_t cli_u32(const std::string& flag, const std::string& value,
+                 uint32_t lo = 0u, uint32_t hi = std::numeric_limits<uint32_t>::max()) {
+    uint32_t v = 0u;
+    if (!magneto::cli::parse_u32(value, &v) || v < lo || v > hi) {
+        throw_bad_value(flag, "an integer in " + std::to_string(lo) + ".." + std::to_string(hi), value);
     }
-    return out;
+    return v;
+}
+
+uint64_t cli_u64(const std::string& flag, const std::string& value) {
+    uint64_t v = 0u;
+    if (!magneto::cli::parse_u64(value, &v)) throw_bad_value(flag, "an unsigned 64-bit integer", value);
+    return v;
+}
+
+int32_t cli_device_id(const std::string& flag, const std::string& value) {
+    int32_t v = -1;
+    if (!magneto::cli::parse_i32(value, &v) || v < 0) throw_bad_value(flag, "a device index >= 0", value);
+    return v;
+}
+
+float cli_f32(const std::string& flag, const std::string& value) {
+    float v = 0.0f;
+    if (!magneto::cli::parse_f32(value, &v)) throw_bad_value(flag, "a finite number", value);
+    return v;
+}
+
+bool cli_bool(const std::string& flag, const std::string& value) {
+    if (!looks_like_bool(value)) throw_bad_value(flag, "0|1|true|false|on|off|yes|no", value);
+    return parse_bool_arg(value);
+}
+
+std::vector<uint32_t> cli_u32_list(const std::string& flag, const std::string& value) {
+    std::vector<uint32_t> v;
+    std::string           err;
+    if (!magneto::cli::parse_u32_list(value, &v, &err)) {
+        throw_bad_value(flag, "comma-separated unsigned integers without spaces; " + err, value);
+    }
+    return v;
 }
 
 // True when `model_path` probes as a qwen4 checkpoint (a failed probe is never fatal here).
@@ -1144,7 +1169,7 @@ struct BenchCli {
     std::string           prompt_style = "realistic"; // realistic | synthetic | code | edit | lru | rpw (fixed prompts)
     bool                  same_prompt  = false;
     std::string           golden_path;
-    std::string           prompt_ids_csv;
+    std::vector<int32_t>  prompt_ids;
     uint32_t              top_k = 20;
     std::string           tiny_dir;
     std::string           json_out;
@@ -1237,6 +1262,8 @@ std::string resolve_tiny_dir(const std::string& explicit_dir) {
     return std::string(kCandidates[0]);
 }
 
+constexpr double kMaxStaggerMs = 3600000.0;  // 1 hour between submits
+
 BenchCli parse_cli(int argc, char** argv) {
     BenchCli c;
     auto need = [&](int& i, const char* flag) -> std::string {
@@ -1271,64 +1298,61 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--tiny-dir") {
             c.tiny_dir = need(i, "--tiny-dir");
         } else if (a == "--device") {
-            c.engine_cfg.device_id = std::stoi(need(i, "--device"));
+            c.engine_cfg.device_id = cli_device_id(a, need(i, "--device"));
         } else if (a == "--ep") {
-            c.engine_cfg.ep_size = static_cast<uint32_t>(std::stoul(need(i, "--ep")));
+            c.engine_cfg.ep_size = cli_u32(a, need(i, "--ep"), 1u, 2u);
         } else if (a == "--ep-peer-device") {
-            c.engine_cfg.ep_peer_device_id = std::stoi(need(i, "--ep-peer-device"));
+            c.engine_cfg.ep_peer_device_id = cli_device_id(a, need(i, "--ep-peer-device"));
         } else if (a == "--tp") {
-            const unsigned long tp = std::stoul(need(i, "--tp"));
-            if (tp != 1ul && tp != 2ul) {
-                throw std::invalid_argument("--tp must be 1 or 2");
-            }
-            c.engine_cfg.tp_size = static_cast<uint32_t>(tp);
+            c.engine_cfg.tp_size = cli_u32(a, need(i, "--tp"), 1u, 2u);
         } else if (a == "--tp-peer-device") {
-            const int pdev = std::stoi(need(i, "--tp-peer-device"));
-            if (pdev < 0) {
-                throw std::invalid_argument("--tp-peer-device must be >= 0");
-            }
-            c.engine_cfg.tp_peer_device_id = pdev;
+            c.engine_cfg.tp_peer_device_id = cli_device_id(a, need(i, "--tp-peer-device"));
         } else if (a == "--kv-dtype") {
             const std::string kvd = need(i, "--kv-dtype");
             // fp8: OCP E4M3FN KV + per-row F32 scales (nemochonk DSA cache); the KVDtype enum stays BF16.
             c.engine_cfg.kv_fp8   = kvd == "fp8" || kvd == "fp8_e4m3" || kvd == "fp8-e4m3";
             c.engine_cfg.kv_dtype = c.engine_cfg.kv_fp8 ? magneto::KVDtype::BF16 : parse_kv_dtype(kvd);
         } else if (a == "--kv-budget-mb") {
-            c.engine_cfg.kv_budget_mb = static_cast<uint32_t>(std::stoul(need(i, "--kv-budget-mb")));
+            c.engine_cfg.kv_budget_mb = cli_u32(a, need(i, "--kv-budget-mb"));
         } else if (a == "--pinned-staging-mb") {
-            c.engine_cfg.pinned_staging_mb = static_cast<uint32_t>(std::stoul(need(i, "--pinned-staging-mb")));
+            c.engine_cfg.pinned_staging_mb = cli_u32(a, need(i, "--pinned-staging-mb"), 1u);
         } else if (a == "--ssd-cache-dir") {
             c.engine_cfg.ssd_cache_dir = need(i, "--ssd-cache-dir");
         } else if (a == "--ssd-cache-gb") {
-            c.engine_cfg.ssd_cache_max_bytes =
-                static_cast<uint64_t>(std::stod(need(i, "--ssd-cache-gb")) * static_cast<double>(1ULL << 30));
+            const std::string v = need(i, "--ssd-cache-gb");
+            if (!magneto::cli::parse_gb_f64_to_bytes(v, &c.engine_cfg.ssd_cache_max_bytes)) {
+                throw_bad_value(a, "a GiB count >= 0 and < 2^34", v);
+            }
         } else if (a == "--spec") {
             c.engine_cfg.spec.mode = parse_spec_mode(need(i, "--spec"));
             c.spec_explicit = true;
         } else if (a == "--draft-tier") {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
         } else if (a == "--spec-k" || a == "--dflash-k") {
-            const uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, a.c_str())));
+            const uint32_t sk = cli_u32(a, need(i, a.c_str()));
             raw_spec_k = sk;
             have_raw_spec_k = true;
             c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, magneto::kMaxDraftTokens - 1u);
         } else if (a == "--max-tree-rows") {
-            const uint32_t tr = static_cast<uint32_t>(std::stoul(need(i, "--max-tree-rows")));
+            const uint32_t tr = cli_u32(a, need(i, "--max-tree-rows"));
             c.engine_cfg.spec.max_tree_rows = std::clamp<uint32_t>(tr, 2u, 16u);
         } else if (a == "--cut") {
-            c.engine_cfg.spec.fixed_cut = std::stof(need(i, "--cut"));
+            c.engine_cfg.spec.fixed_cut = cli_f32(a, need(i, "--cut"));
+            if (c.engine_cfg.spec.fixed_cut < 0.0f || c.engine_cfg.spec.fixed_cut > 1.0f) {
+                throw_bad_value(a, "a number in [0, 1]", argv[i]);
+            }
         } else if (a == "--no-adaptive-cut") {
             c.engine_cfg.spec.adaptive_cut = false;
         } else if (a == "--per-step-tau") {
-            c.engine_cfg.spec.per_step_tau = std::stof(need(i, "--per-step-tau"));
+            c.engine_cfg.spec.per_step_tau = cli_f32(a, need(i, "--per-step-tau"));
         } else if (a == "--prefill-chunk") {
-            c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
+            c.engine_cfg.prefill_chunk = cli_u32(a, need(i, "--prefill-chunk"), 1u);
         } else if (a == "--busy-chunk") {
-            c.engine_cfg.busy_chunk = static_cast<uint32_t>(std::stoul(need(i, "--busy-chunk")));
+            c.engine_cfg.busy_chunk = cli_u32(a, need(i, "--busy-chunk"), 1u);
         } else if (a == "--max-model-len") {
-            c.engine_cfg.max_model_len = static_cast<uint32_t>(std::stoul(need(i, "--max-model-len")));
+            c.engine_cfg.max_model_len = cli_u32(a, need(i, "--max-model-len"), 1u);
         } else if (a == "--max-num-seqs") {
-            c.engine_cfg.max_num_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-num-seqs")));
+            c.engine_cfg.max_num_seqs = cli_u32(a, need(i, "--max-num-seqs"), 1u);
         } else if (a == "--hip-graphs") {
             if (i + 1 < argc && looks_like_bool(argv[i + 1])) {
                 c.engine_cfg.use_hip_graphs = parse_bool_arg(argv[++i]);
@@ -1348,29 +1372,33 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--no-head-screen") {
             c.engine_cfg.spec.enable_head_screen = false;
         } else if (a == "--sizes" || a == "--contexts") {
-            c.sizes = parse_u32_list(need(i, a.c_str()));
+            c.sizes = cli_u32_list(a, need(i, a.c_str()));
             c.sizes_explicit = true;
         } else if (a == "--batch" || a == "--concurrency") {
-            c.batches = parse_u32_list(need(i, a.c_str()));
-            if (c.batches.empty()) c.batches = {1};
+            c.batches = cli_u32_list(a, need(i, a.c_str()));
             c.batches_explicit = true;
         } else if (a == "--batch-dflash-max-b") {
-            const std::string v = need(i, "--batch-dflash-max-b");
+            const std::string v = std::to_string(cli_u32(a, need(i, "--batch-dflash-max-b")));
             ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", v.c_str(), 1);
         } else if (a == "--batch-dflash-k") {
-            const std::string v = need(i, "--batch-dflash-k");
+            const std::string v = std::to_string(cli_u32(a, need(i, "--batch-dflash-k")));
             ::setenv("MAGNETO_BATCH_DFLASH_K", v.c_str(), 1);
         } else if (a == "--stagger-ms") {
-            c.stagger_ms = std::max(0.0, std::stod(need(i, "--stagger-ms")));
+            // Bounded so the microsecond conversion in `run_batch_requests` cannot overflow int64.
+            const std::string v = need(i, "--stagger-ms");
+            if (!magneto::cli::parse_f64(v, &c.stagger_ms) || c.stagger_ms < 0.0 || c.stagger_ms > kMaxStaggerMs) {
+                throw_bad_value(a, "milliseconds in [0, 3600000]", v);
+            }
         } else if (a == "--gen" || a == "--gen-tokens") {
-            c.gen_tokens = static_cast<uint32_t>(std::stoul(need(i, a.c_str())));
+            c.gen_tokens = cli_u32(a, need(i, a.c_str()));
             c.gen_explicit = true;
         } else if (a == "--reps") {
-            c.reps = static_cast<uint32_t>(std::stoul(need(i, "--reps")));
+            c.reps = cli_u32(a, need(i, "--reps"));
         } else if (a == "--temp") {
-            c.temperature = std::stof(need(i, "--temp"));
+            c.temperature = cli_f32(a, need(i, "--temp"));
+            if (c.temperature < 0.0f) throw_bad_value(a, "a number >= 0", argv[i]);
         } else if (a == "--seed") {
-            c.seed = std::stoull(need(i, "--seed"));
+            c.seed = cli_u64(a, need(i, "--seed"));
         } else if (a == "--prompt-style") {
             c.prompt_style = need(i, "--prompt-style");
             if (!bench_prompt_style_valid(c.prompt_style)) {
@@ -1382,27 +1410,32 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--abba") {
             c.abba = true;
         } else if (a == "--cycles") {
-            c.cycles = static_cast<uint32_t>(std::stoul(need(i, "--cycles")));
+            c.cycles = cli_u32(a, need(i, "--cycles"));
         } else if (a == "--abba-prompt") {
-            c.abba_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--abba-prompt")));
+            c.abba_prompt_tokens = cli_u32(a, need(i, "--abba-prompt"));
         } else if (a == "--arm-a-spec") {
-            c.arm_a_spec = parse_bool_arg(need(i, "--arm-a-spec"));
+            c.arm_a_spec = cli_bool(a, need(i, "--arm-a-spec"));
         } else if (a == "--arm-b-spec") {
-            c.arm_b_spec = parse_bool_arg(need(i, "--arm-b-spec"));
+            c.arm_b_spec = cli_bool(a, need(i, "--arm-b-spec"));
         } else if (a == "--arm-a-screen") {
-            c.arm_a_screen = parse_bool_arg(need(i, "--arm-a-screen"));
+            c.arm_a_screen = cli_bool(a, need(i, "--arm-a-screen"));
         } else if (a == "--arm-b-screen") {
-            c.arm_b_screen = parse_bool_arg(need(i, "--arm-b-screen"));
+            c.arm_b_screen = cli_bool(a, need(i, "--arm-b-screen"));
         } else if (a == "--arm-a-cut") {
-            c.arm_a_cut = std::stof(need(i, "--arm-a-cut"));
+            c.arm_a_cut = cli_f32(a, need(i, "--arm-a-cut"));
         } else if (a == "--arm-b-cut") {
-            c.arm_b_cut = std::stof(need(i, "--arm-b-cut"));
+            c.arm_b_cut = cli_f32(a, need(i, "--arm-b-cut"));
         } else if (a == "--golden") {
             c.golden_path = need(i, "--golden");
         } else if (a == "--prompt-ids") {
-            c.prompt_ids_csv = need(i, "--prompt-ids");
+            const std::string v = need(i, "--prompt-ids");
+            std::string       err;
+            if (!magneto::cli::parse_i32_list(v, &c.prompt_ids, &err) ||
+                std::any_of(c.prompt_ids.begin(), c.prompt_ids.end(), [](int32_t t) { return t < 0; })) {
+                throw_bad_value(a, "comma-separated token IDs >= 0 without spaces" + (err.empty() ? err : "; " + err), v);
+            }
         } else if (a == "--top-k") {
-            c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
+            c.top_k = cli_u32(a, need(i, "--top-k"));
         } else if (a == "--json-out") {
             c.json_out = need(i, "--json-out");
         } else if (a == "--calib-tokens") {
@@ -1410,9 +1443,9 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--out-dir") {
             c.calib_out_dir = need(i, "--out-dir");
         } else if (a == "--seq-len") {
-            c.calib_seq_len = static_cast<uint32_t>(std::stoul(need(i, "--seq-len")));
+            c.calib_seq_len = cli_u32(a, need(i, "--seq-len"));
         } else if (a == "--max-seqs") {
-            c.calib_max_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-seqs")));
+            c.calib_max_seqs = cli_u32(a, need(i, "--max-seqs"));
         } else {
             throw std::invalid_argument("Unknown flag: " + a);
         }
@@ -1498,13 +1531,17 @@ BenchCli parse_cli(int argc, char** argv) {
     uint32_t max_sz = 0u;
     for (uint32_t sz : c.sizes) max_sz = std::max(max_sz, sz);
     if (max_sz > 0u) {
-        uint32_t needed_ctx = ((max_sz + c.gen_tokens + 255u) / 256u) * 256u + 256u;
+        // 64-bit: large `--contexts` / `--gen-tokens` values must not wrap to a small context.
+        uint64_t needed_ctx = ((uint64_t{max_sz} + c.gen_tokens + 255u) / 256u) * 256u + 256u;
         // Guarantee headroom >= 36864 for 32K context sweeps (`--contexts 1024,4096,16384,32768 --kv-dtype wht_q4`).
         if (max_sz >= 32768u) {
-            needed_ctx = std::max<uint32_t>(needed_ctx, 36864u);
+            needed_ctx = std::max<uint64_t>(needed_ctx, 36864u);
         }
         if (needed_ctx > c.engine_cfg.max_model_len) {
-            c.engine_cfg.max_model_len = needed_ctx;
+            if (needed_ctx > std::numeric_limits<uint32_t>::max()) {
+                throw std::invalid_argument("--contexts plus --gen-tokens exceeds the 32-bit context length limit");
+            }
+            c.engine_cfg.max_model_len = static_cast<uint32_t>(needed_ctx);
         }
     }
     return c;
@@ -2163,8 +2200,8 @@ int run_golden_dump(magneto::Engine& engine, const BenchCli& cli) {
     std::vector<std::vector<int32_t>> prompts;
     if (!cli.golden_path.empty()) {
         prompts = read_golden_prompt_ids(cli.golden_path);
-    } else if (!cli.prompt_ids_csv.empty()) {
-        prompts.push_back(parse_i32_list(cli.prompt_ids_csv));
+    } else if (!cli.prompt_ids.empty()) {
+        prompts.push_back(cli.prompt_ids);
     } else {
         std::cerr << "Specify --golden <top20.safetensors> or --prompt-ids 1,2,3 for golden-dump\n";
         return 2;

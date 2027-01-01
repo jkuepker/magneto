@@ -30,7 +30,9 @@ inline Status inkling_validate_token_ids(std::span<const int32_t> tokens,
     return Status::Ok();
 }
 
-// Validates prompt tokens for `InklingEngine::submit` and `InklingEngine`/`InklingGraph::eval_prompt_logprobs`:
+// Validates prompt tokens for `InklingEngine::submit` (allow_exact_max_len == false: strictly < max_model_len, which
+// reserves >= 1 token slot for generation) and `InklingEngine`/`InklingGraph::eval_prompt_logprobs`
+// (allow_exact_max_len == true: <= max_model_len, prompt-only scoring needs no decode slot):
 //   - Empty prompt_tokens -> ErrorCode::InvalidArgument.
 //   - Length overflow (> max_model_len when allow_exact_max_len == true; >= max_model_len otherwise)
 //     -> ErrorCode::ContextOverflow.

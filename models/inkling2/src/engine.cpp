@@ -345,10 +345,11 @@ public:
         if (!ready_.load(std::memory_order_acquire)) {
             return Status::Err(ErrorCode::Busy, "Engine not ready");
         }
+        // Strictly < max_model_len: generation needs at least one free token slot.
         if (Status vst = inkling_validate_prompt_tokens(req.prompt_tokens,
                                                         deps_.weights->config().dims.vocab_size_real,
                                                         cfg_.max_model_len,
-                                                        /*allow_exact_max_len=*/true,
+                                                        /*allow_exact_max_len=*/false,
                                                         "InklingEngine::submit");
             !vst.ok()) {
             return vst;

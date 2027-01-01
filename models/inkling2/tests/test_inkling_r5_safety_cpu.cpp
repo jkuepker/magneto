@@ -33,26 +33,35 @@ void test_targeted_inkling_bounds() {
     // Empty prompt -> InvalidArgument.
     {
         std::vector<int32_t> empty;
-        const Status st = inkling_validate_prompt_tokens(empty, V, M, true, "test");
-        CHECK(st.code == ErrorCode::InvalidArgument);
+        for (const bool allow_exact : {false, true}) {
+            CHECK(inkling_validate_prompt_tokens(empty, V, M, allow_exact, "test").code == ErrorCode::InvalidArgument);
+        }
     }
 
     // Valid boundary tokens: 0 and V - 1.
     {
         std::vector<int32_t> ok = {0, 1, static_cast<int32_t>(V - 1u)};
-        CHECK(inkling_validate_prompt_tokens(ok, V, M, true, "test").ok());
+        for (const bool allow_exact : {false, true}) {
+            CHECK(inkling_validate_prompt_tokens(ok, V, M, allow_exact, "test").ok());
+        }
         CHECK(inkling_validate_token_ids(ok, V, "test").ok());
     }
 
-    // Exact max_model_len vs max_model_len + 1 -> ContextOverflow before touching KV pages!
+    // submit (allow_exact_max_len == false): M - 1 fits, M leaves no decode slot -> ContextOverflow.
     {
-        std::vector<int32_t> exact(M, 42);
-        CHECK(inkling_validate_prompt_tokens(exact, V, M, /*allow_exact_max_len=*/true, "plp").ok());
-        CHECK(inkling_validate_prompt_tokens(exact, V, M, /*allow_exact_max_len=*/false, "strict").code ==
+        const std::vector<int32_t> below(M - 1u, 42), exact(M, 42), over(M + 1u, 42);
+        CHECK(inkling_validate_prompt_tokens(below, V, M, /*allow_exact_max_len=*/false, "submit").ok());
+        CHECK(inkling_validate_prompt_tokens(exact, V, M, /*allow_exact_max_len=*/false, "submit").code ==
               ErrorCode::ContextOverflow);
+        CHECK(inkling_validate_prompt_tokens(over, V, M, /*allow_exact_max_len=*/false, "submit").code ==
+              ErrorCode::ContextOverflow);
+    }
 
-        std::vector<int32_t> over(M + 1u, 42);
-        CHECK(inkling_validate_prompt_tokens(over, V, M, /*allow_exact_max_len=*/true, "plp").code ==
+    // eval_prompt_logprobs (allow_exact_max_len == true): M fits (no decode slot needed), M + 1 -> ContextOverflow.
+    {
+        const std::vector<int32_t> exact(M, 42), over(M + 1u, 42);
+        CHECK(inkling_validate_prompt_tokens(exact, V, M, /*allow_exact_max_len=*/true, "eval_prompt_logprobs").ok());
+        CHECK(inkling_validate_prompt_tokens(over, V, M, /*allow_exact_max_len=*/true, "eval_prompt_logprobs").code ==
               ErrorCode::ContextOverflow);
     }
 
@@ -60,7 +69,9 @@ void test_targeted_inkling_bounds() {
     for (int32_t bad_tok : {-1, std::numeric_limits<int32_t>::min(), static_cast<int32_t>(V),
                             static_cast<int32_t>(V + 1u), std::numeric_limits<int32_t>::max()}) {
         std::vector<int32_t> toks = {10, 20, bad_tok, 30};
-        CHECK(inkling_validate_prompt_tokens(toks, V, M, true, "submit").code == ErrorCode::InvalidArgument);
+        for (const bool allow_exact : {false, true}) {
+            CHECK(inkling_validate_prompt_tokens(toks, V, M, allow_exact, "test").code == ErrorCode::InvalidArgument);
+        }
         CHECK(inkling_validate_token_ids(toks, V, "launch_forward_48_visits").code == ErrorCode::InvalidArgument);
     }
 
@@ -92,9 +103,11 @@ void test_property_inkling_prompt_and_vocab_1000_trials() {
         const uint32_t len = (t == 0u) ? 0u
                            : (t == 1u) ? M
                            : (t == 2u) ? (M + 1u)
+                           : (t == 3u) ? (M - 1u)
                            : (rng() % (M + 65u)); // [0, M + 64]
         std::vector<int32_t> toks(len);
-        const bool inject_oob = (len > 0u) && ((rng() % 2u) == 0u);
+        // Trials 0..3 pin the length boundaries with in-vocab tokens only.
+        const bool inject_oob = (t > 3u) && (len > 0u) && ((rng() % 2u) == 0u);
         for (uint32_t i = 0; i < len; ++i) {
             toks[i] = gen_tok((rng() % 5u == 0u) ? 5u : 0u);
         }
@@ -113,28 +126,28 @@ void test_property_inkling_prompt_and_vocab_1000_trials() {
         CHECK(tid_st.ok() == !has_oob);
         if (has_oob) CHECK(tid_st.code == ErrorCode::InvalidArgument);
 
-        // Prompt validation with allow_exact_max_len == true (eval_prompt_logprobs / submit).
-        const Status st_exact = inkling_validate_prompt_tokens(toks, V, M, /*allow_exact_max_len=*/true, "prop_exact");
+        // eval_prompt_logprobs: allow_exact_max_len == true (len == M is Ok, len > M overflows).
+        const Status st_plp = inkling_validate_prompt_tokens(toks, V, M, /*allow_exact_max_len=*/true, "prop_plp");
         if (len == 0u) {
-            CHECK(st_exact.code == ErrorCode::InvalidArgument);
+            CHECK(st_plp.code == ErrorCode::InvalidArgument);
         } else if (len > M) {
-            CHECK(st_exact.code == ErrorCode::ContextOverflow);
+            CHECK(st_plp.code == ErrorCode::ContextOverflow);
         } else if (has_oob) {
-            CHECK(st_exact.code == ErrorCode::InvalidArgument);
+            CHECK(st_plp.code == ErrorCode::InvalidArgument);
         } else {
-            CHECK(st_exact.ok());
+            CHECK(st_plp.ok());
         }
 
-        // Prompt validation with allow_exact_max_len == false.
-        const Status st_strict = inkling_validate_prompt_tokens(toks, V, M, /*allow_exact_max_len=*/false, "prop_strict");
+        // submit: allow_exact_max_len == false (len == M - 1 is Ok, len >= M overflows).
+        const Status st_submit = inkling_validate_prompt_tokens(toks, V, M, /*allow_exact_max_len=*/false, "prop_submit");
         if (len == 0u) {
-            CHECK(st_strict.code == ErrorCode::InvalidArgument);
+            CHECK(st_submit.code == ErrorCode::InvalidArgument);
         } else if (len >= M) {
-            CHECK(st_strict.code == ErrorCode::ContextOverflow);
+            CHECK(st_submit.code == ErrorCode::ContextOverflow);
         } else if (has_oob) {
-            CHECK(st_strict.code == ErrorCode::InvalidArgument);
+            CHECK(st_submit.code == ErrorCode::InvalidArgument);
         } else {
-            CHECK(st_strict.ok());
+            CHECK(st_submit.ok());
         }
     }
 }

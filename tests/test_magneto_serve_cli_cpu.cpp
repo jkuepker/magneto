@@ -1,5 +1,5 @@
 // tests/test_magneto_serve_cli_cpu.cpp — Round 5 targeted regression + deterministic-seed
-// randomized property tests for `magneto-serve` CLI numeric & float parsers (`apps/magneto_cli_parse.hpp`).
+// randomized property tests for `magneto-serve` / `magneto-bench` CLI numeric & float parsers (`apps/magneto_cli_parse.hpp`).
 
 #include "../apps/magneto_cli_parse.hpp"
 
@@ -179,11 +179,141 @@ void test_property_cli_parsers_1000_trials() {
     }
 }
 
+void test_targeted_bench_helpers() {
+    using namespace std::string_literals;
+    // Malformed for every float-based parser.
+    const std::vector<std::string> bad_float = {
+        "", " ", ".", "-", "+", "e5", "1e", "1e+", "1.2.3", "--1", "+-1", " 1", "1 ", "\t1", "1\n", "1.0f", "1,5",
+        "nan", "NaN", "-nan", "nan(1)", "inf", "-inf", "+Inf", "infinity", "0x10", "0X1p3", "-0x1p-1", "1e999", "-1e999",
+        "1\0"s, "1\0002"s, "\0"s};
+
+    {
+        double d = 7.0;
+        for (const auto& b : bad_float) CHECK(!parse_f64(b, &d));
+        CHECK(d == 7.0);  // untouched on failure
+        CHECK(!parse_f64("1", nullptr));
+        CHECK(parse_f64("0", &d) && d == 0.0);
+        CHECK(parse_f64("-2.5", &d) && d == -2.5);
+        CHECK(parse_f64("+1.5e3", &d) && d == 1500.0);
+        CHECK(parse_f64(".5", &d) && d == 0.5);
+        CHECK(parse_f64("1.7976931348623157e308", &d) && d == std::numeric_limits<double>::max());
+    }
+    {
+        uint64_t b64 = 7u;
+        for (const auto& b : bad_float) CHECK(!parse_gb_f64_to_bytes(b, &b64));
+        for (const char* b : {"-1", "-0", "-0.0", "+1", "-0.5", "17179869184", "1e11", "1e300", "8gb"}) {
+            CHECK(!parse_gb_f64_to_bytes(b, &b64));
+        }
+        CHECK(b64 == 7u);
+        CHECK(!parse_gb_f64_to_bytes("1", nullptr));
+        CHECK(parse_gb_f64_to_bytes("0", &b64) && b64 == 0u);
+        CHECK(parse_gb_f64_to_bytes("0.5", &b64) && b64 == (1ULL << 29));
+        CHECK(parse_gb_f64_to_bytes("64", &b64) && b64 == (64ULL << 30));
+        CHECK(parse_gb_f64_to_bytes("17179869183", &b64) && b64 == (17179869183ULL << 30));
+        CHECK(parse_gb_f64_to_bytes("17179869183.5", &b64) && b64 == (17179869183ULL << 30) + (1ULL << 29));
+    }
+    {
+        std::vector<uint32_t> u;
+        std::string           err;
+        for (const auto& b : {""s, ","s, "1,"s, ",1"s, "1,,2"s, "1, 2"s, " 1,2"s, "1,2 "s, "1,-2"s, "+1"s, "1,2x"s,
+                              "0x10"s, "1.5"s, "1;2"s, "1,4294967296"s, "1\0,2"s, "1,2\0"s}) {
+            u = {9u};
+            err.clear();
+            CHECK(!parse_u32_list(b, &u, &err) && u.empty() && !err.empty());
+        }
+        CHECK(!parse_u32_list("1", nullptr));
+        CHECK(parse_u32_list("0", &u) && u == std::vector<uint32_t>{0u});
+        CHECK(parse_u32_list("128,1024,4096,16384", &u, &err) && u == (std::vector<uint32_t>{128u, 1024u, 4096u, 16384u}));
+        CHECK(parse_u32_list("4294967295,1,1", &u) && u == (std::vector<uint32_t>{UINT32_MAX, 1u, 1u}));
+    }
+    {
+        std::vector<int32_t> v;
+        std::string          err;
+        for (const auto& b : {""s, ","s, "1,"s, "1,,2"s, "1, 2"s, "+1"s, "--1"s, "1,2x"s, "2147483648"s, "-2147483649"s,
+                              "1\0"s}) {
+            v = {9};
+            err.clear();
+            CHECK(!parse_i32_list(b, &v, &err) && v.empty() && !err.empty());
+        }
+        CHECK(!parse_i32_list("1", nullptr));
+        CHECK(parse_i32_list("-2147483648,0,2147483647", &v) && v == (std::vector<int32_t>{INT32_MIN, 0, INT32_MAX}));
+    }
+}
+
+void test_property_bench_helpers_2000_trials() {
+    std::mt19937_64 rng(0x42454E43ULL);
+    // None of these may appear anywhere in a valid number or list item.
+    static constexpr char kJunk[] = {' ', '\t', '\n', '\0', 'x', 'g', '_', ';', '%', '/'};
+
+    for (uint32_t t = 0; t < 2000u; ++t) {
+        // Finite double: %.17g round-trips exactly; any inserted junk character is rejected.
+        {
+            const double mag = std::ldexp(static_cast<double>(rng() >> 11), static_cast<int>(rng() % 1900u) - 1000);
+            const double d   = (rng() % 2u) ? mag : -mag;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", d);
+            std::string s   = buf;
+            double      got = 0.0;
+            CHECK(parse_f64(s, &got) && got == d);
+            s.insert(s.begin() + static_cast<std::ptrdiff_t>(rng() % (s.size() + 1u)), kJunk[rng() % sizeof(kJunk)]);
+            CHECK(!parse_f64(s, &got));
+        }
+        // Whole GiB agrees with the integer parser; quarter GiB is exact; >= 2^34 and signed values are rejected.
+        {
+            const uint64_t gb = rng() % (1ULL << 34);
+            const uint64_t q  = rng() % 4u;
+            static constexpr const char* kFrac[] = {"", ".25", ".5", ".75"};
+            const std::string whole = std::to_string(gb);
+            uint64_t a = 0, b = 0;
+            CHECK(parse_gb_to_bytes(whole, &a) && parse_gb_f64_to_bytes(whole, &b) && a == b);
+            CHECK(parse_gb_f64_to_bytes(whole + kFrac[q], &b) && b == (gb << 30) + (q << 28));
+            CHECK(!parse_gb_f64_to_bytes("-" + whole, &b));
+            CHECK(!parse_gb_f64_to_bytes("+" + whole, &b));
+            CHECK(!parse_gb_f64_to_bytes(std::to_string((1ULL << 34) + (rng() % (1ULL << 40))), &b));
+        }
+        // Lists: random round-trip, then one corruption of a random item must fail the whole list.
+        {
+            const size_t n   = 1u + rng() % 12u;
+            const size_t hit = rng() % n;
+            const uint32_t how = static_cast<uint32_t>(rng() % 4u);
+            std::vector<uint32_t> want_u, got_u;
+            std::vector<int32_t>  want_i, got_i;
+            std::string su, si, bad;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t u = static_cast<uint32_t>(rng());
+                want_u.push_back(u);
+                want_i.push_back(static_cast<int32_t>(u));
+                const std::string item = std::to_string(u);
+                std::string       corrupt = item;
+                if (i == hit) {
+                    if (how == 0u) corrupt.clear();                            // empty item
+                    if (how == 1u) corrupt = "-" + item;                       // sign
+                    if (how == 2u) corrupt = std::to_string((1ULL << 32) + u);  // overflow
+                    if (how == 3u) {
+                        corrupt.insert(corrupt.begin() + static_cast<std::ptrdiff_t>(rng() % (item.size() + 1u)),
+                                       kJunk[rng() % sizeof(kJunk)]);
+                    }
+                }
+                const char* sep = i ? "," : "";
+                su += sep + item;
+                si += sep + std::to_string(want_i.back());
+                bad += sep + corrupt;
+            }
+            CHECK(parse_u32_list(su, &got_u) && got_u == want_u);
+            CHECK(parse_i32_list(si, &got_i) && got_i == want_i);
+            CHECK(!parse_u32_list(bad, &got_u) && got_u.empty());
+            if (how != 1u) CHECK(!parse_i32_list(bad, &got_i) && got_i.empty());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_targeted_cli_regressions();
     test_property_cli_parsers_1000_trials();
+    test_targeted_bench_helpers();
+    test_property_bench_helpers_2000_trials();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_magneto_serve_cli_cpu: %d failures\n", g_fail);
         return 1;

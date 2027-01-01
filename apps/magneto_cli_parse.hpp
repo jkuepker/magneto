@@ -1,13 +1,17 @@
 #pragma once
 
-// apps/magneto_cli_parse.hpp — Strict pure-C++20 CLI numeric & flag parsers for `magneto-serve`.
+// apps/magneto_cli_parse.hpp — Strict pure-C++20 CLI numeric & flag parsers for `magneto-serve` and `magneto-bench`.
 //
 // Guarantees:
 //   - Unsigned integers (`parse_u32`, `parse_u64`) use `std::from_chars` (rejecting leading '-',
 //     leading '+', leading/trailing whitespace, trailing garbage, and wraparound/overflow).
 //   - Signed integers (`parse_i32`) use `std::from_chars` (rejecting whitespace & trailing garbage).
 //   - GiB-to-bytes conversion (`parse_gb_to_bytes`) enforces `gb <= (UINT64_MAX >> 30)` before `<< 30`.
-//   - Floats (`parse_f32`, `parse_spec_cut`) reject NaN, +/-Inf, whitespace, and trailing garbage.
+//   - Floats (`parse_f32`, `parse_f64`, `parse_spec_cut`) reject NaN, +/-Inf, hex floats, whitespace, embedded NUL,
+//     trailing garbage, and out-of-range magnitudes.
+//   - Fractional GiB (`parse_gb_f64_to_bytes`) additionally rejects any sign and values >= 2^34 GiB (2^64 bytes).
+//   - CSV lists (`parse_u32_list`, `parse_i32_list`) parse every item strictly: no empty items, no whitespace.
+//   - On failure no parser modifies a scalar output; `parse_u32_list` / `parse_i32_list` leave the vector empty.
 
 #include <cerrno>
 #include <charconv>
@@ -90,6 +94,70 @@ inline bool parse_f32(std::string_view sv, float* out) {
     if (end != s.c_str() + s.size() || errno == ERANGE || !std::isfinite(v)) return false;
     *out = v;
     return true;
+}
+
+// Parses a strict finite double. Only decimal digits, '.', 'e'/'E' and signs may appear, which excludes whitespace,
+// embedded NUL, hex floats, and every NaN/Inf spelling before `strtod` sees the string.
+inline bool parse_f64(std::string_view sv, double* out) {
+    if (out == nullptr || sv.empty()) return false;
+    for (char c : sv) {
+        const bool ok = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    const std::string s(sv);
+    errno          = 0;
+    char* end      = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || errno == ERANGE || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+// Parses an unsigned, possibly fractional GiB count ("0.5", "64") into bytes (truncated to a whole byte).
+inline bool parse_gb_f64_to_bytes(std::string_view sv, uint64_t* out_bytes) {
+    if (out_bytes == nullptr || sv.empty() || sv.front() == '-' || sv.front() == '+') return false;
+    double gb = 0.0;
+    if (!parse_f64(sv, &gb)) return false;
+    // 2^34 GiB == 2^64 bytes. Scaling by 2^30 is exact, so `gb < 2^34` guarantees the cast is in range.
+    if (gb < 0.0 || gb >= static_cast<double>(1ULL << 34)) return false;
+    *out_bytes = static_cast<uint64_t>(gb * static_cast<double>(1ULL << 30));
+    return true;
+}
+
+// Strict CSV list: every comma-separated item must satisfy `parse_item` (so empty items are rejected).
+template <class T>
+inline bool parse_csv_list(std::string_view sv,
+                           bool (*parse_item)(std::string_view, T*) noexcept,
+                           std::vector<T>* out,
+                           std::string* err) {
+    if (out == nullptr) return false;
+    out->clear();
+    if (sv.empty()) {
+        if (err) *err = "list must not be empty";
+        return false;
+    }
+    size_t pos = 0;
+    while (true) {
+        const size_t comma         = sv.find(',', pos);
+        const std::string_view tok = (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+        T v{};
+        if (!parse_item(tok, &v)) {
+            if (err) *err = "invalid list item '" + std::string(tok) + "'";
+            out->clear();
+            return false;
+        }
+        out->push_back(v);
+        if (comma == std::string_view::npos) return true;
+        pos = comma + 1;
+    }
+}
+
+inline bool parse_u32_list(std::string_view sv, std::vector<uint32_t>* out, std::string* err = nullptr) {
+    return parse_csv_list<uint32_t>(sv, &parse_u32, out, err);
+}
+
+inline bool parse_i32_list(std::string_view sv, std::vector<int32_t>* out, std::string* err = nullptr) {
+    return parse_csv_list<int32_t>(sv, &parse_i32, out, err);
 }
 
 // Parses `--spec-cut <adaptive|float in [0, 1]>`, explicitly rejecting NaN, +/-Inf, and out-of-range values.
