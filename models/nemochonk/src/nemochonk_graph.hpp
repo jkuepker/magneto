@@ -413,7 +413,8 @@ bool nc_w9_morph_spec_enabled() noexcept;   // default OFF; MAGNETO_NC_W9_MORPH_
 // Wave 10 prefill roofline latched rollback flag (default ON; MAGNETO_NO_NC_W10_CHUNK4K=1 keeps 2048 default chunk).
 bool nc_w10_chunk4k_enabled() noexcept;
 
-// Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4). Such
+// Rows-exact steps: every sequence has <= kNcExactMaxRows tokens (decode R = 1, MTP verify R = 1 + depth <= 4) or is a [R2]
+// speculative verify of <= 8 tokens (train-free chains, kNcVerifyMaxRows in nemochonk_r2_helpers.hpp). Such
 // steps run ONLY row-invariant kernels (16-row GEMV passes, SIMT MoE, GEMV lm_head), so a token's logits are
 // bit-identical whatever the batch / R / co-scheduled sequences -- the `--spec mtp` == `--spec off` T = 0 contract.
 inline constexpr uint32_t kNcExactMaxRows = 4u;
@@ -424,7 +425,7 @@ struct NcSeqInput {
     std::span<const int32_t> tokens;
     bool                     want_logits = true;   // logits row for the LAST token
     bool                     all_logits  = false;  // logits rows for EVERY token (prompt logprobs)
-    // Speculative verify (requires mtp_depth >= tokens.size() - 1): row 0's recurrent state goes to the slot's current
+    // Speculative verify (tokens.size() - 1 <= state_pool().config().spec_records_limit()): row 0's recurrent state goes to the slot's current
     // record, row j >= 1's to its spec record j - 1; NOTHING is committed by forward() -- the caller commits the
     // accepted prefix with NemoChonkGraph::accept().
     bool                     verify      = false;
@@ -475,7 +476,7 @@ struct NcMtpRequest {
     bool                      want_logits = false;
     // [R1] KV-only catch-up: every row runs embed / norms / mtp_linear / attention norm / [wk, wv, idx_wk] / KV write with
     // exactly the kernels and the row count T of the full step (so the MTP KV is bit-identical), but the DSA top-k, MQA,
-    // wo, MoE and head run ONLY for the want_draft rows. Always eager. The draft rows then take the T = #drafts kernel
+    // wo, MoE and head run ONLY for the want_draft rows. [R2] T <= 16 rows run as HipGraphs, more stay eager. The draft rows then take the T = #drafts kernel
     // path, so the draft logits may differ from the full step in rounding (drafts are verified: outputs never change).
     bool                      kv_only     = false;
 };
@@ -508,6 +509,7 @@ struct NemoChonkGraphMetrics {
     uint64_t mtp_rows               = 0;   // MTP layer rows (catch-up + drafts)
     uint64_t mtp_graph_steps        = 0;   // mtp_forward calls on a HipGraph-eligible shape
     uint64_t mtp_eager_ineligible   = 0;   // mtp_forward / chain steps that ran eagerly as graph-ineligible
+    uint64_t prefill_overlap_blocks = 0;   // [R2] MoE blocks whose AllReduces ran on the auxiliary stream
     uint64_t rows_exact_steps       = 0;   // forwards on the rows-exact path (decode / verify)
     bool     early_reject_lm_enabled = false;
     uint64_t early_reject_steps     = 0;   // greedy MTP verify forwards using Early-Reject lm_head

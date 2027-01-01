@@ -94,10 +94,17 @@ struct NemoChonkStateConfig {
     // j >= 1's into leased record j - 1; accepting `a` rows swaps the slot's current record with leased record a - 2
     // (O(1), no copy) and returns the lease.
     uint32_t spec_records_per_slot = 0;
+    // [R2] Records one sequence may hold for a deeper verify (0 = spec_records_per_slot). Borrowed from the same pool: does not
+    // change total_records().
+    uint32_t spec_records_deep     = 0;
     uint32_t max_spec_seqs         = 0;   // sequences that can speculate at the same time (0 = every slot)
     uint32_t spec_leases() const noexcept {
         if (spec_records_per_slot == 0u) return 0u;
         return max_spec_seqs == 0u ? num_slots : std::min(max_spec_seqs, num_slots);
+    }
+    uint32_t spec_records_limit() const noexcept {
+        if (spec_records_per_slot == 0u) return 0u;
+        return std::max(spec_records_per_slot, std::min(spec_records_deep, spec_leases() * spec_records_per_slot));
     }
     uint32_t spec_base() const noexcept { return scratch_base() + scratch_records; }
     uint32_t total_records() const noexcept { return spec_base() + spec_leases() * spec_records_per_slot; }
@@ -228,6 +235,8 @@ public:
     // (idempotent; false = every lease is in use, decode without drafts). The lease ends with accept_spec, commit_tokens,
     // release_spec or when the slot is reset / freed.
     bool    acquire_spec(uint32_t slot) noexcept;
+    // [R2] Grows a held lease towards `records` (best effort); returns the records held (0 without a lease).
+    uint32_t extend_spec(uint32_t slot, uint32_t records) noexcept { return spec_pool_.extend(slot, records); }
     void    release_spec(uint32_t slot) noexcept { spec_pool_.release(slot); }
     bool    holds_spec(uint32_t slot) const noexcept { return spec_pool_.held(slot); }
     // Record written after verify row j + 1 (-1 without a lease).

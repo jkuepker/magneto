@@ -22,50 +22,59 @@ namespace magneto::nemochonk {
 // =========================================================================================================
 // 1. Speculative record leases
 // =========================================================================================================
-// `leases * per_lease` record ids starting at `base`. A lease is all-or-nothing (`per_lease` records), so a verify step
-// can never run out of records halfway. Accepting drafts swaps a leased id with the slot's committed id: ids migrate
-// between slots and the pool, but the set {committed ids} + {leased ids} + {free ids} is invariant.
+// `leases * per_lease` record ids starting at `base`. A lease starts with `per_lease` records or not at all, so a verify step
+// can never run out of records halfway. [R2] `extend` adds free records to a lease for one deeper verify, up to
+// `max_per_slot`; they come out of the same pool, so deep verifies cost no VRAM but use up leases other slots could take.
+// Accepting drafts swaps a leased id with the slot's committed id: ids migrate between slots and the pool, but the set
+// {committed ids} + {leased ids} + {free ids} is invariant.
 class NcSpecLeasePool {
 public:
-    void init(uint32_t num_slots, uint32_t leases, uint32_t per_lease, uint32_t base) {
+    void init(uint32_t num_slots, uint32_t leases, uint32_t per_lease, uint32_t base, uint32_t max_per_slot = 0) {
         per_lease_ = per_lease;
         leases_    = per_lease > 0u ? leases : 0u;
+        stride_    = std::max(per_lease, per_lease > 0u ? std::min(max_per_slot, leases_ * per_lease) : 0u);
         held_.assign(num_slots, 0u);
-        ids_.assign(size_t(num_slots) * per_lease, -1);
+        ids_.assign(size_t(num_slots) * stride_, -1);
         free_.clear();
         free_.reserve(size_t(leases_) * per_lease);
         for (uint32_t i = leases_ * per_lease; i-- > 0u;) free_.push_back(int32_t(base + i));
     }
 
-    // Idempotent. False (and no change) when every lease is taken.
+    // Idempotent. False (and no change) when fewer than `per_lease` records are free.
     bool acquire(uint32_t slot) noexcept {
         if (slot >= held_.size() || per_lease_ == 0u) return false;
         if (held_[slot] != 0u) return true;
         if (free_.size() < per_lease_) return false;
-        for (uint32_t j = 0; j < per_lease_; ++j) {
-            ids_[index(slot, j)] = free_.back();
-            free_.pop_back();
-        }
-        held_[slot] = 1u;
+        take(slot, per_lease_);
         return true;
+    }
+
+    // Grows a held lease towards `want` records as far as the free records allow; never shrinks it. Returns the records held.
+    uint32_t extend(uint32_t slot, uint32_t want) noexcept {
+        if (!held(slot)) return 0u;
+        want = std::min(want, stride_);
+        if (want > held_[slot]) take(slot, std::min<uint32_t>(want, held_[slot] + uint32_t(free_.size())));
+        return held_[slot];
     }
 
     void release(uint32_t slot) noexcept {
         if (!held(slot)) return;
-        for (uint32_t j = per_lease_; j-- > 0u;) {
+        for (uint32_t j = held_[slot]; j-- > 0u;) {
             free_.push_back(ids_[index(slot, j)]);   // capacity reserved in init()
             ids_[index(slot, j)] = -1;
         }
         held_[slot] = 0u;
     }
 
-    bool    held(uint32_t slot) const noexcept { return slot < held_.size() && held_[slot] != 0u; }
-    int32_t record(uint32_t slot, uint32_t j) const noexcept {
-        return held(slot) && j < per_lease_ ? ids_[index(slot, j)] : -1;
+    bool     held(uint32_t slot) const noexcept { return slot < held_.size() && held_[slot] != 0u; }
+    uint32_t held_records(uint32_t slot) const noexcept { return slot < held_.size() ? held_[slot] : 0u; }
+    uint32_t max_per_slot() const noexcept { return stride_; }
+    int32_t  record(uint32_t slot, uint32_t j) const noexcept {
+        return j < held_records(slot) ? ids_[index(slot, j)] : -1;
     }
     // Makes leased record j the committed one; the old committed id takes its place in the lease.
     bool swap_committed(uint32_t slot, uint32_t j, uint32_t* committed) noexcept {
-        if (!held(slot) || j >= per_lease_) return false;
+        if (j >= held_records(slot)) return false;
         const int32_t r      = ids_[index(slot, j)];
         ids_[index(slot, j)] = int32_t(*committed);
         *committed           = uint32_t(r);
@@ -76,13 +85,21 @@ public:
     uint32_t free_leases() const noexcept { return per_lease_ > 0u ? uint32_t(free_.size()) / per_lease_ : 0u; }
 
 private:
-    size_t index(uint32_t slot, uint32_t j) const noexcept { return size_t(slot) * per_lease_ + j; }
+    size_t index(uint32_t slot, uint32_t j) const noexcept { return size_t(slot) * stride_ + j; }
+    void   take(uint32_t slot, uint32_t until) noexcept {
+        for (uint32_t j = held_[slot]; j < until; ++j) {
+            ids_[index(slot, j)] = free_.back();
+            free_.pop_back();
+        }
+        held_[slot] = until;
+    }
 
-    uint32_t             per_lease_ = 0;
-    uint32_t             leases_    = 0;
-    std::vector<uint8_t> held_;   // [slot]
-    std::vector<int32_t> ids_;    // [slot][per_lease]
-    std::vector<int32_t> free_;   // LIFO
+    uint32_t              per_lease_ = 0;
+    uint32_t              leases_    = 0;
+    uint32_t              stride_    = 0;   // most records one slot can hold
+    std::vector<uint32_t> held_;            // [slot] records held
+    std::vector<int32_t>  ids_;             // [slot][stride]
+    std::vector<int32_t>  free_;            // LIFO
 };
 
 // =========================================================================================================

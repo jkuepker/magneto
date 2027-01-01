@@ -119,7 +119,8 @@ Status NemoChonkStatePool::create(const NemoChonkStateConfig& cfg, std::span<Hip
         if (Status s = dev.compute_stream().synchronize(); !s.ok()) return s;
     }
 
-    p->spec_pool_.init(cfg.num_slots, cfg.spec_leases(), cfg.spec_records_per_slot, cfg.spec_base());
+    p->spec_pool_.init(cfg.num_slots, cfg.spec_leases(), cfg.spec_records_per_slot, cfg.spec_base(),
+                       cfg.spec_records_limit());
     p->snap_tier_.init(cfg.num_slots, cfg.snap_dev_entries(), cfg.snap_host_entries());
     p->slots_.resize(cfg.num_slots);
     for (uint32_t i = 0; i < cfg.num_slots; ++i) {
