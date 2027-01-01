@@ -17,19 +17,23 @@ using namespace magneto::muse_glimmer;
 namespace {
 
 void test_flags() {
-    const std::array<const char*, 3> names = {"MAGNETO_NO_MG_C2R2_ATTN_FP8", "MAGNETO_NO_MG_C2R2_GQA_PF",
-                                              "MAGNETO_NO_MG_C2R2_MULTISLOT"};
+    const std::array<const char*, 4> names = {"MAGNETO_NO_MG_C2R2_ATTN_FP8", "MAGNETO_NO_MG_C2R2_GQA_PF",
+                                              "MAGNETO_MG_C2R2_GQA_PF", "MAGNETO_NO_MG_C2R2_MULTISLOT"};
     for (const char* n : names) unsetenv(n);
     const MgC2r2Flags def = mg_c2r2_flags_from_env();
-    CHECK(def.attn_fp8 && def.gqa_pf && def.multislot);
-    for (size_t i = 0; i < names.size(); ++i) {
-        setenv(names[i], "1", 1);
-        const MgC2r2Flags f = mg_c2r2_flags_from_env();
-        CHECK(f.attn_fp8 == (i != 0u));
-        CHECK(f.gqa_pf == (i != 1u));
-        CHECK(f.multislot == (i != 2u));
-        unsetenv(names[i]);
-    }
+    CHECK(def.attn_fp8 && !def.gqa_pf && def.multislot);
+    setenv("MAGNETO_NO_MG_C2R2_ATTN_FP8", "1", 1);
+    CHECK(!mg_c2r2_flags_from_env().attn_fp8);
+    unsetenv("MAGNETO_NO_MG_C2R2_ATTN_FP8");
+    setenv("MAGNETO_MG_C2R2_GQA_PF", "1", 1);
+    CHECK(mg_c2r2_flags_from_env().gqa_pf);
+    setenv("MAGNETO_NO_MG_C2R2_GQA_PF", "1", 1);
+    CHECK(!mg_c2r2_flags_from_env().gqa_pf);
+    unsetenv("MAGNETO_MG_C2R2_GQA_PF");
+    unsetenv("MAGNETO_NO_MG_C2R2_GQA_PF");
+    setenv("MAGNETO_NO_MG_C2R2_MULTISLOT", "1", 1);
+    CHECK(!mg_c2r2_flags_from_env().multislot);
+    unsetenv("MAGNETO_NO_MG_C2R2_MULTISLOT");
 
     const MgW7Flags   on;
     const MgC2r2Flags c_on, c_off{false, true, true};

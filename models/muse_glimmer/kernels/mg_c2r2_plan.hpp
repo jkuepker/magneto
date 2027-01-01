@@ -4,7 +4,7 @@
 //
 //   MAGNETO_NO_MG_C2R2_GU_SK2=1    -> BN=64 tile for 8192 < out_n <= 10240 (previous behaviour).
 //   MAGNETO_NO_MG_C2R2_ATTN_FP8=1  -> BF16-activation WMMA for the prefill q / gate / k / v / o projections.
-//   MAGNETO_NO_MG_C2R2_GQA_PF=1    -> one head per workgroup in the prefill attention kernel.
+//   MAGNETO_MG_C2R2_GQA_PF=1       -> opt-in 4-head-per-WG prefill attention (pruned default OFF on R9700 #21634: -2.0%).
 //   MAGNETO_NO_MG_C2R2_MULTISLOT=1 -> one serving slot, requests run one after another.
 #pragma once
 
@@ -20,14 +20,15 @@ namespace magneto::muse_glimmer {
 
 struct MgC2r2Flags {
     bool attn_fp8  = true;
-    bool gqa_pf    = true;
+    bool gqa_pf    = false;
     bool multislot = true;
 };
 
 inline MgC2r2Flags mg_c2r2_flags_from_env() noexcept {
     MgC2r2Flags f;
     f.attn_fp8  = mg_c2r1_enabled("MAGNETO_NO_MG_C2R2_ATTN_FP8");
-    f.gqa_pf    = mg_c2r1_enabled("MAGNETO_NO_MG_C2R2_GQA_PF");
+    f.gqa_pf    = mg_c2r1_rollback_set(std::getenv("MAGNETO_MG_C2R2_GQA_PF")) &&
+                  mg_c2r1_enabled("MAGNETO_NO_MG_C2R2_GQA_PF");
     f.multislot = mg_c2r1_enabled("MAGNETO_NO_MG_C2R2_MULTISLOT");
     return f;
 }
