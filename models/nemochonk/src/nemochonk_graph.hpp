@@ -396,6 +396,9 @@ struct NemoChonkGraphOptions {
     bool     embed_host           = false;
     // [R1 tail absorb] Regular prefill chunk when max_tokens also leaves room for a short prompt tail (0 = max_tokens).
     uint32_t prefill_base_tokens  = 0;
+    // Strict rows-exact mode (from EngineConfig::strict_rows_exact): forces row-invariant GEMV on narrow BF16
+    // projections so prefill rows never drift with hipBLASLt Split-K M-bucketing.
+    bool     strict_rows_exact    = false;
 
     static NemoChonkGraphOptions from_engine(const EngineConfig& e);
 };
@@ -457,9 +460,11 @@ struct NcMtpSeq {
     int32_t                  h_row       = 0;
     uint32_t                 prev_seq    = 0;
     bool                     want_draft  = true;   // greedy draft from the last row
-    // [R1 lazy MTP] The first `stash_rows` tokens take their hidden rows from the slot's stash rows [0, stash_rows)
-    // (see NemoChonkGraph::mtp_stash) and token stash_rows + j from trunk row h_row + j. Requires h_row >= 0.
+    // [R1 lazy MTP] The first `stash_rows` tokens take their hidden rows from the slot's stash rows
+    // `[stash_off, stash_off + stash_rows)` (see NemoChonkGraph::mtp_stash) and token `stash_rows + j`
+    // from trunk row `h_row + j`. Requires h_row >= 0.
     uint32_t                 stash_rows  = 0;
+    uint32_t                 stash_off   = 0;
 };
 
 // [R1 lazy MTP] Saves trunk hidden rows [h_row, h_row + n) of the last forward into rows [dst_row, dst_row + n) of the

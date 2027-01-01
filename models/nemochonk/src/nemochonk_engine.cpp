@@ -38,6 +38,7 @@
 #include "nemochonk_spec_helpers.hpp"
 #include "nemochonk_r1_helpers.hpp"
 #include "nemochonk_r2_helpers.hpp"
+#include "nemochonk_r4_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
@@ -50,6 +51,7 @@
 #include "magneto/model.hpp"
 #include "magneto/types.hpp"
 
+#include "armature/cache.hpp"
 #include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 
@@ -189,42 +191,7 @@ uint64_t splitmix_seed(uint64_t x) {
 
 // Top-K log-softmax entries (+ the actual token when outside top-K), ties -> lower id, NaN treated as -inf.
 void append_logprob_entries(std::span<const float> lg, uint32_t top_k, int32_t target, std::vector<LogprobEntry>* out) {
-    auto sane = [](float v) { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; };
-    const size_t V  = lg.size();
-    double       mx = -std::numeric_limits<double>::infinity();
-    for (float v : lg) mx = std::max(mx, double(sane(v)));
-    double s = 0.0;
-    for (float v : lg) s += std::exp(double(sane(v)) - mx);
-    const double lse = mx + std::log(s);
-    const uint32_t k = uint32_t(std::min<size_t>(top_k, V));
-    std::vector<int32_t> idx(V);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t a, int32_t b) {
-        const float va = sane(lg[size_t(a)]), vb = sane(lg[size_t(b)]);
-        return va > vb || (va == vb && a < b);
-    });
-    bool have_target = false;
-    for (uint32_t i = 0; i < k; ++i) {
-        LogprobEntry e;
-        e.token_id = idx[i];
-        e.logprob  = float(double(sane(lg[size_t(idx[i])])) - lse);
-        e.rank     = int32_t(i + 1u);
-        have_target = have_target || idx[i] == target;
-        out->push_back(e);
-    }
-    if (!have_target && target >= 0 && size_t(target) < V) {
-        const float vt   = sane(lg[size_t(target)]);
-        int32_t     rank = 1;
-        for (size_t i = 0; i < V; ++i) {
-            const float v = sane(lg[i]);
-            if (v > vt || (v == vt && int32_t(i) < target)) ++rank;
-        }
-        LogprobEntry e;
-        e.token_id = target;
-        e.logprob  = float(double(vt) - lse);
-        e.rank     = rank;
-        out->push_back(e);
-    }
+    nc_append_logprob_entries(lg, top_k, target, out);
 }
 
 struct PendingRequest {
@@ -439,14 +406,8 @@ public:
 
     Status submit(GenerationRequest req, TokenCallback on_event) override {
         if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
-        if (req.prompt_tokens.empty()) return bad("submit: prompt_tokens cannot be empty");
-        if (req.prompt_tokens.size() >= cfg_.max_model_len) {
-            return Status::Err(ErrorCode::ContextOverflow, "nemochonk_engine: prompt exceeds max_model_len");
-        }
-        const uint32_t vocab = graph_->vocab_size();
-        for (int32_t t : req.prompt_tokens) {
-            if (t < 0 || uint32_t(t) >= vocab) return bad("submit: prompt token id out of range");
-        }
+        NCE_TRY(nc_validate_prompt_tokens(req.prompt_tokens, graph_->vocab_size(), cfg_.max_model_len,
+                                          /*allow_exact_max_len=*/false, "nemochonk_engine"));
         if (!req.json_schema.empty()) return unsupported("json_schema constrained decoding is not implemented for nemochonk");
         if (req.request_id == 0) req.request_id = next_id_.fetch_add(1, std::memory_order_relaxed);
         {
@@ -460,7 +421,9 @@ public:
     Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                 PromptLogprobsResult* out) override {
         if (!ready_.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Busy, "Engine not ready");
-        if (out == nullptr || prompt_tokens.empty()) return bad("eval_prompt_logprobs: invalid args");
+        if (out == nullptr) return bad("eval_prompt_logprobs: invalid args");
+        NCE_TRY(nc_validate_prompt_tokens(prompt_tokens, graph_->vocab_size(), cfg_.max_model_len,
+                                          /*allow_exact_max_len=*/true, "nemochonk_engine"));
         std::shared_ptr<PlpJob> job;
         std::future<Status>     fut;
         {
@@ -912,6 +875,7 @@ private:
         bool                 want    = true;
         bool                 sampled = false;
         uint32_t             stash_rows = 0;   // [R1] leading rows whose hidden states sit in the slot's stash
+        uint32_t             stash_off  = 0;   // [R4] starting row offset in the slot's stash
     };
 
     // True when the next draft must come from MTP. No drafts at all while the think guard is biasing (such a step
@@ -1138,7 +1102,8 @@ private:
         for (uint32_t i = 0; i < in.size() && greedy_only; ++i) {
             if (!in[i].want_logits && !in[i].all_logits) continue;
             const SamplingParams& sp = who[i]->req.sampling;
-            greedy_only = !(sp.temperature > 0.0f) && sp.logit_bias.empty() && !(who[i]->think.bias() > 0.0f);
+            greedy_only = (!(sp.temperature > 0.0f) || !std::isfinite(sp.temperature)) && sp.logit_bias.empty() &&
+                          !(who[i]->think.bias() > 0.0f);
         }
         const auto       t0 = Clock::now();
         NcForwardRequest req;
@@ -1235,9 +1200,41 @@ private:
             add(p.draft, true, &draft);
         }
         Status st = stash.empty() ? Status::Ok() : graph_->mtp_stash(stash);
-        if (st.ok() && !kv.empty()) st = run_mtp_jobs(kv, 0u, /*kv_only=*/true);
+        if (st.ok() && !kv.empty()) {
+            // [R4] Slice KV-only flushes (`kv_only = true, nd = 0`) into sub-batches of <= min(16, max_tokens) rows
+            // so >32-row stash flushes never hit "step exceeds max_tokens" and stay inside T <= 16 KV-only HipGraphs.
+            const uint32_t kv_cap = std::max<uint32_t>(1u, std::min<uint32_t>(kNcGemvMaxRows, graph_->max_tokens()));
+            std::vector<NcLazyMtpKvJobDesc> kv_desc;
+            kv_desc.reserve(kv.size());
+            for (uint32_t i = 0; i < uint32_t(kv.size()); ++i) {
+                kv_desc.push_back(NcLazyMtpKvJobDesc{
+                    i, kv[i].pos0, uint32_t(kv[i].toks.size()), kv[i].stash_off, kv[i].stash_rows, kv[i].h_row});
+            }
+            const auto batches = nc_plan_lazy_mtp_kv_subbatches(kv_desc, kv_cap);
+            std::vector<MtpJob> sub_kv;
+            for (const auto& batch : batches) {
+                sub_kv.clear();
+                sub_kv.reserve(batch.size());
+                for (const NcLazyMtpKvSlice& sl : batch) {
+                    const MtpJob& src = kv[sl.job_idx];
+                    MtpJob        m;
+                    m.s          = src.s;
+                    m.pos0       = sl.pos0;
+                    m.h_row      = sl.h_row;
+                    m.want       = false;
+                    m.sampled    = src.sampled;
+                    m.stash_rows = sl.stash_rows;
+                    m.stash_off  = sl.stash_off;
+                    m.toks.assign(src.toks.begin() + std::ptrdiff_t(sl.tok_off),
+                                  src.toks.begin() + std::ptrdiff_t(sl.tok_off + sl.rows));
+                    sub_kv.push_back(std::move(m));
+                }
+                st = run_mtp_jobs(sub_kv, 0u, /*kv_only=*/true);
+                if (!st.ok()) break;
+                for (const MtpJob& j : sub_kv) note_mtp_rows(j);
+            }
+        }
         if (st.ok()) {
-            for (const MtpJob& j : kv) note_mtp_rows(j);
             st = run_mtp_jobs(draft, depth_k);
         }
         if (st.ok()) {
@@ -1286,6 +1283,7 @@ private:
             q[i].h_row      = jobs[i].h_row;
             q[i].want_draft = jobs[i].want;
             q[i].stash_rows = jobs[i].stash_rows;
+            q[i].stash_off  = jobs[i].stash_off;
             any_sampled_want = any_sampled_want || (jobs[i].want && jobs[i].sampled);
         }
         NcMtpRequest req;
@@ -1773,10 +1771,8 @@ private:
 
     Status run_plp(const std::vector<int32_t>& toks, uint32_t top_k, PromptLogprobsResult* out) {
         const auto t0 = Clock::now();
-        if (toks.size() >= cfg_.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "prompt exceeds max_model_len");
-        for (int32_t t : toks) {
-            if (t < 0 || uint32_t(t) >= graph_->vocab_size()) return bad("prompt_logprobs: token id out of range");
-        }
+        NCE_TRY(nc_validate_prompt_tokens(toks, graph_->vocab_size(), cfg_.max_model_len,
+                                          /*allow_exact_max_len=*/true, "nemochonk_engine"));
         NemoChonkStatePool& pool = graph_->state_pool();
         uint32_t            slot = 0;
         if (Status s = pool.acquire_any_slot(&slot); !s.ok()) {
@@ -1813,6 +1809,7 @@ private:
     void worker_loop() {
         for (;;) {
             std::deque<std::shared_ptr<PlpJob>> jobs;
+            bool                                have_queued = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] {
@@ -1822,6 +1819,20 @@ private:
                 });
                 if (stop_req_) return;
                 jobs.swap(plp_);
+                have_queued = !queue_.empty();
+            }
+            // [R4] Zero-solo-penalty burst drain before admitting: when packed prefill is enabled (or idle with
+            // queued requests) and sibling threads are mid-burst-submit or tokenizing, briefly yield/wait (<= 2 ms;
+            // 0 ms when both counters are 0) so concurrent bursts pack deterministically.
+            if (jobs.empty() && have_queued &&
+                (packed_prefill_on_ || active_.load(std::memory_order_relaxed) == 0u)) {
+                (void)nc_burst_wait_for_packed_prefill(
+                    armature::cache::global_inflight_burst_submits(), armature::cache::global_inflight_tokenizing(),
+                    [&] {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        return stop_req_;
+                    },
+                    std::chrono::microseconds(2000));
             }
             std::lock_guard<std::mutex> g(gpu_mu_);
             for (auto& j : jobs) j->done.set_value(run_plp(*j->tokens, j->top_k, j->out));
@@ -1863,7 +1874,7 @@ private:
     bool                            ragged_depth_on_      = true;  // !MAGNETO_NO_NC_R1_RAGGED_C4 (needs ragged graphs)
     bool                            cal_gate_on_          = true;  // !MAGNETO_NO_NC_R2_CAL_GATE (needs lazy MTP + ragged depths)
     bool                            deep_chain_on_        = true;  // !MAGNETO_NO_NC_R2_DEEP_MORPH (needs the calibrated gate)
-    bool                            catchup_price_r3_     = true;  // !MAGNETO_NO_NC_R3_CATCHUP_PRICE (deferred KV-only debt)
+    bool                            catchup_price_r3_     = false; // MAGNETO_NC_R3_CATCHUP_PRICE (opt-in default OFF)
     NcStepCostModel                 cost_;                         // [R2/R3] online verify / MTP / catch-up cost; worker only
     std::vector<PlanSlot>                        plan_slots_;      // [R3] persistent zero-alloc planner buffers
     std::vector<armature::cache::DraftSlotInput> plan_in_;

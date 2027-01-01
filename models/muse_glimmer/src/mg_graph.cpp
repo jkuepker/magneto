@@ -691,6 +691,11 @@ Status MuseGlimmerGraph::forward_rows(uint32_t slot_id, std::span<const int32_t>
     }
 
     const auto& cfg        = ranks_[0].w.cfg;
+    for (int32_t t : tokens) {
+        if (t < 0 || static_cast<uint32_t>(t) >= cfg.vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerGraph::forward_rows: token id out of range");
+        }
+    }
     const uint32_t H       = cfg.hidden_size;
     const uint32_t I_local = cfg.intermediate_size / tp_;
     const uint32_t Hq_loc  = cfg.num_heads / tp_;

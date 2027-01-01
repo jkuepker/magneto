@@ -5,6 +5,7 @@
 #include "mg_device_weights.hpp"
 #include "mg_draft_tree.hpp"
 #include "mg_graph.hpp"
+#include "mg_safety_helpers.hpp"
 
 #include "muse_glimmer/constants.hpp"
 #include "muse_glimmer/mg_forward.hpp"
@@ -71,91 +72,7 @@ bool env_flag_default_on(const char* name) noexcept {
 }
 
 int32_t sample_logits(std::span<const float> logits, const SamplingParams& sp, std::mt19937_64& rng) {
-    const uint32_t V = static_cast<uint32_t>(logits.size());
-    if (V == 0u) return 0;
-
-    // Apply optional logit bias into a local copy only when needed.
-    std::vector<float> adj;
-    const float* vals = logits.data();
-    if (!sp.logit_bias.empty()) {
-        adj.assign(logits.begin(), logits.end());
-        for (const auto& [tid, bias] : sp.logit_bias) {
-            if (tid >= 0 && static_cast<uint32_t>(tid) < V) adj[static_cast<uint32_t>(tid)] += bias;
-        }
-        vals = adj.data();
-    }
-
-    if (sp.temperature <= 0.0f) {
-        float   best_v = -std::numeric_limits<float>::infinity();
-        int32_t best_i = 0;
-        for (uint32_t i = 0; i < V; ++i) {
-            float v = vals[i];
-            if (std::isnan(v)) v = -std::numeric_limits<float>::infinity();
-            if (v > best_v) {
-                best_v = v;
-                best_i = static_cast<int32_t>(i);
-            }
-        }
-        return best_i;
-    }
-
-    const float inv_t = 1.0f / sp.temperature;
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(V);
-    float max_v = -std::numeric_limits<float>::infinity();
-    for (uint32_t i = 0; i < V; ++i) {
-        float v = vals[i];
-        if (!std::isfinite(v)) continue;
-        v *= inv_t;
-        if (v > max_v) max_v = v;
-        cand.emplace_back(v, static_cast<int32_t>(i));
-    }
-    if (cand.empty()) return 0;
-
-    const size_t k_lim = (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size())
-                             ? static_cast<size_t>(sp.top_k)
-                             : cand.size();
-    std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(k_lim), cand.end(),
-                      [](const auto& a, const auto& b) {
-                          return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-                      });
-    cand.resize(k_lim);
-
-    double sum = 0.0;
-    std::vector<double> probs(cand.size());
-    for (size_t i = 0; i < cand.size(); ++i) {
-        probs[i] = std::exp(static_cast<double>(cand[i].first - max_v));
-        sum += probs[i];
-    }
-    if (sum <= 0.0) return cand[0].second;
-    for (double& p : probs) p /= sum;
-
-    // Apply min_p and top_p truncation.
-    const double p0 = probs[0];
-    size_t keep = cand.size();
-    double cum  = 0.0;
-    for (size_t i = 0; i < cand.size(); ++i) {
-        if (i > 0 && sp.min_p > 0.0f && probs[i] < static_cast<double>(sp.min_p) * p0) {
-            keep = i;
-            break;
-        }
-        cum += probs[i];
-        if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) {
-            keep = i + 1;
-            break;
-        }
-    }
-    keep = std::max<size_t>(1, keep);
-    double keep_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) keep_sum += probs[i];
-
-    std::uniform_real_distribution<double> uni(0.0, keep_sum);
-    double r = uni(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        r -= probs[i];
-        if (r <= 0.0) return cand[i].second;
-    }
-    return cand[keep - 1].second;
+    return mg_sample_logits(logits, sp, rng);
 }
 
 class MuseGlimmerEngine final : public Engine {
@@ -213,12 +130,8 @@ public:
     bool is_ready() const noexcept override { return ready_.load(std::memory_order_acquire); }
 
     Status submit(GenerationRequest req, TokenCallback on_event) override {
-        if (req.prompt_tokens.empty()) {
-            return Status::Err(ErrorCode::InvalidArgument, "MuseGlimmerEngine: empty prompt");
-        }
-        if (req.prompt_tokens.size() >= graph_->max_model_len()) {
-            return Status::Err(ErrorCode::ContextOverflow, "MuseGlimmerEngine: prompt exceeds max_model_len");
-        }
+        MGE_TRY(mg_validate_prompt_tokens(req.prompt_tokens, graph_->config().vocab_size, graph_->max_model_len(),
+                                          /*allow_exact_max_len=*/false, "MuseGlimmerEngine"));
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!running_ || stop_requested_.load(std::memory_order_acquire)) {
@@ -237,18 +150,13 @@ public:
     Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                 PromptLogprobsResult* out) override {
         if (!out) return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: null out");
-        if (prompt_tokens.empty()) {
-            return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty prompt");
-        }
-        if (prompt_tokens.size() > graph_->max_model_len()) {
-            return Status::Err(ErrorCode::ContextOverflow, "eval_prompt_logprobs: exceeds max_model_len");
-        }
+        MGE_TRY(mg_validate_prompt_tokens(prompt_tokens, graph_->config().vocab_size, graph_->max_model_len(),
+                                          /*allow_exact_max_len=*/true, "eval_prompt_logprobs"));
 
         std::lock_guard<std::mutex> gpu_lk(gpu_mu_);
         const auto t0 = Clock::now();
         const uint32_t V = graph_->config().vocab_size;
         const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
-        const uint32_t K = std::min<uint32_t>(top_k == 0u ? 1u : top_k, V);
 
         out->prompt_token_ids = prompt_tokens;
         out->rows.assign(P, {});
@@ -268,36 +176,8 @@ public:
                 const uint32_t target_idx = pos + r + 1u;
                 if (target_idx >= P) break;
                 const float* row_logits = step_out.logits_f32.data() + static_cast<size_t>(r) * V;
-                float max_v = -std::numeric_limits<float>::infinity();
-                for (uint32_t v = 0; v < V; ++v) max_v = std::max(max_v, row_logits[v]);
-                double sum_exp = 0.0;
-                for (uint32_t v = 0; v < V; ++v) sum_exp += std::exp(static_cast<double>(row_logits[v] - max_v));
-                const double lse = static_cast<double>(max_v) + std::log(sum_exp);
-
-                std::vector<std::pair<float, int32_t>> top(V);
-                for (uint32_t v = 0; v < V; ++v) top[v] = {row_logits[v], static_cast<int32_t>(v)};
-                std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(K), top.end(),
-                                  [](const auto& a, const auto& b) {
-                                      return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-                                  });
-
-                auto& dst = out->rows[target_idx];
-                dst.reserve(K + 1u);
-                const int32_t actual = prompt_tokens[target_idx];
-                bool seen_actual = false;
-                for (uint32_t i = 0; i < K; ++i) {
-                    dst.push_back(LogprobEntry{top[i].second, static_cast<float>(top[i].first - lse),
-                                               static_cast<int32_t>(i + 1u)});
-                    if (top[i].second == actual) seen_actual = true;
-                }
-                if (!seen_actual && actual >= 0 && static_cast<uint32_t>(actual) < V) {
-                    const float av = row_logits[static_cast<uint32_t>(actual)];
-                    int32_t rank = 1;
-                    for (uint32_t v = 0; v < V; ++v) {
-                        if (row_logits[v] > av || (row_logits[v] == av && static_cast<int32_t>(v) < actual)) ++rank;
-                    }
-                    dst.push_back(LogprobEntry{actual, static_cast<float>(av - lse), rank});
-                }
+                mg_compute_prompt_logprobs_row(std::span<const float>(row_logits, V), top_k,
+                                               prompt_tokens[target_idx], &out->rows[target_idx]);
             }
             pos += n;
         }
@@ -426,14 +306,15 @@ private:
             if (v[0] == '2' && v[1] == '\0') return 2u;
             return 1u;
         }();
-        const bool tree_enabled         = (tree_mode >= 2u) || (tree_mode == 1u && sp.temperature > 0.0f);
+        const bool finite_pos_temp      = (sp.temperature > 0.0f) && std::isfinite(sp.temperature);
+        const bool tree_enabled         = (tree_mode >= 2u) || (tree_mode == 1u && finite_pos_temp);
         const bool context_copy_enabled = env_flag_default_on("MAGNETO_MG_CONTEXT_COPY");
         // Opt-in (=0 default): Muse-Glimmer's o200k-style vocab places code/indent merges >= 98304 (-9.9% T=0 code).
         const bool short_vocab_enabled  = []() -> bool {
             const char* v = std::getenv("MAGNETO_MG_DF_SHORT_VOCAB");
             return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
         }();
-        const bool allow_temp           = (sp.temperature <= 0.0f) || tree_enabled;
+        const bool allow_temp           = (!finite_pos_temp) || tree_enabled;
         const bool use_spec = spec_enabled_.load(std::memory_order_relaxed) && max_df_k > 0u &&
                               allow_temp && sp.logit_bias.empty() && req.json_schema.empty();
         const uint32_t spec_k = use_spec ? std::clamp(cfg_.spec.max_draft_k, 1u, max_df_k) : 0u;
@@ -460,7 +341,7 @@ private:
             }
             const uint32_t n       = std::min<uint32_t>(chunk_sz, P - pos);
             const bool     is_last = (pos + n == P);
-            const bool     need_logits = is_last && (sp.temperature > 0.0f || !sp.logit_bias.empty());
+            const bool     need_logits = is_last && (finite_pos_temp || !sp.logit_bias.empty());
             Status st = graph_->forward_rows(
                 0u, std::span<const int32_t>(req.prompt_tokens.data() + pos, n), pos,
                 /*commit_kv=*/true, /*want_logits_all=*/false, /*want_logits_last=*/need_logits,
@@ -485,7 +366,7 @@ private:
         prompt_tokens_total_.fetch_add(P, std::memory_order_relaxed);
 
         const auto t_decode_start = Clock::now();
-        int32_t next_tok = (sp.temperature <= 0.0f && sp.logit_bias.empty())
+        int32_t next_tok = (!finite_pos_temp && sp.logit_bias.empty())
                                ? last_prefill.argmax_ids[0]
                                : sample_logits(last_prefill.logits_f32, sp, rng);
 
@@ -542,7 +423,7 @@ private:
         emit_tokens({next_tok}, FinishReason::None);
 
         const uint32_t V = graph_->config().vocab_size;
-        const bool     is_sampled = (sp.temperature > 0.0f);
+        const bool     is_sampled = finite_pos_temp;
 
         // 2. Decode loop (plain R=1 OR DFlash-2 16-node tree / ContextCopy speculative verify:
         //    100% bitwise exact at T=0 and zero-bias exact at any T > 0!).
@@ -681,7 +562,7 @@ private:
 
             // Plain 1-token decode step.
             const int32_t cur_tok = next_tok;
-            const bool need_logits = (sp.temperature > 0.0f || !sp.logit_bias.empty());
+            const bool need_logits = (finite_pos_temp || !sp.logit_bias.empty());
             MgStepOutput step_out;
             Status st = graph_->forward_rows(
                 0u, std::span<const int32_t>(&cur_tok, 1u), pos,
@@ -762,7 +643,7 @@ Status create_muse_glimmer_engine(const EngineConfig& cfg, std::unique_ptr<Engin
     MGE_TRY(HipDevice::create(cfg.device_id, uint64_t(cfg.pinned_staging_mb) << 20, &dev0));
 
     MgGraphOptions gopts;
-    gopts.max_slots       = std::max(1u, std::min(cfg.max_num_seqs, 4u));
+    gopts.max_slots       = mg_effective_max_slots(cfg.max_num_seqs, /*multi_slot_active=*/false);
     gopts.max_model_len   = std::max(cfg.max_model_len, ckpt.config.sliding_window);
     gopts.prefill_chunk   = std::clamp(cfg.prefill_chunk, 16u, 1024u);
     gopts.max_verify_rows = 16u;

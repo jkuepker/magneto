@@ -79,6 +79,14 @@ bool write_all(int fd, const uint8_t* src, uint64_t bytes) noexcept {
     return true;
 }
 
+bool sync_fd(int fd) noexcept {
+#if defined(__linux__)
+    return ::fdatasync(fd) == 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
+}
+
 } // namespace
 
 uint32_t nc_min_cache_tokens_from_env(const char* env_override) noexcept {
@@ -171,7 +179,11 @@ int NemoChonkPrefixCache::open_file(const char* path, int flags, uint32_t mode) 
         buffered_io_.store(true, std::memory_order_relaxed);
     }
 #endif
-    return ::open(path, flags | O_CLOEXEC, mode_t(mode));
+    const int fd = ::open(path, flags | O_CLOEXEC, mode_t(mode));
+#if defined(__APPLE__) && defined(F_NOCACHE)
+    if (fd >= 0) (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
+    return fd;
 }
 
 bool NemoChonkPrefixCache::header_ok(const NcPrefixSsdHeader& h) const noexcept {
@@ -277,18 +289,17 @@ bool NemoChonkPrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
     const std::string path = ssd_path(key);
     AlignedPtr        hbuf = aligned_bytes(kSsdFileAlign);
     if (!hbuf) return false;
-    {
-        Fd rf(open_file(path.c_str(), O_RDONLY, 0u));
-        if (rf.fd < 0 || !read_all(rf.fd, hbuf.get(), kSsdFileAlign, 0u)) return false;
-    }
+    // Use O_DIRECT aligned R/W + fdatasync/fsync so Linux XFS/ext4 O_DIRECT readers never observe
+    // stale or torn pin headers from an uncohered buffered page-cache write.
+    Fd rw(open_file(path.c_str(), O_RDWR, 0u));
+    if (rw.fd < 0 || !read_all(rw.fd, hbuf.get(), kSsdFileAlign, 0u)) return false;
     NcPrefixSsdHeader h{};
     std::memcpy(&h, hbuf.get(), sizeof(h));
     if (!header_ok(h) || std::memcmp(h.prefix_hash, key.data(), 32) != 0) return false;
     if (h.pinned != 0u) return true;
     h.pinned = 1u;
     std::memcpy(hbuf.get(), &h, sizeof(h));
-    Fd wf(::open(path.c_str(), O_WRONLY | O_CLOEXEC));
-    return wf.fd >= 0 && write_all(wf.fd, hbuf.get(), kSsdFileAlign);
+    return write_all(rw.fd, hbuf.get(), kSsdFileAlign) && sync_fd(rw.fd);
 }
 
 Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const NcPayloadBytes& data, uint32_t n,
@@ -375,8 +386,8 @@ Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const NcPayloadB
         if (need_pin_patch) {
             h.pinned = 1u;
             std::memcpy(buf.get(), &h, sizeof(h));
-            Fd wf(::open(tmp.c_str(), O_WRONLY | O_CLOEXEC));
-            if (wf.fd < 0 || !write_all(wf.fd, buf.get(), kSsdFileAlign)) {
+            Fd wf(open_file(tmp.c_str(), O_WRONLY, 0u));
+            if (wf.fd < 0 || !write_all(wf.fd, buf.get(), kSsdFileAlign) || !sync_fd(wf.fd)) {
                 fs::remove(tmp, ec);
                 return err(ErrorCode::IoError, "pin header patch failed: " + tmp);
             }

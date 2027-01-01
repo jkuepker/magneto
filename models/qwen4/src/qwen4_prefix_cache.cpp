@@ -99,6 +99,14 @@ Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t off) noexcep
     return Status::Ok();
 }
 
+bool sync_fd(int fd) noexcept {
+#if defined(__linux__)
+    return ::fdatasync(fd) == 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
+}
+
 } // namespace
 
 Qwen4PrefixCache::~Qwen4PrefixCache() = default;
@@ -170,6 +178,8 @@ int Qwen4PrefixCache::open_direct_or_fallback(const char* path, int base_flags, 
     if (fd >= 0) {
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#elif defined(__APPLE__) && defined(F_NOCACHE)
+        (void)::fcntl(fd, F_NOCACHE, 1);
 #endif
         ++ssd_buffered_opens_;
     }
@@ -286,10 +296,10 @@ bool Qwen4PrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
     bool direct = false;
     AlignedBuf hbuf;
     if (!hbuf.alloc(kSsdFileAlign).ok()) return false;
-    {
-        FdCloser rf{open_direct_or_fallback(path.c_str(), O_RDONLY, 0u, &direct)};
-        if (rf.fd < 0 || !pread_all(rf.fd, hbuf.ptr, kSsdFileAlign, 0u).ok()) return false;
-    }
+    // Use O_DIRECT aligned R/W + fdatasync/fsync so Linux XFS/ext4 O_DIRECT readers never observe
+    // stale or torn pin headers from an uncohered buffered page-cache write.
+    FdCloser rw{open_direct_or_fallback(path.c_str(), O_RDWR, 0u, &direct)};
+    if (rw.fd < 0 || !pread_all(rw.fd, hbuf.ptr, kSsdFileAlign, 0u).ok()) return false;
     Q4PrefixSsdHeader hdr{};
     std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
     if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
@@ -300,8 +310,7 @@ bool Qwen4PrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
     if (hdr.pinned != 0u) return true;
     hdr.pinned = 1u;
     std::memcpy(hbuf.ptr, &hdr, sizeof(hdr));
-    FdCloser wf{::open(path.c_str(), O_WRONLY | O_CLOEXEC)};
-    return wf.fd >= 0 && pwrite_all(wf.fd, hbuf.ptr, kSsdFileAlign, 0u).ok();
+    return pwrite_all(rw.fd, hbuf.ptr, kSsdFileAlign, 0u).ok() && sync_fd(rw.fd);
 }
 
 Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, bool pinned,

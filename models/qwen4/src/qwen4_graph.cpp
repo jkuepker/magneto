@@ -16,6 +16,7 @@
 // hc_write; the MoE shared-combine rounds once to BF16), so TP=1 and TP=2 share one numeric contract.
 
 #include "qwen4_graph.hpp"
+#include "qwen4_sample_helpers.hpp"
 #include "../kernels/qwen4_dflash.hpp"
 
 #include "dense_gemv.hpp"
@@ -84,7 +85,6 @@ constexpr unsigned long kPleMaxPoolThreads = 16ul;       // MAGNETO_Q4_PLE_THREA
 // T > kPleDedupMaxT (every ple_dup_of_[i] == i => blocks are fully independent, no cross-block dst reads).
 constexpr uint32_t kPleDedupMaxT         = 64;
 constexpr uint32_t kPleRowBlock          = 64;           // rows per PLE fill task
-constexpr uint32_t kTopPProbe            = 1024;         // partial-sort probe before a full nucleus sort
 constexpr uint32_t kGraphDisabled        = 0xFFFFFFFFu;  // graph_seen_ sentinel after a failed capture
 const std::string  kLm                   = "model.language_model.";
 
@@ -705,14 +705,6 @@ uint16_t f32_to_bf16(float f) {
     u += 0x7FFFu + ((u >> 16) & 1u);
     return uint16_t(u >> 16);
 }
-
-uint64_t splitmix64(uint64_t* s) {
-    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-double uniform01(uint64_t* s) { return double(splitmix64(s) >> 11) * (1.0 / 9007199254740992.0); }
 
 // NaN logits never win and never get sampled.
 float sane(float v) { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; }
@@ -9305,97 +9297,8 @@ Status Qwen4Graph::sample_row(uint32_t row, const SamplingParams& p, uint64_t* r
     const uint32_t V = vocab_;
     float*         x = row_scratch_.data();
     merge_row(host_logits_, opts_.tp, vocab_local_, row, x);
-    for (uint32_t i = 0; i < V; ++i) x[i] = sane(x[i]);
-    for (const auto& [tid, bias] : p.logit_bias) {
-        if (tid >= 0 && uint32_t(tid) < V) x[tid] += bias;
-    }
-    auto argmax = [&]() {
-        int32_t id = 0;
-        for (uint32_t i = 1; i < V; ++i) {
-            if (x[i] > x[id]) id = int32_t(i);
-        }
-        return id;
-    };
-    if (!(p.temperature > 0.0f)) {  // temperature == 0 => exact greedy (lowest id on ties)
-        *out_id = argmax();
-        return Status::Ok();
-    }
-
-    const double inv_t = 1.0 / double(p.temperature);
-    int32_t*     ix    = idx_scratch_.data();
-    uint32_t     n     = V;
-    bool         sorted = false;
-    auto cmp = [x](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); };
-    std::iota(ix, ix + n, 0);
-    if (p.top_k > 0 && uint32_t(p.top_k) < n) {
-        std::partial_sort(ix, ix + p.top_k, ix + n, cmp);
-        n      = uint32_t(p.top_k);
-        sorted = true;
-    }
-    float mx = x[ix[0]];
-    if (!sorted) {
-        for (uint32_t i = 1; i < n; ++i) mx = std::max(mx, x[ix[i]]);
-    }
-    if (std::isinf(mx) && mx < 0.0f) {  // everything masked: fall back to greedy
-        *out_id = argmax();
-        return Status::Ok();
-    }
-    auto wgt = [&](int32_t id) { return std::exp(double(x[id] - mx) * inv_t); };  // max weight == 1
-    double z = 0.0;
-    for (uint32_t i = 0; i < n; ++i) z += wgt(ix[i]);
-
-    if (p.top_p > 0.0f && p.top_p < 1.0f) {
-        const double target = double(p.top_p) * z;
-        uint32_t     probe  = sorted ? n : std::min(kTopPProbe, n);
-        if (!sorted) std::partial_sort(ix, ix + probe, ix + n, cmp);
-        double   acc = 0.0;
-        uint32_t cut = 0;
-        bool     hit = false;
-        for (uint32_t i = 0; i < probe; ++i) {
-            acc += wgt(ix[i]);
-            if (acc >= target) {
-                cut = i + 1u;
-                hit = true;
-                break;
-            }
-        }
-        if (!hit && probe < n) {  // nucleus wider than the probe: exact full sort of the remainder
-            std::sort(ix + probe, ix + n, cmp);
-            for (uint32_t i = probe; i < n; ++i) {
-                acc += wgt(ix[i]);
-                if (acc >= target) {
-                    cut = i + 1u;
-                    hit = true;
-                    break;
-                }
-            }
-        }
-        n      = hit ? cut : n;
-        sorted = true;
-        z      = 0.0;
-        for (uint32_t i = 0; i < n; ++i) z += wgt(ix[i]);
-    }
-    if (p.min_p > 0.0f) {  // keep p_i >= min_p * p_max  <=>  weight >= min_p
-        uint32_t m = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (wgt(ix[i]) >= double(p.min_p)) ix[m++] = ix[i];
-        }
-        n = std::max<uint32_t>(m, 1u);
-        z = 0.0;
-        for (uint32_t i = 0; i < n; ++i) z += wgt(ix[i]);
-    }
-
-    const double u   = uniform01(rng_state) * z;
-    double       acc = 0.0;
-    for (uint32_t i = 0; i < n; ++i) {
-        acc += wgt(ix[i]);
-        if (u < acc) {
-            *out_id = ix[i];
-            return Status::Ok();
-        }
-    }
-    *out_id = ix[n - 1u];
-    return Status::Ok();
+    return qwen4_sample_logits_host(std::span<float>(x, V), std::span<int32_t>(idx_scratch_.data(), V), p, rng_state,
+                                    out_id);
 }
 
 // ============================================================================

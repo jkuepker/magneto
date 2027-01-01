@@ -27,7 +27,7 @@
 namespace magneto::muse_glimmer {
 
 struct MgGraphOptions {
-    uint32_t max_slots       = 4;
+    uint32_t max_slots       = 1;
     uint32_t max_model_len   = 8192;
     uint32_t prefill_chunk   = 512; // <= 512 rows per GPU chunk (fused NVFP4 WMMA + FlashAttention)
     uint32_t max_verify_rows = 16;  // 1 anchor + up to 15 DFlash-2 draft tokens
