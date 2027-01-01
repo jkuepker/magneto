@@ -31,6 +31,7 @@ struct MgGraphOptions {
     uint32_t max_model_len   = 8192;
     uint32_t prefill_chunk   = 512; // rows per GPU chunk (fused NVFP4 WMMA + FlashAttention); <= 4096, VRAM-guarded
     uint32_t max_verify_rows = 16;  // 1 anchor + up to 15 DFlash-2 draft tokens
+    uint64_t p2p_spin_limit  = 0;   // TP=2 P2P polls before a wave gives up; 0 = spin forever (production)
 };
 
 struct MgStepOutput {
@@ -171,6 +172,9 @@ private:
     Status run_paired_graphed(const HipGraphKey& key, bool single_rank0,
                               const std::function<Status()>& body, const char* what);
     Status sync_all_ranks();
+    // With a bounded `p2p_spin_limit`, reads every P2P error word (call after the streams synchronized). On a timeout the
+    // ranks' epochs are out of step and the output is stale, so the graph is poisoned. No-op when the limit is 0.
+    Status check_p2p_errors();
 
     struct LayerKv {
         DeviceBuffer k;

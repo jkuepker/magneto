@@ -7,16 +7,19 @@
 
 #include "mg_dflash_ops.hpp"
 #include "mg_ops.hpp"
+#include "mg_p2p_status.hpp"
 #include "mg_prefill_wmma.hpp"
 
 #include "magneto/model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 
 #define MGG_TRY(expr)                        \
@@ -294,6 +297,7 @@ Status MuseGlimmerGraph::init_buffers() {
             MGG_TRY(devs_[r]->set_current());
             MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), max_payload,
                                                 kMgP2pBlocks, &ar_[r]));
+            ar_[r].spin_limit = opts_.p2p_spin_limit;
             total_vram_bytes_ += ar_[r].recv.size() + ar_[r].flags.size() + ar_[r].ctrl.size();
         }
         MGG_TRY(k_p2p::p2p_allreduce_connect(ar_[0], ar_[1]));
@@ -304,6 +308,7 @@ Status MuseGlimmerGraph::init_buffers() {
                 MGG_TRY(devs_[r]->set_current());
                 MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), P * H * sizeof(uint16_t),
                                                     kMgP2pPrefillBlocks, &ar_pf_[r]));
+                ar_pf_[r].spin_limit = opts_.p2p_spin_limit;
                 total_vram_bytes_ += ar_pf_[r].recv.size() + ar_pf_[r].flags.size() + ar_pf_[r].ctrl.size();
             }
             MGG_TRY(k_p2p::p2p_allreduce_connect(ar_pf_[0], ar_pf_[1]));
@@ -316,6 +321,7 @@ Status MuseGlimmerGraph::init_buffers() {
                 MGG_TRY(devs_[r]->set_current());
                 MGG_TRY(k_p2p::p2p_allreduce_create(*devs_[r], static_cast<int32_t>(r), w7_payload,
                                                     kMgP2pBlocks, &ar_w7_[r]));
+                ar_w7_[r].spin_limit = opts_.p2p_spin_limit;
                 total_vram_bytes_ += ar_w7_[r].recv.size() + ar_w7_[r].flags.size() + ar_w7_[r].ctrl.size();
             }
             MGG_TRY(k_p2p::p2p_allreduce_connect(ar_w7_[0], ar_w7_[1]));
@@ -393,6 +399,27 @@ Status MuseGlimmerGraph::sync_all_ranks() {
     return Status::Ok();
 }
 
+Status MuseGlimmerGraph::check_p2p_errors() {
+#if defined(MAGNETO_ENABLE_HIP)
+    if (tp_ != 2u || opts_.p2p_spin_limit == 0u) return Status::Ok();
+    const std::array<std::pair<const char*, const std::array<k_p2p::P2PAllReduceState, 2>*>, 3> channels{
+        {{"main", &ar_}, {"prefill", &ar_pf_}, {"ar_norm", &ar_w7_}}};
+    for (const auto& [name, ar] : channels) {
+        for (uint32_t r = 0; r < 2u; ++r) {
+            if (!(*ar)[r].created()) continue;
+            MGG_TRY(devs_[r]->set_current());
+            uint32_t err = 0u;
+            MGG_TRY(k_p2p::p2p_allreduce_read_error(devs_[r]->compute_stream(), (*ar)[r], &err));
+            if (Status st = mg_p2p_error_status(name, r, err); !st.ok()) {
+                p2p_poisoned_ = true;
+                return st;
+            }
+        }
+    }
+#endif
+    return Status::Ok();
+}
+
 Status MuseGlimmerGraph::upload_step_inputs(uint32_t n_ranks, uint32_t pos0,
                                             std::span<const int32_t> tokens,
                                             std::span<const uint32_t> tree_depths,
@@ -438,6 +465,9 @@ Status MuseGlimmerGraph::upload_step_inputs(uint32_t n_ranks, uint32_t pos0,
 Status MuseGlimmerGraph::run_paired_graphed(const HipGraphKey& key, bool single_rank0,
                                             const std::function<Status()>& body, const char* what) {
     const uint32_t n_ranks = single_rank0 ? 1u : tp_;
+    if (!single_rank0 && p2p_poisoned_) {
+        return Status::Err(ErrorCode::BackendError, std::string(what) + ": graph poisoned by prior P2P error");
+    }
     auto replay = [&](const MgPairedGraph& pg) -> Status {
         for (uint32_t r = 0; r < n_ranks; ++r) {
             MGG_TRY(devs_[r]->set_current());
@@ -1119,6 +1149,8 @@ Status MuseGlimmerGraph::forward_impl(uint32_t slot_id, std::span<const uint32_t
         }
     }
 
+    MGG_TRY(check_p2p_errors());
+
     if (want_logits_all || want_logits_last) {
         out->logits_f32.resize(static_cast<size_t>(head_rows) * V);
         if (tp_ == 1u) {
@@ -1729,6 +1761,7 @@ Status MuseGlimmerGraph::dflash_propose_impl(uint32_t slot_id, uint32_t anchor_p
         MGG_TRY(s0.download_async(rs0.d_df_lattice.view(),
                                   rs0.h_download_buf.view(kDownloadLatScOff, sc_bytes), sc_bytes));
         MGG_TRY(s0.synchronize_spin());
+        MGG_TRY(check_p2p_errors());
 
         out_lattice->depth = draft_k;
         out_lattice->cand_ids.resize(id_cnt);
@@ -1743,6 +1776,7 @@ Status MuseGlimmerGraph::dflash_propose_impl(uint32_t slot_id, uint32_t anchor_p
                               rs0.h_download_buf.view(kDownloadPackOff, 33u * sizeof(int32_t)),
                               33u * sizeof(int32_t)));
     MGG_TRY(s0.synchronize_spin());
+    MGG_TRY(check_p2p_errors());
 
     const auto* pack = reinterpret_cast<const int32_t*>(
         static_cast<const uint8_t*>(rs0.h_download_buf.host_ptr()) + kDownloadPackOff);

@@ -212,14 +212,59 @@ static_assert(offsetof(DynamoTensorDesc, reserved) == 216, "DynamoTensorDesc::re
 //
 // Optional Legacy DSpark MTP7 tensors ("mtp.*"): skipped on upload when EngineConfig::skip_unused_mtp == true.
 
+// ============================================================================
+// Untrusted-input validation (no sum or product below can wrap)
+// ============================================================================
+inline constexpr uint32_t kDynamoMaxTensors       = 65536;         // 16 MiB of descriptors
+inline constexpr uint64_t kDynamoMaxJsonMetaBytes = 64ULL << 20;
+
+// True iff `[offset, offset + bytes)` lies inside `[lo, hi)`.
+constexpr bool dynamo_range_within(uint64_t offset, uint64_t bytes, uint64_t lo, uint64_t hi) noexcept {
+    return offset >= lo && offset <= hi && bytes <= hi - offset;
+}
+
+// `*sum += v`; returns false and leaves `*sum` unchanged on overflow.
+constexpr bool dynamo_checked_add(uint64_t* sum, uint64_t v) noexcept {
+    if (v > UINT64_MAX - *sum) return false;
+    *sum += v;
+    return true;
+}
+
+// Checks the header against itself. The caller must still compare `total_file_bytes` with the real file size before it
+// allocates or reads anything sized by the header. Offsets of empty table / JSON sections are ignored.
 inline bool validate_dynamo_header(const DynamoHeader& h) noexcept {
     if (std::memcmp(h.magic, kDynamoMagic, sizeof(kDynamoMagic)) != 0) return false;
     if (h.format_version != kDynamoFormatVersion) return false;
     if (h.header_size != kDynamoHeaderBytes) return false;
     if (h.tensor_desc_size != sizeof(DynamoTensorDesc)) return false;
-    if ((h.data_offset % kDynamoPageAlign) != 0) return false;
-    if (h.total_file_bytes < h.data_offset + h.data_bytes) return false;
+    if (h.data_offset < kDynamoHeaderBytes || (h.data_offset % kDynamoPageAlign) != 0) return false;
+    if (!dynamo_range_within(h.data_offset, h.data_bytes, 0, h.total_file_bytes)) return false;
+
+    if (h.num_tensors > kDynamoMaxTensors) return false;
+    if (h.table_bytes != uint64_t{h.num_tensors} * sizeof(DynamoTensorDesc)) return false;
+    if (h.json_meta_bytes > kDynamoMaxJsonMetaBytes) return false;
+    const bool has_table = h.table_bytes != 0;
+    const bool has_json  = h.json_meta_bytes != 0;
+    if (has_table && !dynamo_range_within(h.table_offset, h.table_bytes, kDynamoHeaderBytes, h.data_offset)) return false;
+    if (has_json && !dynamo_range_within(h.json_meta_offset, h.json_meta_bytes, kDynamoHeaderBytes, h.data_offset)) {
+        return false;
+    }
+    // Both ranges end at or before data_offset, so these sums cannot wrap.
+    if (has_table && has_json && h.table_offset < h.json_meta_offset + h.json_meta_bytes &&
+        h.json_meta_offset < h.table_offset + h.table_bytes) {
+        return false;
+    }
     return true;
+}
+
+// Checks one descriptor against the payload slab (`DynamoHeader::data_bytes`): NUL-terminated non-empty name, 128 B-aligned
+// offsets, payload and companion ranges inside the slab.
+inline bool validate_dynamo_tensor_desc(const DynamoTensorDesc& d, uint64_t data_bytes) noexcept {
+    if (d.name[0] == '\0' || std::memchr(d.name, '\0', kDynamoNameMax) == nullptr) return false;
+    if ((d.data_offset % kDynamoTensorAlign) != 0) return false;
+    if (!dynamo_range_within(d.data_offset, d.byte_length, 0, data_bytes)) return false;
+    if (d.aux_bytes == 0) return true;
+    return (d.aux_offset % kDynamoTensorAlign) == 0 && dynamo_range_within(d.aux_offset, d.aux_bytes, 0, data_bytes);
 }
 
 } // namespace magneto

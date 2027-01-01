@@ -29,6 +29,7 @@
 #include "qwen4/register_model.hpp"
 #include "../models/inkling2/src/inkling_graph.hpp"
 #include "magneto_cli_parse.hpp"
+#include "magneto_golden_prompts.hpp"
 
 // `qwen4-check` drives `Qwen4Graph` directly. Its headers include `p2p_allreduce.hpp` / `qwen4_kernels.hpp`, which
 // live in `core/kernels` / `models/qwen4/kernels` and are only on the include path of the model library and its tests.
@@ -60,6 +61,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -743,76 +745,10 @@ private:
     std::vector<std::vector<int32_t>>   passages_;
 };
 
-// Pure-C++20 `.safetensors` reader extracting `ids_0`, `ids_1`, ... (I32 or I64) from top20 golden bundles.
 std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("Failed to open golden safetensors: " + path);
-    }
-    uint64_t hlen = 0;
-    in.read(reinterpret_cast<char*>(&hlen), sizeof(hlen));
-    if (!in || hlen == 0 || hlen > (64ULL << 20)) {
-        throw std::runtime_error("Invalid safetensors header length in " + path);
-    }
-    std::string hdr(static_cast<size_t>(hlen), '\0');
-    in.read(hdr.data(), static_cast<std::streamsize>(hlen));
-    if (!in) {
-        throw std::runtime_error("Truncated safetensors header in " + path);
-    }
-    const uint64_t base = sizeof(hlen) + hlen;
-
     std::vector<std::vector<int32_t>> prompts;
-    for (uint32_t idx = 0;; ++idx) {
-        std::string key = "\"ids_" + std::to_string(idx) + "\"";
-        size_t kpos = hdr.find(key);
-        // `golden_tiny.safetensors` (qwen4-tiny) stores its single prompt as `tokens`.
-        const bool tiny_layout = (idx == 0 && kpos == std::string::npos);
-        if (tiny_layout) {
-            key  = "\"tokens\"";
-            kpos = hdr.find(key);
-        }
-        if (kpos == std::string::npos) {
-            break;
-        }
-        const size_t dtpos = hdr.find("\"dtype\"", kpos);
-        bool is_i64 = false;
-        if (dtpos != std::string::npos) {
-            const size_t q1 = hdr.find('"', dtpos + 7);
-            const size_t q2 = (q1 != std::string::npos) ? hdr.find('"', q1 + 1) : std::string::npos;
-            if (q1 != std::string::npos && q2 != std::string::npos) {
-                is_i64 = (hdr.substr(q1 + 1, q2 - q1 - 1) == "I64");
-            }
-        }
-        const size_t opos = hdr.find("\"data_offsets\"", kpos);
-        const size_t br_open = (opos != std::string::npos) ? hdr.find('[', opos) : std::string::npos;
-        const size_t comma = (br_open != std::string::npos) ? hdr.find(',', br_open) : std::string::npos;
-        const size_t br_close = (comma != std::string::npos) ? hdr.find(']', comma) : std::string::npos;
-        if (opos == std::string::npos || br_open == std::string::npos ||
-            comma == std::string::npos || br_close == std::string::npos) {
-            throw std::runtime_error("Malformed data_offsets for " + key);
-        }
-        const uint64_t a = std::stoull(hdr.substr(br_open + 1, comma - br_open - 1));
-        const uint64_t b = std::stoull(hdr.substr(comma + 1, br_close - comma - 1));
-        in.seekg(static_cast<std::streamoff>(base + a));
-        std::vector<int32_t> ids;
-        if (is_i64) {
-            const size_t count = static_cast<size_t>((b - a) / sizeof(int64_t));
-            std::vector<int64_t> raw(count);
-            in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(b - a));
-            if (!in) throw std::runtime_error("Truncated I64 tensor payload for " + key);
-            ids.resize(count);
-            for (size_t i = 0; i < count; ++i) ids[i] = static_cast<int32_t>(raw[i]);
-        } else {
-            const size_t count = static_cast<size_t>((b - a) / sizeof(int32_t));
-            ids.resize(count);
-            in.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(b - a));
-            if (!in) throw std::runtime_error("Truncated I32 tensor payload for " + key);
-        }
-        prompts.push_back(std::move(ids));
-        if (tiny_layout) break;
-    }
-    if (prompts.empty()) {
-        throw std::runtime_error("No ids_0.. tensors found in " + path);
+    if (const magneto::Status st = magneto::bench::read_golden_prompt_ids(path, &prompts); !st.ok()) {
+        throw std::runtime_error(st.message);
     }
     return prompts;
 }
@@ -1626,10 +1562,10 @@ int run_info_mode(const std::string& model_path) {
         return 3;
     }
 
+    // `validate_dynamo_header` bounds the table: <= kDynamoMaxTensors entries, inside [header, data_offset).
     std::vector<magneto::DynamoTensorDesc> descs(hdr.num_tensors);
     in.seekg(static_cast<std::streamoff>(hdr.table_offset));
-    in.read(reinterpret_cast<char*>(descs.data()),
-            static_cast<std::streamsize>(hdr.num_tensors * sizeof(magneto::DynamoTensorDesc)));
+    in.read(reinterpret_cast<char*>(descs.data()), static_cast<std::streamsize>(hdr.table_bytes));
     if (!in) {
         std::cerr << "Failed reading tensor descriptor table\n";
         return 3;
@@ -1638,18 +1574,16 @@ int run_info_mode(const std::string& model_path) {
     uint64_t aligned_ok = 0;
     uint64_t mtp_bytes  = 0;
     for (const auto& d : descs) {
-        if ((d.data_offset % magneto::kDynamoTensorAlign) != 0 ||
-            (hdr.data_offset + d.data_offset + d.byte_length > fsize)) {
-            std::cerr << "Invalid tensor offset/bounds: " << d.name << "\n";
+        if (!magneto::validate_dynamo_tensor_desc(d, hdr.data_bytes)) {
+            // The name may lack its NUL terminator.
+            std::cerr << "Invalid tensor descriptor (name/alignment/bounds) at index " << aligned_ok << ": "
+                      << std::string_view(d.name, ::strnlen(d.name, sizeof(d.name))) << "\n";
             return 3;
         }
-        if (d.aux_bytes > 0 && ((d.aux_offset % magneto::kDynamoTensorAlign) != 0 ||
-                                (hdr.data_offset + d.aux_offset + d.aux_bytes > fsize))) {
-            std::cerr << "Invalid aux offset/bounds: " << d.name << "\n";
+        if (std::strncmp(d.name, "mtp.", 4) == 0 && (!magneto::dynamo_checked_add(&mtp_bytes, d.byte_length) ||
+                                                     !magneto::dynamo_checked_add(&mtp_bytes, d.aux_bytes))) {
+            std::cerr << "mtp.* tensor sizes overflow\n";
             return 3;
-        }
-        if (std::strncmp(d.name, "mtp.", 4) == 0) {
-            mtp_bytes += d.byte_length + d.aux_bytes;
         }
         ++aligned_ok;
     }
