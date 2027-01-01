@@ -10,9 +10,12 @@
 
 namespace magneto::nemochonk {
 
-// Default ON; rollback via MAGNETO_NO_NC_C2R1_DSA_CONCAT=1.
+// Empirically pruned to opt-in default OFF after tatooine 2x R9700 silicon bench (#21627):
+// split_cols4_bf16 DRAM pass regressed c=1 4K/16K PF by -0.56%/-0.48% (8,668 -> 8,620 / 7,922 -> 7,884 tok/s).
+// Opt-in via MAGNETO_NC_C2R1_DSA_CONCAT=1 (MAGNETO_NO_NC_C2R1_DSA_CONCAT=1 forces OFF).
 inline bool nc_c2r1_dsa_concat_enabled() noexcept {
-    return !detail::w12_env_true("MAGNETO_NO_NC_C2R1_DSA_CONCAT", false);
+    if (detail::w12_env_true("MAGNETO_NO_NC_C2R1_DSA_CONCAT", false)) return false;
+    return detail::w12_env_true("MAGNETO_NC_C2R1_DSA_CONCAT", false);
 }
 
 // Column layout of the concatenated projection. Every segment must be a multiple of 128 so each starts on an FP8 WMMA

@@ -43,12 +43,16 @@ int main() {
         if (want) CHECK(p.off_k() % 128u == 0u && p.off_v() % 128u == 0u && p.off_ik() % 128u == 0u);
     }
 
+    unsetenv("MAGNETO_NC_C2R1_DSA_CONCAT");
     unsetenv("MAGNETO_NO_NC_C2R1_DSA_CONCAT");
+    CHECK(!nc_c2r1_dsa_concat_enabled());
+    setenv("MAGNETO_NC_C2R1_DSA_CONCAT", "1", 1);
     CHECK(nc_c2r1_dsa_concat_enabled());
     setenv("MAGNETO_NO_NC_C2R1_DSA_CONCAT", "1", 1);
     CHECK(!nc_c2r1_dsa_concat_enabled());
-    setenv("MAGNETO_NO_NC_C2R1_DSA_CONCAT", "0", 1);
-    CHECK(nc_c2r1_dsa_concat_enabled());
+    unsetenv("MAGNETO_NO_NC_C2R1_DSA_CONCAT");
+    setenv("MAGNETO_NC_C2R1_DSA_CONCAT", "0", 1);
+    CHECK(!nc_c2r1_dsa_concat_enabled());
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test_nemochonk_c2r1_cpu: %d failures\n", g_fail);
