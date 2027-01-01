@@ -66,7 +66,9 @@ constexpr uint32_t mg_c2r1_fit_prefill_chunk(uint32_t requested, uint64_t free_b
     const uint32_t floor  = std::min(requested, kMgPrefillChunkLegacy);
     const uint64_t usable = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0u;
     uint32_t       p      = requested;
-    while (p > floor && static_cast<uint64_t>(p) * bytes_per_row > usable) p = std::max(floor, p / 2u);
+    if (bytes_per_row == 0u) return p;
+    const uint64_t max_rows = usable / bytes_per_row;  // p * bytes_per_row could wrap
+    while (p > floor && p > max_rows) p = std::max(floor, p / 2u);
     return p;
 }
 

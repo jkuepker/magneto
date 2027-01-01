@@ -18,13 +18,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <utility>
 
 namespace magneto::qwen4 {
 
 namespace {
-
-constexpr uint64_t align_up_16k(uint64_t n) noexcept { return (n + kSsdFileAlign - 1ULL) & ~(kSsdFileAlign - 1ULL); }
 
 uint64_t compute_pinned_cap(uint64_t budget, double frac) noexcept {
     if (!(frac > 0.0)) return 0u;
@@ -45,7 +44,9 @@ struct AlignedBuf {
         std::free(ptr);
         ptr  = nullptr;
         size = 0;
-        const uint64_t aligned = std::max<uint64_t>(kSsdFileAlign, align_up_16k(bytes));
+        const std::optional<uint64_t> up = q4_align_up_16k(bytes);
+        if (!up) return Status::Err(ErrorCode::OutOfMemory, "qwen4_prefix_cache: aligned alloc size overflow");
+        const uint64_t aligned = std::max<uint64_t>(kSsdFileAlign, *up);
         void* p = nullptr;
         if (::posix_memalign(&p, size_t(kSsdFileAlign), size_t(aligned)) != 0 || p == nullptr) {
             return Status::Err(ErrorCode::OutOfMemory, "qwen4_prefix_cache: aligned alloc failed");
@@ -243,16 +244,14 @@ void Qwen4PrefixCache::scan_existing_ssd_dir() {
         }
         Q4PrefixSsdHeader hdr{};
         std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
-        if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
-            hdr.tp != cfg_.tp || hdr.token_count == 0u ||
-            std::memcmp(hdr.build_fp, cfg_.build_fp.data(), 32) != 0 ||
-            align_up_16k(kSsdFileAlign + hdr.payload_bytes) != fsz) {
+        Hash256 key{};
+        std::memcpy(key.data(), hdr.prefix_hash, 32);
+        // The file name must be the header's key: entries are later opened and unlinked by key.
+        if (!q4_check_ssd_header(hdr, cfg_.build_fp, cfg_.tp, fsz, cfg_.ssd_max_bytes).ok() ||
+            p.stem().string() != cache::hash_to_hex(key)) {
             fs::remove(p, ec);
             continue;
         }
-
-        Hash256 key{};
-        std::memcpy(key.data(), hdr.prefix_hash, 32);
         const fs::file_time_type mt = fs::last_write_time(p, ec);
         found.push_back(DiskItem{key, hdr.token_count, hdr.payload_bytes, fsz, hdr.pinned != 0u, mt});
     }
@@ -262,10 +261,6 @@ void Qwen4PrefixCache::scan_existing_ssd_dir() {
     const uint64_t scap = ssd_pinned_cap();
     for (const DiskItem& d : found) {
         if (entries_.count(d.key) != 0u) continue;
-        if (d.file_bytes > cfg_.ssd_max_bytes) {
-            unlink_ssd_file(d.key);
-            continue;
-        }
         const bool pin_ssd = d.pinned && (d.file_bytes <= scap);
         if (!pin_ssd && (ssd_pinned_bytes_ + d.file_bytes > cfg_.ssd_max_bytes)) {
             unlink_ssd_file(d.key);
@@ -323,7 +318,9 @@ bool Qwen4PrefixCache::persist_ssd_pin(const Hash256& key) noexcept {
 
 Status Qwen4PrefixCache::write_ssd_entry(const Hash256& key, const Q4PrefixPayload& p, bool pinned,
                                          uint64_t* out_file_bytes) {
-    const uint64_t total_bytes = align_up_16k(kSsdFileAlign + p.data.size());
+    const std::optional<uint64_t> file_sz = q4_ssd_file_bytes(p.data.size());
+    if (!file_sz) return Status::Err(ErrorCode::InvalidArgument, "qwen4_prefix_cache: payload size overflow");
+    const uint64_t total_bytes = *file_sz;
     AlignedBuf buf;
     if (Status st = buf.alloc(total_bytes); !st.ok()) return st;
     std::memset(buf.ptr, 0, total_bytes);
@@ -385,6 +382,10 @@ Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out
     bool direct = false;
     FdCloser f{open_direct_or_fallback(path.c_str(), O_RDONLY, 0u, &direct)};
     if (f.fd < 0) return Status::Err(ErrorCode::IoError, std::string("open read failed: ") + std::strerror(errno));
+    struct stat sb{};
+    if (::fstat(f.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
+        return Status::Err(ErrorCode::IoError, "qwen4_prefix_cache: not a readable regular file");
+    }
 
     AlignedBuf hbuf;
     if (Status st = hbuf.alloc(kSsdFileAlign); !st.ok()) return st;
@@ -392,13 +393,12 @@ Status Qwen4PrefixCache::read_ssd_entry(const Hash256& key, Q4PrefixPayload* out
 
     Q4PrefixSsdHeader hdr{};
     std::memcpy(&hdr, hbuf.ptr, sizeof(hdr));
-    if (std::memcmp(hdr.magic, kQ4PrefixMagic, 4) != 0 || hdr.format_version != kQ4PrefixFormatVer ||
-        hdr.tp != cfg_.tp || std::memcmp(hdr.build_fp, cfg_.build_fp.data(), 32) != 0 ||
-        std::memcmp(hdr.prefix_hash, key.data(), 32) != 0) {
+    // Bounds `payload_bytes` by the real file size and the SSD budget before anything is allocated from it.
+    const uint64_t file_bytes = static_cast<uint64_t>(sb.st_size);
+    if (Status st = q4_check_ssd_header(hdr, cfg_.build_fp, cfg_.tp, file_bytes, cfg_.ssd_max_bytes); !st.ok()) return st;
+    if (std::memcmp(hdr.prefix_hash, key.data(), 32) != 0) {
         return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: header mismatch");
     }
-
-    const uint64_t file_bytes = align_up_16k(kSsdFileAlign + hdr.payload_bytes);
     const uint64_t body_bytes = file_bytes - kSsdFileAlign;
     AlignedBuf pbuf;
     if (Status st = pbuf.alloc(std::max<uint64_t>(kSsdFileAlign, body_bytes)); !st.ok()) return st;
@@ -801,12 +801,10 @@ Status Qwen4PrefixCache::put_raw(std::span<const int32_t> tokens, Q4PrefixPayloa
         if (auto it = entries_.find(key); it != entries_.end()) {
             want_pin = want_pin || it->second.ram_pinned || it->second.ssd_pinned;
         }
-        if (ssd_enabled_ && payload.data.size() <= cfg_.ssd_max_bytes &&
-            kSsdFileAlign <= cfg_.ssd_max_bytes - payload.data.size()) {
-            expected_fbytes = align_up_16k(kSsdFileAlign + payload.data.size());
-            if (expected_fbytes <= cfg_.ssd_max_bytes) {
-                reserved_ssd = reserve_ssd_quota_locked(key, expected_fbytes, want_pin, &reserved_pin);
-            }
+        const std::optional<uint64_t> fbytes = q4_ssd_file_bytes(payload.data.size());
+        if (ssd_enabled_ && fbytes && *fbytes <= cfg_.ssd_max_bytes) {
+            expected_fbytes = *fbytes;
+            reserved_ssd    = reserve_ssd_quota_locked(key, expected_fbytes, want_pin, &reserved_pin);
         }
     }
 
@@ -991,9 +989,7 @@ Status Qwen4PrefixCache::lookup_and_restore(uint32_t slot, std::span<const int32
     if (Status st = lookup_raw(prompt_tokens, &p, out); !st.ok() || out->matched_tokens == 0u) return st;
 
     const uint32_t N = p.token_count;
-    const uint64_t expected_total =
-        p.rank_state_bytes * cfg_.tp + (p.mtp_pending_valid ? p.mtp_rank_bytes * cfg_.tp : 0u) + p.dflash_bytes;
-    if (p.data.size() != expected_total) {
+    if (q4_payload_section_bytes(p, cfg_.tp) != std::optional<uint64_t>(p.data.size())) {
         *out = Q4PrefixMatch{};
         return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: corrupt payload section sizes");
     }

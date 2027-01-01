@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -96,6 +97,36 @@ struct Q4PrefixSsdHeader {
 #pragma pack(pop)
 static_assert(sizeof(Q4PrefixSsdHeader) == kSsdFileAlign, "Q4PrefixSsdHeader must be exactly 16384 B");
 
+// `n` rounded up to 16 KiB, or nullopt when the result does not fit in 64 bits.
+constexpr std::optional<uint64_t> q4_align_up_16k(uint64_t n) noexcept {
+    if (n > UINT64_MAX - (kSsdFileAlign - 1u)) return std::nullopt;
+    return (n + kSsdFileAlign - 1u) & ~(kSsdFileAlign - 1u);
+}
+
+// Size of a `.q4pc` file (header + padded payload), or nullopt when it does not fit in 64 bits.
+constexpr std::optional<uint64_t> q4_ssd_file_bytes(uint64_t payload_bytes) noexcept {
+    if (payload_bytes > UINT64_MAX - kSsdFileAlign) return std::nullopt;
+    return q4_align_up_16k(kSsdFileAlign + payload_bytes);
+}
+
+// Validates an untrusted on-disk header. On Ok, `payload_bytes` is backed by the file (`actual_file_bytes` from fstat) and
+// the file fits `max_file_bytes`. The caller still compares `prefix_hash` with the key it wants.
+inline Status q4_check_ssd_header(const Q4PrefixSsdHeader& h, const Hash256& build_fp, uint32_t tp,
+                                  uint64_t actual_file_bytes, uint64_t max_file_bytes) {
+    if (std::memcmp(h.magic, kQ4PrefixMagic, 4) != 0 || h.format_version != kQ4PrefixFormatVer || h.tp != tp ||
+        h.token_count == 0u || std::memcmp(h.build_fp, build_fp.data(), 32) != 0) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: header mismatch");
+    }
+    const std::optional<uint64_t> want = q4_ssd_file_bytes(h.payload_bytes);
+    if (!want || *want != actual_file_bytes) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: payload_bytes does not match the file size");
+    }
+    if (actual_file_bytes > max_file_bytes) {
+        return Status::Err(ErrorCode::FormatError, "qwen4_prefix_cache: file exceeds ssd_max_bytes");
+    }
+    return Status::Ok();
+}
+
 struct Q4PrefixCacheConfig {
     uint64_t    ram_max_bytes       = 8ULL << 30;
     std::string ssd_dir;
@@ -133,6 +164,17 @@ struct Q4PrefixPayload {
     uint64_t             dflash_bytes      = 0;
     std::vector<uint8_t> data; // [rank_state_bytes * tp | mtp_rank_bytes * tp (if valid) | dflash_bytes]
 };
+
+// Total of the payload sections (see `Q4PrefixPayload::data`), or nullopt on overflow. The section sizes come from the
+// on-disk header, which the payload checksum does not cover.
+constexpr std::optional<uint64_t> q4_payload_section_bytes(const Q4PrefixPayload& p, uint32_t tp) noexcept {
+    uint64_t total = p.dflash_bytes;
+    for (const uint64_t per_rank : {p.rank_state_bytes, p.mtp_pending_valid ? p.mtp_rank_bytes : uint64_t{0}}) {
+        if (tp != 0u && per_rank > (UINT64_MAX - total) / tp) return std::nullopt;
+        total += per_rank * tp;
+    }
+    return total;
+}
 
 class Qwen4PrefixCache {
 public:
