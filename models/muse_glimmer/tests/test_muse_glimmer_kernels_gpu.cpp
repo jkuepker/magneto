@@ -809,7 +809,8 @@ void test_w7_fused_gemv(HipDevice& dev) {
     }
 
     // gate + up + SwiGLU, including R=1 decode == row r of the R=16 verify tile.
-    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{4160, 640}, {200, 128}}) {
+    // Use N = 8256 (> kMgSplitKMaxOutC2r1 = 8192) so this exercises the non-split-K BN=64 fused gate_up path.
+    for (auto [N, K] : std::vector<std::pair<uint32_t, uint32_t>>{{8256, 640}, {200, 128}}) {
         std::vector<uint16_t> bx(max_M * K);
         for (auto& v : bx) v = f32_to_bf16(dist(rng));
         DeviceBuffer dx, dfused, dg, du;
