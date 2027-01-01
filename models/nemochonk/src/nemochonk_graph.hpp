@@ -481,12 +481,14 @@ struct NemoChonkGraphMetrics {
     uint64_t hip_graph_captures     = 0;
     uint64_t hip_graph_capture_failures = 0;
     uint64_t steps_eager_ineligible = 0;
+    uint64_t hip_graph_evictions    = 0;   // LRU evictions across bounded HipGraph caches
     uint64_t greedy_device_steps    = 0;   // forwards whose logits were reduced on device (greedy_only)
     uint64_t moe_grouped_launches   = 0;   // grouped-WMMA MoE launches (prefill)
     bool     mtp_enabled            = false;
     uint64_t mtp_steps              = 0;   // mtp_forward calls
     uint64_t mtp_rows               = 0;   // MTP layer rows (catch-up + drafts)
-    uint64_t mtp_graph_steps        = 0;   // mtp_forward calls on a HipGraph-eligible (uniform) shape
+    uint64_t mtp_graph_steps        = 0;   // mtp_forward calls on a HipGraph-eligible shape
+    uint64_t mtp_eager_ineligible   = 0;   // mtp_forward / chain steps that ran eagerly as graph-ineligible
     uint64_t rows_exact_steps       = 0;   // forwards on the rows-exact path (decode / verify)
     bool     early_reject_lm_enabled = false;
     uint64_t early_reject_steps     = 0;   // greedy MTP verify forwards using Early-Reject lm_head

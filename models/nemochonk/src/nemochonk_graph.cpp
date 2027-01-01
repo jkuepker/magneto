@@ -4,6 +4,7 @@
 
 #include "nemochonk_graph.hpp"
 #include "nemochonk_spec_helpers.hpp"
+#include "nemochonk_w12_helpers.hpp"
 
 #include "nemochonk/config.hpp"
 #include "nemochonk/weights_nemochonk.hpp"
@@ -993,21 +994,8 @@ NcGemvSeg nc_seg(const NcLinW& l, const DeviceView& out, uint32_t n, uint32_t ld
     return s;
 }
 
-// Exact dense rows-to-graph key of a pure decode step (T tokens, one per sequence, every one a logits row).
-uint64_t nc_graph_key(uint32_t T, uint32_t R, bool sparse, uint32_t stride) noexcept {
-    return (uint64_t(stride) << 32) | (uint64_t(R) << 24) | (uint64_t(sparse ? 1u : 0u) << 16) | uint64_t(T);
-}
-
-// Max rows of a captured (uniform decode / verify) step: 64 sequences x R <= 4.
+// Max rows of a captured (decode / verify) step: 64 sequences x R <= 4.
 constexpr uint32_t kNcGraphMaxRows = kNcMaxBatchSeqs * kNcExactMaxRows;
-// Graph-key tag of MTP steps (trunk keys never set bit 63: stride <= 2^31).
-constexpr uint64_t kNcGraphKeyMtp       = uint64_t(1) << 63;
-// [NC-W5] Graph-key tag for trunk steps that use HeadScreen directly (compute `am`, skip full `logits`).
-constexpr uint64_t kNcGraphKeyHs        = uint64_t(1) << 62;
-// Graph-key tag for MTP steps requesting full draft logits (never uses HeadScreen).
-constexpr uint64_t kNcGraphKeyMtpLogits = uint64_t(1) << 61;
-// [NC-W6 Research] Graph-key tag for trunk verify steps using Speculative Prefix Early-Rejection lm_head.
-constexpr uint64_t kNcGraphKeyEr        = uint64_t(1) << 60;
 
 } // namespace
 
@@ -1105,22 +1093,23 @@ struct NemoChonkGraph::Impl {
     bool     mtp_moe_post_attn = false;  // MAGNETO_NC_MTP_MOE_POST_ATTN: shortcut MoE reads h1 instead of x0
     std::vector<uint32_t> mtp_prev_last;  // previous mtp_forward: row of each sequence's last token
     std::vector<int32_t>  mtp_blob;       // host MTP step descriptor
-    uint64_t mtp_steps = 0, mtp_rows = 0, exact_steps = 0, mtp_graph_steps = 0;
-    bool     graphs_on    = false;
-    bool     dev_argmax   = true;
-    bool     moe_grouped  = false;  // geometry supported AND enabled
-    uint32_t moe_min_t    = 0;
-    uint32_t warmup       = 1;
-    uint64_t wdq_bytes    = 0;      // largest FP8-overlaid trunk weight as BF16 (dequant scratch)
-    bool     logits_on_host = false;  // logits_host holds the last forward's rows
-    bool     am_on_host     = false;  // am_host holds the last forward's per-rank argmax rows
+    uint64_t mtp_steps = 0, mtp_rows = 0, exact_steps = 0, mtp_graph_steps = 0, mtp_eager_ineligible = 0;
+    bool     graphs_on       = false;
+    bool     ragged_graph_on = true;   // Wave 12 default ON; opt-out MAGNETO_NO_NC_W12_RAGGED_GRAPH=1
+    bool     dev_argmax      = true;
+    bool     moe_grouped     = false;  // geometry supported AND enabled
+    uint32_t moe_min_t       = 0;
+    uint32_t warmup          = 1;
+    uint64_t wdq_bytes       = 0;      // largest FP8-overlaid trunk weight as BF16 (dequant scratch)
+    bool     logits_on_host  = false;  // logits_host holds the last forward's rows
+    bool     am_on_host      = false;  // am_host holds the last forward's per-rank argmax rows
     uint64_t graph_hits = 0, graph_misses = 0, graph_captures = 0, graph_capture_failures = 0, eager_ineligible = 0;
     uint64_t greedy_dev_steps = 0, moe_grouped_launches = 0;
-    std::unordered_map<uint64_t, NcPairedGraph> graphs;
-    std::unique_ptr<NcTp2Launcher>              launcher;   // TP = 2 + HipGraphs
-    // [nc-w4-mtp-chain] paired graphs of whole chains, keyed by EVERY baked shape value (T, n0, K, S, then per depth
-    // (sparse, stride)); a separate map so no key can collide with the trunk / MTP keys.
-    std::map<std::vector<uint32_t>, NcPairedGraph> chain_graphs;
+    // Bounded LRU caches (<= 64 entries each) for uniform + ragged trunk, MTP forward, and MTP chain HipGraphs.
+    NcBoundedGraphCache<NcTrunkGraphKey, NcPairedGraph, NcTrunkGraphKeyHash>       trunk_graphs{kNcW12MaxGraphCacheEntries};
+    NcBoundedGraphCache<NcMtpGraphKey, NcPairedGraph, NcMtpGraphKeyHash>           mtp_graphs{kNcW12MaxGraphCacheEntries};
+    std::unique_ptr<NcTp2Launcher>                                                 launcher;   // TP = 2 + HipGraphs
+    NcBoundedGraphCache<NcMtpChainGraphKey, NcPairedGraph, NcMtpChainGraphKeyHash> chain_graphs{kNcW12MaxGraphCacheEntries};
 
     // ---- Phase 2 Wave 4 knobs (env, read ONCE at create(); default on) ----
     bool p2p_wide_w4  = true;   // MAGNETO_NC_P2P_WIDE_W4: TP = 2 decode AllReduce + wide write fused (1wg channel)
@@ -2884,13 +2873,18 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     }
 
     // Step descriptor (no recurrent state: seq_state_in = tok_state_out = -1).
-    std::vector<uint32_t> last(S), drow;
+    std::vector<uint32_t>             last(S), drow;
+    std::array<uint32_t, kNcMaxBatchSeqs> seq_lens{};
     drow.reserve(nd);
-    uint32_t tok = 0;
+    uint32_t tok = 0, min_seq_tokens = ~0u, max_seq_tokens = 0u;
     blob_host[off_cu] = 0;
     for (uint32_t i = 0; i < S; ++i) {
         const NcMtpSeq& q = req.seqs[i];
-        for (uint32_t j = 0; j < q.tokens.size(); ++j, ++tok) {
+        const uint32_t  n = uint32_t(q.tokens.size());
+        seq_lens[i]       = n;
+        min_seq_tokens    = std::min(min_seq_tokens, n);
+        max_seq_tokens    = std::max(max_seq_tokens, n);
+        for (uint32_t j = 0; j < n; ++j, ++tok) {
             const int32_t id = q.tokens[j];
             if (id < 0 || uint32_t(id) >= D.vocab_size) return bad("mtp_forward: token id out of range");
             blob_host[off_tok + tok]  = id;
@@ -2900,7 +2894,10 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
             blob_host[off_tso + tok]  = -1;
         }
         last[i] = tok - 1u;
-        if (q.want_draft) drow.push_back(tok - 1u);
+        if (q.want_draft) {
+            blob_host[off_lcodes + drow.size()] = nc_mtp_src_hn(tok - 1u);
+            drow.push_back(tok - 1u);
+        }
         blob_host[off_cu + i + 1u] = int32_t(tok);
         blob_host[off_sslot + i]   = int32_t(q.slot);
         blob_host[off_sin + i]     = -1;
@@ -2918,7 +2915,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     const bool     sparse = max_ctx > D.index_topk;
     const uint32_t stride = idx_stride(max_ctx, T);
     std::array<NcStepDesc, kNcMaxTpRanks> dsc{};
-    const uint64_t blob_bytes = uint64_t(blob_ints) * kI32;
+    const uint64_t blob_bytes = uint64_t(nd > 0u ? blob_ints_all : blob_ints) * kI32;
     const uint64_t rb         = uint64_t(D.dim) * kBf16;
     const uint64_t ebytes     = uint64_t(T) * rb;
     if (embed_host) {
@@ -2956,16 +2953,17 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     const std::span<const NcStepDesc> dspan(dsc.data(), tp());
 
     // Body (device-only, capturable): MTP layer + draft head (rows of each want_draft sequence's last token -> lm_head
-    // GEMV -> device argmax). Uniform steps -- every sequence n <= 4 rows, all drafting (every chained draft step and
-    // every single-sequence catch-up) -- run as paired HipGraphs keyed (T, n, sparse, stride) + the MTP tag bit; the
-    // h-row gathers / blob upload above and the 8 B / row argmax D2H below stay eager.
-    const uint32_t n0      = uint32_t(req.seqs[0].tokens.size());
-    bool           uniform = nd == S && n0 <= kNcExactMaxRows && T <= kNcGraphMaxRows;
-    for (uint32_t i = 1; i < S && uniform; ++i) uniform = req.seqs[i].tokens.size() == n0;
+    // GEMV -> device argmax). Both uniform and (Wave 12, opt-out MAGNETO_NO_NC_W12_RAGGED_GRAPH=1) ragged steps with
+    // max_seq_tokens <= 4 and T <= 256 run as paired HipGraphs; draft-row gathers read `off_lcodes` from device blob.
+    const bool uniform     = (min_seq_tokens == max_seq_tokens);
+    const bool head_direct = uniform && min_seq_tokens == 1u && nd == S;
+    const bool mtp_graph_ok =
+        graphs_on && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && ((uniform && nd == S) || ragged_graph_on);
     NcPairedGraph* pg = nullptr;
-    if (graphs_on && uniform) {
-        const uint64_t key_tag = kNcGraphKeyMtp | (req.want_logits ? kNcGraphKeyMtpLogits : 0u);
-        pg                     = &graphs[nc_graph_key(T, n0, sparse, stride) | key_tag];
+    if (mtp_graph_ok) {
+        const NcMtpGraphKey gk =
+            nc_make_mtp_graph_key(std::span<const uint32_t>(seq_lens.data(), S), nd, stride, sparse, req.want_logits);
+        pg = mtp_graphs.get_or_create(gk);
         if (pg->g[0] && launcher) launcher->prewake();
     }
     const uint64_t ab   = uint64_t(rows_capp) * kI32;
@@ -2981,13 +2979,12 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
                 NC_TRY(head(r, hx, nd));
                 return launch_nc_argmax_f32(s, w.logits, nd, Vl, Vl, w.am.slice(0, ab), w.am.slice(ab, ab));
             };
-            if (n0 == 1u && uniform) {
+            if (head_direct) {
                 return run_head(w.xr);   // one row per sequence: the rows already are 0 .. nd - 1
             }
-            for (uint32_t k = 0; k < nd; ++k) {
-                NC_TRY(s.copy_d2d_async(w.xr.slice(uint64_t(drow[k]) * rb, rb), w.lg_in.slice(uint64_t(k) * rb, rb),
-                                        rb));
-            }
+            NC_TRY(launch_nc_mtp_gather_h(s, w.xr, mp, DeviceView{}, 0u,
+                                          w.blob.slice(uint64_t(off_lcodes) * kI32, uint64_t(nd) * kI32), w.lg_in, nd,
+                                          D.dim));
             return run_head(w.lg_in);
         });
     };
@@ -3017,6 +3014,7 @@ Status NemoChonkGraph::Impl::mtp_forward(const NcMtpRequest& req, std::span<int3
     ++mtp_steps;
     mtp_rows += T;
     if (pg != nullptr) ++mtp_graph_steps;
+    else ++mtp_eager_ineligible;
     for (uint32_t k = 0; k < nd; ++k) {
         float   best = 0.0f;
         int32_t arg  = 0;
@@ -3085,17 +3083,19 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
 
     // ---- host blob: catch-up descriptor (T rows, exactly mtp_forward's) + chained-step descriptor (S rows; token_ids /
     //      tok_pos written on device by chain_advance) + catch-up h-row codes + catch-up last-row codes ----
-    const NcBlobOffs&     c  = chain_off;
-    const uint32_t        n0 = uint32_t(req.seqs[0].tokens.size());
-    bool                  uniform = true;
-    std::vector<uint32_t> last(S);
-    uint32_t              tok = 0;
+    const NcBlobOffs&                     c = chain_off;
+    std::array<uint32_t, kNcMaxBatchSeqs> seq_lens{};
+    std::vector<uint32_t>                 last(S);
+    uint32_t                              tok = 0, min_seq_tokens = ~0u, max_seq_tokens = 0u;
     blob_host[off_cu] = 0;
     blob_host[c.cu]   = 0;
     for (uint32_t i = 0; i < S; ++i) {
         const NcMtpSeq& q = req.seqs[i];
-        uniform           = uniform && q.tokens.size() == n0;
-        for (uint32_t j = 0; j < q.tokens.size(); ++j, ++tok) {
+        const uint32_t  n = uint32_t(q.tokens.size());
+        seq_lens[i]       = n;
+        min_seq_tokens    = std::min(min_seq_tokens, n);
+        max_seq_tokens    = std::max(max_seq_tokens, n);
+        for (uint32_t j = 0; j < n; ++j, ++tok) {
             blob_host[off_tok + tok]    = q.tokens[j];
             blob_host[off_pos + tok]    = int32_t(q.pos0 + j);
             blob_host[off_slot + tok]   = int32_t(q.slot);
@@ -3151,8 +3151,9 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     const uint64_t rb  = uint64_t(dim) * kBf16;
     const uint64_t ab  = uint64_t(rows_capp) * kI32;
     const uint64_t sb  = uint64_t(S) * kI32;
-    // mtp_forward's head: one row per sequence (n0 == 1, uniform) reads xr in place, else the last rows are gathered.
-    const bool head_direct = n0 == 1u && uniform;
+    // mtp_forward's head: one row per sequence (T == S) reads xr in place, else the last rows are gathered via lcodes.
+    const bool uniform     = (min_seq_tokens == max_seq_tokens);
+    const bool head_direct = (T == S);
     // Draft depth `depth` from the step just run (`prev` rows): head (S rows) -> argmax -> [TP = 2 2-rank exchange on
     // the main P2P channel, global ids in place] -> chain_advance (draft store + next step's ids / positions / h rows).
     auto draft = [&](uint32_t depth, uint32_t prev) -> Status {
@@ -3212,16 +3213,14 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
         return Status::Ok();
     };
 
-    // Uniform catch-ups (every sequence n0 <= 4 rows) run the whole chain as ONE paired HipGraph keyed by every shape
-    // value it bakes in; ragged / long catch-ups run eagerly (same kernels).
+    // Uniform and (Wave 12, default ON) ragged catch-ups with every seq <= 4 rows run the whole chain as ONE paired
+    // HipGraph keyed by (T, S, K, ragged, sparse[], stride[]); bounded LRU cache (<= 64 entries).
     NcPairedGraph* pg = nullptr;
-    if (graphs_on && uniform && n0 <= kNcExactMaxRows && T <= kNcGraphMaxRows) {
-        std::vector<uint32_t> key{T, n0, K, S};
-        for (uint32_t dd = 0; dd < K; ++dd) {
-            key.push_back(sparse[dd] ? 1u : 0u);
-            key.push_back(stride[dd]);
-        }
-        pg = &chain_graphs[key];
+    if (graphs_on && max_seq_tokens <= kNcExactMaxRows && T <= kNcGraphMaxRows && (uniform || ragged_graph_on)) {
+        const NcMtpChainGraphKey gk = nc_make_mtp_chain_graph_key(
+            std::span<const uint32_t>(seq_lens.data(), S), K,
+            std::span<const bool>(sparse.data(), K), std::span<const uint32_t>(stride.data(), K));
+        pg = chain_graphs.get_or_create(gk);
         if (pg->g[0] && launcher) launcher->prewake();
     }
     NC_TRY(run_graphed(pg, body, "mtp_forward_chain"));
@@ -3249,6 +3248,7 @@ Status NemoChonkGraph::Impl::mtp_forward_chain(const NcMtpRequest& req, uint32_t
     mtp_steps += K;
     mtp_rows += T + uint64_t(K - 1u) * S;
     if (pg != nullptr) mtp_graph_steps += K;
+    else mtp_eager_ineligible += K;
     return Status::Ok();
 }
 
@@ -3367,6 +3367,7 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     const uint32_t       S    = uint32_t(req.seqs.size());
     if (S == 0u || S > max_seqs) return bad("forward: seqs must be in [1, max_slots]");
     std::array<uint32_t, kNcMaxBatchSeqs> new_leases{};
+    std::array<uint32_t, kNcMaxBatchSeqs> seq_lens{};
 
     rows.clear();
     row_tok.clear();
@@ -3382,8 +3383,9 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
                          !pool.state_valid(q.slot))) {
             return bad("forward: verify needs MTP, <= 1 + mtp_depth tokens and a committed recurrent state");
         }
-        max_seq_tokens = std::max<uint32_t>(max_seq_tokens, uint32_t(q.tokens.size()));
-        min_seq_tokens = std::min<uint32_t>(min_seq_tokens, uint32_t(q.tokens.size()));
+        seq_lens[i]    = uint32_t(q.tokens.size());
+        max_seq_tokens = std::max<uint32_t>(max_seq_tokens, seq_lens[i]);
+        min_seq_tokens = std::min<uint32_t>(min_seq_tokens, seq_lens[i]);
         for (uint32_t j = 0; j < i; ++j) {
             if (req.seqs[j].slot == q.slot) return bad("forward: duplicate slot in one step");
         }
@@ -3467,11 +3469,13 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     if (exact) ++exact_steps;
     const bool     sparse = (D.num_dsa_layers() > 0u || mtp_on) && max_ctx > D.index_topk;
     const uint32_t stride = idx_stride(max_ctx, T);
-    // Uniform decode / verify: every sequence has R tokens, every token a logits row (num_rows == T, rows = tokens
-    // 0..T-1 in order). Everything a captured graph bakes in (T, S, view slices, grids, the indexer branch + stride,
-    // the head row map) is then a function of (T, R, sparse, stride) alone (records / positions are device data).
+    // Decode / verify HipGraph eligibility: uniform steps (min == max == R) and (Wave 12, default ON, opt-out
+    // MAGNETO_NO_NC_W12_RAGGED_GRAPH=1) ragged steps where every sequence has <= 4 rows and every token wants logits
+    // (num_rows == T, rows = tokens 0..T-1 in order). Everything baked into a captured graph is a function of
+    // (T, S, sparse, stride, use_hs, use_er, ragged) alone (cu_seqlens / records / positions live in device blob).
     const uint32_t R           = max_seq_tokens;
-    const bool     pure_decode = exact && min_seq_tokens == R && num_rows == T && T <= kNcGraphMaxRows;
+    const bool     uniform     = (min_seq_tokens == R);
+    const bool     pure_decode = exact && num_rows == T && T <= kNcGraphMaxRows && (uniform || ragged_graph_on);
     const bool     eligible    = graphs_on && pure_decode;
     const bool     greedy_dev  = req.greedy_only && dev_argmax && num_rows > 0u;
     const bool     use_hs      = greedy_dev && head_screen_ok(0u, num_rows);
@@ -3495,8 +3499,9 @@ Status NemoChonkGraph::Impl::forward(const NcForwardRequest& req, NcForwardResul
     er_active_step             = use_er;
     NcPairedGraph* pg          = nullptr;
     if (eligible) {
-        const uint64_t key_tags = (use_hs ? kNcGraphKeyHs : 0u) | (use_er ? kNcGraphKeyEr : 0u);
-        pg                      = &graphs[nc_graph_key(T, R, sparse, stride) | key_tags];
+        const NcTrunkGraphKey gk =
+            nc_make_trunk_graph_key(std::span<const uint32_t>(seq_lens.data(), S), stride, sparse, use_hs, use_er);
+        pg = trunk_graphs.get_or_create(gk);
         if (pg->g[0] && launcher) launcher->prewake();  // overlaps the worker's wake-up with the H2D staging
     }
 
@@ -3755,8 +3760,9 @@ Status NemoChonkGraph::init() {
     impl_->gemv_on             = opts_.use_gemv;
     impl_->embed_host          = has_host_embed;
     impl_->embed_host_chain_on = nc_w8_embed_host_chain_enabled();
-    impl_->graphs_on  = opts_.use_hip_graphs;
-    impl_->dev_argmax = opts_.device_argmax;
+    impl_->graphs_on       = opts_.use_hip_graphs;
+    impl_->ragged_graph_on = nc_w12_ragged_graph_enabled();
+    impl_->dev_argmax      = opts_.device_argmax;
     impl_->warmup     = std::max<uint32_t>(1u, opts_.graph_warmup_steps);
     impl_->moe_min_t  = opts_.moe_grouped_min_tokens;
     // [moe_y | mix_out] fusion needs a 16 B aligned latent head for every T: latent % 8 == 0.
@@ -4251,12 +4257,15 @@ NemoChonkGraphMetrics NemoChonkGraph::metrics() const noexcept {
         m.hip_graph_captures       = impl_->graph_captures;
         m.hip_graph_capture_failures = impl_->graph_capture_failures;
         m.steps_eager_ineligible   = impl_->eager_ineligible;
+        m.hip_graph_evictions      = impl_->trunk_graphs.evictions() + impl_->mtp_graphs.evictions() +
+                                     impl_->chain_graphs.evictions();
         m.greedy_device_steps      = impl_->greedy_dev_steps;
         m.moe_grouped_launches     = impl_->moe_grouped_launches;
         m.mtp_enabled              = impl_->mtp_on;
         m.mtp_steps                = impl_->mtp_steps;
         m.mtp_rows                 = impl_->mtp_rows;
         m.mtp_graph_steps          = impl_->mtp_graph_steps;
+        m.mtp_eager_ineligible     = impl_->mtp_eager_ineligible;
         m.rows_exact_steps         = impl_->exact_steps;
         m.early_reject_lm_enabled  = nc_early_reject_lm_enabled();
         m.early_reject_steps       = impl_->er_steps;

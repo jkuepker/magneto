@@ -14,7 +14,9 @@
 // restore; rows >= `mtp_rows` are stored as zeros so foreign slot data is never persisted). It only affects draft
 // quality, never output tokens. An entry is replaced by a later capture of the same key with a larger `mtp_rows`.
 //
-// Thread-safety: none (driven by the single engine worker / GPU lock).
+// Thread-safety: internal mutex protects the L1/L2 index, LRU lists, stats, and bounded background SSD write
+// queue so the GPU worker inserts to RAM immediately and never blocks on NVMe writeback (default ON; opt-out
+// via `MAGNETO_NO_NC_W12_ASYNC_SSD=1`). GPU DMA staging buffers (`stage_`) remain single-worker-owned.
 
 #include "nemochonk_state.hpp"
 
@@ -23,14 +25,19 @@
 #include "magneto/types.hpp"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -75,6 +82,8 @@ struct NcPrefixCacheConfig {
     bool        kv_fp8              = false;
     uint32_t    mtp_layer           = UINT32_MAX;  // DSA layer index of the MTP KV (UINT32_MAX = no MTP)
     uint32_t    min_unpinned_tokens = 0;           // > 0: skip unpinned captures shorter than this (pinned unaffected)
+    uint32_t    async_ssd_max_jobs  = 8u;          // bounded background SSD writeback queue count
+    uint64_t    async_ssd_max_bytes = 512ULL << 20; // bounded background SSD writeback queue bytes (512 MiB)
 };
 
 struct NcPrefixMatch {
@@ -95,13 +104,17 @@ struct NcPrefixCacheStats {
     uint64_t ssd_bytes        = 0;
     uint64_t ssd_reads        = 0;   // entry reads attempted (including rejected ones)
     uint64_t ssd_writes       = 0;   // entry files written
-    uint64_t ram_pinned_bytes = 0;
-    uint64_t ssd_pinned_bytes = 0;
-    uint64_t short_skips      = 0;   // unpinned captures skipped because token_count < min_unpinned_tokens
+    uint64_t ram_pinned_bytes  = 0;
+    uint64_t ssd_pinned_bytes  = 0;
+    uint64_t short_skips       = 0;   // unpinned captures skipped because token_count < min_unpinned_tokens
+    uint64_t ssd_write_drops   = 0;   // async SSD writebacks dropped under bounded-queue backpressure
+    uint64_t ssd_write_cancels = 0;   // stale async SSD writebacks cancelled (evicted or overwritten before write)
+    uint64_t ssd_queue_depth   = 0;   // pending async SSD writeback jobs at snapshot time
 };
 
 class NemoChonkPrefixCache {
 public:
+    ~NemoChonkPrefixCache();
     NemoChonkPrefixCache(const NemoChonkPrefixCache&)            = delete;
     NemoChonkPrefixCache& operator=(const NemoChonkPrefixCache&) = delete;
 
@@ -115,6 +128,10 @@ public:
     static Hash256 compute_key(const Hash256& build_fp, std::span<const int32_t> tokens) noexcept;
 
     bool ssd_cache_on() const noexcept { return ssd_on_; }
+    bool async_ssd_on() const noexcept { return async_ssd_; }
+
+    // Blocks until all currently queued and in-flight background SSD writes finish. No-op when async SSD is off.
+    void flush() noexcept;
 
     // True iff the exact sequence is cached with at least `mtp_rows` MTP rows (nothing to capture).
     bool contains(std::span<const int32_t> tokens, uint32_t mtp_rows = 0) const;
@@ -138,19 +155,31 @@ public:
     Status lookup_and_restore(uint32_t slot, std::span<const int32_t> prompt_tokens, NemoChonkStatePool& pool,
                               NcPrefixMatch* out);
 
-    NcPrefixCacheStats stats() const noexcept { return stats_; }
+    NcPrefixCacheStats stats() const noexcept;
 
 private:
     using Payload = std::shared_ptr<const std::vector<uint8_t>>;
     struct Entry {
-        uint32_t                     token_count = 0;
-        uint32_t                     mtp_rows    = 0;
-        bool                         ram_pinned  = false;
-        bool                         ssd_pinned  = false;
+        uint32_t                     token_count    = 0;
+        uint32_t                     mtp_rows       = 0;
+        bool                         ram_pinned     = false;
+        bool                         ssd_pinned     = false;
+        bool                         want_ssd_pin   = false;
+        bool                         ssd_pending    = false;
+        uint64_t                     gen            = 0;
         Payload                      ram;               // null = not in L1
         std::list<Hash256>::iterator ram_it{};
         uint64_t                     ssd_file_bytes = 0;  // 0 = not in L2
         std::list<Hash256>::iterator ssd_it{};
+    };
+    struct SsdWriteJob {
+        Hash256  key{};
+        Payload  data;
+        uint32_t token_count = 0;
+        uint32_t mtp_rows    = 0;
+        bool     pinned      = false;
+        uint64_t gen         = 0;
+        bool     pin_only    = false;
     };
     struct Hash256Hash {
         size_t operator()(const Hash256& h) const noexcept {
@@ -165,22 +194,27 @@ private:
 
     uint64_t    ram_pinned_cap() const noexcept;
     uint64_t    ssd_pinned_cap() const noexcept;
-    bool        should_skip_short(std::span<const int32_t> tokens, bool pinned) const noexcept;
+    bool        should_skip_short_locked(std::span<const int32_t> tokens, bool pinned) const noexcept;
     Status      init_ssd();
+    void        stop_ssd_writer() noexcept;
+    void        ssd_writer_loop() noexcept;
     void        scan_ssd_dir();
     std::string ssd_path(const Hash256& key) const;
     int         open_file(const char* path, int flags, uint32_t mode) noexcept;
     bool        header_ok(const NcPrefixSsdHeader& h) const noexcept;
-    Status      write_ssd(const Hash256& key, const std::vector<uint8_t>& data, uint32_t n, uint32_t mtp_rows,
-                          bool pinned, uint64_t* file_bytes);
+    Status      write_ssd_file(const Hash256& key, const std::vector<uint8_t>& data, uint32_t n, uint32_t mtp_rows,
+                               bool pinned, uint64_t gen, bool check_gen_under_lock, uint64_t* file_bytes);
     Status      read_ssd(const Hash256& key, uint32_t n, Payload* out, bool* out_pinned, uint64_t* file_bytes);
     bool        persist_ssd_pin(const Hash256& key) noexcept;
+
+    bool        cancel_queued_ssd_job_locked(const Hash256& key) noexcept;
+    bool        enqueue_ssd_job_locked(SsdWriteJob job);
 
     Status      insert_payload(std::span<const int32_t> tokens, Payload data, uint32_t mtp_rows, bool pinned);
     Entry&      entry(const Hash256& key, uint32_t n);
     void   put_ram(const Hash256& key, Entry& e, Payload data, bool pin_ram);
     void   put_ssd(const Hash256& key, Entry& e, uint64_t file_bytes, bool pin_ssd);
-    void   drop_ram(Entry& e);
+    void   drop_ram(const Hash256& key, Entry& e, bool cancel_pending_ssd);
     void   drop_ssd(const Hash256& key, Entry& e, bool unlink);
     void   erase_if_orphaned(Map::iterator it);
     void   evict_ram(uint64_t need, bool pin_ram);
@@ -189,13 +223,26 @@ private:
     NcPrefixCacheConfig       cfg_;
     std::vector<PinnedBuffer> stage_;
     bool                      ssd_on_      = false;
-    [[maybe_unused]] bool     buffered_io_ = false;   // O_DIRECT rejected by the filesystem (read only where it exists)
+    bool                      async_ssd_   = false;
+    std::atomic<bool>         buffered_io_{false};   // O_DIRECT rejected by the filesystem
     std::string               ssd_dir_;
 
+    mutable std::mutex                                 mu_;
     Map                                                entries_;
     std::list<Hash256>                                 ram_lru_, ssd_lru_;   // front = most recent
     std::map<uint32_t, uint32_t, std::greater<uint32_t>> len_counts_;
     NcPrefixCacheStats                                 stats_;
+    uint64_t                                           next_gen_ = 1;
+
+    std::condition_variable   ssd_cv_;
+    std::condition_variable   ssd_done_cv_;
+    std::deque<SsdWriteJob>   ssd_queue_;
+    uint64_t                  ssd_queued_bytes_  = 0;
+    bool                      ssd_in_flight_     = false;
+    Hash256                   ssd_in_flight_key_{};
+    uint64_t                  ssd_in_flight_gen_ = 0;
+    bool                      ssd_stop_          = false;
+    std::thread               ssd_thread_;
 };
 
 // Enforces finish-sequence ordering when post-decode prefix capture is enabled:

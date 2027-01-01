@@ -36,6 +36,7 @@
 #include "nemochonk_graph.hpp"
 #include "nemochonk_prefix_cache.hpp"
 #include "nemochonk_spec_helpers.hpp"
+#include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
 
@@ -301,6 +302,8 @@ public:
         depth_planner_        = NcMtpDepthPlanner(nc_adaptive_mtp_enabled());
         recycler_on_          = env_on("MAGNETO_NC_TOKEN_RECYCLER", false);
         morph_spec_on_        = nc_w9_morph_spec_enabled();
+        ragged_graph_on_      = nc_w12_ragged_graph_enabled();
+        packed_prefill_on_    = nc_w12_packed_prefill_enabled();
         {
             const std::unique_ptr<TekkenTokenizer> tok = load_tekken(probe.root);
             eos_ = default_eos_ids(probe.root, tok.get());
@@ -867,6 +870,16 @@ private:
         return *scratch;
     }
 
+    void sync_graph_metrics() noexcept {
+        if (!graph_) return;
+        const NemoChonkGraphMetrics gm = graph_->metrics();
+        graph_hits_.store(gm.hip_graph_hits, std::memory_order_relaxed);
+        graph_misses_.store(gm.hip_graph_misses + gm.steps_eager_ineligible + gm.mtp_eager_ineligible,
+                            std::memory_order_relaxed);
+        graph_eager_ineligible_.store(gm.steps_eager_ineligible, std::memory_order_relaxed);
+        mtp_eager_ineligible_.store(gm.mtp_eager_ineligible, std::memory_order_relaxed);
+    }
+
     // One graph forward + bookkeeping. On success, greedy_only rows are in greedy_ids_; on failure every sequence of the
     // step is finished with the error.
     Status run_forward(const std::vector<NcSeqInput>& in, const std::vector<Seq*>& who, bool* greedy_only_out) {
@@ -887,11 +900,7 @@ private:
         gpu_step_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
                                std::memory_order_relaxed);
         gpu_steps_.fetch_add(1u, std::memory_order_relaxed);
-        {
-            const NemoChonkGraphMetrics gm = graph_->metrics();
-            graph_hits_.store(gm.hip_graph_hits, std::memory_order_relaxed);
-            graph_misses_.store(gm.hip_graph_misses, std::memory_order_relaxed);
-        }
+        sync_graph_metrics();
         if (st.ok() && greedy_only && res.num_logit_rows > 0u) {
             greedy_ids_.resize(res.num_logit_rows);
             st = graph_->greedy(greedy_ids_);
@@ -931,17 +940,22 @@ private:
         bool                 sampled = false;
     };
 
-    // [nc-w4-mtp-chain] The whole catch-up + K - 1 chained drafts can run as ONE graph_->mtp_forward_chain call when
-    // every job drafts greedily and stays inside max_model_len. Sampled (T > 0) jobs need per-depth draft logits for
-    // NcSampledWindow::draw(p) + sharpened nucleus sampling and use the per-depth loop.
+    // [nc-w4-mtp-chain / Wave 12] The whole catch-up + K - 1 chained drafts can run as ONE graph_->mtp_forward_chain
+    // call when at least one job wants greedy MTP drafts and every job is non-sampled and stays inside max_model_len.
+    // Under Wave 12 (`ragged_graph_on_`, default ON), slots that already have Morph/ContextCopy/Recycler drafts
+    // (`want == false`) ride along for their MTP KV catch-up while their unused chain outputs are masked out.
     bool chain_eligible(const std::vector<MtpJob>& jobs, uint32_t depth_k) const {
-        if (!mtp_chain_w4_ || depth_k <= 1u || jobs.empty()) return false;
-        for (const MtpJob& j : jobs) {
-            if (!j.want || j.sampled || j.toks.empty() || j.h_row < 0) return false;
-            const uint64_t last_pos = uint64_t(j.pos0) + j.toks.size() - 1u;
-            if (last_pos + depth_k + 1u >= cfg_.max_model_len) return false;
+        std::array<NcMtpJobDesc, kNcMaxBatchSeqs> desc{};
+        if (jobs.size() > desc.size()) return false;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            desc[i].pos0     = jobs[i].pos0;
+            desc[i].n_tokens = uint32_t(jobs[i].toks.size());
+            desc[i].h_row    = jobs[i].h_row;
+            desc[i].want     = jobs[i].want;
+            desc[i].sampled  = jobs[i].sampled;
         }
-        return true;
+        return nc_w12_mtp_chain_eligible(std::span<const NcMtpJobDesc>(desc.data(), jobs.size()), depth_k,
+                                         cfg_.max_model_len, mtp_chain_w4_, ragged_graph_on_);
     }
 
     // Runs the catch-up forward and, for want-draft jobs, K - 1 chained one-row draft steps; stores the drafts in
@@ -949,6 +963,7 @@ private:
     // come from. `depth_k` (<= spec_k_) = drafts per want-draft job. Leases of sequences left without a draft are returned.
     Status run_mtp(std::vector<MtpJob>& jobs, uint32_t depth_k) {
         const Status st = run_mtp_jobs(jobs, depth_k);
+        sync_graph_metrics();
         for (const MtpJob& j : jobs) {
             if (j.s->ndraft == 0u) graph_->state_pool().release_spec(j.s->slot);
         }
@@ -973,15 +988,26 @@ private:
         req.want_logits = any_sampled_want;
         // MAGNETO_NC_MTP_CHAIN_W4 (default 1): one device-chained call instead of K host round trips (greedy only).
         if (!any_sampled_want && chain_eligible(jobs, depth_k)) {
-            const size_t         S = jobs.size();
+            const size_t          S = jobs.size();
+            std::vector<NcMtpSeq> chain_q = q;
+            std::vector<uint8_t>  want_mask(S, 0u);
+            for (size_t i = 0; i < S; ++i) {
+                chain_q[i].want_draft = true;
+                want_mask[i]          = jobs[i].want ? 1u : 0u;
+            }
+            NcMtpRequest chain_req;
+            chain_req.seqs        = std::span<const NcMtpSeq>(chain_q.data(), S);
+            chain_req.want_logits = false;
             std::vector<int32_t> out(size_t(depth_k) * S, 0);
-            const Status         cs = graph_->mtp_forward_chain(req, depth_k, out);
+            const Status         cs = graph_->mtp_forward_chain(chain_req, depth_k, out);
             if (cs.ok()) {
-                for (size_t i = 0; i < S; ++i) {
-                    Seq& s = *jobs[i].s;
-                    for (uint32_t depth = 0; depth < depth_k; ++depth) s.vin[1u + depth] = out[size_t(depth) * S + i];
-                    s.ndraft = depth_k;
-                }
+                nc_w12_apply_mtp_chain_outputs(
+                    std::span<const uint8_t>(want_mask.data(), S), std::span<const int32_t>(out.data(), out.size()),
+                    depth_k, [&](size_t i, std::span<const int32_t> drafts) {
+                        Seq& s = *jobs[i].s;
+                        for (uint32_t depth = 0; depth < drafts.size(); ++depth) s.vin[1u + depth] = drafts[depth];
+                        s.ndraft = uint32_t(drafts.size());
+                    });
                 return Status::Ok();
             }
             // Unsupported (a shape the chain does not handle, e.g. long prefill catch-up or embed_host) is returned
@@ -1296,65 +1322,122 @@ private:
             }
         }
 
-        // ---- 2. one prefill chunk of the oldest prefilling slot (own forward: prompt rows never share a forward with
-        //         decode rows, so both stay scheduling-independent) ----
-        Seq* pf = nullptr;
+        // ---- 2. prefill forward (own forward: prompt rows never share a forward with decode rows, so decode stays
+        //         rows-exact / scheduling-independent). Default OFF: single oldest prefilling slot; opt-in
+        //         MAGNETO_NC_W12_PACKED_PREFILL=1: pack multiple waiting prefill sequences into one <= 4096-token
+        //         forward in deterministic (order, slot) TP=2 lockstep order. ----
+        std::vector<Seq*> waiting_pf;
+        waiting_pf.reserve(seqs_.size());
         for (Seq& s : seqs_) {
-            if (s.active && s.prefilling && (pf == nullptr || s.order < pf->order)) pf = &s;
+            if (s.active && s.prefilling) waiting_pf.push_back(&s);
         }
-        if (pf == nullptr) return Status::Ok();
-        if (!pf->looked_up) restore_prefix(*pf);
-        const uint32_t L   = uint32_t(pf->req.prompt_tokens.size());
-        const uint32_t pos = pf->prefill_pos;
-        uint32_t       n   = std::min<uint32_t>(L - pos, budget);
-        // Clamp chunk boundary to land exactly on a leading Tekken system-message boundary for pinned checkpointing.
-        if (pf->system_end > 0u && pos < pf->system_end && pos + n > pf->system_end) {
-            n = pf->system_end - pos;
-        }
-        const bool last = pos + n == L;
-        std::vector<NcSeqInput> in(1);
-        std::vector<Seq*>       who{pf};
-        in[0].slot        = pf->slot;
-        in[0].tokens      = std::span<const int32_t>(pf->req.prompt_tokens.data() + pos, n);
-        in[0].want_logits = last;
-        bool greedy_only  = false;
-        NCE_TRY(run_forward(in, who, &greedy_only));
-        pf->prefill_pos += n;
-        int32_t first = 0;
-        if (last) {
-            pf->prefilling = false;
-            if (!pick(*pf, 0u, greedy_only, &first)) return Status::Ok();
-            pf->hist.push_back(first);
-            if (morph_spec_on_ && pf->slot < morph_slots_.size() && morph_slots_[pf->slot]) {
-                const int32_t tok_arr[1] = {first};
-                morph_slots_[pf->slot]->ingest_committed(tok_arr);
+        if (waiting_pf.empty()) return Status::Ok();
+        std::sort(waiting_pf.begin(), waiting_pf.end(), [](const Seq* a, const Seq* b) {
+            return a->order < b->order || (a->order == b->order && a->slot < b->slot);
+        });
+
+        const uint32_t eff_budget =
+            packed_prefill_on_ ? std::min<uint32_t>(budget, kNcW12PackedPrefillMaxTokens) : budget;
+        std::vector<NcPrefillCandidate> cands;
+        cands.reserve(packed_prefill_on_ ? waiting_pf.size() : 1u);
+        uint32_t rem_scan_budget = eff_budget;
+        for (Seq* s : waiting_pf) {
+            if (rem_scan_budget == 0u) break;
+            if (!s->looked_up) restore_prefix(*s);
+            const uint32_t L = uint32_t(s->req.prompt_tokens.size());
+            if (s->prefill_pos >= L) continue;
+            NcPrefillCandidate c;
+            c.slot        = s->slot;
+            c.order       = s->order;
+            c.prompt_len  = L;
+            c.prefill_pos = s->prefill_pos;
+            c.system_end  = s->system_end;
+            cands.push_back(c);
+            uint32_t take = std::min<uint32_t>(L - s->prefill_pos, rem_scan_budget);
+            if (s->system_end > 0u && s->prefill_pos < s->system_end && s->prefill_pos + take > s->system_end) {
+                take = s->system_end - s->prefill_pos;
             }
-            if (pf->context_copy) pf->context_copy->push(first);
-            if (pf->recycler) pf->recycler->ingest(&first, 1u);
-            pf->think.observe(first);
-            accept_token(*pf, first);
+            rem_scan_budget -= take;
+            if (!packed_prefill_on_) break;
         }
-        // MTP catch-up over the chunk: row j pairs the hidden state of position pos + j with token pos + j + 1 (the
-        // first sampled token after the prompt's last position); the last chunk also drafts (unless ContextCopy hits).
-        if (spec_active(*pf) && pf->active) {
-            const uint32_t depth_k  = last ? plan_depth() : 0u;
-            const bool     want_mtp = last && needs_mtp_draft(*pf, depth_k);
-            std::vector<MtpJob> jobs(1);
-            jobs[0].s       = pf;
-            jobs[0].pos0    = pos;
-            jobs[0].h_row   = 0;
-            jobs[0].want    = want_mtp;
-            jobs[0].sampled = spec_sampled(*pf);
-            jobs[0].toks.resize(n);
-            for (uint32_t j = 0; j < n; ++j) jobs[0].toks[j] = pos + j + 1u < L ? pf->req.prompt_tokens[pos + j + 1u] : first;
-            NCE_TRY(run_mtp(jobs, depth_k));
-            note_mtp_rows(jobs[0]);
+        const std::vector<NcPrefillSlice> slices =
+            nc_plan_packed_prefill(cands, budget, row_cap, kNcMaxBatchSeqs, packed_prefill_on_);
+        if (slices.empty()) return Status::Ok();
+
+        std::vector<NcSeqInput> in(slices.size());
+        std::vector<Seq*>       who(slices.size(), nullptr);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const NcPrefillSlice& sl = slices[i];
+            Seq*                  pf = &seqs_[sl.slot];
+            who[i]                   = pf;
+            in[i].slot               = pf->slot;
+            in[i].tokens             = std::span<const int32_t>(pf->req.prompt_tokens.data() + sl.pos, sl.n);
+            in[i].want_logits        = sl.last;
         }
-        // Pinned system-message checkpoint or prompt-boundary checkpoint (the first token is already delivered).
-        if (pf->system_end > 0u && pf->prefill_pos == pf->system_end && pf->active) {
-            capture_prefix(*pf, /*pinned=*/true);
-        } else if (last && pf->active) {
-            capture_prefix(*pf, /*pinned=*/false);
+        bool greedy_only = false;
+        NCE_TRY(run_forward(in, who, &greedy_only));
+
+        std::vector<int32_t> first_toks(slices.size(), 0);
+        bool                 any_last_spec = false;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const NcPrefillSlice& sl = slices[i];
+            Seq*                  pf = who[i];
+            pf->prefill_pos += sl.n;
+            if (sl.last) {
+                pf->prefilling = false;
+                if (!pick(*pf, sl.logit_row, greedy_only, &first_toks[i])) continue;
+                const int32_t first = first_toks[i];
+                pf->hist.push_back(first);
+                if (morph_spec_on_ && pf->slot < morph_slots_.size() && morph_slots_[pf->slot]) {
+                    const int32_t tok_arr[1] = {first};
+                    morph_slots_[pf->slot]->ingest_committed(tok_arr);
+                }
+                if (pf->context_copy) pf->context_copy->push(first);
+                if (pf->recycler) pf->recycler->ingest(&first, 1u);
+                pf->think.observe(first);
+                accept_token(*pf, first);
+                if (pf->active && spec_active(*pf)) any_last_spec = true;
+            }
+        }
+        // MTP catch-up over all packed chunks: row j pairs hidden state at (sl.h_row + j) with token (sl.pos + j + 1);
+        // finishing sequences (`sl.last`) also draft (unless Morph / ContextCopy / Recycler hits).
+        {
+            const uint32_t      depth_k = any_last_spec ? plan_depth() : 0u;
+            std::vector<MtpJob> jobs;
+            jobs.reserve(slices.size());
+            for (size_t i = 0; i < slices.size(); ++i) {
+                const NcPrefillSlice& sl = slices[i];
+                Seq*                  pf = who[i];
+                if (!pf->active || !spec_active(*pf)) continue;
+                const uint32_t L        = uint32_t(pf->req.prompt_tokens.size());
+                const bool     want_mtp = sl.last && needs_mtp_draft(*pf, depth_k);
+                MtpJob         job;
+                job.s       = pf;
+                job.pos0    = sl.pos;
+                job.h_row   = int32_t(sl.h_row);
+                job.want    = want_mtp;
+                job.sampled = spec_sampled(*pf);
+                job.toks.resize(sl.n);
+                for (uint32_t j = 0; j < sl.n; ++j) {
+                    job.toks[j] = (sl.pos + j + 1u < L) ? pf->req.prompt_tokens[sl.pos + j + 1u] : first_toks[i];
+                }
+                jobs.push_back(std::move(job));
+            }
+            if (!jobs.empty()) {
+                NCE_TRY(run_mtp(jobs, depth_k));
+                for (const MtpJob& j : jobs) note_mtp_rows(j);
+            }
+        }
+        // Pinned system-message checkpoints or prompt-boundary checkpoints (first tokens are already delivered).
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const NcPrefillSlice& sl = slices[i];
+            Seq*                  pf = who[i];
+            if (!pf->active) continue;
+            if (pf->system_end > 0u && pf->prefill_pos == pf->system_end) {
+                capture_prefix(*pf, /*pinned=*/true);
+            } else if (sl.last) {
+                capture_prefix(*pf, /*pinned=*/false);
+            }
         }
         return Status::Ok();
     }
@@ -1440,6 +1523,7 @@ private:
     std::vector<float>              logits_buf_;
     std::vector<int32_t>            greedy_ids_;
     std::atomic<uint64_t>           graph_hits_{0}, graph_misses_{0};
+    std::atomic<uint64_t>           graph_eager_ineligible_{0}, mtp_eager_ineligible_{0};
     NcMtpDepthPlanner               depth_planner_;   // MAGNETO_NO_NC_ADAPTIVE_MTP=1 = always spec_k_
     uint32_t                        spec_k_ = 0;   // MTP drafts per verify (0 = --spec off)
     std::atomic<bool>               runtime_spec_{false};   // spec_k_ > 0 && not disabled by set_runtime_ab_flags
@@ -1447,6 +1531,8 @@ private:
     bool                            context_copy_on_      = true; // MAGNETO_NC_CONTEXT_COPY (default 1)
     bool                            recycler_on_          = false; // MAGNETO_NC_TOKEN_RECYCLER (default 0)
     bool                            morph_spec_on_        = false; // MAGNETO_NC_W9_MORPH_SPEC (default 0)
+    bool                            ragged_graph_on_      = true;  // !MAGNETO_NO_NC_W12_RAGGED_GRAPH (default 1)
+    bool                            packed_prefill_on_    = false; // MAGNETO_NC_W12_PACKED_PREFILL (default 0)
     std::shared_ptr<const armature::cache::MorphVocabTable>          morph_vocab_;
     std::shared_ptr<armature::cache::MorphSessionCorpus>             morph_corpus_;
     std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>>  morph_slots_;
