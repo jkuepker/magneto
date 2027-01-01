@@ -728,7 +728,9 @@ void ncr2_overlap_case(Gpu& g0, Gpu& g1, const HostModel& M, const NemoChonkDims
     for (uint32_t on = 0; on < 2u; ++on) {
         ::setenv(env, on != 0u ? "0" : "1", 1);
         std::unique_ptr<NemoChonkGraph> graph;
-        ncr2_graph({&g0, &g1}, M, D, T, T + 64u, &graph);
+        // prefill_chunk >= 2048 ensures tiny_dims payload (2048 * (dim + lat) * 2 = 1.31 MiB) >= kP2PBulkMinSlotBytes (1 MiB)
+        // so the P2P bulk channel is allocated and the overlap path actually executes at T = 320.
+        ncr2_graph({&g0, &g1}, M, D, 2048u, 2048u + 64u, &graph);
         if (!graph) continue;
         for (uint32_t it = 0; it < 8u; ++it) {
             uint32_t s = 0;
