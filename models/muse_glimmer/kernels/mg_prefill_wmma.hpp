@@ -25,12 +25,14 @@ Status launch_mg_nvfp4_prefill_wmma(HipStream& stream, DeviceView x_bf16, Device
 //   - Historical keys `kp < pos0` are read from `k_cache/v_cache` (`kp % cache_cap` if `!is_full`, else `kp`).
 //   - Current-chunk keys `pos0 <= kp <= pos` are read from `k_step/v_step[kp - pos0]`.
 //   - Causal mask: `kp <= pos`, and if `!is_full`, `pos - kp < sliding_window`.
+// `head_group` (1 or 4, see `mg_c2r2_prefill_head_group`) = heads sharing one workgroup and its K / V tile.
 Status launch_mg_gqa_prefill_wmma(HipStream& stream, DeviceView q_bf16, DeviceView gate_bf16,
                                   DeviceView k_step_bf16, DeviceView v_step_bf16,
                                   DeviceView k_cache_bf16, DeviceView v_cache_bf16,
                                   DeviceView out_bf16, uint32_t rows, uint32_t num_heads,
                                   uint32_t num_kv_heads, uint32_t head_dim, uint32_t pos0,
-                                  uint32_t cache_cap, uint32_t sliding_window, bool is_full);
+                                  uint32_t cache_cap, uint32_t sliding_window, bool is_full,
+                                  uint32_t head_group = 1u);
 
 // Per-row dynamic FP8 E4M3 quantization: q[r, i] = e4m3(x[r, i] * 448 / amax_r), scale[r] = amax_r / 448.
 Status launch_mg_fp8_quant_rows(HipStream& stream, DeviceView x_bf16, DeviceView out_fp8, DeviceView out_scale_f32,

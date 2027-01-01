@@ -282,6 +282,7 @@ public:
         morph_spec_on_        = nc_w9_morph_spec_enabled();
         ragged_graph_on_      = nc_w12_ragged_graph_enabled();
         packed_prefill_on_    = nc_w12_packed_prefill_enabled();
+        pack_fit_on_          = nc_c2r2_pack_fit_enabled();
         kv_only_mtp_on_       = nc_r1_kv_only_mtp_enabled();
         lazy_mtp_on_          = nc_r1_lazy_mtp_enabled();
         defer_capture_on_     = nc_r1_defer_capture_enabled();
@@ -1675,8 +1676,8 @@ private:
 
         // ---- 2. prefill forward (own forward: prompt rows never share a forward with decode rows, so decode stays
         //         rows-exact / scheduling-independent). One prefilling slot: the oldest only. Default ON
-        //         (MAGNETO_NO_NC_W12_PACKED_PREFILL=1 rolls back): with two or more, pack them into one <= 4096-token
-        //         forward in deterministic (order, slot) TP=2 lockstep order. ----
+        //         (MAGNETO_NO_NC_W12_PACKED_PREFILL=1 rolls back): when the two oldest fit together, pack into one
+        //         <= 4096-token forward in deterministic (order, slot) TP=2 lockstep order. ----
         std::vector<Seq*> waiting_pf;
         waiting_pf.reserve(seqs_.size());
         for (Seq& s : seqs_) {
@@ -1687,15 +1688,36 @@ private:
             return a->order < b->order || (a->order == b->order && a->slot < b->slot);
         });
 
-        const bool pack_now  = nc_w12_pack_this_step(packed_prefill_on_, waiting_pf.size());
-        uint32_t   pf_budget = prefill_base_;
+        auto candidate_of = [](const Seq& s) {
+            NcPrefillCandidate c;
+            c.slot        = s.slot;
+            c.order       = s.order;
+            c.prompt_len  = uint32_t(s.req.prompt_tokens.size());
+            c.prefill_pos = s.prefill_pos;
+            c.system_end  = s.system_end;
+            return c;
+        };
+        // [C2R2] Pack only when the two oldest sequences both fit; otherwise the oldest runs alone and keeps its tail
+        // absorb. The second prefix lookup happens only when the oldest leaves room, as the packed scan below does.
+        bool     pack_now  = nc_w12_pack_this_step(packed_prefill_on_, waiting_pf.size());
+        uint32_t pf_budget = prefill_base_;
         {
             Seq& s = *waiting_pf.front();   // the sequence an unpacked step prefills
             if (!s.looked_up) restore_prefix(s);
-            const uint32_t L   = uint32_t(s.req.prompt_tokens.size());
-            const uint32_t end = s.system_end > s.prefill_pos ? s.system_end : L;
-            pf_budget          = nc_r1_prefill_budget(prefill_base_, pack_now ? 0u : prefill_absorb_,
-                                                      end - s.prefill_pos, decoding_seqs() > 0u, busy_chunk_);
+            const NcPrefillCandidate c0  = candidate_of(s);
+            const uint32_t           seg = nc_w12_prefill_segment(c0);
+            const bool               dec = decoding_seqs() > 0u;
+            if (pack_now && pack_fit_on_) {
+                const uint32_t packed_budget = std::min<uint32_t>(
+                    nc_r1_prefill_budget(prefill_base_, 0u, seg, dec, busy_chunk_), kNcW12PackedPrefillMaxTokens);
+                pack_now = seg < packed_budget;
+                if (pack_now) {
+                    Seq& nx = *waiting_pf[1];
+                    if (!nx.looked_up) restore_prefix(nx);
+                    pack_now = nc_w12_pack_fits(c0, candidate_of(nx), packed_budget, row_cap);
+                }
+            }
+            pf_budget = nc_r1_prefill_budget(prefill_base_, pack_now ? 0u : prefill_absorb_, seg, dec, busy_chunk_);
         }
         const uint32_t eff_budget =
             pack_now ? std::min<uint32_t>(pf_budget, kNcW12PackedPrefillMaxTokens) : pf_budget;
@@ -1707,12 +1729,7 @@ private:
             if (!s->looked_up) restore_prefix(*s);
             const uint32_t L = uint32_t(s->req.prompt_tokens.size());
             if (s->prefill_pos >= L) continue;
-            NcPrefillCandidate c;
-            c.slot        = s->slot;
-            c.order       = s->order;
-            c.prompt_len  = L;
-            c.prefill_pos = s->prefill_pos;
-            c.system_end  = s->system_end;
+            const NcPrefillCandidate c = candidate_of(*s);
             cands.push_back(c);
             uint32_t take = std::min<uint32_t>(L - s->prefill_pos, rem_scan_budget);
             if (s->system_end > 0u && s->prefill_pos < s->system_end && s->prefill_pos + take > s->system_end) {
@@ -1923,6 +1940,7 @@ private:
     bool                            morph_spec_on_        = false; // MAGNETO_NC_W9_MORPH_SPEC (default 0)
     bool                            ragged_graph_on_      = true;  // !MAGNETO_NO_NC_W12_RAGGED_GRAPH (default 1)
     bool                            packed_prefill_on_    = true;  // !MAGNETO_NO_NC_W12_PACKED_PREFILL (default 1)
+    bool                            pack_fit_on_          = true;  // !MAGNETO_NO_NC_C2R2_PACK_FIT (default 1)
     bool                            kv_only_mtp_on_       = true;  // !MAGNETO_NO_NC_R1_KV_ONLY_MTP_PF
     bool                            lazy_mtp_on_          = true;  // !MAGNETO_NO_NC_R1_LAZY_MTP
     bool                            defer_capture_on_     = true;  // !MAGNETO_NO_NC_R1_DEFER_CAPTURE

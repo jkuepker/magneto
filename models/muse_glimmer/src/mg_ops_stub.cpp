@@ -104,7 +104,7 @@ Status launch_mg_df_lattice(HipStream&, DeviceView, DeviceView, DeviceView, Devi
 Status launch_mg_nvfp4_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, float, DeviceView, uint32_t, uint32_t, uint32_t, bool) {
     return no_hip("launch_mg_nvfp4_prefill_wmma");
 }
-Status launch_mg_gqa_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+Status launch_mg_gqa_prefill_wmma(HipStream&, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, DeviceView, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t) {
     return no_hip("launch_mg_gqa_prefill_wmma");
 }
 

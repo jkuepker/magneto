@@ -1,7 +1,7 @@
 // models/muse_glimmer/tests/test_mg_r4_safety_cpu.cpp — Round 4 targeted regression + deterministic-seed
 // randomized property tests for Muse-Glimmer (pure C++20 CPU):
 //   1. Prompt & vocab bounds validation (`submit` < max_model_len, `eval_prompt_logprobs` <= max_model_len).
-//   2. `max_slots` clamping (`1u` while run_job serializes slot 0, default `MgGraphOptions::max_slots == 1u`).
+//   2. `max_slots` clamping (`1u` unless multi-slot serving is active, default `MgGraphOptions::max_slots == 1u`).
 //   3. `mg_compute_prompt_logprobs_row` NaN/+Inf/-Inf sanitization before `std::partial_sort` and `mx`/`lse`
 //      (targeted + 1,000 random adversarial float vectors).
 //   4. `mg_sample_logits` NaN/+Inf temperature & NaN/+Inf logit sanitization (targeted + 1,000 random vectors).

@@ -75,6 +75,17 @@ public:
                         std::span<const uint32_t> tree_ancestors = {},
                         uint32_t tap_row_begin = 0u);
 
+    // [C2R2] One plain decode row for each of 2..4 slots (strictly ascending): row r = `tokens[r]` at `positions[r]` on
+    // `slots[r]`. K/V is committed and `out` gets one argmax (and, on request, one logits row) per slot. Every row gives
+    // the same bits as `forward_rows` with that row alone.
+    Status forward_batch(std::span<const uint32_t> slots, std::span<const int32_t> tokens,
+                         std::span<const uint32_t> positions, bool want_logits, bool want_taps, MgStepOutput* out);
+
+    // True when `forward_batch` can run (more than one slot and the head_dim == 128 decode kernels).
+    bool batch_decode_supported() const noexcept {
+        return opts_.max_slots > 1u && opts_.max_verify_rows >= opts_.max_slots && config().head_dim == 128u;
+    }
+
     // Commits the first `n_commit` rows (`1..last_verify_rows_`) of the staged verify K/V buffers into
     // `slot_id`'s SWA rings and Full caches starting at `pos0`.
     Status commit_verify_kv(uint32_t slot_id, uint32_t pos0, uint32_t n_commit);
@@ -86,6 +97,9 @@ public:
     // DFlash-2 drafter: ingests the first `n_rows` rows from the last target pass's captured `d_taps_`
     // into `slot_id`'s drafter KV rings starting at `pos0`.
     Status dflash_ingest(uint32_t slot_id, uint32_t pos0, uint32_t n_rows);
+
+    // [C2R2] Ingests the taps of the last `forward_batch`: row r goes to `slots[r]`'s rings at `positions[r]`.
+    Status dflash_ingest_batch(std::span<const uint32_t> slots, std::span<const uint32_t> positions);
 
     // DFlash-2 drafter: ingests accepted (potentially non-contiguous) verify rows `path` from `d_taps_`
     // into `slot_id`'s drafter KV rings starting at `pos0`.
@@ -128,6 +142,12 @@ private:
                      const MgGraphOptions& opts);
 
     Status init_buffers();
+    // Shared body of `forward_rows` (`batch_slots` empty) and `forward_batch` (`tree_depths` = per-row positions).
+    Status forward_impl(uint32_t slot_id, std::span<const uint32_t> batch_slots, std::span<const int32_t> tokens,
+                        uint32_t pos0, bool commit_kv, bool want_logits_all, bool want_logits_last, bool want_argmax_all,
+                        bool want_taps, MgStepOutput* out, std::span<const uint32_t> tree_depths,
+                        std::span<const uint32_t> tree_ancestors, uint32_t tap_row_begin);
+    Status check_batch(std::span<const uint32_t> slots, std::span<const uint32_t> positions) const;
     Status nvfp4_linear(uint32_t r, const MgDeviceNvfp4Linear& lin, DeviceView x_bf16, DeviceView out_buf,
                         uint32_t rows, bool out_is_f32, bool force_exact = false,
                         uint32_t out_n_override = 0u);
@@ -188,7 +208,7 @@ private:
         DeviceBuffer              d_mlp_gate;      // [prefill_chunk, I_local] bf16
         DeviceBuffer              d_mlp_up;        // [prefill_chunk, I_local] bf16
         DeviceBuffer              d_mlp_down;      // [prefill_chunk, H] bf16
-        DeviceBuffer              d_fp8_x;         // [prefill_chunk, max(H, I_local)] e4m3 (FP8 prefill only)
+        DeviceBuffer              d_fp8_x;         // [prefill_chunk, max(H, I_local, q_local)] e4m3 (FP8 prefill only)
         DeviceBuffer              d_fp8_scale;     // [prefill_chunk] f32 (FP8 prefill only)
         DeviceBuffer              d_logits_f32;    // [max_verify_rows, vocab_local] f32
         DeviceBuffer              d_argmax_ids;    // [max_verify_rows] i32
@@ -235,6 +255,7 @@ private:
     bool                                   p2p_poisoned_     = false;
     bool                                   graphs_enabled_   = true;
     MgW7Flags                              w7_{};            // latched at construction
+    MgC2r2Flags                            c2r2_{};          // latched at construction
     uint64_t                               graph_hits_       = 0;
     uint64_t                               graph_misses_     = 0;
     std::vector<int32_t>                   tap_slot_for_layer_; // [num_layers] -> -1 or [0..num_taps-1]

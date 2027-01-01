@@ -133,6 +133,48 @@ inline void single_flag_p2p_oracle() {
     CHECK(interleave_ok);
     std::printf("  subframe main+single-flag 16-step interleaved 0-bit: %s\n", interleave_ok ? "PASS" : "FAIL");
 
+    // [C2R2] BF16 wire + F32 output (SP2 reduce-scatter of an unrounded partial): y = x + bf16(x), local half exact.
+    // BF16 output keeps the symmetric rounding of both halves.
+    {
+        auto bf16_rne = [](float v) {
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, sizeof(u));
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        for (const bool out_bf16 : {false, true}) {
+            kp::P2PSingleFlagPushArgs pb{};
+            pb.input     = din.view();
+            pb.num_elems = ne;
+            pb.wire      = kp::P2PSfWire::BF16;
+            CHECK_OK(kp::launch_p2p_sf_push_signal(*gpu.st, st, pb));
+            kp::P2PSingleFlagReduceArgs rb{};
+            rb.local_in  = din.view();
+            rb.output    = out_bf16 ? doutb.view() : dout.view();
+            rb.num_elems = ne;
+            rb.wire      = kp::P2PSfWire::BF16;
+            rb.out_bf16  = out_bf16;
+            CHECK_OK(kp::launch_p2p_sf_wait_reduce(*gpu.st, st, rb));
+            sync();
+            size_t diff = 0u;
+            if (out_bf16) {
+                const auto got = dl<uint16_t>(doutb.view(), ne);
+                for (size_t i = 0u; i < ne; ++i) {
+                    const float w = sf_bf16_to_f32(bf16_rne(xin[i]));
+                    diff += got[i] != bf16_rne(w + w);
+                }
+            } else {
+                const auto got = dl<float>(dout.view(), ne);
+                for (size_t i = 0u; i < ne; ++i) diff += got[i] != xin[i] + sf_bf16_to_f32(bf16_rne(xin[i]));
+            }
+            CHECK(diff == 0u);
+            std::printf("  subframe single-flag BF16 wire -> %s: %s\n", out_bf16 ? "BF16" : "F32 (exact local)",
+                        diff == 0u ? "PASS" : "FAIL");
+        }
+        CHECK_OK(kp::p2p_allreduce_read_error(*gpu.st, st, &err));
+        CHECK(err == 0u);
+    }
+
     // INT8_G64 push + wait_reduce loopback check.
     kp::P2PSingleFlagPushArgs pa{};
     pa.input     = din.view();
@@ -197,6 +239,13 @@ inline void sp2_planar_mhc_oracle() {
         const auto ref_x = dl<uint16_t>(dx_r.view(), size_t(T) * H);
         const auto ref_h = dl<uint16_t>(dh_r.view(), size_t(T) * N);
 
+        // [C2R2] The fused write + norm + down path leaves r_inv F32 [T, 4] at the start of the workspace.
+        const bool has_ref_rinv = hc_write_read_f_supported(hw, dh_r.view(), dy.view(), Q4DType::F32, di_r.view(),
+                                                            dx_r.view(), ws_r.view(), T);
+        CHECK(has_ref_rinv);
+        const auto ref_rinv = dl<float>(ws_r.view(), size_t(T) * HC);
+        size_t     rinv_bad = 0u;
+
         // Simulate 2-rank SP2 split on the same GPU.
         std::vector<uint16_t> got_x(size_t(T) * H, 0u);
         std::vector<uint16_t> got_h(size_t(T) * N, 0u);
@@ -225,6 +274,16 @@ inline void sp2_planar_mhc_oracle() {
             CHECK_OK(launch_hc_planar_to_interleaved_sp2(*gpu.st, dplanar.view(), dh_out.view(), p.local_rows,
                                                          p.half_cap));
             sync();
+            const auto rl = dl<float>(drinv.view(), size_t(p.local_rows) * HC);
+            if (std::memcmp(rl.data(), ref_rinv.data() + size_t(p.local_off) * HC, rl.size() * sizeof(float)) != 0) {
+                ++rinv_bad;
+            }
+            // The interleaved -> planar producer must match the in-place inject producer on the same final `h`.
+            CHECK_OK(launch_hc_interleaved_to_planar_sp2(*gpu.st, dh_out.view(), dplanar.view(), drinv.view(),
+                                                         p.local_rows, p.half_cap, kQ4RmsEps));
+            sync();
+            const auto r2 = dl<float>(drinv.view(), size_t(p.local_rows) * HC);
+            if (std::memcmp(r2.data(), rl.data(), rl.size() * sizeof(float)) != 0) ++rinv_bad;
             const auto xl = dl<uint16_t>(dx_l.view(), size_t(p.local_rows) * H);
             const auto hl = dl<uint16_t>(dh_out.view(), size_t(p.local_rows) * N);
             std::memcpy(got_x.data() + size_t(p.local_off) * H, xl.data(), xl.size() * sizeof(uint16_t));
@@ -239,6 +298,8 @@ inline void sp2_planar_mhc_oracle() {
             ref_xn += double(sf_bf16_to_f32(ref_x[i])) * double(sf_bf16_to_f32(ref_x[i]));
         }
         const double l2_x = std::sqrt(rel_x / std::max(ref_xn, 1e-12));
+        CHECK(rinv_bad == 0u);
+        std::printf("  subframe SP2 r_inv T=%u 0-bit vs SP2=OFF: %s\n", T, rinv_bad == 0u ? "PASS" : "FAIL");
         CHECK(h_exact && l2_x < 5e-3);
         std::printf("  subframe SP2 planar mHC T=%u h_0bit=%d x_rel_l2=%.3e: %s\n", T, h_exact ? 1 : 0, l2_x,
                     (h_exact && l2_x < 5e-3) ? "PASS" : "FAIL");

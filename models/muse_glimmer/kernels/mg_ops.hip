@@ -358,20 +358,34 @@ __global__ __launch_bounds__(256) void mg_logit_softcap_kernel(
 // and R=2..16 speculative verify while running at RDNA 4 Tensor Core throughput (191 TFLOPS) with
 // zero VRAM dequantization round-trips and zero private memory (`PRIV=0`).
 
-// Variant A: BN = 64 (4 waves x 16 cols/block, 128 threads/block) for medium/large N (> 4096).
-// Zero workgroup barriers: each wave operates 100% independently with wave-private LDS (`s_w`, `s_s`)
+// Staging of the GEMV tiles; the split-K tiles reuse the same LDS for the FP32 reduction.
+union MgSharedSk4 {
+    struct {
+        alignas(16) uint4 s_w[4][16][4];
+        alignas(8)  uint2 s_s[4][16];
+    } q;
+    alignas(16) float s_red[4][16][16];
+};
+
+// Variant A: BN = 64 / kSk, 4 waves = (4 / kSk) column groups x kSk K-splits, 16 cols per wave.
+//   kSk = 1: large N. kSk = 2 ([C2R2], 8192 < N <= 10240): wave pair (2c, 2c + 1) takes the even / odd 128-wide K blocks and
+//   sums even + odd through LDS. The split is fixed by the weight shape, so it stays rows-exact.
+// kSk = 1 has zero workgroup barriers: each wave operates 100% independently with wave-private LDS (`s_w`, `s_s`)
 // and reads the small [<=16, K] BF16 activation rows straight from L0/L1/L2 cache!
+template <uint32_t kSk>
 __device__ __forceinline__ void mg_gemv_n64_tile(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ block_scale, float weight_scale_2,
     void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
     bool out_is_f32, bool x_a16, bool w_a16, bool s_a8,
-    uint32_t col_blk, uint32_t m0, uint4 (&s_w)[4][16][4], uint2 (&s_s)[4][16]) {
+    uint32_t col_blk, uint32_t m0, MgSharedSk4& sh) {
+    static_assert(kSk == 1u || kSk == 2u);
     if (col_blk >= out_n || m0 >= rows_m) return;
     const uint32_t m_valid = (rows_m - m0 < 16u) ? (rows_m - m0) : 16u;
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t wave  = tid >> 5;
+    const uint32_t kw    = wave % kSk;
     const uint32_t lane  = tid & 31u;
     const uint32_t h_hlf = lane >> 4;
     const uint32_t l_idx = lane & 15u;
@@ -385,7 +399,7 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
     const bool      mr_ok     = (l_idx < m_valid);
     const uint16_t* x_row_ptr = x + static_cast<size_t>(m0 + (mr_ok ? l_idx : 0u)) * in_k;
 
-    const uint32_t w_base = col_blk + wave * 16u;
+    const uint32_t w_base = col_blk + (wave / kSk) * 16u;
     const uint32_t r0_cl  = (w_base + sub_r < out_n) ? (w_base + sub_r) : (out_n - 1u);
     const uint32_t r1_cl  = (w_base + 8u + sub_r < out_n) ? (w_base + 8u + sub_r) : (out_n - 1u);
     const uint8_t* wr0    = weight + static_cast<uint64_t>(r0_cl) * row_w;
@@ -395,7 +409,7 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
 
     mg_v8f32 acc = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (uint32_t k_blk = 0u; k_blk < in_k; k_blk += 128u) {
+    for (uint32_t k_blk = kw * 128u; k_blk < in_k; k_blk += kSk * 128u) {
         const uint32_t kwc = k_blk + sub_c * 32u;
         uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
         uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
@@ -408,16 +422,16 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
             v0 = make_uint4(lo0.x, lo0.y, 0u, 0u);
             v1 = make_uint4(lo1.x, lo1.y, 0u, 0u);
         }
-        s_w[wave][sub_r][sub_c ^ ((sub_r >> 1) & 3u)]                 = v0;
-        s_w[wave][8u + sub_r][sub_c ^ (((8u + sub_r) >> 1) & 3u)]     = v1;
+        sh.q.s_w[wave][sub_r][sub_c ^ ((sub_r >> 1) & 3u)]                 = v0;
+        sh.q.s_w[wave][8u + sub_r][sub_c ^ (((8u + sub_r) >> 1) & 3u)]     = v1;
         if (lane < 16u) {
-            s_s[wave][lane] = mg_load_s_k128_u2(sr, nb16, k_blk, s_a8);
+            sh.q.s_s[wave][lane] = mg_load_s_k128_u2(sr, nb16, k_blk, s_a8);
         }
 #if defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_wave_barrier();
 #endif
 
-        const uint2 sc8 = s_s[wave][l_idx];
+        const uint2 sc8 = sh.q.s_s[wave][l_idx];
         #pragma unroll
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t k0 = k_blk + sub * 64u;
@@ -429,7 +443,7 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 const uint32_t  c_w   = (sub * 2u + (ks >> 1)) ^ w_rsh;
-                const uint32_t* wp    = reinterpret_cast<const uint32_t*>(&s_w[wave][l_idx][c_w]);
+                const uint32_t* wp    = reinterpret_cast<const uint32_t*>(&sh.q.s_w[wave][l_idx][c_w]);
                 const uint32_t  w_u32 = wp[(ks & 1u) * 2u + h_hlf];
                 const mg_v8bf16 wf    = mg_u4_to_v8bf16(mg_wmma_nv_decode8_to_u4_bf16(w_u32, sc_a[ks]));
                 const uint32_t  kc    = k0 + ks * 16u + h_hlf * 8u;
@@ -441,6 +455,18 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
         }
     }
 
+    if constexpr (kSk == 2u) {
+        mg_lds_barrier();
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) sh.s_red[wave][l_idx][h_hlf * 8u + j] = acc[j];
+        mg_lds_barrier();
+        if (kw != 0u) return;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t col = h_hlf * 8u + j;
+            acc[j] = sh.s_red[wave][l_idx][col] + sh.s_red[wave + 1u][l_idx][col];
+        }
+    }
     if (mr_ok) {
         float vals[8];
         #pragma unroll
@@ -449,28 +475,20 @@ __device__ __forceinline__ void mg_gemv_n64_tile(
     }
 }
 
+template <uint32_t kSk>
 __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_n64_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ block_scale, float weight_scale_2,
     void* __restrict__ out_buf, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
     bool out_is_f32, bool x_a16, bool w_a16, bool s_a8) {
-    alignas(16) __shared__ uint4 s_w[4][16][4];
-    alignas(8)  __shared__ uint2 s_s[4][16];
-    mg_gemv_n64_tile(x, weight, block_scale, weight_scale_2, out_buf, rows_m, out_n, in_k,
+    __shared__ MgSharedSk4 sh;
+    mg_gemv_n64_tile<kSk>(x, weight, block_scale, weight_scale_2, out_buf, rows_m, out_n, in_k,
                         out_is_f32, x_a16, w_a16, s_a8,
-                     blockIdx.x * 64u, blockIdx.y * 16u, s_w, s_s);
+                     blockIdx.x * (64u / kSk), blockIdx.y * 16u, sh);
 }
 
 // Variant B: BN = 16 with K_WAVES = 4 Split-K (128 threads/block) for small N (<= 4096, e.g. q/k/v/gate).
 // Deterministic fixed 4-way tree reduction -> 0-ULP rows-exact across all M >= 1!
-union MgSharedSk4 {
-    struct {
-        alignas(16) uint4 s_w[4][16][4];
-        alignas(8)  uint2 s_s[4][16];
-    } q;
-    alignas(16) float s_red[4][16][16];
-};
-
 __device__ __forceinline__ void mg_gemv_sk4_tile(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ block_scale, float weight_scale_2,
@@ -586,7 +604,7 @@ __global__ __launch_bounds__(128) void mg_nvfp4_wmma_bm16_sk4_kernel(
 // (a) One dispatch for several GEMVs that read the same activation (q + gate + k + v). Block ranges along
 //     blockIdx.x select the matrix; each block then runs the SAME tile function as the single-matrix kernel,
 //     so every output column has the identical instruction sequence (0-bit vs unfused).
-// (b) gate + up + SwiGLU in one BN=64 tile.
+// (b) gate + up + SwiGLU in one BN=64 (or BN=32, SK=2) tile.
 // (c) P2P AllReduce (optional) + residual RMSNorm + next RMSNorm (optional), one workgroup per token row.
 
 struct MgGemvSeg {
@@ -612,11 +630,10 @@ struct MgGemvSeg {
 __global__ __launch_bounds__(128) void mg_nvfp4_gemv_multi_n64_kernel(
     const uint16_t* __restrict__ x, MgGemvSeg s0, MgGemvSeg s1, MgGemvSeg s2, MgGemvSeg s3,
     uint32_t rows_m, uint32_t in_k, bool x_a16) {
-    alignas(16) __shared__ uint4 s_w[4][16][4];
-    alignas(8)  __shared__ uint2 s_s[4][16];
+    __shared__ MgSharedSk4 sh;
     MG_W7_PICK_SEG(blockIdx.x);
-    mg_gemv_n64_tile(x, seg.w, seg.s, seg.ws2, seg.out, rows_m, seg.out_n, in_k, false, x_a16, seg.w_a16, seg.s_a8,
-                     (blockIdx.x - gx_begin) * 64u, blockIdx.y * 16u, s_w, s_s);
+    mg_gemv_n64_tile<1u>(x, seg.w, seg.s, seg.ws2, seg.out, rows_m, seg.out_n, in_k, false, x_a16, seg.w_a16, seg.s_a8,
+                     (blockIdx.x - gx_begin) * 64u, blockIdx.y * 16u, sh);
 }
 
 __global__ __launch_bounds__(128) void mg_nvfp4_gemv_multi_sk4_kernel(
@@ -629,20 +646,31 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gemv_multi_sk4_kernel(
 }
 #undef MG_W7_PICK_SEG
 
-// Same staging, decode and WMMA order as `mg_gemv_n64_tile`, with two accumulators. The epilogue repeats the
+union MgSharedGateUp {
+    struct {
+        alignas(16) uint4 s_w[2][4][16][4];
+        alignas(8)  uint2 s_s[2][4][16];
+    } q;
+    alignas(16) float s_red[2][4][16][16];   // kSk = 2 only
+};
+
+// Same staging, decode, WMMA and K-split order as `mg_gemv_n64_tile<kSk>`, with two accumulators. The epilogue repeats the
 // unfused BF16 round trip: round gate and up to BF16, then SiLU(gate) * up, then round.
+template <uint32_t kSk>
 __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ gw, const uint8_t* __restrict__ gs,
     const uint8_t* __restrict__ uw, const uint8_t* __restrict__ us, float gws2, float uws2,
     uint16_t* __restrict__ out, uint32_t rows_m, uint32_t out_n, uint32_t in_k,
     bool x_a16, bool gw_a16, bool uw_a16, bool gs_a8, bool us_a8) {
-    const uint32_t col_blk = blockIdx.x * 64u;
+    static_assert(kSk == 1u || kSk == 2u);
+    const uint32_t col_blk = blockIdx.x * (64u / kSk);
     const uint32_t m0      = blockIdx.y * 16u;
     if (col_blk >= out_n || m0 >= rows_m) return;
     const uint32_t m_valid = (rows_m - m0 < 16u) ? (rows_m - m0) : 16u;
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t wave  = tid >> 5;
+    const uint32_t kw    = wave % kSk;
     const uint32_t lane  = tid & 31u;
     const uint32_t h_hlf = lane >> 4;
     const uint32_t l_idx = lane & 15u;
@@ -656,10 +684,9 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
     const bool      mr_ok     = (l_idx < m_valid);
     const uint16_t* x_row_ptr = x + static_cast<size_t>(m0 + (mr_ok ? l_idx : 0u)) * in_k;
 
-    alignas(16) __shared__ uint4 s_w[2][4][16][4];
-    alignas(8)  __shared__ uint2 s_s[2][4][16];
+    __shared__ MgSharedGateUp sh;
 
-    const uint32_t w_base = col_blk + wave * 16u;
+    const uint32_t w_base = col_blk + (wave / kSk) * 16u;
     const uint32_t r0_cl  = (w_base + sub_r < out_n) ? (w_base + sub_r) : (out_n - 1u);
     const uint32_t r1_cl  = (w_base + 8u + sub_r < out_n) ? (w_base + 8u + sub_r) : (out_n - 1u);
     const uint32_t sr_cl  = (w_base + l_idx < out_n) ? (w_base + l_idx) : (out_n - 1u);
@@ -667,7 +694,7 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
     mg_v8f32 accg = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     mg_v8f32 accu = mg_v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (uint32_t k_blk = 0u; k_blk < in_k; k_blk += 128u) {
+    for (uint32_t k_blk = kw * 128u; k_blk < in_k; k_blk += kSk * 128u) {
         const uint32_t kwc = k_blk + sub_c * 32u;
 #pragma unroll
         for (uint32_t g = 0u; g < 2u; ++g) {
@@ -685,19 +712,19 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
                 v0 = make_uint4(lo0.x, lo0.y, 0u, 0u);
                 v1 = make_uint4(lo1.x, lo1.y, 0u, 0u);
             }
-            s_w[g][wave][sub_r][sub_c ^ ((sub_r >> 1) & 3u)]             = v0;
-            s_w[g][wave][8u + sub_r][sub_c ^ (((8u + sub_r) >> 1) & 3u)] = v1;
+            sh.q.s_w[g][wave][sub_r][sub_c ^ ((sub_r >> 1) & 3u)]             = v0;
+            sh.q.s_w[g][wave][8u + sub_r][sub_c ^ (((8u + sub_r) >> 1) & 3u)] = v1;
             if (lane < 16u) {
                 const uint8_t* sr = (g == 0u ? gs : us) + static_cast<uint64_t>(sr_cl) * nb16;
-                s_s[g][wave][lane] = mg_load_s_k128_u2(sr, nb16, k_blk, g == 0u ? gs_a8 : us_a8);
+                sh.q.s_s[g][wave][lane] = mg_load_s_k128_u2(sr, nb16, k_blk, g == 0u ? gs_a8 : us_a8);
             }
         }
 #if defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_wave_barrier();
 #endif
 
-        const uint2 sc8g = s_s[0][wave][l_idx];
-        const uint2 sc8u = s_s[1][wave][l_idx];
+        const uint2 sc8g = sh.q.s_s[0][wave][l_idx];
+        const uint2 sc8u = sh.q.s_s[1][wave][l_idx];
         #pragma unroll
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t k0 = k_blk + sub * 64u;
@@ -713,8 +740,8 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 const uint32_t  c_w = (sub * 2u + (ks >> 1)) ^ w_rsh;
-                const uint32_t* gp  = reinterpret_cast<const uint32_t*>(&s_w[0][wave][l_idx][c_w]);
-                const uint32_t* up  = reinterpret_cast<const uint32_t*>(&s_w[1][wave][l_idx][c_w]);
+                const uint32_t* gp  = reinterpret_cast<const uint32_t*>(&sh.q.s_w[0][wave][l_idx][c_w]);
+                const uint32_t* up  = reinterpret_cast<const uint32_t*>(&sh.q.s_w[1][wave][l_idx][c_w]);
                 const mg_v8bf16 wfg = mg_u4_to_v8bf16(mg_wmma_nv_decode8_to_u4_bf16(gp[(ks & 1u) * 2u + h_hlf], scg[ks]));
                 const mg_v8bf16 wfu = mg_u4_to_v8bf16(mg_wmma_nv_decode8_to_u4_bf16(up[(ks & 1u) * 2u + h_hlf], scu[ks]));
                 const uint32_t  kc  = k0 + ks * 16u + h_hlf * 8u;
@@ -727,6 +754,22 @@ __global__ __launch_bounds__(128) void mg_nvfp4_gate_up_swiglu_kernel(
         }
     }
 
+    if constexpr (kSk == 2u) {
+        mg_lds_barrier();
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            sh.s_red[0][wave][l_idx][h_hlf * 8u + j] = accg[j];
+            sh.s_red[1][wave][l_idx][h_hlf * 8u + j] = accu[j];
+        }
+        mg_lds_barrier();
+        if (kw != 0u) return;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t col = h_hlf * 8u + j;
+            accg[j] = sh.s_red[0][wave][l_idx][col] + sh.s_red[0][wave + 1u][l_idx][col];
+            accu[j] = sh.s_red[1][wave][l_idx][col] + sh.s_red[1][wave + 1u][l_idx][col];
+        }
+    }
     if (mr_ok) {
         float vals[8];
         #pragma unroll
@@ -1492,7 +1535,8 @@ Status launch_mg_nvfp4_gemv(HipStream& stream, DeviceView x_bf16, DeviceView wei
     // Hardware gfx1201 BF16 WMMA NVFP4 W4A16 path: 0-ULP rows-exact across ALL rows_m (M=1 == M=2..N)!
     // Split-K choice depends ONLY on weight dimensions (out_n, in_k), never on rows_m.
     const uint32_t gy = (rows_m + 15u) / 16u;
-    if (mg_w7_gemv_uses_splitk(out_n, in_k)) {
+    const uint32_t split_k = mg_w7_gemv_split_k(out_n, in_k);
+    if (split_k == 4u) {
         const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 15u) / 16u, gy, 128u);
         hipLaunchKernelGGL(mg_nvfp4_wmma_bm16_sk4_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
                            static_cast<const uint16_t*>(x_bf16.dev_ptr),
@@ -1502,13 +1546,18 @@ Status launch_mg_nvfp4_gemv(HipStream& stream, DeviceView x_bf16, DeviceView wei
                            out_is_f32, x_a16, w_a16, s_a8);
         return hip_check_launch("mg_nvfp4_wmma_bm16_sk4_kernel");
     }
-    const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + 63u) / 64u, gy, 128u);
-    hipLaunchKernelGGL(mg_nvfp4_wmma_bm16_n64_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
-                       static_cast<const uint16_t*>(x_bf16.dev_ptr),
-                       static_cast<const uint8_t*>(weight_u8.dev_ptr),
-                       static_cast<const uint8_t*>(block_scale_f8.dev_ptr),
-                       weight_scale_2, out_buf.dev_ptr, rows_m, out_n, in_k,
-                       out_is_f32, x_a16, w_a16, s_a8);
+    auto launch_n64 = [&]<uint32_t kSk>() {
+        constexpr uint32_t kBn = 64u / kSk;
+        const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + kBn - 1u) / kBn, gy, 128u);
+        hipLaunchKernelGGL(mg_nvfp4_wmma_bm16_n64_kernel<kSk>, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
+                           static_cast<const uint16_t*>(x_bf16.dev_ptr),
+                           static_cast<const uint8_t*>(weight_u8.dev_ptr),
+                           static_cast<const uint8_t*>(block_scale_f8.dev_ptr),
+                           weight_scale_2, out_buf.dev_ptr, rows_m, out_n, in_k,
+                           out_is_f32, x_a16, w_a16, s_a8);
+    };
+    if (split_k == 2u) launch_n64.template operator()<2u>();
+    else               launch_n64.template operator()<1u>();
     return hip_check_launch("mg_nvfp4_wmma_bm16_n64_kernel");
 }
 
@@ -1846,11 +1895,17 @@ Status launch_mg_nvfp4_gemv_multi(HipStream& stream, DeviceView x_bf16, std::spa
     const bool     x_a16 = aligned_to(x_bf16.dev_ptr, 16u) && ((in_k & 7u) == 0u);
     const uint32_t gy    = (rows_m + 15u) / 16u;
 
+    // SK=2 shapes (wide MLP projections) have no multi-target kernel; the single-target launcher gives the same bits.
+    for (const auto& t : targets) {
+        if (mg_w7_gemv_split_k(t.out_n, in_k) != 2u) continue;
+        MG_W7_TRY(launch_mg_nvfp4_gemv(stream, x_bf16, t.weight_u8, t.block_scale_f8, t.weight_scale_2, t.out_bf16, rows_m,
+                                       t.out_n, in_k, /*out_is_f32=*/false));
+    }
     for (bool splitk : {true, false}) {
         MgGemvSeg seg[kMgW7MaxGemvTargets]{};
         uint32_t  n = 0u, gx = 0u;
         for (const auto& t : targets) {
-            if (mg_w7_gemv_uses_splitk(t.out_n, in_k) != splitk) continue;
+            if (mg_w7_gemv_split_k(t.out_n, in_k) != (splitk ? 4u : 1u)) continue;
             const uint32_t bn = splitk ? 16u : 64u;
             gx += (t.out_n + bn - 1u) / bn;
             seg[n++] = MgGemvSeg{static_cast<const uint8_t*>(t.weight_u8.dev_ptr),
@@ -1892,18 +1947,23 @@ Status launch_mg_nvfp4_gate_up_swiglu(HipStream& stream, DeviceView x_bf16, cons
     const bool     k32 = (in_k & 31u) == 0u;
     const bool     k8  = ((in_k >> 4) & 7u) == 0u;
     const uint32_t gy  = (rows_m + 15u) / 16u;
-    const uint32_t gx  = kernels::avoid_2048_wave_stall((out_n + 63u) / 64u, gy, 128u);
-    hipLaunchKernelGGL(mg_nvfp4_gate_up_swiglu_kernel, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
-                       static_cast<const uint16_t*>(x_bf16.dev_ptr),
-                       static_cast<const uint8_t*>(gate.weight_u8.dev_ptr),
-                       static_cast<const uint8_t*>(gate.block_scale_f8.dev_ptr),
-                       static_cast<const uint8_t*>(up.weight_u8.dev_ptr),
-                       static_cast<const uint8_t*>(up.block_scale_f8.dev_ptr),
-                       gate.weight_scale_2, up.weight_scale_2, static_cast<uint16_t*>(out_bf16.dev_ptr),
-                       rows_m, out_n, in_k,
-                       aligned_to(x_bf16.dev_ptr, 16u) && ((in_k & 7u) == 0u),
-                       aligned_to(gate.weight_u8.dev_ptr, 16u) && k32, aligned_to(up.weight_u8.dev_ptr, 16u) && k32,
-                       aligned_to(gate.block_scale_f8.dev_ptr, 8u) && k8, aligned_to(up.block_scale_f8.dev_ptr, 8u) && k8);
+    auto launch = [&]<uint32_t kSk>() {
+        constexpr uint32_t kBn = 64u / kSk;
+        const uint32_t gx = kernels::avoid_2048_wave_stall((out_n + kBn - 1u) / kBn, gy, 128u);
+        hipLaunchKernelGGL(mg_nvfp4_gate_up_swiglu_kernel<kSk>, dim3(gx, gy), dim3(128u), 0, raw_stream(stream),
+                           static_cast<const uint16_t*>(x_bf16.dev_ptr),
+                           static_cast<const uint8_t*>(gate.weight_u8.dev_ptr),
+                           static_cast<const uint8_t*>(gate.block_scale_f8.dev_ptr),
+                           static_cast<const uint8_t*>(up.weight_u8.dev_ptr),
+                           static_cast<const uint8_t*>(up.block_scale_f8.dev_ptr),
+                           gate.weight_scale_2, up.weight_scale_2, static_cast<uint16_t*>(out_bf16.dev_ptr),
+                           rows_m, out_n, in_k,
+                           aligned_to(x_bf16.dev_ptr, 16u) && ((in_k & 7u) == 0u),
+                           aligned_to(gate.weight_u8.dev_ptr, 16u) && k32, aligned_to(up.weight_u8.dev_ptr, 16u) && k32,
+                           aligned_to(gate.block_scale_f8.dev_ptr, 8u) && k8, aligned_to(up.block_scale_f8.dev_ptr, 8u) && k8);
+    };
+    if (mg_w7_gemv_split_k(out_n, in_k) == 2u) launch.template operator()<2u>();
+    else                                       launch.template operator()<1u>();
     return hip_check_launch("mg_nvfp4_gate_up_swiglu_kernel");
 }
 

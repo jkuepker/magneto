@@ -716,6 +716,52 @@ void test_w12_packed_prefill_planner() {
     }
 }
 
+// =========================================================================================================
+// 4. [C2R2] Pack only when the two oldest candidates fit
+// =========================================================================================================
+void test_c2r2_pack_fit() {
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+        ScopedEnv e("MAGNETO_NO_NC_C2R2_PACK_FIT", v);
+        CHECK(nc_c2r2_pack_fit_enabled() == !(v != nullptr && std::string_view(v) == "1"));
+    }
+    auto cand = [](uint32_t slot, uint32_t len, uint32_t pos = 0u, uint32_t sys = 0u) {
+        return NcPrefillCandidate{slot, uint64_t(slot), len, pos, sys};
+    };
+    CHECK(nc_w12_pack_fits(cand(0, 1024), cand(1, 1024), 4096u, 16u));
+    CHECK(nc_w12_pack_fits(cand(0, 2048), cand(1, 2048), 4096u, 16u));
+    CHECK(!nc_w12_pack_fits(cand(0, 2048), cand(1, 2049), 4096u, 16u));
+    CHECK(!nc_w12_pack_fits(cand(0, 2048), cand(1, 2049), 8192u, 16u));    // 4096 hard cap
+    CHECK(!nc_w12_pack_fits(cand(0, 1024), cand(1, 1024), 1024u, 16u));    // busy chunk
+    CHECK(!nc_w12_pack_fits(cand(0, 1024), cand(1, 1024), 4096u, 1u));     // one logits row
+    CHECK(!nc_w12_pack_fits(cand(0, 10, 10), cand(1, 10), 4096u, 16u));    // nothing left to prefill
+    CHECK(nc_w12_pack_fits(cand(0, 9000, 8900), cand(1, 9000, 8000), 4096u, 16u));   // warm tails
+    CHECK(nc_w12_pack_fits(cand(0, 9000, 0, 1200), cand(1, 1000), 4096u, 1u));       // system segment: no logits row
+    CHECK(!nc_w12_pack_fits(cand(0, UINT32_MAX), cand(1, UINT32_MAX), UINT32_MAX, 16u));   // no 32-bit wrap
+    for (uint32_t L = 4097u; L <= 4224u; ++L) CHECK(!nc_w12_pack_fits(cand(0, L), cand(1, L), 4096u, 16u));
+
+    // Property: the predicate is true exactly when the packed planner completes both oldest segments in one step.
+    XorShift64 rng(0xC2A2F17ULL);
+    uint32_t   yes = 0u, no = 0u;
+    for (uint32_t trial = 0; trial < 20000u; ++trial) {
+        NcPrefillCandidate c[2];
+        for (uint32_t i = 0; i < 2u; ++i) {
+            const uint32_t len = 1u + rng.next_u32() % 5000u;
+            const uint32_t pos = (rng.next_u32() % 3u == 0u) ? rng.next_u32() % len : 0u;
+            const uint32_t sys = (rng.next_u32() % 3u == 0u) ? rng.next_u32() % len : 0u;
+            c[i]               = cand(i, len, pos, sys);
+        }
+        const uint32_t budget = 1u + rng.next_u32() % 6000u;
+        const uint32_t rows   = 1u + rng.next_u32() % 3u;
+        const bool     fits   = nc_w12_pack_fits(c[0], c[1], budget, rows);
+        const auto     plan   = nc_plan_packed_prefill(c, budget, rows, 16u, true);
+        const bool     both   = plan.size() == 2u && plan[0].n == nc_w12_prefill_segment(c[0]) &&
+                          plan[1].n == nc_w12_prefill_segment(c[1]);
+        CHECK(fits == both);
+        (fits ? yes : no) += 1u;
+    }
+    CHECK(yes > 1000u && no > 1000u);
+}
+
 } // namespace
 
 int main() {
@@ -729,6 +775,7 @@ int main() {
     test_w12_async_ssd_randomized_property(root);
     test_w12_ragged_graph_keys_and_cache();
     test_w12_packed_prefill_planner();
+    test_c2r2_pack_fit();
 
     fs::remove_all(root, ec);
     if (g_fail != 0) {

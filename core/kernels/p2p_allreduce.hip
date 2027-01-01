@@ -7188,7 +7188,9 @@ __global__ __launch_bounds__(kSfThreads) void k_p2p_sf_wait_reduce(P2PSfWaitRedu
         for (uint64_t v = beg + tid; v < end; v += blockDim.x) {
             float a[8], c[8], y[8];
             load_f32<false, 8u>(p.local_in, v, a);
-            if constexpr (kWireBf16) {
+            // BF16 output: round the local half like the peer's, so both ranks of an AllReduce get identical bits.
+            // F32 output (row-disjoint reduce-scatter only): keep it exact; rounding it would only add error to `y`.
+            if constexpr (kWireBf16 && kOutBf16) {
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) a[j] = bf16_bits_to_f32(f32_to_bf16_bits_rne(a[j]));
             }

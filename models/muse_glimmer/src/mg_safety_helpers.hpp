@@ -27,8 +27,8 @@ inline float mg_finite_or_ninf(float v) noexcept {
     return std::isfinite(v) ? v : -std::numeric_limits<float>::infinity();
 }
 
-// Clamps MuseGlimmerEngine max_slots to 1u while run_job serializes slot 0 (reclaiming 3x unused
-// KV/workspace VRAM) unless multi-slot execution is explicitly active.
+// MuseGlimmerEngine slots: 1 (no unused KV VRAM) unless multi-slot serving is active ([C2R2]: TP=2, head_dim 128),
+// then the requested count clamped to 1..4. The graph lowers it further when the KV caches do not fit.
 inline constexpr uint32_t mg_effective_max_slots(uint32_t requested_max_num_seqs,
                                                  bool multi_slot_active = false) noexcept {
     if (!multi_slot_active) return 1u;
