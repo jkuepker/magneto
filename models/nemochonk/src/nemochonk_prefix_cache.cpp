@@ -487,6 +487,7 @@ bool NemoChonkPrefixCache::cancel_queued_ssd_job_locked(const Hash256& key) noex
             ++it;
         }
     }
+    if (ssd_queue_.empty() && !ssd_in_flight_) ssd_done_cv_.notify_all();
     return removed;
 }
 

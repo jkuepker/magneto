@@ -67,6 +67,8 @@ struct PrometheusSnapshot {
     uint64_t vram_total_bytes         = 0; // magneto_vram_total_bytes
     uint64_t hip_graph_hits_total     = 0; // magneto_hip_graph_hits_total
     uint64_t hip_graph_misses_total   = 0; // magneto_hip_graph_misses_total
+    uint64_t hip_graph_eager_ineligible_total = 0; // magneto_hip_graph_eager_ineligible_total
+    uint64_t mtp_graph_eager_ineligible_total = 0; // magneto_mtp_graph_eager_ineligible_total
     double   gpu_step_seconds_sum     = 0.0; // magneto_gpu_step_seconds_sum
     uint64_t gpu_step_count           = 0; // magneto_gpu_step_seconds_count
     std::string model_arch;                // magneto_model_arch{arch="inkling2"|"qwen4"} 1

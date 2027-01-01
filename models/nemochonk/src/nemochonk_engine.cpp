@@ -489,6 +489,8 @@ public:
         s.tp_size                 = graph_ ? graph_->tp() : 1u;
         s.hip_graph_hits_total    = graph_hits_.load(std::memory_order_relaxed);
         s.hip_graph_misses_total  = graph_misses_.load(std::memory_order_relaxed);
+        s.hip_graph_eager_ineligible_total = graph_eager_ineligible_.load(std::memory_order_relaxed);
+        s.mtp_graph_eager_ineligible_total = mtp_eager_ineligible_.load(std::memory_order_relaxed);
         if (graph_) {
             HipMemInfo mi{};
             if (graph_->device(0).mem_info(&mi).ok()) {
@@ -874,8 +876,7 @@ private:
         if (!graph_) return;
         const NemoChonkGraphMetrics gm = graph_->metrics();
         graph_hits_.store(gm.hip_graph_hits, std::memory_order_relaxed);
-        graph_misses_.store(gm.hip_graph_misses + gm.steps_eager_ineligible + gm.mtp_eager_ineligible,
-                            std::memory_order_relaxed);
+        graph_misses_.store(gm.hip_graph_misses, std::memory_order_relaxed);
         graph_eager_ineligible_.store(gm.steps_eager_ineligible, std::memory_order_relaxed);
         mtp_eager_ineligible_.store(gm.mtp_eager_ineligible, std::memory_order_relaxed);
     }

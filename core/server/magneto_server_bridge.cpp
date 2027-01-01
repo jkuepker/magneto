@@ -102,6 +102,12 @@ armature::PrometheusSnapshot to_armature_metrics(const PrometheusSnapshot& s) {
                            s.hip_graph_hits_total));
     x.push_back(u64_metric("hip_graph_misses_total", "counter", "Total HIP Graph capture/replay misses.",
                            s.hip_graph_misses_total));
+    x.push_back(u64_metric("hip_graph_eager_ineligible_total", "counter",
+                           "Total trunk steps that ran eagerly (ineligible for HIP Graph capture).",
+                           s.hip_graph_eager_ineligible_total));
+    x.push_back(u64_metric("mtp_graph_eager_ineligible_total", "counter",
+                           "Total MTP steps that ran eagerly (ineligible for HIP Graph capture).",
+                           s.mtp_graph_eager_ineligible_total));
     x.push_back(f64_metric("gpu_step_seconds_sum", "counter", "Cumulative GPU execution step seconds.",
                            s.gpu_step_seconds_sum));
     x.push_back(u64_metric("gpu_step_seconds_count", "counter", "Total GPU execution steps completed.",
