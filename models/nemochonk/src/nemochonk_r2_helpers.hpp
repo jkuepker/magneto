@@ -32,10 +32,14 @@ inline bool nc_r2_deep_morph_enabled() noexcept { return !detail::w12_env_true("
 inline bool nc_r2_pf_overlap_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R2_PF_OVERLAP", false); }
 inline bool nc_profile_enabled() noexcept { return detail::w12_env_true("MAGNETO_NC_PROFILE", false); }
 
-// Round 3 env switches (read once at init; default ON, rolled back individually).
+// Round 3 env switches (read once at init; prefill M1/M2/M3 default ON, catch-up pricing opt-in default OFF
+// after R3 paired A/B #21570 showed over-penalizing c=1 deep MorphSpec accept_len).
 inline bool nc_r3_gdp_concat_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_GDP_CONCAT", false); }
 inline bool nc_r3_shared_ar_ovl_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_SHARED_AR_OVL", false); }
-inline bool nc_r3_catchup_price_enabled() noexcept { return !detail::w12_env_true("MAGNETO_NO_NC_R3_CATCHUP_PRICE", false); }
+inline bool nc_r3_catchup_price_enabled() noexcept {
+    return detail::w12_env_true("MAGNETO_NC_R3_CATCHUP_PRICE", false) &&
+           !detail::w12_env_true("MAGNETO_NO_NC_R3_CATCHUP_PRICE", false);
+}
 
 // =========================================================================================================
 // 2. Step cost model

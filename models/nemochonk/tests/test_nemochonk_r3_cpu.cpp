@@ -284,7 +284,23 @@ void test_r3_env_switches() {
 
     check_no_env("MAGNETO_NO_NC_R3_GDP_CONCAT", &nc_r3_gdp_concat_enabled);
     check_no_env("MAGNETO_NO_NC_R3_SHARED_AR_OVL", &nc_r3_shared_ar_ovl_enabled);
-    check_no_env("MAGNETO_NO_NC_R3_CATCHUP_PRICE", &nc_r3_catchup_price_enabled);
+    // Catch-up pricing is opt-in default OFF (`MAGNETO_NC_R3_CATCHUP_PRICE=1`, overridden by `MAGNETO_NO_*`).
+    {
+        const char* o1 = std::getenv("MAGNETO_NC_R3_CATCHUP_PRICE");
+        const char* o2 = std::getenv("MAGNETO_NO_NC_R3_CATCHUP_PRICE");
+        std::string s1 = o1 ? o1 : "", s2 = o2 ? o2 : "";
+        ::unsetenv("MAGNETO_NC_R3_CATCHUP_PRICE");
+        ::unsetenv("MAGNETO_NO_NC_R3_CATCHUP_PRICE");
+        CHECK(nc_r3_catchup_price_enabled() == false);
+        ::setenv("MAGNETO_NC_R3_CATCHUP_PRICE", "1", 1);
+        CHECK(nc_r3_catchup_price_enabled() == true);
+        ::setenv("MAGNETO_NO_NC_R3_CATCHUP_PRICE", "1", 1);
+        CHECK(nc_r3_catchup_price_enabled() == false);
+        if (o1) ::setenv("MAGNETO_NC_R3_CATCHUP_PRICE", s1.c_str(), 1);
+        else ::unsetenv("MAGNETO_NC_R3_CATCHUP_PRICE");
+        if (o2) ::setenv("MAGNETO_NO_NC_R3_CATCHUP_PRICE", s2.c_str(), 1);
+        else ::unsetenv("MAGNETO_NO_NC_R3_CATCHUP_PRICE");
+    }
 
     // Kernel-level rollback hooks are latched once on first call in HIP builds; verify default ON + test overrides.
     nc_set_r3_mqa_hg16_override_for_test(-1);
