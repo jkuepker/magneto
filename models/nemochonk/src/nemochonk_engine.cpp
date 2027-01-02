@@ -41,6 +41,7 @@
 #include "nemochonk_r4_helpers.hpp"
 #include "nemochonk_r5_helpers.hpp"
 #include "nemochonk_deliver_helpers.hpp"
+#include "nemochonk_kv_admission.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
@@ -723,9 +724,38 @@ private:
         }
     }
 
+    bool kv_headroom_for(const GenerationRequest& next) const {
+        const NemoChonkStatePool& pool = graph_->state_pool();
+        const uint32_t            active = active_.load(std::memory_order_relaxed);
+        if (active == 0u) return true;
+        const NemoChonkStateMetrics sm = pool.metrics();
+        uint64_t                    owed = 0u;
+        for (const Seq& s : seqs_) {
+            if (s.active && s.prefilling) {
+                owed += nc_pages_owed(s.m.prompt_tokens, pool.seq_len(s.slot), sm.page_tokens);
+            }
+        }
+        return nc_admit_fits(active, sm.free_pages, owed, uint32_t(next.prompt_tokens.size()), next.sampling.max_tokens,
+                             sm.page_tokens);
+    }
+
+    // Fails one slot and returns its draft lease; the rest of the batch carries on.
+    void fail_slot(Seq& s, const Status& st) {
+        clear_drafts(s);
+        graph_->state_pool().release_spec(s.slot);
+        finish_seq(s, FinishReason::Error, nullptr, 0u, st.message);
+    }
+
+    // The MTP head writes up to `spec_k_` rows past the committed length: a slot without those pages skips drafting.
+    bool mtp_rows_fit(const Seq& s, uint32_t committed_len) {
+        const uint32_t target = std::min<uint32_t>(committed_len + spec_k_, cfg_.max_model_len);
+        return graph_->state_pool().ensure_capacity(s.slot, target).ok();
+    }
+
     void admit_locked(std::deque<PendingRequest>* admitted) {
         NemoChonkStatePool& pool = graph_->state_pool();
         while (!queue_.empty()) {
+            if (!kv_headroom_for(queue_.front().req)) break;  // FIFO: the head waits for pages, nothing overtakes it
             uint32_t slot = 0;
             if (!pool.acquire_any_slot(&slot).ok()) break;
             admitted->push_back(std::move(queue_.front()));
@@ -1474,6 +1504,7 @@ private:
         const uint32_t row_cap = graph_->logits_rows_capacity();
         for (Seq& s : seqs_) {
             if (s.active && cancelled(s)) finish_seq(s, FinishReason::Cancelled, nullptr, 0u, "");
+            if (s.active && s.req.sampling.max_tokens == 0u) finish_seq(s, FinishReason::Length, nullptr, 0u, "");
         }
 
         // ---- 1. decode / verify ----
@@ -1497,6 +1528,17 @@ private:
                 R                  = std::min<uint32_t>(R, cfg_.max_model_len > len ? cfg_.max_model_len - len : 1u);
                 R                  = nc_clamp_verify_rows(R, s.completion, s.req.sampling.max_tokens);
                 if (used + R > budget || rows + R > row_cap) continue;
+                Status         why;
+                const uint32_t granted = nc_reserve_rows(graph_->state_pool(), s.slot, len, R, &why);
+                if (granted == 0u) {
+                    fail_slot(s, why);
+                    continue;
+                }
+                if (granted < R) {
+                    clear_drafts(s);
+                    graph_->state_pool().release_spec(s.slot);
+                    R = granted;
+                }
                 s.vin[0] = s.anchor;
                 NcSeqInput q;
                 q.slot        = s.slot;
@@ -1658,7 +1700,7 @@ private:
                     if (s.recycler) s.recycler->ingest(g.data(), a);
                     for (uint32_t j = 0; j < a; ++j) s.think.observe(g[j]);
                     for (uint32_t j = 0; j < a && s.active; ++j) accept_token(s, g[j], base[i] + j + 1u);
-                    if (s.active && spec_active(s)) {
+                    if (s.active && spec_active(s) && mtp_rows_fit(s, base[i] + a)) {
                         MtpJob job;
                         job.s       = &s;
                         job.pos0    = base[i];
@@ -1749,6 +1791,15 @@ private:
         const std::vector<NcPrefillSlice> slices =
             nc_plan_packed_prefill(cands, pf_budget, row_cap, kNcMaxBatchSeqs, pack_now);
         if (slices.empty()) return Status::Ok();
+        bool dropped = false;
+        for (const NcPrefillSlice& sl : slices) {
+            Status why;
+            if (nc_reserve_rows(graph_->state_pool(), sl.slot, sl.pos + sl.n - 1u, 1u, &why) == 0u) {
+                fail_slot(seqs_[sl.slot], why);
+                dropped = true;
+            }
+        }
+        if (dropped) return Status::Ok();
 
         std::vector<NcSeqInput> in(slices.size());
         std::vector<Seq*>       who(slices.size(), nullptr);
@@ -1793,7 +1844,7 @@ private:
             for (size_t i = 0; i < slices.size(); ++i) {
                 const NcPrefillSlice& sl = slices[i];
                 Seq*                  pf = who[i];
-                if (!pf->active || !spec_active(*pf)) continue;
+                if (!pf->active || !spec_active(*pf) || !mtp_rows_fit(*pf, sl.pos + sl.n)) continue;
                 const uint32_t L = uint32_t(pf->req.prompt_tokens.size());
                 MtpJob         job;
                 job.s       = pf;

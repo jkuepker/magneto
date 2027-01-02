@@ -21,6 +21,7 @@
 
 // Inkling-default geometry constants (kHeadDim, kKVDim, kSConvHistory, ...) live in `magneto::k_attn`.
 #include "attn_launchers.hpp"
+#include "hd_math.hpp"
 
 namespace magneto::k_attn {
 
@@ -572,13 +573,15 @@ __device__ __forceinline__ void quant_store_q8(float4 v,
                                                uint32_t lane,
                                                int8_t* q_out,
                                                __half* s_out) {
+    v = make_float4(hd::kv_sanitize_lane(v.x), hd::kv_sanitize_lane(v.y),
+                    hd::kv_sanitize_lane(v.z), hd::kv_sanitize_lane(v.w));
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
     if (block_sz == 32u) {
         amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
     }
-    const __half hs = __float2half_rn(amax / 127.0f);
+    const __half hs = __float2half_rn(hd::kv_block_scale(amax, 127.0f));
     const float fs  = __half2float(hs);
     const float inv = (fs > 0.0f) ? (1.0f / fs) : 0.0f;
     char4 q4;
@@ -635,11 +638,13 @@ __device__ __forceinline__ void quant_store_v_q4(float4 v,
                                                  uint32_t lane,
                                                  uint8_t* q_out,
                                                  __half* s_out) {
+    v = make_float4(hd::kv_sanitize_lane(v.x), hd::kv_sanitize_lane(v.y),
+                    hd::kv_sanitize_lane(v.z), hd::kv_sanitize_lane(v.w));
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    const __half hs = __float2half_rn(amax / 7.0f);
+    const __half hs = __float2half_rn(hd::kv_block_scale(amax, 7.0f));
     const float fs  = __half2float(hs);
     const float inv = (fs > 0.0f) ? (1.0f / fs) : 0.0f;
     const int n0 = static_cast<int>(fminf(fmaxf(rintf(v.x * inv), -8.0f), 7.0f)) + 8;

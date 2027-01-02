@@ -636,6 +636,113 @@ Status upload_moe_plan(const FitqFile& ff,
     return Status::Ok();
 }
 
+// Exact kind / dtype / shape contract for every non-expert tensor the loader consumes. The container parser already
+// ties each part's byte length to its record's shape and dtype, so a record that passes here can neither be over-read
+// on the host (transposes, `D^-0.5` scaling) nor under-sized in VRAM (kernels index the architectural extents).
+// MoE experts are shape-checked by `plan_moe_group`.
+void validate_fitq_tensor_shapes(const FitqFile& ff, const DynamoModelDims& d, bool peer_only) {
+    const uint64_t D    = d.hidden_size;
+    const uint64_t KV   = static_cast<uint64_t>(d.num_kv_heads) * d.head_dim;
+    const uint64_t Q    = static_cast<uint64_t>(d.num_q_heads) * d.head_dim;
+    const uint64_t R    = static_cast<uint64_t>(d.num_q_heads) * d.d_rel;
+    const uint64_t taps = static_cast<uint64_t>(d.num_kv_heads) * d.sconv_kernel;
+
+    const auto fail = [](const std::string& name, const char* what) {
+        throw std::runtime_error("FITQ tensor '" + name + "': unexpected " + what);
+    };
+    const auto exact = [&](const std::string& name, FitqExactDType dtype) -> const FitqTensorRecord& {
+        const FitqTensorRecord& rec = ff.require_tensor(name, true);
+        if (rec.kind != FitqStorageKind::Exact) fail(name, "kind");
+        if (rec.exact_dtype != dtype) fail(name, "dtype");
+        return rec;
+    };
+    const auto numel = [](const FitqTensorRecord& rec) {
+        uint64_t n = 1ULL;
+        for (const uint64_t x : rec.shape) n *= x; // overflow already rejected by the parser
+        return n;
+    };
+    const auto vec = [&](const std::string& name, FitqExactDType dtype, uint64_t elems) {
+        if (numel(exact(name, dtype)) != elems) fail(name, "element count");
+    };
+    const auto mat = [&](const std::string& name, uint64_t rows, uint64_t cols) {
+        const auto& rec = exact(name, FitqExactDType::BF16);
+        if (rec.shape != std::vector<uint64_t>{rows, cols}) fail(name, "shape");
+    };
+    // Depthwise conv taps: `[C, 1, 4]` or `[C, 4]`.
+    const auto sconv = [&](const std::string& name, uint64_t channels) {
+        const auto& rec = exact(name, FitqExactDType::BF16);
+        if (rec.shape.size() < 2u || rec.shape.front() != channels || rec.shape.back() != d.sconv_kernel ||
+            numel(rec) != channels * d.sconv_kernel) {
+            fail(name, "shape");
+        }
+    };
+    const auto dense = [&](const std::string& name, uint64_t rows, uint64_t cols) {
+        const FitqTensorRecord& rec = ff.require_tensor(name, true);
+        if (rec.kind != FitqStorageKind::Plain8 && rec.kind != FitqStorageKind::Packed) fail(name, "kind");
+        if (rec.shape != std::vector<uint64_t>{rows, cols}) fail(name, "shape");
+    };
+
+    constexpr auto F32  = FitqExactDType::F32;
+    constexpr auto BF16 = FitqExactDType::BF16;
+    if (peer_only) return; // the peer shard loads only `unembed` (checked by the caller) and MoE experts
+
+    vec("model.llm.embed_norm.weight", BF16, D);
+    vec("model.llm.norm.weight", BF16, D);
+    vec("model.llm.attn_res.output_query", F32, D);
+    const uint64_t cross = 2ULL * (d.core_end - d.core_start) * D;
+    for (const char* name : {"model.llm.middle_cycle_cross_pass_queries",
+                             "model.llm.middle_cycle_cross_pass_kv_queries"}) {
+        vec(name, F32, cross);
+        if (ff.require_tensor(name, true).shape.back() != D) fail(name, "shape");
+    }
+    for (uint32_t i = 0u; i + 1u < d.num_layers; ++i) {
+        vec("model.llm.attn_res.attn_queries." + std::to_string(i), F32, D);
+    }
+    for (uint32_t l = 0u; l < d.num_layers; ++l) {
+        vec("model.llm.attn_res.mlp_queries." + std::to_string(l), F32, D);
+
+        const std::string p = "model.llm.layers." + std::to_string(l) + ".";
+        dense(p + "attn.wq_du.weight", Q, D);
+        dense(p + "attn.gate_attn.weight", Q, D);
+        dense(p + "attn.wk_dv.weight", KV, D);
+        dense(p + "attn.wv_dv.weight", KV, D);
+        dense(p + "attn.wr_du.weight", R, D);
+        dense(p + "attn.wo_ud.weight", D, Q);
+
+        mat(p + "attn.attn_sink_proj.weight", d.num_q_heads, D);
+        mat(p + "attn.q_l2_clip.scale", d.num_q_heads, d.head_dim);
+        mat(p + "attn.rel_l2_clip.scale", d.num_q_heads, d.d_rel);
+        mat(p + "attn.rel_logits_proj.proj", d.d_rel, d.rel_extent);
+        sconv(p + "attn_sconv.weight", D);
+        sconv(p + "mlp_sconv.weight", D);
+        vec(p + "mlp_norm.weight", BF16, D);
+        mat(p + "mlp.gate.weight", d.num_experts, D);
+        vec(p + "mlp.gate.bias", F32, d.num_experts);
+
+        if (((d.local_layer_mask >> l) & 1u) == 0u) {
+            vec(p + "q_input_norm.weight", BF16, D);
+            vec(p + "k_input_norm.weight", BF16, D);
+            vec(p + "v_input_norm.weight", BF16, D);
+            mat(p + "attn.k_sconv.static_w", d.sconv_kernel, KV);
+            mat(p + "attn.v_sconv.static_w", d.sconv_kernel, KV);
+            mat(p + "attn.k_sconv.weight_proj", taps, D);
+            mat(p + "attn.v_sconv.weight_proj", taps, D);
+        } else {
+            vec(p + "attn_norm.weight", BF16, D);
+            sconv(p + "attn.k_sconv.weight", KV);
+            sconv(p + "attn.v_sconv.weight", KV);
+        }
+        if (l >= d.core_start && l < d.core_end) {
+            for (const char* c : {"attn", "k", "v", "mlp"}) {
+                const std::string cp = p + "controllers." + c + ".";
+                mat(cp + "down_weight", d.gate_rank, 2ULL * D);
+                mat(cp + "gain_weight", D, d.gate_rank);
+                mat(cp + "forget_weight", D, d.gate_rank);
+            }
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -699,6 +806,7 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
 
         // 1. Validate mandatory tensors & build complete VRAM allocation plan.
         FitqVramAllocator alloc;
+        validate_fitq_tensor_shapes(ff, d, peer_only);
 
         const FitqTensorRecord& r_embed      = ff.require_tensor("model.llm.embed.weight", true);
         const FitqTensorRecord& r_embed_norm = ff.require_tensor("model.llm.embed_norm.weight", true);

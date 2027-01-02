@@ -56,6 +56,10 @@ inline void qwen4_plan_packed_prefill(std::vector<Qwen4PackedPrefillCand>& cands
     }
 }
 
+// `min_tokens = N`: the first N generated tokens are never stop tokens. `gen` is the 1-based index of the token under
+// test. The ONE definition shared by the stop rule, the stop-token mask and the speculation gates.
+constexpr bool qwen4_stop_allowed(uint32_t gen, uint32_t min_tokens) noexcept { return gen > min_tokens; }
+
 // Returns how many leading tokens of `toks[0..n)` `deliver()` will consume before stopping on EOS,
 // `stop_token_ids`, `max_tokens`, or `max_model_len` (mirrors `Qwen4Engine::deliver()` exactly).
 inline uint32_t count_deliverable_tokens(const int32_t* toks,
@@ -71,7 +75,7 @@ inline uint32_t count_deliverable_tokens(const int32_t* toks,
         ++gen;
         ++used;
         bool stop = false;
-        if (!sp.ignore_eos && gen >= sp.min_tokens) {
+        if (!sp.ignore_eos && qwen4_stop_allowed(gen, sp.min_tokens)) {
             stop = (t == kTokImEnd || t == kTokEndOfText) ||
                    std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), t) != sp.stop_token_ids.end();
         }

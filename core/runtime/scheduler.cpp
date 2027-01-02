@@ -106,6 +106,8 @@ public:
 
     uint32_t pages_used() const noexcept override { return kv_.pages_used(); }
     uint32_t pages_total() const noexcept override { return kv_.pages_total(); }
+    // Not yet virtual in the pinned armature; becomes `override` with the next submodule bump.
+    uint32_t pages_free() const noexcept { return kv_.pages_free(); }
     uint64_t ssd_hits_total() const noexcept override { return kv_.ssd_hits_total(); }
     uint64_t ssd_read_bytes_total() const noexcept override { return kv_.ssd_read_bytes_total(); }
     double   ssd_read_seconds_total() const noexcept override { return kv_.ssd_read_seconds_total(); }

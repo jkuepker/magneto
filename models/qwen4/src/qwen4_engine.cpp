@@ -1128,7 +1128,7 @@ private:
     FinishReason finish_reason_of(const Seq& s, int32_t t, uint32_t gen) const {
         const SamplingParams& sp   = s.req.sampling;
         bool                  stop = false;
-        if (!sp.ignore_eos && gen >= sp.min_tokens) {
+        if (!sp.ignore_eos && qwen4_stop_allowed(gen, sp.min_tokens)) {
             stop = is_eos(t) || std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), t) != sp.stop_token_ids.end();
         }
         if (stop) return FinishReason::Stop;
@@ -1415,7 +1415,7 @@ private:
     static void effective_params(const Seq& s, std::optional<SamplingParams>* eff) {
         const SamplingParams& sp = s.req.sampling;
         eff->reset();
-        if (sp.ignore_eos || s.completion + 1u >= sp.min_tokens) return;
+        if (sp.ignore_eos || qwen4_stop_allowed(s.completion + 1u, sp.min_tokens)) return;
         SamplingParams e = sp;
         e.logit_bias.push_back({kTokImEnd, kMaskBias});
         e.logit_bias.push_back({kTokEndOfText, kMaskBias});
@@ -1626,7 +1626,7 @@ private:
         Seq&                  s  = *it.s;
         const SamplingParams& sp = s.req.sampling;
         if (!(s.use_mtp || s.use_suffix || s.use_dflash)) return;
-        if (!sp.ignore_eos && s.completion + 1u < sp.min_tokens) return;  // stop-token masking active
+        if (!sp.ignore_eos && !qwen4_stop_allowed(s.completion + 1u, sp.min_tokens)) return;  // stop-token masking active
         const uint32_t remaining = sp.max_tokens > s.completion ? sp.max_tokens - s.completion : 0u;
         const uint32_t room      = cfg_.max_model_len > it.L + 1u ? cfg_.max_model_len - it.L - 1u : 0u;
         const uint32_t max_rem   = std::min<uint32_t>(remaining > 0u ? remaining - 1u : 0u, room);
@@ -2836,7 +2836,7 @@ private:
                     const bool     defer_ok  = dflash_->propose_deferrable() && dflash_->propose_deferrable_k(k_guess);
                     if (qwen4_p29_prefetch_eligible(p29_pipe_, items_.size() == 1u, is_plain_greedy(s.req.sampling), wf,
                                                     s.p28_hold.on, k_guess > 0u && defer_ok) &&
-                        (s.req.sampling.ignore_eos || next_comp + 1u >= s.req.sampling.min_tokens)) {
+                        (s.req.sampling.ignore_eos || qwen4_stop_allowed(next_comp + 1u, s.req.sampling.min_tokens))) {
                         const int32_t next_anchor = out[n_out - 1u];
                         const float   cut_guess   = compute_dflash_cut(s, k_guess);
                         if (Status pfs = dflash_->propose_enqueue(s.slot, next_anchor, next_L, k_guess, cut_guess,

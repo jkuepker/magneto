@@ -11,6 +11,7 @@
 
 #include "attn_common.cuh"
 #include "attn_launchers.hpp"
+#include "hd_math.hpp"
 
 #include <cstdlib>
 
@@ -133,8 +134,9 @@ __device__ __forceinline__ EffectiveSampParams resolve_samp_params(const Sampler
                                    static_cast<uint32_t>(a.philox_seed >> 32));
         e.ignore_eos  = a.ignore_eos;
     }
-    e.is_sampled = (e.temperature > 0.0f);
-    e.inv_temp   = e.is_sampled ? (1.0f / e.temperature) : 1.0f;
+    e.is_sampled  = hd::samp_is_sampled(e.temperature);
+    e.temperature = hd::samp_temperature(e.temperature);
+    e.inv_temp    = e.is_sampled ? (1.0f / e.temperature) : 1.0f;
     return e;
 }
 
@@ -275,9 +277,74 @@ __global__ void k_samp_softmax_stats_s2(SamplerLaunchArgs a) {
 }
 
 // ============================================================================
-// 3. Exact GPU Filtering (min_p, top_k, top_p) with Lowest-ID Tie Preservation
+// 3. Exact GPU Filtering: top_k -> top_p (mass before min_p) -> clamp(min_p, 0, 1),
+//    lowest-ID tie-breaking (matches `armature::cache::build_target_dist`).
 // Grid: (R, 1, 1), Block: (256, 1, 1)
 // ============================================================================
+__device__ __forceinline__ uint64_t samp_wave_sum_u64(uint64_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t lo = __shfl_xor(static_cast<uint32_t>(v), off, 32);
+        const uint32_t hi = __shfl_xor(static_cast<uint32_t>(v >> 32), off, 32);
+        v += (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+    return v;
+}
+
+// Block-wide sum of one per-thread u64; `s_w` is an 8-entry LDS array. Uniform result.
+__device__ __forceinline__ uint64_t samp_block_sum_u64(uint64_t v, uint64_t* s_w) {
+    const uint32_t tid = threadIdx.x;
+    v = samp_wave_sum_u64(v);
+    __syncthreads();
+    if ((tid & 31u) == 0u) s_w[tid >> 5u] = v;
+    __syncthreads();
+    uint64_t tot = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) tot += s_w[w];
+    return tot;
+}
+
+// Keeps every token above `tau` plus the `allow_eq` lowest-ID tokens equal to it.
+__device__ __forceinline__ void samp_cut_below(float* row, uint32_t vocab, uint32_t tau, uint32_t allow_eq,
+                                               uint32_t* s_u, uint32_t* s_cut) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    __syncthreads();
+    if (tid == 0u) *s_cut = (allow_eq == 0u) ? 0u : vocab;
+    __syncthreads();
+    if (allow_eq != 0u) {
+        uint32_t running = 0u;
+        for (uint32_t base = 0u; base < vocab; base += 256u) {
+            const uint32_t i     = base + tid;
+            const uint32_t eq    = (i < vocab && is_finite_f32(row[i]) && hd::samp_order_key(row[i]) == tau) ? 1u : 0u;
+            const uint32_t w_inc = wave_prefix_inclusive_sum_u32(eq, lane);
+            const uint32_t w_tot = __shfl(w_inc, 31, 32);
+            if (lane == 0u) s_u[wave] = w_tot;
+            __syncthreads();
+            uint32_t w_off = 0u, blk_tot = 0u;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (w < wave) w_off += s_u[w];
+                blk_tot += s_u[w];
+            }
+            if (eq != 0u && (running + w_off + w_inc) == allow_eq) *s_cut = i + 1u;
+            running += blk_tot;
+            __syncthreads();
+            if (running >= allow_eq) break;
+        }
+    }
+    const uint32_t eq_cut = *s_cut;
+    for (uint32_t i = tid; i < vocab; i += 256u) {
+        const float v = row[i];
+        if (is_finite_f32(v)) {
+            const uint32_t k = hd::samp_order_key(v);
+            if (k < tau || (k == tau && i >= eq_cut)) row[i] = -INFINITY;
+        }
+    }
+    __syncthreads();
+}
+
 __global__ void k_samp_filter_logits(SamplerLaunchArgs a) {
     const uint32_t r    = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
@@ -287,7 +354,10 @@ __global__ void k_samp_filter_logits(SamplerLaunchArgs a) {
 
     const EffectiveSampParams ep = resolve_samp_params(a);
     if (!ep.is_sampled) return;
-    if (!(ep.min_p > 0.0f || ep.top_k > 0 || (ep.top_p > 0.0f && ep.top_p < 1.0f))) return;
+    const bool use_top_k = ep.top_k > 0 && static_cast<uint32_t>(ep.top_k) < a.vocab_size;
+    const bool use_top_p = ep.top_p >= 0.0f && ep.top_p < 1.0f;
+    const bool use_min_p = ep.min_p > 0.0f;
+    if (!(use_top_k || use_top_p || use_min_p)) return;
 
     const float m_scaled = static_cast<const float*>(a.row_max)[r];
     const float s_tot    = static_cast<const float*>(a.row_sum)[r];
@@ -297,210 +367,86 @@ __global__ void k_samp_filter_logits(SamplerLaunchArgs a) {
 
     __shared__ float    s_f[8];
     __shared__ uint32_t s_u[8];
-    __shared__ float    s_scalar_f;
-    __shared__ uint32_t s_scalar_u;
+    __shared__ uint64_t s_w[8];
+    __shared__ uint32_t s_cut;
 
-    // Step 1: min_p + find min surviving scaled logit
-    const float min_p_cut = (ep.min_p > 0.0f) ? (m_scaled + logf(ep.min_p)) : -INFINITY;
-    float local_min = INFINITY;
+    // Raw row maximum and finite count (every later stage keeps the maximum).
+    float    local_max = -INFINITY;
+    uint32_t local_cnt = 0u;
     for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
         const float v = row[i];
         if (is_finite_f32(v)) {
-            const float vs = v * ep.inv_temp;
-            if (vs < min_p_cut) row[i] = -INFINITY;
-            else                local_min = fminf(local_min, vs);
+            local_max = fmaxf(local_max, v);
+            ++local_cnt;
         }
     }
-    local_min = wave_min_f32(local_min);
-    if (lane == 0u) s_f[wave] = local_min;
+    local_max = wave_max_f32(local_max);
+    if (lane == 0u) s_f[wave] = local_max;
     __syncthreads();
-    if (tid == 0u) {
-        float mn = INFINITY;
-        #pragma unroll
-        for (uint32_t w = 0u; w < 8u; ++w) mn = fminf(mn, s_f[w]);
-        s_scalar_f = mn;
-    }
-    __syncthreads();
-    const float lo_init = s_scalar_f;
-    if (!is_finite_f32(lo_init)) return;
+    float vmax = -INFINITY;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) vmax = fmaxf(vmax, s_f[w]);
+    const uint64_t finite_cnt = samp_block_sum_u64(local_cnt, s_w);
+    if (finite_cnt == 0u) return;
 
-    // Step 2: Exact top_k with lowest-ID tie-breaking
-    if (ep.top_k > 0 && static_cast<uint32_t>(ep.top_k) < a.vocab_size) {
+    // top_k: largest key K with count(key >= K) >= k.
+    if (use_top_k && finite_cnt > static_cast<uint64_t>(ep.top_k)) {
         const uint32_t k_lim = static_cast<uint32_t>(ep.top_k);
-        float lo = lo_init;
-        float hi = m_scaled;
-        for (int it = 0; it < 28; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            if (mid == lo || mid == hi) break;
+        uint32_t tau = 0u;
+        for (int bit = 31; bit >= 0; --bit) {
+            const uint32_t cand = tau | (1u << bit);
             uint32_t cnt = 0u;
             for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
                 const float v = row[i];
-                if (is_finite_f32(v) && (v * ep.inv_temp) >= mid) ++cnt;
+                if (is_finite_f32(v) && hd::samp_order_key(v) >= cand) ++cnt;
             }
-            cnt = wave_sum_u32(cnt);
-            if (lane == 0u) s_u[wave] = cnt;
-            __syncthreads();
-            if (tid == 0u) {
-                uint32_t tot = 0u;
-                #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) tot += s_u[w];
-                s_scalar_u = tot;
-            }
-            __syncthreads();
-            if (s_scalar_u >= k_lim) lo = mid;
-            else                     hi = mid;
+            if (samp_block_sum_u64(cnt, s_w) >= k_lim) tau = cand;
         }
-        // Snap tau_k to exact surviving value
-        uint32_t cnt_hi = 0u;
-        float    min_ge = INFINITY;
+        uint32_t gt = 0u;
         for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
             const float v = row[i];
-            if (is_finite_f32(v)) {
-                const float vs = v * ep.inv_temp;
-                if (vs >= hi) ++cnt_hi;
-                if (vs >= lo) min_ge = fminf(min_ge, vs);
-            }
+            if (is_finite_f32(v) && hd::samp_order_key(v) > tau) ++gt;
         }
-        cnt_hi = wave_sum_u32(cnt_hi);
-        min_ge = wave_min_f32(min_ge);
-        if (lane == 0u) { s_u[wave] = cnt_hi; s_f[wave] = min_ge; }
-        __syncthreads();
-        if (tid == 0u) {
-            uint32_t tot_hi = 0u;
-            float    sn_lo  = INFINITY;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) {
-                tot_hi += s_u[w];
-                sn_lo   = fminf(sn_lo, s_f[w]);
-            }
-            s_scalar_f = (tot_hi >= k_lim) ? hi : sn_lo;
-        }
-        __syncthreads();
-        const float tau_k = s_scalar_f;
-
-        uint32_t gt_cnt = 0u;
-        for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
-            const float v = row[i];
-            if (is_finite_f32(v) && (v * ep.inv_temp) > tau_k) ++gt_cnt;
-        }
-        gt_cnt = wave_sum_u32(gt_cnt);
-        if (lane == 0u) s_u[wave] = gt_cnt;
-        __syncthreads();
-        if (tid == 0u) {
-            uint32_t tot_gt = 0u;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) tot_gt += s_u[w];
-            s_scalar_u = tot_gt;
-        }
-        __syncthreads();
-        const uint32_t allow_eq = (k_lim > s_scalar_u) ? (k_lim - s_scalar_u) : 0u;
-
-        if (allow_eq == 0u) {
-            if (tid == 0u) s_scalar_u = 0u;
-            __syncthreads();
-        } else {
-            if (tid == 0u) s_scalar_u = a.vocab_size;
-            __syncthreads();
-            uint32_t running = 0u;
-            for (uint32_t base = 0u; base < a.vocab_size; base += 256u) {
-                const uint32_t i       = base + tid;
-                const uint32_t eq      = (i < a.vocab_size && is_finite_f32(row[i]) && (row[i] * ep.inv_temp) == tau_k) ? 1u : 0u;
-                const uint32_t w_inc   = wave_prefix_inclusive_sum_u32(eq, lane);
-                const uint32_t w_tot   = __shfl(w_inc, 31, 32);
-                if (lane == 0u) s_u[wave] = w_tot;
-                __syncthreads();
-                uint32_t w_off = 0u, blk_tot = 0u;
-                #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) {
-                    if (w < wave) w_off += s_u[w];
-                    blk_tot += s_u[w];
-                }
-                if (eq != 0u && (running + w_off + w_inc) == allow_eq) {
-                    s_scalar_u = i + 1u;
-                }
-                running += blk_tot;
-                __syncthreads();
-                if (running >= allow_eq) break;
-            }
-        }
-        const uint32_t eq_cut = s_scalar_u;
-        for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
-            const float v = row[i];
-            if (is_finite_f32(v)) {
-                const float vs = v * ep.inv_temp;
-                if (vs < tau_k || (vs == tau_k && i >= eq_cut)) row[i] = -INFINITY;
-            }
-        }
-        __syncthreads();
+        const uint32_t gt_tot = static_cast<uint32_t>(samp_block_sum_u64(gt, s_w));
+        samp_cut_below(row, a.vocab_size, tau, k_lim - gt_tot, s_u, &s_cut);
     }
 
-    // Step 3: Exact top_p (nucleus) filtering
-    if (ep.top_p > 0.0f && ep.top_p < 1.0f) {
-        float z_part = 0.0f;
-        float min_s  = INFINITY;
+    // top_p: shortest (logit desc, id asc) prefix of the top_k set reaching top_p of its mass.
+    if (use_top_p) {
+        uint64_t z = 0u;
         for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
             const float v = row[i];
-            if (is_finite_f32(v)) {
-                const float vs = v * ep.inv_temp;
-                z_part += expf(vs - m_scaled);
-                min_s   = fminf(min_s, vs);
-            }
+            if (is_finite_f32(v)) z += hd::samp_fixed_weight(v, vmax, ep.inv_temp);
         }
-        z_part = wave_sum_f32(z_part);
-        min_s  = wave_min_f32(min_s);
-        if (lane == 0u) s_f[wave] = z_part;
-        __syncthreads();
-        if (tid == 0u) {
-            float zt = 0.0f;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) zt += s_f[w];
-            s_scalar_f = zt;
-        }
-        __syncthreads();
-        const float z_tot = s_scalar_f;
-
-        if (lane == 0u) s_f[wave] = min_s;
-        __syncthreads();
-        if (tid == 0u) {
-            float mn = INFINITY;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) mn = fminf(mn, s_f[w]);
-            s_scalar_f = mn;
-        }
-        __syncthreads();
-        float lo = s_scalar_f;
-
-        if (z_tot > 0.0f && is_finite_f32(lo)) {
-            const float target_mass = ep.top_p * z_tot;
-            float hi = m_scaled;
-            for (int it = 0; it < 24; ++it) {
-                const float mid = 0.5f * (lo + hi);
-                float mass = 0.0f;
-                for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
-                    const float v = row[i];
-                    if (is_finite_f32(v)) {
-                        const float vs = v * ep.inv_temp;
-                        if (vs >= mid) mass += expf(vs - m_scaled);
-                    }
-                }
-                mass = wave_sum_f32(mass);
-                if (lane == 0u) s_f[wave] = mass;
-                __syncthreads();
-                if (tid == 0u) {
-                    float tm = 0.0f;
-                    #pragma unroll
-                    for (uint32_t w = 0u; w < 8u; ++w) tm += s_f[w];
-                    s_scalar_f = tm;
-                }
-                __syncthreads();
-                if (s_scalar_f >= target_mass) lo = mid;
-                else                           hi = mid;
-            }
-            const float tau_p = fminf(lo, m_scaled);
+        const uint64_t target = hd::samp_top_p_target(ep.top_p, samp_block_sum_u64(z, s_w));
+        uint32_t tau = 0u;
+        for (int bit = 31; bit >= 0; --bit) {
+            const uint32_t cand = tau | (1u << bit);
+            uint64_t mass = 0u;
             for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
                 const float v = row[i];
-                if (is_finite_f32(v) && (v * ep.inv_temp) < tau_p) row[i] = -INFINITY;
+                if (is_finite_f32(v) && hd::samp_order_key(v) >= cand) {
+                    mass += hd::samp_fixed_weight(v, vmax, ep.inv_temp);
+                }
             }
+            if (samp_block_sum_u64(mass, s_w) >= target) tau = cand;
+        }
+        uint64_t above = 0u;
+        for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
+            const float v = row[i];
+            if (is_finite_f32(v) && hd::samp_order_key(v) > tau) {
+                above += hd::samp_fixed_weight(v, vmax, ep.inv_temp);
+            }
+        }
+        const uint64_t above_tot = samp_block_sum_u64(above, s_w);
+        const uint64_t w_tau     = hd::samp_fixed_weight(hd::samp_value_of_key(tau), vmax, ep.inv_temp);
+        samp_cut_below(row, a.vocab_size, tau, hd::samp_tie_take(target - above_tot, w_tau), s_u, &s_cut);
+    }
+
+    if (use_min_p) {
+        for (uint32_t i = tid; i < a.vocab_size; i += 256u) {
+            const float v = row[i];
+            if (is_finite_f32(v) && !hd::samp_min_p_keeps(v, vmax, ep.inv_temp, ep.min_p)) row[i] = -INFINITY;
         }
     }
 }
@@ -1136,7 +1082,7 @@ void hip_launch_sample_keyed_gumbel_max(void* hip_stream, const SamplerLaunchArg
     }
 
     const bool has_filter = (a_eff.min_p > 0.0f) || (a_eff.top_k > 0) ||
-                            (a_eff.top_p > 0.0f && a_eff.top_p < 1.0f);
+                            (a_eff.top_p >= 0.0f && a_eff.top_p < 1.0f);
     const bool need_filter = (a_eff.step_params != nullptr) || (a_eff.temperature > 0.0f && has_filter);
     if (need_filter) {
         hipLaunchKernelGGL(k_samp_softmax_stats_s1,
@@ -1178,7 +1124,7 @@ void hip_launch_sample_or_verify(void* hip_stream, const SamplerLaunchArgs& a) {
     }
 
     // 3. Softmax stats + filtering (needed when T > 0 with filtering or Mode B, or when StepParams dynamic!)
-    const bool has_filter = (a.min_p > 0.0f) || (a.top_k > 0) || (a.top_p > 0.0f && a.top_p < 1.0f);
+    const bool has_filter = (a.min_p > 0.0f) || (a.top_k > 0) || (a.top_p >= 0.0f && a.top_p < 1.0f);
     const bool need_stats = (a.step_params != nullptr) ||
                             (a.temperature > 0.0f && (has_filter || (a.is_verify_step && a.use_mode_b)));
     if (need_stats) {
