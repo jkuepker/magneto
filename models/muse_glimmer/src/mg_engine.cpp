@@ -133,6 +133,7 @@ public:
     Status submit(GenerationRequest req, TokenCallback on_event) override {
         MGE_TRY(mg_validate_prompt_tokens(req.prompt_tokens, graph_->config().vocab_size, graph_->max_model_len(),
                                           /*allow_exact_max_len=*/false, "MuseGlimmerEngine"));
+        MGE_TRY(mg_validate_json_schema(req.json_schema));
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!running_ || stop_requested_.load(std::memory_order_acquire)) {
@@ -461,11 +462,12 @@ private:
     FinishReason take_token(ActiveRequest& a, int32_t tok) {
         const auto& sp = a.job.req.sampling;
         a.next_tok = tok;
+        const bool stop_ok = mg_stop_allowed(a.generated, sp.min_tokens);
         ++a.generated;
         gen_tokens_total_.fetch_add(1, std::memory_order_relaxed);
         a.rare_ema.observe(tok);
         if (a.use_spec && a.context_copy_enabled) a.ctx_copy.push(tok);
-        if (a.generated >= sp.min_tokens && is_stop_token(tok, sp)) return FinishReason::Stop;
+        if (stop_ok && is_stop_token(tok, sp)) return FinishReason::Stop;
         if (a.generated >= a.max_new) return FinishReason::Length;
         return FinishReason::None;
     }
@@ -502,7 +504,7 @@ private:
         }();
         const bool allow_temp = (!a->finite_pos_temp) || a->tree_enabled;
         a->use_spec = spec_enabled_.load(std::memory_order_relaxed) && max_df_k > 0u &&
-                      allow_temp && sp.logit_bias.empty() && req.json_schema.empty();
+                      allow_temp && sp.logit_bias.empty();
         a->spec_k   = a->use_spec ? std::clamp(cfg_.spec.max_draft_k, 1u, max_df_k) : 0u;
         // [C2R1] DFlash-2 never reads prompt rows older than its sliding window: skip tapping / ingesting them.
         a->tap_clip = mg_c2r1_enabled("MAGNETO_NO_MG_C2R1_TAP_CLIP");

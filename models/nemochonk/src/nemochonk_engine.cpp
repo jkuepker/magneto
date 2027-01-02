@@ -40,6 +40,7 @@
 #include "nemochonk_r2_helpers.hpp"
 #include "nemochonk_r4_helpers.hpp"
 #include "nemochonk_r5_helpers.hpp"
+#include "nemochonk_deliver_helpers.hpp"
 #include "nemochonk_w12_helpers.hpp"
 
 #include "blake3.hpp"
@@ -545,6 +546,10 @@ private:
         // note_mtp_rows() keeps advancing on subsequent turns instead of stalling at m.mtp_rows.
         s.mtp_len         = m.matched_tokens;
         s.m.cached_tokens = m.matched_tokens;
+        if (m.from_ssd) {
+            s.m.ssd_read_bytes = m.ssd_bytes;
+            s.m.ssd_load_ms    = std::max(0.0, m.ssd_secs) * 1e3;
+        }
         prefix_hits_.fetch_add(1u, std::memory_order_relaxed);
         if (m.from_ssd) {
             ssd_hits_.fetch_add(1u, std::memory_order_relaxed);
@@ -683,15 +688,7 @@ private:
     }
 
     bool is_stop_token(const Seq& s, int32_t t) const {
-        if (!s.req.sampling.ignore_eos && s.completion >= s.req.sampling.min_tokens) {
-            for (int32_t e : eos_) {
-                if (e == t) return true;
-            }
-        }
-        for (int32_t e : s.req.sampling.stop_token_ids) {
-            if (e == t) return true;
-        }
-        return false;
+        return nc_is_stop_token(s.req.sampling, eos_, s.completion, t);
     }
 
     // Accept one sampled token for `s`: emits it (or finishes the request). `committed_len` = the slot length after
@@ -1498,7 +1495,7 @@ private:
                 const uint32_t len = graph_->state_pool().seq_len(s.slot);
                 uint32_t       R   = 1u + (spec_active(s) ? s.ndraft : 0u);
                 R                  = std::min<uint32_t>(R, cfg_.max_model_len > len ? cfg_.max_model_len - len : 1u);
-                R                  = std::max<uint32_t>(R, 1u);
+                R                  = nc_clamp_verify_rows(R, s.completion, s.req.sampling.max_tokens);
                 if (used + R > budget || rows + R > row_cap) continue;
                 s.vin[0] = s.anchor;
                 NcSeqInput q;
@@ -1534,6 +1531,14 @@ private:
                     row += R;
                     const int32_t hr = int32_t(h_row);
                     h_row += R;
+                    // Everything below commits `a` tokens: only what the client receives, never tokens verified past the
+                    // one that ends the request. `verified` keeps the drafters' acceptance statistics unbiased.
+                    uint32_t   verified = 1u;
+                    const auto clamp_to_deliverable = [&] {
+                        verified = a;
+                        a = nc_deliverable_count(s.req.sampling, eos_, s.completion, base[i], cfg_.max_model_len,
+                                                 std::span<const int32_t>(g.data(), a));
+                    };
 
                     if (in[i].verify && spec_sampled(s)) {
                         // Exact T > 0 speculative rejection sampling (supports both NcSampledWindow and ContextCopy).
@@ -1574,6 +1579,7 @@ private:
                             }
                         }
                         if (!ok) continue;
+                        clamp_to_deliverable();
                         if (Status as = graph_->accept(s.slot, base[i] + a, a); !as.ok()) {
                             finish_seq(s, FinishReason::Error, nullptr, 0u, as.message);
                             continue;
@@ -1584,17 +1590,17 @@ private:
                         s.m.spec_steps += 1u;
                         s.m.spec_proposed += K;
                         s.m.spec_accepted += a - 1u;
-                        s.mtp_ema.observe(K, a - 1u);
-                        observe_sources(s, K, a - 1u);
+                        s.mtp_ema.observe(K, verified - 1u);
+                        observe_sources(s, K, verified - 1u);
                         if (s.draft_from_morph && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
-                            morph_slots_[s.slot]->record_outcome(K, a - 1u);
+                            morph_slots_[s.slot]->record_outcome(K, verified - 1u);
                         } else if (s.draft_from_copy && s.context_copy) {
-                            s.context_copy->observe(copy_outcome(K, a - 1u));
+                            s.context_copy->observe(copy_outcome(K, verified - 1u));
                         } else if (s.draft_from_recycler && s.recycler) {
-                            s.recycler->record_outcome(K, a - 1u);
+                            s.recycler->record_outcome(K, verified - 1u);
                         } else if (s.window_armed && s.sampled_window) {
                             const double elapsed_s = std::chrono::duration<double>(t_verify_end - s.t_round_start).count();
-                            s.sampled_window->observe(a - 1u, elapsed_s);
+                            s.sampled_window->observe(verified - 1u, elapsed_s);
                         }
                     } else {
                         for (uint32_t j = 0; j < R && ok; ++j) ok = pick(s, row0 + j, greedy_only, &g[j]);
@@ -1602,6 +1608,7 @@ private:
                         if (in[i].verify) {
                             while (a < R && s.vin[a] == g[a - 1u]) ++a;
                             a = s.think.cut(g.data(), a);
+                            clamp_to_deliverable();
                             if (Status as = graph_->accept(s.slot, base[i] + a, a); !as.ok()) {
                                 finish_seq(s, FinishReason::Error, nullptr, 0u, as.message);
                                 continue;
@@ -1612,19 +1619,20 @@ private:
                             s.m.spec_steps += 1u;
                             s.m.spec_proposed += R - 1u;
                             s.m.spec_accepted += a - 1u;
-                            s.mtp_ema.observe(R - 1u, a - 1u);
-                            observe_sources(s, R - 1u, a - 1u);
+                            s.mtp_ema.observe(R - 1u, verified - 1u);
+                            observe_sources(s, R - 1u, verified - 1u);
                             if (morph_spec_on_ && s.slot < morph_slots_.size() && morph_slots_[s.slot]) {
-                                // Early-reject lm_head only activates when S == 1 and may skip rows >= a.
+                                // Early-reject lm_head only activates when S == 1 and may skip rows >= a; rows past the
+                                // end of the request must not reach the shared corpus.
                                 const uint64_t valid_mask =
-                                    (in.size() == 1u) ? ((1ULL << a) - 1ULL) : ((1ULL << R) - 1ULL);
+                                    (in.size() == 1u || a < verified) ? ((1ULL << a) - 1ULL) : ((1ULL << R) - 1ULL);
                                 morph_slots_[s.slot]->observe_verify_greedy(
                                     std::span<const int32_t>(s.vin.data() + 1u, R - 1u),
                                     std::span<const int32_t>(g.data(), R), a - 1u, valid_mask);
-                                if (s.draft_from_morph) morph_slots_[s.slot]->record_outcome(R - 1u, a - 1u);
+                                if (s.draft_from_morph) morph_slots_[s.slot]->record_outcome(R - 1u, verified - 1u);
                             }
-                            if (s.draft_from_copy && s.context_copy) s.context_copy->observe(copy_outcome(R - 1u, a - 1u));
-                            if (s.draft_from_recycler && s.recycler) s.recycler->record_outcome(R - 1u, a - 1u);
+                            if (s.draft_from_copy && s.context_copy) s.context_copy->observe(copy_outcome(R - 1u, verified - 1u));
+                            if (s.draft_from_recycler && s.recycler) s.recycler->record_outcome(R - 1u, verified - 1u);
                         } else {
                             observe_sources(s, 0u, 0u);
                             if (morph_spec_on_ && spec_greedy(s) && s.slot < morph_slots_.size() &&

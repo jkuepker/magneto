@@ -252,6 +252,13 @@ Status DpRouterEngine::create_with_factory(const EngineConfig& base_cfg,
                            "DpRouterEngine::create: null replica factory");
     }
 
+    // Each EP replica claims a peer GPU (default: device + 1), which is another replica's own card.
+    if (device_ids.size() > 1u && base_cfg.ep_size > 1u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "DpRouterEngine::create: data parallelism (dp > 1) cannot be combined with expert "
+                           "parallelism (ep_size > 1)");
+    }
+
     // Raw views of the replicas, filled by the bridging factory (one distinct slot per replica thread).
     auto raw = std::make_shared<std::vector<Engine*>>(device_ids.size(), nullptr);
 
@@ -433,6 +440,8 @@ PrometheusSnapshot DpRouterEngine::metrics_snapshot() const {
         agg.vram_total_bytes         += s.vram_total_bytes;
         agg.hip_graph_hits_total     += s.hip_graph_hits_total;
         agg.hip_graph_misses_total   += s.hip_graph_misses_total;
+        agg.hip_graph_eager_ineligible_total += s.hip_graph_eager_ineligible_total;
+        agg.mtp_graph_eager_ineligible_total += s.mtp_graph_eager_ineligible_total;
         agg.gpu_step_seconds_sum      = safe_finite_add(agg.gpu_step_seconds_sum, s.gpu_step_seconds_sum);
         agg.gpu_step_count           += s.gpu_step_count;
 

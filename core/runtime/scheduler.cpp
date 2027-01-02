@@ -10,6 +10,7 @@
 #include "armature/cache.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -142,6 +143,12 @@ armature::EngineConfig to_armature_cfg(const EngineConfig& c) {
     return a;
 }
 
+// Magneto's `min_tokens = N` contract (what the samplers enforce by masking EOS while `generated < N`): the first N
+// tokens are never stop tokens. armature tests the count that INCLUDES the candidate (`count < min_tokens`), which would
+// let a custom stop id end the request as token N, so the logical scheduler is handed N + 1 and tasks get N back.
+uint32_t to_sched_min_tokens(uint32_t n) noexcept { return (n > 0u && n < UINT32_MAX) ? n + 1u : n; }
+uint32_t from_sched_min_tokens(uint32_t n) noexcept { return (n > 0u && n < UINT32_MAX) ? n - 1u : n; }
+
 armature::cache::SchedulerHooks make_hooks(const EngineConfig& c) {
     // Packed profile + `kMinPrefillPassRows = 17` non-final-remainder guard, absolute grid of 1.
     armature::cache::SchedulerHooks h =
@@ -184,6 +191,7 @@ uint32_t ContinuousBatchScheduler::max_chunk_rows() const noexcept {
 }
 
 Status ContinuousBatchScheduler::enqueue(GenerationRequest req, TokenCallback on_event) {
+    req.sampling.min_tokens = to_sched_min_tokens(req.sampling.min_tokens);
     return impl_->sched.enqueue(std::move(req), std::move(on_event));
 }
 
@@ -225,6 +233,7 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
         // scheduler's committed-row mirror (`a.pos0`) and is what the decode kernels must start from.
         dt.pos0       = (dt.kv_slot != nullptr) ? dt.kv_slot->seq_len : a.pos0;
         dt.sampling   = std::move(a.sampling);
+        dt.sampling.min_tokens = from_sched_min_tokens(dt.sampling.min_tokens);
         out_plan->decode_tasks.push_back(std::move(dt));
     }
     return Status::Ok();

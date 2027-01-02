@@ -125,7 +125,7 @@ bool NemoChonkPrefixCache::should_skip_short_locked(std::span<const int32_t> tok
     if (pinned || cfg_.min_unpinned_tokens == 0u || tokens.size() >= cfg_.min_unpinned_tokens) return false;
     const auto prev = entries_.find(compute_key(cfg_.build_fp, tokens));
     if (prev != entries_.end() &&
-        (prev->second.ram_pinned || prev->second.ssd_pinned || (prev->second.ssd_pending && prev->second.want_ssd_pin))) {
+        (prev->second.ram_pinned || prev->second.ssd_pinned || (prev->second.ssd_pending() && prev->second.want_ssd_pin))) {
         return false;
     }
     return true;
@@ -356,7 +356,7 @@ Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const NcPayloadB
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto                        it = entries_.find(key);
-            if (it == entries_.end() || it->second.gen != gen || !it->second.ssd_pending) {
+            if (it == entries_.end() || it->second.gen != gen || !it->second.ssd_pending()) {
                 fs::remove(tmp, ec);
                 return Status::Err(ErrorCode::Cancelled, "stale async SSD write");
             }
@@ -372,7 +372,7 @@ Status NemoChonkPrefixCache::write_ssd_file(const Hash256& key, const NcPayloadB
                 }
                 it = entries_.find(key);
                 if (it != entries_.end() && it->second.gen == gen) {
-                    it->second.ssd_pending = false;
+                    it->second.pending_ssd_bytes = 0u;
                     put_ssd(key, it->second, total, want_pin);
                     ++stats_.ssd_writes;
                 } else {
@@ -445,7 +445,7 @@ void NemoChonkPrefixCache::ssd_writer_loop() noexcept {
                 }
             } else {
                 const auto it = entries_.find(job.key);
-                if (it == entries_.end() || it->second.gen != job.gen || !it->second.ssd_pending) {
+                if (it == entries_.end() || it->second.gen != job.gen || !it->second.ssd_pending()) {
                     ++stats_.ssd_write_cancels;
                     if (ssd_queue_.empty()) ssd_done_cv_.notify_all();
                     continue;
@@ -475,7 +475,7 @@ void NemoChonkPrefixCache::ssd_writer_loop() noexcept {
                 } else if (!st.ok()) {
                     const auto it = entries_.find(job.key);
                     if (it != entries_.end() && it->second.gen == job.gen) {
-                        it->second.ssd_pending = false;
+                        it->second.pending_ssd_bytes = 0u;
                         erase_if_orphaned(it);
                     }
                 }
@@ -569,7 +569,7 @@ bool NemoChonkPrefixCache::enqueue_ssd_job_locked(SsdWriteJob job) {
         ssd_queue_.erase(victim);
         ++stats_.ssd_write_drops;
         if (auto mit = entries_.find(vkey); mit != entries_.end() && mit->second.gen == vgen) {
-            mit->second.ssd_pending = false;
+            mit->second.pending_ssd_bytes = 0u;
             erase_if_orphaned(mit);
         }
     }
@@ -590,11 +590,11 @@ NemoChonkPrefixCache::Entry& NemoChonkPrefixCache::entry(const Hash256& key, uin
 }
 
 void NemoChonkPrefixCache::drop_ram(const Hash256& key, Entry& e, bool cancel_pending_ssd) {
-    if (cancel_pending_ssd && e.ssd_pending) {
+    if (cancel_pending_ssd && e.ssd_pending()) {
         if (cancel_queued_ssd_job_locked(key)) {
             ++stats_.ssd_write_cancels;
         }
-        e.ssd_pending = false;
+        e.pending_ssd_bytes = 0u;
         e.gen         = ++next_gen_;   // cancels any in-flight write for this evicted entry cleanly
     }
     if (!e.ram) return;
@@ -624,29 +624,52 @@ void NemoChonkPrefixCache::drop_ssd(const Hash256& key, Entry& e, bool unlink) {
 }
 
 void NemoChonkPrefixCache::erase_if_orphaned(Map::iterator it) {
-    if (it == entries_.end() || it->second.ram || it->second.ssd_file_bytes != 0u || it->second.ssd_pending) return;
+    if (it == entries_.end() || it->second.ram || it->second.ssd_file_bytes != 0u || it->second.ssd_pending()) return;
     const auto lc = len_counts_.find(it->second.token_count);
     if (lc != len_counts_.end() && --lc->second == 0u) len_counts_.erase(lc);
     entries_.erase(it);
 }
 
-void NemoChonkPrefixCache::evict_ram(uint64_t need, bool pin_ram) {
+// Makes room for `need` more PINNED bytes by dropping the oldest pinned entries only. Pinning a resident entry adds no
+// bytes to the tier, so `pin()` uses these and never evict_ram / evict_ssd (which would evict for the entry's size a
+// second time, possibly dropping or unlinking the entry being pinned).
+void NemoChonkPrefixCache::evict_ram_pinned(uint64_t need) {
     const uint64_t pcap = ram_pinned_cap();
-    // Pass 0: enforce max_pinned_fraction cap so pinned entries can never starve unpinned entries.
-    if (pin_ram && need <= pcap) {
-        auto pit = ram_lru_.end();
-        while (stats_.ram_pinned_bytes + need > pcap && pit != ram_lru_.begin()) {
-            --pit;
-            const Hash256 key = *pit;
-            const auto    mit = entries_.find(key);
-            if (mit == entries_.end() || !mit->second.ram_pinned) continue;
-            auto next_it = pit;
-            ++next_it;
-            drop_ram(key, mit->second, /*cancel_pending_ssd=*/true);
-            erase_if_orphaned(mit);
-            pit = next_it;
-        }
+    if (need > pcap) return;
+    auto pit = ram_lru_.end();
+    while (stats_.ram_pinned_bytes + need > pcap && pit != ram_lru_.begin()) {
+        --pit;
+        const Hash256 key = *pit;
+        const auto    mit = entries_.find(key);
+        if (mit == entries_.end() || !mit->second.ram_pinned) continue;
+        auto next_it = pit;
+        ++next_it;
+        drop_ram(key, mit->second, /*cancel_pending_ssd=*/true);
+        erase_if_orphaned(mit);
+        pit = next_it;
     }
+}
+
+void NemoChonkPrefixCache::evict_ssd_pinned(uint64_t need) {
+    const uint64_t pcap = ssd_pinned_cap();
+    if (need > pcap) return;
+    auto pit = ssd_lru_.end();
+    while (stats_.ssd_pinned_bytes + need > pcap && pit != ssd_lru_.begin()) {
+        --pit;
+        const Hash256 key = *pit;
+        const auto    mit = entries_.find(key);
+        if (mit == entries_.end() || !mit->second.ssd_pinned) continue;
+        auto next_it = pit;
+        ++next_it;
+        drop_ssd(key, mit->second, true);
+        erase_if_orphaned(mit);
+        pit = next_it;
+    }
+}
+
+void NemoChonkPrefixCache::evict_ram(uint64_t need, bool pin_ram) {
+    // Pass 0: enforce max_pinned_fraction cap so pinned entries can never starve unpinned entries.
+    if (pin_ram) evict_ram_pinned(need);
     // Pass 1: evict unpinned entries from LRU tail first so pinned system checkpoints stay resident.
     auto it = ram_lru_.end();
     while (stats_.ram_bytes + need > cfg_.ram_max_bytes && it != ram_lru_.begin()) {
@@ -670,22 +693,8 @@ void NemoChonkPrefixCache::evict_ram(uint64_t need, bool pin_ram) {
 }
 
 void NemoChonkPrefixCache::evict_ssd(uint64_t need, bool pin_ssd) {
-    const uint64_t pcap = ssd_pinned_cap();
     // Pass 0: enforce max_pinned_fraction cap on SSD tier.
-    if (pin_ssd && need <= pcap) {
-        auto pit = ssd_lru_.end();
-        while (stats_.ssd_pinned_bytes + need > pcap && pit != ssd_lru_.begin()) {
-            --pit;
-            const Hash256 key = *pit;
-            const auto    mit = entries_.find(key);
-            if (mit == entries_.end() || !mit->second.ssd_pinned) continue;
-            auto next_it = pit;
-            ++next_it;
-            drop_ssd(key, mit->second, true);
-            erase_if_orphaned(mit);
-            pit = next_it;
-        }
-    }
+    if (pin_ssd) evict_ssd_pinned(need);
     // Pass 1: evict unpinned entries from SSD LRU tail first.
     auto it = ssd_lru_.end();
     while (stats_.ssd_bytes + need > cfg_.ssd_max_bytes && it != ssd_lru_.begin()) {
@@ -757,7 +766,7 @@ bool NemoChonkPrefixCache::is_pinned(std::span<const int32_t> tokens) const {
     std::lock_guard<std::mutex> lk(mu_);
     const auto                  it = entries_.find(compute_key(cfg_.build_fp, tokens));
     return it != entries_.end() &&
-           (it->second.ram_pinned || it->second.ssd_pinned || (it->second.ssd_pending && it->second.want_ssd_pin));
+           (it->second.ram_pinned || it->second.ssd_pinned || (it->second.ssd_pending() && it->second.want_ssd_pin));
 }
 
 void NemoChonkPrefixCache::pin(std::span<const int32_t> tokens) noexcept {
@@ -779,14 +788,13 @@ void NemoChonkPrefixCache::pin(std::span<const int32_t> tokens) noexcept {
         const bool     was_ssd_pin      = it->second.ssd_pinned;
         const uint64_t ssd_sz           = it->second.ssd_file_bytes;
         const bool     can_pin_ssd      = was_in_ssd && (ssd_sz <= ssd_pinned_cap());
-        const uint64_t est_pending_fbytes =
-            was_in_ram ? align_file(kSsdFileAlign + ram_sz) : cfg_.ssd_max_bytes + 1u;
-        const bool can_pin_pending = it->second.ssd_pending && (est_pending_fbytes <= ssd_pinned_cap());
+        const bool can_pin_pending =
+            it->second.ssd_pending() && (it->second.pending_ssd_bytes <= ssd_pinned_cap());
 
         if (!can_pin_ram && !can_pin_ssd && !can_pin_pending) return;
 
         if (can_pin_ram && !was_ram_pin) {
-            evict_ram(ram_sz, /*pin_ram=*/true);
+            evict_ram_pinned(ram_sz);   // `key` itself is not pinned yet, so it is never a victim
             it = entries_.find(key);
             if (it != entries_.end() && it->second.ram) {
                 it->second.ram_pinned = true;
@@ -810,7 +818,7 @@ void NemoChonkPrefixCache::pin(std::span<const int32_t> tokens) noexcept {
         }
 
         if (can_pin_ssd && !was_ssd_pin && it->second.ssd_file_bytes != 0u) {
-            evict_ssd(ssd_sz, /*pin_ssd=*/true);
+            evict_ssd_pinned(ssd_sz);
             it = entries_.find(key);
             if (it != entries_.end() && it->second.ssd_file_bytes != 0u) {
                 it->second.ssd_pinned   = true;
@@ -870,7 +878,7 @@ Status NemoChonkPrefixCache::insert_payload(std::span<const int32_t> tokens, Pay
                 if (cancel_queued_ssd_job_locked(key)) {
                     ++stats_.ssd_write_cancels;
                 }
-                prev->second.ssd_pending = false;
+                prev->second.pending_ssd_bytes = 0u;
                 drop_ram(key, prev->second, /*cancel_pending_ssd=*/false);
                 drop_ssd(key, prev->second, /*unlink=*/true);
                 erase_if_orphaned(prev);
@@ -899,7 +907,7 @@ Status NemoChonkPrefixCache::insert_payload(std::span<const int32_t> tokens, Pay
                 if (enqueue_ssd_job_locked(std::move(job))) {
                     auto it = entries_.find(key);
                     if (it != entries_.end() && it->second.gen == gen) {
-                        it->second.ssd_pending = true;
+                        it->second.pending_ssd_bytes = expected_fbytes;
                     }
                     notify_writer = true;
                 } else {
@@ -1019,7 +1027,7 @@ Status NemoChonkPrefixCache::lookup_raw_for_test(std::span<const int32_t> prompt
             m.matched_tokens = n;
             m.mtp_rows       = it->second.mtp_rows;
             m.pinned         = it->second.ram_pinned || it->second.ssd_pinned ||
-                               (it->second.ssd_pending && it->second.want_ssd_pin);
+                               (it->second.ssd_pending() && it->second.want_ssd_pin);
             if (it->second.ram) {
                 data       = it->second.ram;
                 m.from_ram = true;
@@ -1116,7 +1124,7 @@ Status NemoChonkPrefixCache::lookup_and_restore(uint32_t slot, std::span<const i
             m.matched_tokens = n;
             m.mtp_rows       = it->second.mtp_rows;
             m.pinned         = it->second.ram_pinned || it->second.ssd_pinned ||
-                               (it->second.ssd_pending && it->second.want_ssd_pin);
+                               (it->second.ssd_pending() && it->second.want_ssd_pin);
             if (it->second.ram) {
                 data       = it->second.ram;
                 m.from_ram = true;

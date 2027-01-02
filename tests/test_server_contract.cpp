@@ -1561,6 +1561,26 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
             CHECK_EQ(factory_calls.load(), 0);
         }
 
+        // DP=2 x EP=2 likewise: replica 0's EP peer defaults to GPU 1, which is replica 1's own card. One device is fine.
+        {
+            magneto::EngineConfig ep_cfg = base_cfg;
+            ep_cfg.ep_size = 2u;
+            int  factory_calls = 0;
+            auto ep_factory    = [&](const magneto::EngineConfig& cfg, std::unique_ptr<magneto::Engine>* out) {
+                ++factory_calls;
+                CHECK_EQ(cfg.ep_size, 2u);
+                *out = std::make_unique<DpMockReplica>(cfg.device_id, model_root);
+                return magneto::Status::Ok();
+            };
+            std::unique_ptr<magneto::DpRouterEngine> ep_dp;
+            CHECK(magneto::DpRouterEngine::create_with_factory(ep_cfg, {0, 1}, ep_factory, &ep_dp).code ==
+                  magneto::ErrorCode::InvalidArgument);
+            CHECK(ep_dp == nullptr);
+            CHECK_EQ(factory_calls, 0);
+            CHECK(magneto::DpRouterEngine::create_with_factory(ep_cfg, {0}, ep_factory, &ep_dp).ok());
+            CHECK_EQ(factory_calls, 1);
+        }
+
         // Partial failure: replica 0 succeeds, replica 1 fails -> zero leaked replicas!
         std::unique_ptr<magneto::DpRouterEngine> failed_dp;
         st = magneto::DpRouterEngine::create_with_factory(
@@ -2056,6 +2076,8 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         m0.vram_total_bytes         = 32ULL * kGiB;
         m0.hip_graph_hits_total     = 50;
         m0.hip_graph_misses_total   = 2;
+        m0.hip_graph_eager_ineligible_total = 7;
+        m0.mtp_graph_eager_ineligible_total = 11;
         m0.gpu_step_seconds_sum     = 1.25;
         m0.gpu_step_count           = 40;
 
@@ -2078,6 +2100,8 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         m1.vram_total_bytes         = 32ULL * kGiB;
         m1.hip_graph_hits_total     = 70;
         m1.hip_graph_misses_total   = 1;
+        m1.hip_graph_eager_ineligible_total = 5;
+        m1.mtp_graph_eager_ineligible_total = 2;
         m1.gpu_step_seconds_sum     = 2.75;
         m1.gpu_step_count           = 60;
 
@@ -2104,6 +2128,8 @@ void test_dp_router_engine(const magneto::Tokenizer& tok, const std::string& mod
         CHECK_EQ(agg_off.vram_total_bytes, 64ULL * kGiB);
         CHECK_EQ(agg_off.hip_graph_hits_total, 120u);
         CHECK_EQ(agg_off.hip_graph_misses_total, 3u);
+        CHECK_EQ(agg_off.hip_graph_eager_ineligible_total, 12u);
+        CHECK_EQ(agg_off.mtp_graph_eager_ineligible_total, 13u);
         CHECK(std::fabs(agg_off.gpu_step_seconds_sum - 4.0) < 1e-9);
         CHECK_EQ(agg_off.gpu_step_count, 100u);
 

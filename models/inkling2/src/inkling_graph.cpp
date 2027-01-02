@@ -63,7 +63,8 @@ inline bool is_exl3_quant(QuantKind qk) noexcept {
 inline bool is_stop_token_local(int32_t tok,
                                 const SamplingParams& sp,
                                 uint32_t generated_after) noexcept {
-    if (sp.ignore_eos || generated_after < sp.min_tokens) return false;
+    // `generated_after` counts `tok` itself.
+    if (sp.ignore_eos || !inkling_stop_allowed(generated_after - 1u, sp.min_tokens)) return false;
     if (tok == kTokEos) return true;
     for (int32_t s : sp.stop_token_ids) {
         if (tok == s) return true;
@@ -198,8 +199,8 @@ ArenaPlan compute_arena_plan(const ModelConfig& mcfg,
     add(65ULL * sizeof(int32_t));
     add(16ULL * sizeof(int32_t));
     add(16ULL * sizeof(float));
-    add(256ULL * sizeof(int32_t));
-    add(256ULL * sizeof(float));
+    add(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(int32_t));
+    add(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(float));
     add(grammar_words * sizeof(uint32_t));
     add(kBatchDraftCap * sizeof(int32_t));
     add(kBatchDraftCap * sizeof(float));
@@ -456,8 +457,8 @@ Status InklingGraph::init() {
     if (!(st = alloc_dev(65ULL * sizeof(int32_t), &d_head_screen_cands_)).ok()) return st;
     if (!(st = alloc_dev(16ULL * sizeof(int32_t), &d_head_screen_id_)).ok()) return st;
     if (!(st = alloc_dev(16ULL * sizeof(float), &d_head_screen_max_)).ok()) return st;
-    if (!(st = alloc_dev(256ULL * sizeof(int32_t), &d_bias_ids_)).ok()) return st;
-    if (!(st = alloc_dev(256ULL * sizeof(float), &d_bias_vals_)).ok()) return st;
+    if (!(st = alloc_dev(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(int32_t), &d_bias_ids_)).ok()) return st;
+    if (!(st = alloc_dev(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(float), &d_bias_vals_)).ok()) return st;
     if (!(st = alloc_dev(grammar_words * sizeof(uint32_t), &d_grammar_mask_)).ok()) return st;
     if (!(st = alloc_dev(kBatchDraftCap * sizeof(int32_t), &d_draft_ids_)).ok()) return st;
     if (!(st = alloc_dev(kBatchDraftCap * sizeof(float), &d_draft_probs_)).ok()) return st;
@@ -491,8 +492,8 @@ Status InklingGraph::init() {
     if (!(st = device_.alloc_pinned(kBatchSlotsRingDepth * batch_slots_frame_bytes, &pinned_batch_slots_)).ok()) return st;
     if (!(st = device_.alloc_pinned(kTokenIdsRingDepth * T * sizeof(int32_t), &pinned_token_ids_)).ok()) return st;
     if (!(st = device_.alloc_pinned(16ULL * sizeof(int32_t), &pinned_head_id_)).ok()) return st;
-    if (!(st = device_.alloc_pinned(256ULL * sizeof(int32_t), &pinned_bias_ids_)).ok()) return st;
-    if (!(st = device_.alloc_pinned(256ULL * sizeof(float), &pinned_bias_vals_)).ok()) return st;
+    if (!(st = device_.alloc_pinned(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(int32_t), &pinned_bias_ids_)).ok()) return st;
+    if (!(st = device_.alloc_pinned(static_cast<uint64_t>(kInklingMaxLogitBias) * sizeof(float), &pinned_bias_vals_)).ok()) return st;
     if (!(st = device_.alloc_pinned(grammar_words * sizeof(uint32_t), &pinned_grammar_mask_)).ok()) return st;
     if (!(st = device_.alloc_pinned(kBatchDraftCap * sizeof(int32_t), &pinned_draft_ids_)).ok()) return st;
     if (!(st = device_.alloc_pinned(kBatchDraftCap * sizeof(float), &pinned_draft_probs_)).ok()) return st;
@@ -2389,7 +2390,10 @@ Status InklingGraph::upload_grammar_and_bias(const SamplingParams& sp,
     }
 
     if (!sp.logit_bias.empty()) {
-        const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(sp.logit_bias.size(), 256u));
+        if (sp.logit_bias.size() > kInklingMaxLogitBias) {
+            return Status::Err(ErrorCode::InvalidArgument, "inkling2: too many logit_bias entries");
+        }
+        const uint32_t cnt = static_cast<uint32_t>(sp.logit_bias.size());
         auto* ids  = pinned_bias_ids_.view().as<int32_t>();
         auto* vals = pinned_bias_vals_.view().as<float>();
         for (uint32_t i = 0; i < cnt; ++i) {
@@ -6161,9 +6165,10 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
     bool     all_greedy_uniform = true;
     uint32_t max_pos            = 0u;
     uint64_t step_seeds[kMaxBatchDecode]{};
-    // Suppress EOS on GPU only when ALL R_s rows are strictly below `min_tokens` (`generated_after < min_tokens`).
+    // Suppress EOS on GPU only when ALL R_s rows fall within the first `min_tokens` tokens.
     const bool first_ignore_eos = items[0].sampling.ignore_eos ||
-                                  ((items[0].generated_so_far + R_s) < items[0].sampling.min_tokens);
+                                  inkling_min_tokens_masks_all(items[0].generated_so_far, R_s,
+                                                               items[0].sampling.min_tokens);
     const KVDtype first_kv_dtype = items[0].slot->kv_dtype;
     const uint32_t cstride       = dflash_->config().selector_top_k;
 
@@ -6181,7 +6186,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
         step_seeds[b]  = resolve_rng_seed(it.sampling);
         max_pos        = std::max(max_pos, it.pos0);
         const bool has_g   = (it.grammar_mask_host != nullptr && it.grammar_mask_words > 0);
-        const bool ign_eos = it.sampling.ignore_eos || ((it.generated_so_far + R_s) < it.sampling.min_tokens);
+        const bool ign_eos = it.sampling.ignore_eos || inkling_min_tokens_masks_all(it.generated_so_far, R_s, it.sampling.min_tokens);
         if (it.sampling.temperature > 0.0f) any_sampled = true;
         if (it.sampling.temperature > 0.0f || has_g || !it.sampling.logit_bias.empty() ||
             ign_eos != first_ignore_eos || it.slot->kv_dtype != first_kv_dtype) {
@@ -6833,7 +6838,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
             sd.philox_seed      = use_dev_slots ? 0ULL : step_seeds[b];
             sd.ignore_eos       = use_dev_slots
                                       ? first_ignore_eos
-                                      : (it.sampling.ignore_eos || ((it.generated_so_far + r_b) < it.sampling.min_tokens));
+                                      : (it.sampling.ignore_eos || inkling_min_tokens_masks_all(it.generated_so_far, r_b, it.sampling.min_tokens));
             sd.is_verify_step   = (k_b > 0u);
             sd.use_mode_b       = slot_mode_b;
             kernels_.launch_sample_or_verify(stream_, sd);
