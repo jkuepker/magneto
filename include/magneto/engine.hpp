@@ -107,6 +107,7 @@ struct ServerInfo {
     uint32_t    ep_size            = 1;
     uint32_t    dp_size            = 1;
     uint32_t    tp_size            = 1;
+    std::string auto_tune_json;     // `/server_info` "auto_tune" object (raw JSON); empty => omitted
 };
 
 // Stage-0 <5 us CPU Suffix-Automaton / Context-Copy Prompt-Lookup Drafter.
@@ -155,6 +156,18 @@ public:
     virtual PrometheusSnapshot      metrics_snapshot() const = 0;
     virtual std::vector<SlotStatus> slots_status() const = 0;
     virtual ServerInfo              server_info() const = 0;
+
+    // Current A/B flags, restored by `POST /v1/debug/verify-parity` through `set_runtime_ab_flags()`.
+    // Backends with a head screen or cut override must report their live values here.
+    virtual armature::RuntimeAbFlags runtime_ab_flags() const {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled = metrics_snapshot().spec_enabled;
+        return f;
+    }
+
+    // `/v1/corpus/*` draft corpus and `/v1/cache/*` named handles. nullptr => the backend has none.
+    virtual armature::cache::MorphSessionCorpus*  morph_corpus() noexcept { return nullptr; }
+    virtual armature::cache::CacheHandleRegistry* cache_handles() noexcept { return nullptr; }
 };
 
 } // namespace magneto

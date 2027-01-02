@@ -101,6 +101,11 @@ public:
     Status set_runtime_ab_flags(bool spec_enabled,
                                 bool head_screen_enabled,
                                 float cut_override) override;
+    armature::RuntimeAbFlags runtime_ab_flags() const override; // replica 0
+
+    // Forwarded only when `dp_size() == 1`: with several replicas a corpus / handle write would reach just one.
+    armature::cache::MorphSessionCorpus*  morph_corpus() noexcept override;
+    armature::cache::CacheHandleRegistry* cache_handles() noexcept override;
 
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;

@@ -391,7 +391,7 @@ endforeach()
 magneto_add_host_library(magneto_server
     SOURCE_DIRS core/server
     PUBLIC_DEPS magneto_core_runtime magneto_core_tokenizer magneto_core_cache magneto_core_hip
-                armature::server magneto::llhttp magneto::fmt magneto::simdjson
+                armature::server armature::cache magneto::llhttp magneto::fmt magneto::simdjson
     PRIVATE_INCLUDES "${_core}/server"
 )
 
