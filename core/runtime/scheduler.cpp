@@ -106,8 +106,7 @@ public:
 
     uint32_t pages_used() const noexcept override { return kv_.pages_used(); }
     uint32_t pages_total() const noexcept override { return kv_.pages_total(); }
-    // Not yet virtual in the pinned armature; becomes `override` with the next submodule bump.
-    uint32_t pages_free() const noexcept { return kv_.pages_free(); }
+    uint32_t pages_free() const noexcept override { return kv_.pages_free(); }
     uint64_t ssd_hits_total() const noexcept override { return kv_.ssd_hits_total(); }
     uint64_t ssd_read_bytes_total() const noexcept override { return kv_.ssd_read_bytes_total(); }
     double   ssd_read_seconds_total() const noexcept override { return kv_.ssd_read_seconds_total(); }
@@ -144,12 +143,6 @@ armature::EngineConfig to_armature_cfg(const EngineConfig& c) {
     a.spec.mode = (c.spec.mode == SpecMode::Off) ? armature::SpecMode::Off : armature::SpecMode::SuffixOnly;
     return a;
 }
-
-// Magneto's `min_tokens = N` contract (what the samplers enforce by masking EOS while `generated < N`): the first N
-// tokens are never stop tokens. armature tests the count that INCLUDES the candidate (`count < min_tokens`), which would
-// let a custom stop id end the request as token N, so the logical scheduler is handed N + 1 and tasks get N back.
-uint32_t to_sched_min_tokens(uint32_t n) noexcept { return (n > 0u && n < UINT32_MAX) ? n + 1u : n; }
-uint32_t from_sched_min_tokens(uint32_t n) noexcept { return (n > 0u && n < UINT32_MAX) ? n - 1u : n; }
 
 armature::cache::SchedulerHooks make_hooks(const EngineConfig& c) {
     // Packed profile + `kMinPrefillPassRows = 17` non-final-remainder guard, absolute grid of 1.
@@ -193,7 +186,6 @@ uint32_t ContinuousBatchScheduler::max_chunk_rows() const noexcept {
 }
 
 Status ContinuousBatchScheduler::enqueue(GenerationRequest req, TokenCallback on_event) {
-    req.sampling.min_tokens = to_sched_min_tokens(req.sampling.min_tokens);
     return impl_->sched.enqueue(std::move(req), std::move(on_event));
 }
 
@@ -235,7 +227,6 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
         // scheduler's committed-row mirror (`a.pos0`) and is what the decode kernels must start from.
         dt.pos0       = (dt.kv_slot != nullptr) ? dt.kv_slot->seq_len : a.pos0;
         dt.sampling   = std::move(a.sampling);
-        dt.sampling.min_tokens = from_sched_min_tokens(dt.sampling.min_tokens);
         out_plan->decode_tasks.push_back(std::move(dt));
     }
     return Status::Ok();
