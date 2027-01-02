@@ -924,6 +924,14 @@ public:
         return Status::Ok();
     }
 
+    armature::RuntimeAbFlags runtime_ab_flags() const override {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled        = runtime_spec_.load(std::memory_order_relaxed);
+        f.head_screen_enabled = graph_ ? graph_->head_screen_enabled() : true;
+        f.cut_override        = cut_override_.load(std::memory_order_relaxed);
+        return f;
+    }
+
     PrometheusSnapshot metrics_snapshot() const override {
         PrometheusSnapshot s;
         s.requests_running        = active_.load(std::memory_order_relaxed);

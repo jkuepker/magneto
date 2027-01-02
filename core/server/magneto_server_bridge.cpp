@@ -15,8 +15,11 @@
 #include "../runtime/dp_router_engine.hpp"
 #include "../tokenizer/tokenizer_internal.hpp"
 
+#include "armature/cache_handles.hpp"
+
 #include <simdjson.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -206,6 +209,7 @@ armature::ServerInfo to_armature_info(const ServerInfo& info, const ServerLaunch
     out.dp_size            = info.dp_size;
     out.ep_size            = info.ep_size;
     out.ssd_cache_on       = info.ssd_cache_on;
+    out.auto_tune_json     = info.auto_tune_json;
 
     auto& f = out.extra_fields;
     f.push_back(str_field("model_arch", info.model_arch));
@@ -223,7 +227,12 @@ armature::ServerInfo to_armature_info(const ServerInfo& info, const ServerLaunch
 
 class MagnetoEngineAdapter final : public armature::Engine {
 public:
-    MagnetoEngineAdapter(::magneto::Engine& eng,ServerLaunchMeta meta) : eng_(eng), meta_(std::move(meta)) {}
+    MagnetoEngineAdapter(::magneto::Engine& eng, ServerLaunchMeta meta) : eng_(eng), meta_(std::move(meta)) {
+        if (meta_.ssd_cache_dir.empty()) return;
+        // A failed open leaves the registry usable: named handles then live in memory only.
+        const Status st = server_cache_handles_.open(meta_.ssd_cache_dir);
+        if (!st.ok()) std::fprintf(stderr, "magneto: warning: cache handle registry: %s\n", st.message.c_str());
+    }
 
     std::string family() const override { return eng_.server_info().model_arch; }
     Status      start() override { return eng_.start(); }
@@ -240,6 +249,12 @@ public:
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override {
         return eng_.set_runtime_ab_flags(spec_enabled, head_screen_enabled, cut_override);
     }
+    armature::RuntimeAbFlags runtime_ab_flags() const override { return eng_.runtime_ab_flags(); }
+    armature::cache::MorphSessionCorpus* morph_corpus() noexcept override { return eng_.morph_corpus(); }
+    armature::cache::CacheHandleRegistry* cache_handles() noexcept override {
+        armature::cache::CacheHandleRegistry* own = eng_.cache_handles();
+        return own != nullptr ? own : &server_cache_handles_;
+    }
 
     armature::PrometheusSnapshot metrics_snapshot() const override {
         ::magneto::PrometheusSnapshot snap = eng_.metrics_snapshot();
@@ -255,6 +270,7 @@ public:
 private:
     ::magneto::Engine& eng_;
     ServerLaunchMeta meta_;
+    armature::cache::CacheHandleRegistry server_cache_handles_;
 };
 
 armature::ServerLaunchMeta to_armature_meta(const ServerLaunchMeta& m) {

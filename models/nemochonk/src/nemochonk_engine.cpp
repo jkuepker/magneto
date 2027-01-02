@@ -456,6 +456,16 @@ public:
         return Status::Ok();
     }
 
+    // No head screen or cut override here (both ignored above), so those keep their defaults.
+    armature::RuntimeAbFlags runtime_ab_flags() const override {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled = runtime_spec_.load(std::memory_order_relaxed);
+        return f;
+    }
+
+    // nullptr unless the engine runs with MAGNETO_NC_W9_MORPH_SPEC and MTP drafting.
+    armature::cache::MorphSessionCorpus* morph_corpus() noexcept override { return morph_corpus_.get(); }
+
     PrometheusSnapshot metrics_snapshot() const override {
         PrometheusSnapshot s;
         s.requests_running = active_.load(std::memory_order_acquire);

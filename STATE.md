@@ -1,6 +1,8 @@
 # STATE.md — `magneto`
 
 **Last Updated:** 2027-01-01  
+**Wow Moments wiring (`third_party/armature @ 4ac3b3d`, 2027-01-01, macOS CPU only):** `/xray`, `x-armature-trace`, `/v1/corpus/*`, `/v1/cache/*`, `/v1/debug/verify-parity` mounted through `magneto::Engine` hooks; `51/51` macOS `ctest -L cpu` PASS (`test_server_wow` new). Linux ROCm build and GPU gates not run; nothing deployed.
+
 **Current Focus:** **Campaign 2 (3-Round Performance + Security Hardening) COMPLETE, `tatooine` ROCm 10.2 Verified & Deployed Live to `tatooine-pm` (`third_party/armature @ 5c4cb91`, `fleetq #21623–#21649`)** —
 - **Round 1 Performance (`e514d38`, `#21623/#21624/#21627`):** MG15 TP=2 `c=1` 1K PF `2,331->2,400 (+3.0%)`, **`4K PF 2,286->2,584 (+13.1%, -207 ms)`**, 1K `spec=off` dec `34.2->37.4 (+9.4%)`, 4K dec `31.9->34.7 (+8.8%)`; NC95B TP=2 `PACKED_PREFILL` default ON `c=4` 1K **`max_ttft 604->391 ms (-35.2%)`**, `pure_decode 437.2->454.5 (+4.0%)`, `e2e 301.9->339.1 (+12.3%)` (`100%` bitwise `PARITY`); `nc_c2r1_dsa_concat` pruned opt-in OFF (`-0.5%`).
 - **Round 2 Performance (`8a06f92`, `56eb67b`, `832d110`, `#21634/#21635`):** MG15 TP=2 `SK=2` (`inter_local=9984`) + `ATTN_FP8` linear projections + `c=4` continuous batching (`100%` paired HipGraph) + NC95B `PACK_FIT` (`GQA_PF` `-2.0%` pruned opt-in OFF; Qwen4 `SP2` KL21 `0.0390`/`0.0428 > 0.005` kept opt-in OFF):

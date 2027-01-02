@@ -407,6 +407,23 @@ Status DpRouterEngine::set_runtime_ab_flags(bool spec_enabled,
     return impl_->router->set_runtime_ab_flags(spec_enabled, head_screen_enabled, cut_override);
 }
 
+armature::RuntimeAbFlags DpRouterEngine::runtime_ab_flags() const {
+    for (const Engine* r : impl_->replicas) {
+        if (r != nullptr) return r->runtime_ab_flags();
+    }
+    return {};
+}
+
+armature::cache::MorphSessionCorpus* DpRouterEngine::morph_corpus() noexcept {
+    if (impl_->replicas.size() != 1u || impl_->replicas[0] == nullptr) return nullptr;
+    return impl_->replicas[0]->morph_corpus();
+}
+
+armature::cache::CacheHandleRegistry* DpRouterEngine::cache_handles() noexcept {
+    if (impl_->replicas.size() != 1u || impl_->replicas[0] == nullptr) return nullptr;
+    return impl_->replicas[0]->cache_handles();
+}
+
 // ============================================================================
 // Aggregated Observability (`magneto_*` fields live on the native replicas)
 // ============================================================================

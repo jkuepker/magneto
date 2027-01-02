@@ -193,6 +193,13 @@ public:
         return Status::Ok();
     }
 
+    // No head screen or cut override here (both ignored above), so those keep their defaults.
+    armature::RuntimeAbFlags runtime_ab_flags() const override {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled = spec_enabled_.load(std::memory_order_relaxed);
+        return f;
+    }
+
     PrometheusSnapshot metrics_snapshot() const override {
         PrometheusSnapshot snap;
         snap.requests_running         = running_reqs_.load(std::memory_order_relaxed);
