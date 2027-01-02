@@ -32,9 +32,13 @@ namespace fs = std::filesystem;
 namespace {
 
 struct Rec {
-    std::string           kind;  // exact | plain8 | int8row | packed
+    std::string           kind;  // exact | plain8 | int8row | packed | signs
     std::string           dtype; // exact only
     std::vector<uint64_t> shape;
+    uint32_t              rot_in               = 1;
+    std::string           sign_in              = {};
+    uint32_t              block                = 1; // signs only
+    uint64_t              bits_nbytes_override = 0; // signs only: non-zero overrides canonical bits size
 };
 using Model = std::map<std::string, Rec>;
 
@@ -112,6 +116,10 @@ std::vector<std::pair<std::string, uint64_t>> parts_of(const Rec& r) {
     if (r.kind == "exact") return {{"data", numel(r) * (r.dtype == "F32" ? 4u : 2u)}};
     if (r.kind == "plain8") return {{"s_row", 2 * r.shape[0]}, {"u8", numel(r)}};
     if (r.kind == "int8row") return {{"scale", 2 * r.shape[0]}, {"u8", numel(r)}};
+    if (r.kind == "signs") {
+        const uint64_t nbytes = r.bits_nbytes_override > 0 ? r.bits_nbytes_override : ((r.shape[0] + 31u) / 32u) * 4u;
+        return {{"bits", nbytes}};
+    }
     return {{"s_row", 2 * r.shape[0]}, {"streams", (r.shape[0] / 16) * (r.shape[1] / 16) * 24 * 4}};
 }
 
@@ -129,7 +137,14 @@ void write_container(const fs::path& path, const Model& m) {
         for (const uint64_t x : r.shape) shape += (shape.empty() ? "" : ",") + std::to_string(x);
         rs += "\"" + name + "\":{\"kind\":\"" + r.kind + "\",\"layer\":-1,\"role\":\"x\",\"shape\":[" + shape + "]";
         if (r.kind == "exact") rs += ",\"dtype\":\"" + r.dtype + "\"";
-        if (r.kind == "plain8" || r.kind == "packed") rs += ",\"rot_in\":1,\"rot_out\":1,\"sign_in\":null";
+        if (r.kind == "signs") rs += ",\"n\":" + std::to_string(r.shape[0]) + ",\"block\":" + std::to_string(r.block);
+        if (r.kind == "plain8" || r.kind == "packed") {
+            if (r.rot_in > 1u && !r.sign_in.empty()) {
+                rs += ",\"rot_in\":" + std::to_string(r.rot_in) + ",\"rot_out\":1,\"sign_in\":\"" + r.sign_in + "\"";
+            } else {
+                rs += ",\"rot_in\":1,\"rot_out\":1,\"sign_in\":null";
+            }
+        }
         if (r.kind == "packed") {
             rs += ",\"L\":32,\"V\":4,\"centre\":126.35546875,\"code\":\"t3\",\"effort\":\"1x\",\"kS\":12,"
                   "\"unit\":0.02089974470436573";
@@ -253,7 +268,53 @@ int main() {
         }
         ++tested;
     }
+    // Regression for `require_signs_part`: valid `rot_in > 1` + matching `sign_in` succeeds for both dense `plain8`
+    // and MoE `packed` experts, while any `signs_n != cols` or non-canonical `bits` byte count is rejected.
+    {
+        Model with_signs = model;
+        const std::string dense_sig = "model.llm.layers.0.attn.wo_ud.sign_in";
+        const std::string moe_sig   = "model.llm.layers.0.mlp.gate_up.sign_in";
+        with_signs[dense_sig] = {"signs", "", {3072}, 1, "", 64, 0};
+        with_signs["model.llm.layers.0.attn.wo_ud.weight"].rot_in  = 64;
+        with_signs["model.llm.layers.0.attn.wo_ud.weight"].sign_in = dense_sig;
+        with_signs[moe_sig] = {"signs", "", {2304}, 1, "", 64, 0};
+        for (int e = 0; e < 128; ++e) {
+            auto& rec = with_signs["model.llm.layers.0.mlp.experts." + std::to_string(e) + ".gate_up"];
+            rec.rot_in  = 64;
+            rec.sign_in = moe_sig;
+        }
+        write_container(path, with_signs);
+        st = load(path);
+        if (!st.ok()) std::fprintf(stderr, "valid sign_in baseline: %s\n", st.message.c_str());
+        CHECK(st.ok());
+
+        // Dense sign_in with wrong `signs_n != cols` (1024 vs 3072) must fail with FormatError.
+        {
+            Model bad = with_signs;
+            bad[dense_sig].shape = {1024};
+            write_container(path, bad);
+            st = load(path);
+            CHECK(st.code == ErrorCode::FormatError);
+        }
+        // MoE sign_in with wrong `signs_n != cols` (1152 vs 2304) must fail with FormatError.
+        {
+            Model bad = with_signs;
+            bad[moe_sig].shape = {1152};
+            write_container(path, bad);
+            st = load(path);
+            CHECK(st.code == ErrorCode::FormatError);
+        }
+        // Sign_in with wrong `bits` byte count (truncated by 4 B) must fail with FormatError.
+        {
+            Model bad = with_signs;
+            bad[moe_sig].bits_nbytes_override = ((2304u + 31u) / 32u - 1u) * 4u;
+            write_container(path, bad);
+            st = load(path);
+            CHECK(st.code == ErrorCode::FormatError);
+        }
+    }
+
     fs::remove(path);
-    std::printf("test_r2_fitq_shapes: OK (%d mutations)\n", tested);
+    std::printf("test_r2_fitq_shapes: OK (%d mutations + sign_in checks)\n", tested);
     return 0;
 }

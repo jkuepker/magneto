@@ -1083,7 +1083,7 @@ void hip_launch_sample_keyed_gumbel_max(void* hip_stream, const SamplerLaunchArg
 
     const bool has_filter = (a_eff.min_p > 0.0f) || (a_eff.top_k > 0) ||
                             (a_eff.top_p >= 0.0f && a_eff.top_p < 1.0f);
-    const bool need_filter = (a_eff.step_params != nullptr) || (a_eff.temperature > 0.0f && has_filter);
+    const bool need_filter = (a_eff.step_params != nullptr) || (hd::samp_is_sampled(a_eff.temperature) && has_filter);
     if (need_filter) {
         hipLaunchKernelGGL(k_samp_softmax_stats_s1,
                            dim3(kSampChunks, a_eff.num_rows, 1u), dim3(256u, 1u, 1u), 0, st, a_eff);
@@ -1126,7 +1126,7 @@ void hip_launch_sample_or_verify(void* hip_stream, const SamplerLaunchArgs& a) {
     // 3. Softmax stats + filtering (needed when T > 0 with filtering or Mode B, or when StepParams dynamic!)
     const bool has_filter = (a.min_p > 0.0f) || (a.top_k > 0) || (a.top_p >= 0.0f && a.top_p < 1.0f);
     const bool need_stats = (a.step_params != nullptr) ||
-                            (a.temperature > 0.0f && (has_filter || (a.is_verify_step && a.use_mode_b)));
+                            (hd::samp_is_sampled(a.temperature) && (has_filter || (a.is_verify_step && a.use_mode_b)));
     if (need_stats) {
         hipLaunchKernelGGL(k_samp_softmax_stats_s1,
                            dim3(kSampChunks, a.num_rows, 1u), dim3(256u, 1u, 1u), 0, st, a);
