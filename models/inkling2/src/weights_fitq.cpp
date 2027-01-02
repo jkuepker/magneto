@@ -263,12 +263,19 @@ const FitqPartSpan& require_part(const FitqTensorRecord& rec, const char* pname)
     return it->second;
 }
 
-const FitqPartSpan& require_signs_part(const FitqFile& ff, const std::string& sign_name) {
+const FitqPartSpan& require_signs_part(const FitqFile& ff, const std::string& sign_name, uint32_t cols) {
     const FitqTensorRecord& sr = ff.require_tensor(sign_name, true);
     if (sr.kind != FitqStorageKind::Signs || sr.parts.empty()) {
         throw std::runtime_error("FITQ sign_in record invalid: " + sign_name);
     }
-    return sr.parts.begin()->second;
+    const uint64_t si_words = (static_cast<uint64_t>(cols) + 31ULL) / 32ULL;
+    const auto&    sip      = sr.parts.begin()->second;
+    if (sr.signs_n != cols || sip.nbytes != si_words * sizeof(uint32_t)) {
+        throw std::runtime_error("FITQ sign_in '" + sign_name + "': unexpected size (n=" +
+                                 std::to_string(sr.signs_n) + ", nbytes=" + std::to_string(sip.nbytes) +
+                                 ", expected cols=" + std::to_string(cols) + ")");
+    }
+    return sip;
 }
 
 bool can_stack_dense(const std::vector<const FitqTensorRecord*>& recs) noexcept {
@@ -346,7 +353,7 @@ DensePlan plan_dense_single(FitqVramAllocator& alloc,
     dp.payload = alloc.reserve(p_bytes);
     dp.s_row   = alloc.reserve(sr_bytes);
     if (dp.rot_in > 1u && rec.has_sign_in) {
-        const auto& sp = require_signs_part(ff, rec.sign_in);
+        const auto& sp = require_signs_part(ff, rec.sign_in, dp.cols);
         dp.sign_in = alloc.reserve(sp.nbytes);
     }
     if (dp.rot_out > 1u) {
@@ -381,7 +388,7 @@ DensePlan plan_dense_stacked(FitqVramAllocator& alloc,
     dp.payload = alloc.reserve(total_rows * dp.cols);
     dp.s_row   = alloc.reserve(total_rows * sizeof(uint16_t));
     if (dp.rot_in > 1u && recs[0]->has_sign_in) {
-        dp.sign_in = alloc.reserve(require_signs_part(ff, recs[0]->sign_in).nbytes);
+        dp.sign_in = alloc.reserve(require_signs_part(ff, recs[0]->sign_in, dp.cols).nbytes);
     }
     if (dp.rot_out > 1u) {
         dp.out_signs = alloc.reserve(total_os);
@@ -422,7 +429,7 @@ Status upload_dense_plan(const FitqFile& ff,
         if (!st.ok()) return st;
 
         if (dp.sign_in.size > 0ULL) {
-            const auto& sispan = require_signs_part(ff, rec.sign_in);
+            const auto& sispan = require_signs_part(ff, rec.sign_in, dp.cols);
             st = up.upload_file_span(sispan.offset, dp.sign_in.size, out->sign_in);
             if (!st.ok()) return st;
         }
@@ -457,7 +464,7 @@ Status upload_dense_plan(const FitqFile& ff,
         }
     }
     if (dp.sign_in.size > 0ULL) {
-        const auto& sispan = require_signs_part(ff, dp.sources[0]->sign_in);
+        const auto& sispan = require_signs_part(ff, dp.sources[0]->sign_in, dp.cols);
         Status st = up.upload_file_span(sispan.offset, dp.sign_in.size, out->sign_in);
         if (!st.ok()) return st;
     }
@@ -511,6 +518,10 @@ MoePlan plan_moe_group(FitqVramAllocator& alloc,
             first_local = false;
         } else if (rec.rot_in != mp.rot_in || rec.rot_out != mp.rot_out) {
             throw std::runtime_error("FITQ MoE expert rotation mismatch across experts: " + name);
+        }
+
+        if (rec.rot_in > 1u && rec.has_sign_in) {
+            (void)require_signs_part(ff, rec.sign_in, expected_cols);
         }
 
         const auto& sp = require_part(rec, "streams");
@@ -611,7 +622,7 @@ Status upload_moe_plan(const FitqFile& ff,
             }
         }
         if (mp.rot_in > 1u && rec.has_sign_in && (!mp.shared_sign_in || !loaded_shared_si)) {
-            const auto& sip = require_signs_part(ff, rec.sign_in);
+            const auto& sip = require_signs_part(ff, rec.sign_in, mp.cols_per_expert);
             const size_t dst_idx = mp.shared_sign_in ? 0u : (static_cast<size_t>(e) * si_words);
             if (!read_exact_pread_fitq(up.fd(),
                                        host_sign_in.data() + dst_idx,

@@ -3,6 +3,7 @@
 // kernels/hd_math.hpp — scalar math shared bit-for-bit by `.hip` kernels and CPU property tests.
 // Pure C++20 (no HIP headers); functions become __host__ __device__ under hipcc.
 
+#include <cmath>
 #include <cstdint>
 
 #if defined(__HIPCC__)
@@ -72,7 +73,7 @@ MAGNETO_HD float samp_value_of_key(uint32_t key) noexcept {
 inline constexpr float kSampWeightOne = 1099511627776.0f; // 2^40
 
 MAGNETO_HD float samp_rel_weight(float v, float vmax, float inv_temp) noexcept {
-    return v == vmax ? 1.0f : __builtin_expf((v - vmax) * inv_temp);
+    return v == vmax ? 1.0f : std::expf((v - vmax) * inv_temp);
 }
 
 MAGNETO_HD uint64_t samp_fixed_weight(float v, float vmax, float inv_temp) noexcept {
@@ -82,7 +83,7 @@ MAGNETO_HD uint64_t samp_fixed_weight(float v, float vmax, float inv_temp) noexc
 // Smallest fixed-point mass that satisfies `mass >= top_p * z`; at least 1 so the
 // argmax always survives (`top_p == 0` keeps exactly one token).
 MAGNETO_HD uint64_t samp_top_p_target(float top_p, uint64_t z) noexcept {
-    const double t = __builtin_ceil(static_cast<double>(top_p) * static_cast<double>(z));
+    const double t = std::ceil(static_cast<double>(top_p) * static_cast<double>(z));
     return t >= 1.0 ? static_cast<uint64_t>(t) : 1u;
 }
 
