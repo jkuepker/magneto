@@ -523,6 +523,7 @@ public:
         total_pages_ = static_cast<uint32_t>(std::clamp<uint64_t>(computed_pages, 4ULL, 65536ULL));
 
         pages_.resize(total_pages_);
+        ssd_pins_ = std::make_unique<std::atomic<uint32_t>[]>(total_pages_);
         free_pages_.reserve(total_pages_);
         for (uint32_t i = 0; i < total_pages_; ++i) {
             pages_[i].page_id = static_cast<int32_t>(i);
@@ -1213,6 +1214,7 @@ public:
                                 pages_[pid].in_radix && pages_[pid].radix_hash == ph) {
                                 pages_[pid].ref_count += 1u;
                                 radix_.add_page_ref(ph);
+                                ssd_pins_[pid].fetch_add(1u, std::memory_order_relaxed);
                                 pinned = true;
                             }
                         }
@@ -1228,20 +1230,23 @@ public:
                             Status dl_st = alloc_st.ok()
                                 ? gather_physical_page_to_host(stream, pid, page_copy->ptr)
                                 : alloc_st;
+                            // The staged copy is private, so the physical ref drops now; the logical radix pin stays
+                            // until the SSD write lands so RAM eviction cannot prune the node mid-write.
+                            auto pin = std::make_shared<SsdWritePin>(*this, ph, pid);
                             {
                                 std::lock_guard<std::mutex> lock(mu_);
-                                radix_.release_page_ref(ph);
                                 decrement_page_ref_locked(pid);
                             }
 
                             if (dl_st.ok()) {
                                 if (!ssd_.try_enqueue_async_write(
-                                        pbytes, [this, ph, page_copy, ptoks, dt, pbytes]() {
+                                        pbytes, [this, ph, page_copy, ptoks, dt, pbytes, pin]() {
                                             if (ssd_.write_global_page(ph, ptoks, dt, page_copy->ptr, pbytes).ok()) {
                                                 radix_.mark_page_on_ssd(ph);
                                             } else {
                                                 ssd_.release_async_write_claim(ph);
                                             }
+                                            pin->release();
                                         })) {
                                     ssd_.release_async_write_claim(ph);
                                 }
@@ -1347,6 +1352,18 @@ public:
     DeviceView full_kv_slab_v() const noexcept override { return full_kv_slab_v_.view(); }
     DeviceView full_kv_scales_k() const noexcept override { return full_kv_scales_k_.view(); }
     DeviceView full_kv_scales_v() const noexcept override { return full_kv_scales_v_.view(); }
+
+    uint32_t pages_free() const noexcept override {
+        std::lock_guard<std::mutex> lock(mu_);
+        uint32_t n = static_cast<uint32_t>(free_pages_.size());
+        for (size_t i = 0; i < pages_.size(); ++i) {
+            // Radix-only pages are recyclable unless an SSD write still pins them.
+            if (pages_[i].in_radix && pages_[i].ref_count == 0 && ssd_pins_[i].load(std::memory_order_acquire) == 0) {
+                ++n;
+            }
+        }
+        return n;
+    }
 
     uint32_t pages_used() const noexcept override {
         return pages_used_.load(std::memory_order_relaxed);
@@ -1508,6 +1525,27 @@ private:
         s.state.dspark_kv_rings = s.dspark_kv_buf.view();
         return Status::Ok();
     }
+
+    // Logical radix pin held from SSD-write claim until the write lands (or the job is dropped). release() does not
+    // take mu_, so the SSD writer thread can run it while another thread blocks in flush_pending().
+    struct SsdWritePin {
+        KVCacheManagerImpl& self;
+        Hash256             ph;
+        int32_t             pid;
+        bool                held = true;
+
+        SsdWritePin(KVCacheManagerImpl& s, const Hash256& h, int32_t p) : self(s), ph(h), pid(p) {}
+        SsdWritePin(const SsdWritePin&) = delete;
+        SsdWritePin& operator=(const SsdWritePin&) = delete;
+        ~SsdWritePin() { release(); }
+
+        void release() {
+            if (!held) return;
+            held = false;
+            self.radix_.release_page_ref(ph);
+            self.ssd_pins_[pid].fetch_sub(1u, std::memory_order_release);
+        }
+    };
 
     Status alloc_physical_page_locked(int32_t* out_pid) {
         int32_t pid       = -1;
@@ -1896,6 +1934,7 @@ private:
                     const KVDtype  dt     = cfg_.kv_dtype;
                     const uint64_t pbytes = geom_.global_page_bytes;
                     for (const auto& [pid, ph] : job.ssd_pages) {
+                        auto pin       = std::make_shared<SsdWritePin>(*this, ph, pid);
                         auto page_copy = std::make_shared<AlignedBuffer>();
                         Status alloc_st = AlignedBuffer::allocate(pbytes, page_copy.get());
                         Status dl_st = alloc_st.ok()
@@ -1904,12 +1943,13 @@ private:
                             : alloc_st;
                         if (dl_st.ok()) {
                             if (!ssd_.try_enqueue_async_write(
-                                    pbytes, [this, ph, page_copy, ptoks, dt, pbytes]() {
+                                    pbytes, [this, ph, page_copy, ptoks, dt, pbytes, pin]() {
                                         if (ssd_.write_global_page(ph, ptoks, dt, page_copy->ptr, pbytes).ok()) {
                                             radix_.mark_page_on_ssd(ph);
                                         } else {
                                             ssd_.release_async_write_claim(ph);
                                         }
+                                        pin->release();
                                     })) {
                                 ssd_.release_async_write_claim(ph);
                             }
@@ -1919,7 +1959,6 @@ private:
 
                         {
                             std::lock_guard<std::mutex> lock(mu_);
-                            radix_.release_page_ref(ph);
                             decrement_page_ref_locked(pid);
                         }
                     }
@@ -1969,6 +2008,7 @@ private:
     std::vector<SlotInternal>               slots_;
     std::unordered_map<uint32_t, uint32_t>  seq_to_slot_;
     std::vector<PhysicalPage>               pages_;
+    std::unique_ptr<std::atomic<uint32_t>[]> ssd_pins_;  // per pid; outlives ssd_ (write jobs release it)
     std::vector<int32_t>                    free_pages_;
     std::unordered_map<Hash256, int32_t, Hash256Hasher> radix_owner_;
     std::atomic<uint32_t>                   pages_used_{0};
@@ -2086,6 +2126,10 @@ public:
 
 bool check_kv_cache_invariants(const KVCacheManager& mgr, std::string* out_reason) {
     return static_cast<const KVCacheManagerImpl&>(mgr).check_invariants(out_reason);
+}
+
+SsdStore& kv_cache_ssd_store(KVCacheManager& mgr) {
+    return static_cast<KVCacheManagerImpl&>(mgr).ssd_store();
 }
 
 void flush_kv_cache_async_writes(KVCacheManager& mgr) {

@@ -199,6 +199,8 @@ public:
     // Pool & SSD telemetry for Prometheus /metrics.
     virtual uint32_t pages_used() const noexcept = 0;
     virtual uint32_t pages_total() const noexcept = 0;
+    // Pages an allocation can obtain now: free-list pages plus unpinned radix-only (reclaimable) pages.
+    virtual uint32_t pages_free() const noexcept = 0;
     virtual uint64_t ssd_hits_total() const noexcept = 0;
     virtual uint64_t ssd_read_bytes_total() const noexcept = 0;
     virtual double   ssd_read_seconds_total() const noexcept = 0;

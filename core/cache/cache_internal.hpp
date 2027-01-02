@@ -675,6 +675,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Test hook: the manager's SSD store (lets tests park the writer thread behind a blocking job).
+SsdStore& kv_cache_ssd_store(KVCacheManager& mgr);
+
 // Flush any pending async background SSD writeback jobs queued by KVCacheManager.
 void flush_kv_cache_async_writes(KVCacheManager& mgr);
 
