@@ -3,10 +3,14 @@
 // depends on kv_pool.cpp / radix_tree.cpp / ssd_store.cpp / ring_snapshot.cpp being ported first.
 
 #include "../cache_internal.hpp"
+#include "fake_hip.hpp"
 #include "magneto/state_pool.hpp"
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +20,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -31,6 +36,7 @@ int g_failures = 0;
     } while (0)
 
 using namespace magneto;
+using namespace magneto::testing;
 
 void test_ssd_headers() {
     static_assert(sizeof(SsdGlobalPageHeader) == kSsdFileAlign);
@@ -221,185 +227,6 @@ void test_generic_pool_gpu_optional() {
     CHECK(pool->seq_len(h) == 1);
     pool->release_slot(h);
 }
-
-// ============================================================================
-// CPU Fake HipDevice / HipStream for deterministic KVCacheManager property tests
-// (DeviceBuffer uses device_id = -1 and PinnedBuffer uses pool = nullptr so reset()
-// never invokes hipFree / hipHostFree even in MAGNETO_ENABLE_HIP=1 CPU-only containers).
-// ============================================================================
-class FakePinnedPool final : public PinnedPool {
-public:
-    explicit FakePinnedPool(uint64_t cap_bytes) noexcept : cap_bytes_(cap_bytes) {}
-
-    Status alloc(uint64_t bytes, PinnedBuffer* out) override {
-        if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "null out");
-        if (bytes == 0) {
-            out->reset();
-            return Status::Ok();
-        }
-        if (bytes > cap_bytes_ || used_bytes_ > cap_bytes_ - bytes) {
-            return Status::Err(ErrorCode::OutOfMemory, "FakePinnedPool cap exceeded");
-        }
-        auto slab = std::make_unique<uint8_t[]>(static_cast<size_t>(bytes));
-        std::memset(slab.get(), 0, static_cast<size_t>(bytes));
-        uint8_t* ptr = slab.get();
-        slabs_.push_back(std::move(slab));
-        used_bytes_ += bytes;
-        if (used_bytes_ > peak_bytes_) peak_bytes_ = used_bytes_;
-        *out = PinnedBuffer::adopt(ptr, bytes, nullptr);
-        return Status::Ok();
-    }
-
-    uint64_t used_bytes() const noexcept override { return used_bytes_; }
-    uint64_t peak_bytes() const noexcept override { return peak_bytes_; }
-    uint64_t capacity_bytes() const noexcept override { return cap_bytes_; }
-    void     release_accounting(uint64_t) noexcept override {}
-
-private:
-    uint64_t                                 cap_bytes_  = 0;
-    uint64_t                                 used_bytes_ = 0;
-    uint64_t                                 peak_bytes_ = 0;
-    std::vector<std::unique_ptr<uint8_t[]>>  slabs_;
-};
-
-class FakeHipStream final : public HipStream {
-public:
-    int fail_upload_after   = -1;
-    int fail_download_after = -1;
-    int fail_d2d_after      = -1;
-
-    void*   native_handle() const noexcept override { return nullptr; }
-    int32_t device_id() const noexcept override { return -1; }
-
-    Status create_event(bool, std::unique_ptr<HipEvent>*) const override {
-        return Status::Err(ErrorCode::Unsupported, "fake stream: no events");
-    }
-    Status upload_sync(const void*, const DeviceView&, uint64_t) override { return step_fail(&fail_upload_after); }
-    Status upload_async(const PinnedView&, const DeviceView&, uint64_t) override {
-        return step_fail(&fail_upload_after);
-    }
-    Status download_sync(const DeviceView&, void* host_dst, uint64_t bytes) override {
-        Status st = step_fail(&fail_download_after);
-        if (st.ok() && host_dst != nullptr && bytes > 0) std::memset(host_dst, 0x5A, static_cast<size_t>(bytes));
-        return st;
-    }
-    Status download_async(const DeviceView&, const PinnedView& dst, uint64_t bytes) override {
-        Status st = step_fail(&fail_download_after);
-        if (st.ok() && dst.host_ptr != nullptr && bytes > 0) {
-            std::memset(dst.host_ptr, 0x5A, static_cast<size_t>(std::min(bytes, dst.size)));
-        }
-        return st;
-    }
-    Status copy_d2d_async(const DeviceView&, const DeviceView&, uint64_t) override { return step_fail(&fail_d2d_after); }
-    Status memset_async(const DeviceView&, uint8_t, uint64_t) override { return Status::Ok(); }
-    Status record_event(const HipEvent&) override { return Status::Err(ErrorCode::Unsupported, "no event"); }
-    Status wait_event(const HipEvent&) override { return Status::Err(ErrorCode::Unsupported, "no event"); }
-    Status synchronize() override { return Status::Ok(); }
-    Status begin_capture() override { return Status::Err(ErrorCode::Unsupported, "no capture"); }
-    Status end_capture(std::unique_ptr<HipGraphExec>*) override {
-        return Status::Err(ErrorCode::Unsupported, "no capture");
-    }
-    bool   is_capturing() const noexcept override { return false; }
-    Status launch_graph(const HipGraphExec&) override { return Status::Err(ErrorCode::Unsupported, "no graph"); }
-
-private:
-    static Status step_fail(int* counter) noexcept {
-        if (*counter < 0) return Status::Ok();
-        if (*counter == 0) {
-            *counter = -1;
-            return Status::Err(ErrorCode::BackendError, "injected FakeHipStream DMA error");
-        }
-        --(*counter);
-        return Status::Ok();
-    }
-};
-
-class FakeBlasLt final : public HipBlasLtContext {
-public:
-    Status gemm_bf16_to_bf16(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, uint32_t,
-                             uint32_t, bool, bool, float, float) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_bf16_to_f32(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, uint32_t,
-                            uint32_t, bool, bool, float, float) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_fp8_to_bf16(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, const DeviceView&,
-                            const DeviceView&, uint32_t, uint32_t, uint32_t, bool, bool, float, float,
-                            uint32_t) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_fp8_to_f32(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, const DeviceView&,
-                           const DeviceView&, uint32_t, uint32_t, uint32_t, bool, bool, float, float,
-                           uint32_t) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_bf16_to_bf16_strided_batched(HipStream&, const DeviceView&, uint64_t, const DeviceView&, uint64_t,
-                                             const DeviceView&, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, bool,
-                                             bool, float, float) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_f16_to_f16(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, uint32_t,
-                           uint32_t, bool, bool, float, float, uint32_t) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    Status gemm_f16_to_f32(HipStream&, const DeviceView&, const DeviceView&, const DeviceView&, uint32_t, uint32_t,
-                           uint32_t, bool, bool, float, float, uint32_t) override {
-        return Status::Err(ErrorCode::Unsupported, "fake");
-    }
-    size_t cached_algo_count() const noexcept override { return 0; }
-};
-
-class FakeHipDevice final : public HipDevice {
-public:
-    explicit FakeHipDevice(uint64_t pinned_cap = 8ULL << 20) : pool_(pinned_cap) {
-        caps_.device_id = -1;
-        caps_.name      = "FakeCpuDevice";
-    }
-
-    const HipDeviceCapabilities& caps() const noexcept override { return caps_; }
-    Status                       mem_info(HipMemInfo* out) const override {
-        if (out != nullptr) {
-            *out              = HipMemInfo{};
-            out->free_bytes   = 4ULL << 30;
-            out->total_bytes  = 4ULL << 30;
-            out->pinned_cap_bytes  = pool_.capacity_bytes();
-            out->pinned_used_bytes = pool_.used_bytes();
-        }
-        return Status::Ok();
-    }
-    Status set_current() const override { return Status::Ok(); }
-
-    Status alloc_device(uint64_t bytes, DeviceBuffer* out) override {
-        if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "null out");
-        if (bytes == 0) {
-            out->reset();
-            return Status::Ok();
-        }
-        void* p = reinterpret_cast<void*>(next_addr_);
-        next_addr_ += cache::align_up(std::max<uint64_t>(bytes, 256ULL), 256ULL);
-        *out = DeviceBuffer::adopt(p, bytes, -1);
-        return Status::Ok();
-    }
-
-    Status alloc_pinned(uint64_t bytes, PinnedBuffer* out) override { return pool_.alloc(bytes, out); }
-
-    PinnedPool&       pinned_pool() noexcept override { return pool_; }
-    HipStream&        compute_stream() noexcept override { return compute_; }
-    HipStream&        transfer_stream() noexcept override { return transfer_; }
-    HipBlasLtContext& blaslt() noexcept override { return blaslt_; }
-    Status            synchronize_device() override { return Status::Ok(); }
-
-    FakeHipStream& fake_compute_stream() noexcept { return compute_; }
-
-private:
-    HipDeviceCapabilities caps_{};
-    uintptr_t             next_addr_ = 0x10000000ULL;
-    FakePinnedPool        pool_;
-    FakeHipStream         compute_;
-    FakeHipStream         transfer_;
-    FakeBlasLt            blaslt_;
-};
 
 #define CHECK_KV_INVARIANTS(mgr_ref)                                                                   \
     do {                                                                                               \
@@ -720,6 +547,204 @@ void test_kv_pool_bugs_and_randomized_properties() {
     fs::remove_all(ssd_dir, ec);
 }
 
+// A page published in the radix tree is immutable: a slot that writes into it again must get a private copy even when it
+// is the page's only holder, and must give its radix pin back.
+struct RadixRig {
+    FakeHipDevice                   dev;
+    EngineConfig                    cfg;
+    std::unique_ptr<KVCacheManager> mgr;
+
+    explicit RadixRig(uint32_t slots = 4) {
+        cfg.max_num_seqs          = slots;
+        cfg.max_model_len         = 256;
+        cfg.kv_page_tokens        = 16;
+        cfg.kv_dtype              = KVDtype::WHT_KQ8B16_VQ4B32;
+        cfg.kv_budget_mb          = 2;   // 9 pages
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = false;
+        cfg.skip_unused_mtp       = true;
+        cfg.spec.mode             = SpecMode::Off;
+        CHECK(KVCacheManager::create(dev, cfg, Hash256{}, &mgr).ok());
+    }
+    HipStream&       stream() { return dev.compute_stream(); }
+    SequenceKVState* slot(uint32_t seq) {
+        SequenceKVState* s = nullptr;
+        CHECK(mgr->acquire_slot(seq, &s).ok());
+        return s;
+    }
+};
+
+void test_radix_page_cow_and_pins() {
+    std::vector<int32_t> prompt(64);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 500 + static_cast<int32_t>(i);
+
+    // Sole holder (ref_count == 1, in_radix): truncate into a published page, then write.
+    {
+        RadixRig         rig;
+        SequenceKVState* a = rig.slot(1);
+        CHECK(rig.mgr->ensure_capacity(*a, rig.stream(), 32u).ok());
+        a->seq_len = 32u;
+        CHECK(rig.mgr->capture_prompt_snapshot(*a, rig.stream(), prompt.data(), 32u).ok());
+        const std::vector<int32_t> published = a->full_page_ids;
+        rig.mgr->truncate(*a, 20u);
+        CHECK(a->full_page_ids == published);
+        CHECK(rig.mgr->ensure_capacity(*a, rig.stream(), 24u).ok());
+        CHECK(a->full_page_ids.size() == 2u && a->full_page_ids[0] == published[0] && a->full_page_ids[1] != published[1]);
+        CHECK_KV_INVARIANTS(*rig.mgr);
+
+        SequenceKVState* b = rig.slot(2);
+        PrefixMatch      m{};
+        CHECK(rig.mgr->lookup_and_restore(*b, rig.stream(), prompt.data(), 64u, &m).ok());
+        CHECK(m.matched_tokens == 32u && b->full_page_ids == published);
+        CHECK_KV_INVARIANTS(*rig.mgr);
+        rig.mgr->release_slot(2);
+
+        // Neither the COW nor a truncate may leave a pin behind: with slot 1 still alive, the whole pool is reclaimable.
+        rig.mgr->truncate(*a, 0u);
+        CHECK(a->full_page_ids.empty());
+        CHECK_KV_INVARIANTS(*rig.mgr);
+        SequenceKVState* all = rig.slot(3);
+        CHECK(rig.mgr->ensure_capacity(*all, rig.stream(), rig.mgr->pages_total() * 16u).ok());
+        CHECK_KV_INVARIANTS(*rig.mgr);
+    }
+    // No free page for the copy: the sole holder withdraws the page from the tree instead of failing.
+    {
+        RadixRig         rig;
+        SequenceKVState* a = rig.slot(1);
+        CHECK(rig.mgr->ensure_capacity(*a, rig.stream(), 16u).ok());
+        a->seq_len = 16u;
+        CHECK(rig.mgr->capture_prompt_snapshot(*a, rig.stream(), prompt.data(), 16u).ok());
+        SequenceKVState* hog = rig.slot(2);
+        CHECK(rig.mgr->ensure_capacity(*hog, rig.stream(), (rig.mgr->pages_total() - 1u) * 16u).ok());
+        rig.mgr->truncate(*a, 8u);
+        CHECK(rig.mgr->ensure_capacity(*a, rig.stream(), 12u).ok());
+        CHECK_KV_INVARIANTS(*rig.mgr);
+        SequenceKVState* b = rig.slot(3);
+        PrefixMatch      m{};
+        CHECK(rig.mgr->lookup_and_restore(*b, rig.stream(), prompt.data(), 64u, &m).ok());
+        CHECK(m.matched_tokens == 0u);
+        CHECK_KV_INVARIANTS(*rig.mgr);
+    }
+}
+
+// Randomized: models the token every physical KV row was computed from. Whatever a RAM prefix hit maps must hold exactly
+// the prompt's tokens, no matter which slots published, truncated, diverged and rewrote those pages before.
+void test_radix_page_content_property() {
+    RadixRig                                                 rig;
+    std::mt19937_64                                          rng(0xC0A11FADULL);
+    std::unordered_map<int32_t, std::array<int32_t, 16>>     rows;
+    struct Live {
+        SequenceKVState*     s   = nullptr;
+        uint32_t             seq = 0;
+        std::vector<int32_t> toks;   // tokens of rows [0, seq_len)
+    };
+    std::array<Live, 3> live{};
+    uint32_t            next_seq = 1, hits = 0, cows = 0;
+
+    auto append = [&](Live& l, const std::vector<int32_t>& more) {
+        const std::vector<int32_t> before = l.s->full_page_ids;
+        const uint32_t             len    = l.s->seq_len;
+        const uint32_t             target = len + static_cast<uint32_t>(more.size());
+        const bool                 ok     = rig.mgr->ensure_capacity(*l.s, rig.stream(), target).ok();
+        for (size_t i = 0; i < before.size() && i < l.s->full_page_ids.size(); ++i) {
+            if (l.s->full_page_ids[i] != before[i]) {
+                rows[l.s->full_page_ids[i]] = rows[before[i]];
+                ++cows;
+            }
+        }
+        if (!ok) return;
+        for (uint32_t p = len; p < target; ++p) {
+            rows[l.s->full_page_ids[p / 16u]][p % 16u] = more[p - len];
+            l.toks.push_back(more[p - len]);
+        }
+        l.s->seq_len = target;
+    };
+    for (int step = 0; step < 6000; ++step) {
+        Live&      l  = live[rng() % live.size()];
+        const auto op = rng() % 10u;
+        if (l.s == nullptr) {
+            l.seq = next_seq++;
+            l.s   = rig.slot(l.seq);
+            l.toks.clear();
+            // Binary alphabet per page: prefixes collide often. The random tail makes the resume point land mid-page.
+            std::vector<int32_t> prompt;
+            const uint32_t       n = 17u + static_cast<uint32_t>(rng() % 40u);
+            int32_t              v = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (i % 16u == 0u) v = static_cast<int32_t>(rng() % 2u);
+                prompt.push_back(100 * v + static_cast<int32_t>(i));
+            }
+            PrefixMatch m{};
+            CHECK(rig.mgr->lookup_and_restore(*l.s, rig.stream(), prompt.data(), n, &m).ok());
+            CHECK(l.s->seq_len == m.matched_tokens);
+            if (m.matched_tokens > 0u) ++hits;
+            for (uint32_t p = 0; p < m.matched_tokens; ++p) {
+                // A mid-page resume may already have been given its private copy by lookup_and_restore.
+                const int32_t pid = l.s->full_page_ids[p / 16u];
+                if (p / 16u == m.matched_tokens / 16u) rows[pid][p % 16u] = prompt[p];
+                CHECK(rows[pid][p % 16u] == prompt[p]);
+            }
+            l.toks.assign(prompt.begin(), prompt.begin() + m.matched_tokens);
+            append(l, std::vector<int32_t>(prompt.begin() + m.matched_tokens, prompt.end()));
+        } else if (op < 3u) {
+            (void)rig.mgr->capture_prompt_snapshot(*l.s, rig.stream(), l.toks.data(), static_cast<uint32_t>(l.toks.size()));
+        } else if (op < 6u && l.s->seq_len > 1u) {
+            const uint32_t keep = static_cast<uint32_t>(rng() % l.s->seq_len);
+            rig.mgr->truncate(*l.s, keep);
+            l.toks.resize(keep);
+        } else if (op < 9u && l.s->seq_len < 60u) {
+            std::vector<int32_t> more(1u + rng() % 6u);
+            for (auto& t : more) t = 9000 + static_cast<int32_t>(rng() % 1000u);
+            append(l, more);
+        } else {
+            rig.mgr->release_slot(l.seq);
+            l.s = nullptr;
+        }
+        for (const Live& x : live) {
+            if (x.s == nullptr) continue;
+            for (uint32_t p = 0; p < x.s->seq_len; ++p) {
+                if (rows[x.s->full_page_ids[p / 16u]][p % 16u] != x.toks[p]) {
+                    CHECK(!"a live slot's KV row was overwritten by another slot");
+                    return;
+                }
+            }
+        }
+        CHECK_KV_INVARIANTS(*rig.mgr);
+        if (g_failures != 0) return;
+    }
+    CHECK(hits > 100u && cows > 50u);
+}
+
+// Scales that do not fit binary16, and WHT inputs whose FP32 butterflies overflow, must still round-trip to finite values.
+void test_kv_codec_scale_overflow() {
+    std::mt19937                          rng(0xF16C0DEu);
+    std::uniform_real_distribution<float> mant(-1.0f, 1.0f);
+    std::vector<float>                    in(cache::geom::kKVDim), out(cache::geom::kKVDim);
+    std::vector<uint8_t>                  packed(4096);
+    auto finite = [&] { return std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }); };
+
+    for (int trial = 0; trial < 1000; ++trial) {
+        const int   exp10 = static_cast<int>(rng() % 43u) - 4;   // 1e-4 .. 1e38
+        const float amp   = std::pow(10.0f, static_cast<float>(exp10));
+        for (float& v : in) v = amp * mant(rng);
+        if (trial % 7 == 0) std::fill(in.begin(), in.end(), 3.0e38f);   // coherent: sums of 128 overflow FP32
+        if (trial % 11 == 0) in[rng() % in.size()] = std::numeric_limits<float>::infinity();
+        for (KVDtype dt : {KVDtype::Q8_B32, KVDtype::WHT_KQ8B16_VQ8B32, KVDtype::WHT_KQ8B16_VQ4B32}) {
+            for (bool is_key : {false, true}) {
+                cache::quant::quantize_kv_row(in.data(), dt, is_key, packed.data());
+                cache::quant::dequantize_kv_row(packed.data(), dt, is_key, out.data());
+                if (!finite()) {
+                    CHECK(!"non-finite KV value after quantize / dequantize");
+                    return;
+                }
+                if (exp10 >= 0 && exp10 <= 4 && trial % 7 != 0 && trial % 11 != 0) {   // in range: unaffected by the clamp
+                    for (size_t i = 0; i < in.size(); ++i) CHECK(std::fabs(out[i] - in[i]) <= 0.15f * amp);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -731,6 +756,9 @@ int main() {
     test_state_layout_defaults();
     test_generic_pool_gpu_optional();
     test_kv_pool_bugs_and_randomized_properties();
+    test_radix_page_cow_and_pins();
+    test_radix_page_content_property();
+    test_kv_codec_scale_overflow();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_cache: %d failure(s)\n", g_failures);
         return 1;

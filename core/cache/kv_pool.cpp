@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace magneto::cache {
 
@@ -82,7 +83,43 @@ KVPoolGeometry KVPoolGeometry::compute(KVDtype dtype, uint32_t page_toks) noexce
 // ============================================================================
 namespace quant {
 
+namespace {
+
+// FP64 WHT-128 for rows whose FP32 butterflies could overflow (|x| * 128 > FLT_MAX). Infinities are clamped first so
+// `Inf - Inf` can never create a NaN; the result saturates at +-FLT_MAX.
+void wht128_inplace_fp64(float x[128]) noexcept {
+    constexpr double kMax = static_cast<double>(std::numeric_limits<float>::max());
+    double d[128];
+    for (size_t i = 0; i < 128; ++i) {
+        d[i] = std::clamp(static_cast<double>(x[i]), -kMax, kMax);
+    }
+    for (size_t len = 1; len < 128; len <<= 1) {
+        for (size_t i = 0; i < 128; i += (len << 1)) {
+            for (size_t j = 0; j < len; ++j) {
+                const double u = d[i + j];
+                const double v = d[i + len + j];
+                d[i + j]       = u + v;
+                d[i + len + j] = u - v;
+            }
+        }
+    }
+    constexpr double kInvSqrt128 = 0.088388347648318440550; // 1.0 / sqrt(128.0)
+    for (size_t i = 0; i < 128; ++i) {
+        x[i] = static_cast<float>(std::clamp(d[i] * kInvSqrt128, -kMax, kMax));
+    }
+}
+
+} // namespace
+
 void wht128_inplace(float x[128]) noexcept {
+    float amax = 0.0f;
+    for (size_t i = 0; i < 128; ++i) {
+        amax = std::max(amax, std::fabs(x[i]));
+    }
+    if (amax >= 1e36f) {
+        wht128_inplace_fp64(x);
+        return;
+    }
     for (size_t len = 1; len < 128; len <<= 1) {
         for (size_t i = 0; i < 128; i += (len << 1)) {
             for (size_t j = 0; j < len; ++j) {
@@ -198,6 +235,13 @@ float fp16_to_fp32(uint16_t h) noexcept {
 
 namespace {
 
+// Largest finite binary16. A block scale above it would encode as +Inf and dequantize as `0 * +Inf = NaN`.
+inline constexpr float kFp16Max = 65504.0f;
+
+inline uint16_t block_scale_fp16(float amax, float denom) noexcept {
+    return fp32_to_fp16(std::min(amax / denom, kFp16Max));
+}
+
 void quantize_q8_blocks(const float* in, uint32_t num_elems, uint32_t block_size,
                         int8_t* out_codes, uint16_t* out_scales) noexcept {
     uint32_t num_blocks = num_elems / block_size;
@@ -208,7 +252,7 @@ void quantize_q8_blocks(const float* in, uint32_t num_elems, uint32_t block_size
             float a = std::fabs(blk[i]);
             if (a > amax) amax = a;
         }
-        uint16_t s_fp16 = fp32_to_fp16(amax / 127.0f);
+        uint16_t s_fp16 = block_scale_fp16(amax, 127.0f);
         out_scales[b] = s_fp16;
         float s_f32 = fp16_to_fp32(s_fp16);
         float inv = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
@@ -246,7 +290,7 @@ void quantize_q4_b32(const float* in, uint32_t num_elems,
             float a = std::fabs(blk[i]);
             if (a > amax) amax = a;
         }
-        uint16_t s_fp16 = fp32_to_fp16(amax / 7.0f);
+        uint16_t s_fp16 = block_scale_fp16(amax, 7.0f);
         out_scales[b] = s_fp16;
         float s_f32 = fp16_to_fp32(s_fp16);
         float inv = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
@@ -654,14 +698,18 @@ public:
         std::unique_lock<std::mutex> lock(mu_);
         const uint32_t needed_pages = (target_len + geom_.page_tokens - 1u) / geom_.page_tokens;
 
-        // Copy-On-Write (COW) any shared tail page that will be written at or after slot.seq_len
+        // Copy-On-Write (COW) any tail page that will be written at or after slot.seq_len and is shared with another
+        // slot OR published in the radix tree: a canonical page is immutable even when this slot is its only holder.
+        auto needs_cow = [this](int32_t pid) {
+            return pid >= 0 && static_cast<size_t>(pid) < pages_.size() &&
+                   (pages_[pid].ref_count > 1 || pages_[pid].in_radix);
+        };
         if (!slot.full_page_ids.empty()) {
             const uint32_t active_write_page = slot.seq_len / geom_.page_tokens;
             if (active_write_page < slot.full_page_ids.size()) {
                 for (size_t idx = active_write_page; idx < slot.full_page_ids.size(); ++idx) {
                     int32_t pid = slot.full_page_ids[idx];
-                    if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() &&
-                        pages_[pid].ref_count > 1) {
+                    if (needs_cow(pid)) {
                         int32_t cow_pid = -1;
                         Status st = alloc_physical_page_locked(&cow_pid);
                         if (!st.ok() && st.code == ErrorCode::OutOfMemory &&
@@ -670,12 +718,16 @@ public:
                             wait_pending_snapshot_drain();
                             ssd_.flush_pending();
                             lock.lock();
+                            if (idx >= slot.full_page_ids.size()) break;
                             pid = slot.full_page_ids[idx];
-                            if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() ||
-                                pages_[pid].ref_count <= 1) {
-                                continue;
-                            }
+                            if (!needs_cow(pid)) continue;
                             st = alloc_physical_page_locked(&cow_pid);
+                        }
+                        if (!st.ok() && st.code == ErrorCode::OutOfMemory && pages_[pid].ref_count == 1) {
+                            // Pool exhausted and this slot is the page's only holder: withdraw it from the radix tree
+                            // (an SSD copy, if any, stays valid) and write in place instead of failing the request.
+                            detach_sole_owner_radix_page_locked(find_slot_locked(slot.seq_id), pid);
+                            continue;
                         }
                         if (!st.ok()) return st;
 
@@ -684,7 +736,7 @@ public:
                             decrement_page_ref_locked(cow_pid);
                             return st;
                         }
-                        decrement_page_ref_locked(pid);
+                        drop_slot_page_locked(find_slot_locked(slot.seq_id), pid);
                         slot.full_page_ids[idx] = cow_pid;
                     }
                 }
@@ -1283,7 +1335,7 @@ public:
             while (slot.full_page_ids.size() > keep_pages) {
                 int32_t pid = slot.full_page_ids.back();
                 slot.full_page_ids.pop_back();
-                decrement_page_ref_locked(pid);
+                drop_slot_page_locked(s_int, pid);
             }
             if (s_int != nullptr) {
                 (void)sync_page_table_to_gpu_locked(*s_int, device_.compute_stream());
@@ -1528,6 +1580,33 @@ private:
                 pages_used_.fetch_sub(1, std::memory_order_relaxed);
             }
         }
+    }
+
+    // Release one radix pin `s_int` holds on `page_hash` (each slot pins a published page it maps exactly once).
+    void unpin_radix_hash_locked(SlotInternal* s_int, const Hash256& page_hash) noexcept {
+        if (s_int == nullptr) return;
+        auto& pins = s_int->pinned_page_hashes;
+        const auto it = std::find(pins.rbegin(), pins.rend(), page_hash);
+        if (it == pins.rend()) return;
+        pins.erase(std::next(it).base());
+        radix_.release_page_ref(page_hash);
+    }
+
+    // One slot stops mapping `pid` (COW / truncate): drop its radix pin together with its page reference.
+    void drop_slot_page_locked(SlotInternal* s_int, int32_t pid) noexcept {
+        if (pid < 0 || static_cast<size_t>(pid) >= pages_.size()) return;
+        if (pages_[pid].in_radix) unpin_radix_hash_locked(s_int, pages_[pid].radix_hash);
+        decrement_page_ref_locked(pid);
+    }
+
+    // Make a published page private again. Only valid while the caller's slot is its single holder (`ref_count == 1`).
+    void detach_sole_owner_radix_page_locked(SlotInternal* s_int, int32_t pid) {
+        PhysicalPage& pg = pages_[pid];
+        if (!pg.in_radix) return;
+        unpin_radix_hash_locked(s_int, pg.radix_hash);
+        radix_.mark_page_evicted_from_ram(pg.radix_hash);
+        radix_owner_.erase(pg.radix_hash);
+        pg.in_radix = false;
     }
 
     void release_slot_pages_locked(SlotInternal& s) noexcept {
@@ -1947,6 +2026,19 @@ public:
                     return fail("active slot holds out-of-range pid");
                 }
                 slot_refs[static_cast<size_t>(pid)] += 1u;
+            }
+            // Pin conservation: a slot pins exactly the published pages it currently maps, once each.
+            std::vector<Hash256> want_pins;
+            for (int32_t pid : s.state.full_page_ids) {
+                const PhysicalPage& pg = pages_[static_cast<size_t>(pid)];
+                if (pg.in_radix) want_pins.push_back(pg.radix_hash);
+            }
+            std::vector<Hash256> have_pins = s.pinned_page_hashes;
+            std::sort(want_pins.begin(), want_pins.end());
+            std::sort(have_pins.begin(), have_pins.end());
+            if (want_pins != have_pins) {
+                return fail("slot holds " + std::to_string(have_pins.size()) + " radix pins for " +
+                            std::to_string(want_pins.size()) + " mapped radix pages");
             }
         }
 

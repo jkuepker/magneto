@@ -262,6 +262,7 @@ private:
 
     bool   reserve_ssd_quota_locked(const Hash256& key, uint64_t need_bytes, bool want_pin, bool* out_pin_ssd);
     void   release_ssd_reservation_locked(const Hash256& key, uint64_t reserved_bytes, bool reserved_pin);
+    void   evict_ram_pinned_for_locked(uint64_t need_pinned_bytes);
     void   evict_ssd_pinned_for_locked(uint64_t need_pinned_bytes);
 
     void   insert_entry_locked(const Hash256& key, Q4PrefixPayload payload, uint64_t ssd_file_bytes, bool stored_ssd,

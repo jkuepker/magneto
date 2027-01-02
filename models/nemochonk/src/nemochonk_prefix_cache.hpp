@@ -167,12 +167,13 @@ private:
         bool                         ram_pinned     = false;
         bool                         ssd_pinned     = false;
         bool                         want_ssd_pin   = false;
-        bool                         ssd_pending    = false;
+        uint64_t                     pending_ssd_bytes = 0;   // file size of the queued / in-flight write; 0 = none
         uint64_t                     gen            = 0;
         Payload                      ram;               // null = not in L1
         std::list<Hash256>::iterator ram_it{};
         uint64_t                     ssd_file_bytes = 0;  // 0 = not in L2
         std::list<Hash256>::iterator ssd_it{};
+        bool ssd_pending() const noexcept { return pending_ssd_bytes != 0u; }
     };
     struct SsdWriteJob {
         Hash256  key{};
@@ -219,6 +220,8 @@ private:
     void   drop_ram(const Hash256& key, Entry& e, bool cancel_pending_ssd);
     void   drop_ssd(const Hash256& key, Entry& e, bool unlink);
     void   erase_if_orphaned(Map::iterator it);
+    void   evict_ram_pinned(uint64_t need);
+    void   evict_ssd_pinned(uint64_t need);
     void   evict_ram(uint64_t need, bool pin_ram);
     void   evict_ssd(uint64_t need, bool pin_ssd);
 

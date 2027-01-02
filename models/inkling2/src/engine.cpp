@@ -5,6 +5,7 @@
 
 #include "dflash_drafter.hpp"
 #include "inkling_graph.hpp"
+#include "inkling_lifecycle.hpp"
 #include "inkling_safety_helpers.hpp"
 #include "magneto/engine.hpp"
 #include "magneto/tokenizer.hpp"
@@ -301,17 +302,21 @@ public:
         stop_requested_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
         worker_ = std::thread(&InklingEngine::worker_loop, this);
+        submit_gate_.open();
+        ready_.store(true, std::memory_order_release);
         return Status::Ok();
     }
 
+    // Every request accepted by submit() has received its terminal event when this returns. Callbacks run on this thread
+    // and must not call start() / stop().
     void stop() override {
-        {
-            std::lock_guard<std::mutex> lk(life_mu_);
-            if (!running_.load(std::memory_order_acquire)) {
-                return;
-            }
-            stop_requested_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(life_mu_);
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
         }
+        ready_.store(false, std::memory_order_release);
+        submit_gate_.close();   // no admission is in progress or can start from here on
+        stop_requested_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> wlk(wake_mu_);
             wake_pending_ = true;
@@ -324,13 +329,15 @@ public:
 
         // Fail any unserved synchronous prompt_logprobs jobs cleanly
         {
-            std::lock_guard<std::mutex> lk(wake_mu_);
+            std::lock_guard<std::mutex> wlk(wake_mu_);
             while (!plp_jobs_.empty()) {
                 auto job = std::move(plp_jobs_.front());
                 plp_jobs_.pop_front();
                 job->done.set_value(Status::Err(ErrorCode::Cancelled, "Engine stopped"));
             }
         }
+
+        cancel_outstanding_requests();
 
         if (deps_.kv_mgr) {
             cache::flush_kv_cache_async_writes(*deps_.kv_mgr);
@@ -354,6 +361,15 @@ public:
             !vst.ok()) {
             return vst;
         }
+        if (req.sampling.logit_bias.size() > kInklingMaxLogitBias) {
+            return Status::Err(ErrorCode::InvalidArgument, "InklingEngine::submit: too many logit_bias entries");
+        }
+        // Compiled here, off the GPU worker, so an unusable schema is an error instead of unconstrained output.
+        RequestMeta meta{};
+        if (Status gst = compile_request_grammar(deps_.tokenizer.get(), req.json_schema, &meta.grammar, &meta.reasoning);
+            !gst.ok()) {
+            return gst;
+        }
         if (req.request_id == 0) {
             req.request_id = next_internal_req_id_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -367,19 +383,12 @@ public:
         auto early_tok0_emitted  = std::make_shared<std::atomic<bool>>(false);
         auto deferred_prefill_us = std::make_shared<std::atomic<uint64_t>>(0);
 
-        RequestMeta meta{};
         meta.sampling            = req.sampling;
-        meta.json_schema         = req.json_schema;
         meta.cancel_flag         = cancel_flag;
         meta.delivered_terminal  = delivered_terminal;
         meta.early_tok0_emitted  = early_tok0_emitted;
         meta.deferred_prefill_us = deferred_prefill_us;
         meta.raw_callback        = on_event;
-
-        {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            request_meta_[rid] = std::move(meta);
-        }
 
         TokenCallback wrapped_cb = [this, rid, delivered_terminal, early_tok0_emitted,
                                     deferred_prefill_us, cb = std::move(on_event)](
@@ -420,12 +429,19 @@ public:
             cb(out_ev);
         };
 
-        Status st = scheduler_->enqueue(std::move(req), std::move(wrapped_cb));
-        if (!st.ok()) {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            request_meta_.erase(rid);
-            return st;
-        }
+        Status st = submit_gate_.admit([&]() -> Status {
+            {
+                std::lock_guard<std::mutex> lk(meta_mu_);
+                request_meta_[rid] = std::move(meta);
+            }
+            Status est = scheduler_->enqueue(std::move(req), std::move(wrapped_cb));
+            if (!est.ok()) {
+                std::lock_guard<std::mutex> lk(meta_mu_);
+                request_meta_.erase(rid);
+            }
+            return est;
+        });
+        if (!st.ok()) return st;
 
         {
             std::lock_guard<std::mutex> wlk(wake_mu_);
@@ -462,6 +478,9 @@ public:
             auto fut = job->done.get_future();
             {
                 std::lock_guard<std::mutex> lk(wake_mu_);
+                if (stop_requested_.load(std::memory_order_acquire)) {   // stop() may already have drained plp_jobs_
+                    return Status::Err(ErrorCode::Cancelled, "Engine stopped");
+                }
                 plp_jobs_.push_back(job);
                 wake_pending_ = true;
             }
@@ -516,7 +535,8 @@ public:
 private:
     struct RequestMeta {
         SamplingParams                         sampling{};
-        std::string                            json_schema;
+        std::shared_ptr<JsonSchemaGrammar>     grammar;     // null = unconstrained; owned by this request alone
+        std::shared_ptr<ReasoningStreamParser> reasoning;
         std::shared_ptr<std::atomic<bool>>     cancel_flag;
         std::shared_ptr<std::atomic<bool>>     delivered_terminal;
         std::shared_ptr<std::atomic<bool>>     early_tok0_emitted;
@@ -548,8 +568,8 @@ private:
         bool                                   prompt_ingested  = false;
         bool                                   dflash_desynced  = false;
         std::unique_ptr<SuffixAutomaton>       suffix;
-        std::unique_ptr<JsonSchemaGrammar>     grammar;
-        std::unique_ptr<ReasoningStreamParser> reasoning;
+        std::shared_ptr<JsonSchemaGrammar>     grammar;
+        std::shared_ptr<ReasoningStreamParser> reasoning;
         std::vector<uint32_t>                  grammar_bitset;
         bool                                   has_grammar      = false;
     };
@@ -567,19 +587,10 @@ private:
         sc.generated_tokens = 0;
         sc.prompt_ingested  = false;
         sc.dflash_desynced  = false;
-        sc.has_grammar      = false;
-        sc.grammar.reset();
-        sc.reasoning.reset();
+        sc.grammar          = meta.grammar;
+        sc.reasoning        = meta.reasoning;
+        sc.has_grammar      = (sc.grammar != nullptr);
         if (sc.suffix) sc.suffix->reset();
-
-        if (!meta.json_schema.empty() && deps_.tokenizer != nullptr) {
-            std::unique_ptr<JsonSchemaGrammar> g;
-            if (JsonSchemaGrammar::compile(*deps_.tokenizer, meta.json_schema, &g).ok() && g) {
-                sc.grammar   = std::move(g);
-                sc.reasoning = ReasoningStreamParser::create(*deps_.tokenizer);
-                sc.has_grammar = true;
-            }
-        }
     }
 
     void advance_sidecar_tokens(SlotSidecar& sc, const int32_t* toks, uint32_t count) {
@@ -615,6 +626,28 @@ private:
         return true;
     }
 
+    // Shutdown (worker joined, submit gate closed): every request still owned by the scheduler gets exactly one
+    // FinishReason::Cancelled event and releases its KV slot.
+    void cancel_outstanding_requests() {
+        {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            for (auto& [rid, meta] : request_meta_) {
+                if (meta.cancel_flag) meta.cancel_flag->store(true, std::memory_order_release);
+            }
+        }
+        (void)drain_cancelled_requests(*scheduler_);
+
+        // Requests the scheduler did not report (none expected) must not leave their caller waiting either.
+        std::vector<uint64_t> left;
+        {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            for (const auto& [rid, meta] : request_meta_) left.push_back(rid);
+        }
+        for (uint64_t rid : left) {
+            fail_request(rid, Status::Err(ErrorCode::Cancelled, "Engine stopped"));
+        }
+    }
+
     void fail_request(uint64_t request_id, const Status& err) {
         RequestMeta meta{};
         {
@@ -631,7 +664,7 @@ private:
             !meta.delivered_terminal->exchange(true, std::memory_order_acq_rel) &&
             meta.raw_callback) {
             TokenStreamEvent ev{};
-            ev.finish_reason = FinishReason::Error;
+            ev.finish_reason = (err.code == ErrorCode::Cancelled) ? FinishReason::Cancelled : FinishReason::Error;
             ev.error_message = err.message;
             meta.raw_callback(ev);
         }
@@ -1030,12 +1063,12 @@ private:
                                                  ? (dt.sampling.max_tokens - sc.generated_tokens)
                                                  : 1u;
                     // Avoid straddling `min_tokens` mid-verify-step so EOS suppression matches
-                    // exact per-token `cur_gen_len < min_tokens` (straddling steps run in plain_slots
+                    // the exact per-token rule (straddling steps run in plain_slots
                     // with `capture_taps = true` to keep DFlash2 synced).
                     const bool no_min_tok_straddle =
                         dt.sampling.ignore_eos ||
-                        (sc.generated_tokens + 1u >= dt.sampling.min_tokens) ||
-                        (sc.generated_tokens + kDFlashMaxDraft + 1u < dt.sampling.min_tokens);
+                        !inkling_min_tokens_straddles(sc.generated_tokens, kDFlashMaxDraft + 1u,
+                                                      dt.sampling.min_tokens);
                     const bool df_ok =
                         allow_dflash &&
                         !sc.dflash_desynced &&
@@ -1248,6 +1281,12 @@ private:
                                                  ? (dt.sampling.max_tokens - sc.generated_tokens)
                                                  : 1u;
 
+                    // Draft depth cap that keeps one verify step on one side of `min_tokens` (one EOS mask per step).
+                    const auto min_tok_room = [&](uint32_t room) {
+                        return inkling_min_tokens_draft_room(sc.generated_tokens, room, dt.sampling.min_tokens,
+                                                             dt.sampling.ignore_eos);
+                    };
+
                     // Stage-0 CPU Suffix-Automaton (<5 us prompt-lookup speculation)
                     uint32_t suffix_k = 0;
                     int32_t  suffix_draft[16]{};
@@ -1255,10 +1294,10 @@ private:
                         (dt.sampling.temperature == 0.0f || cfg_.spec.sampled_spec) &&
                         gen_rem > 1u &&
                         dt.pos0 + 2u < cfg_.max_model_len) {
-                        const uint32_t room = std::min<uint32_t>(
+                        const uint32_t room = min_tok_room(std::min<uint32_t>(
                             {cfg_.spec.suffix_max_k, 15u,
                              cfg_.max_model_len - dt.pos0 - 1u,
-                             gen_rem - 1u});
+                             gen_rem - 1u}));
                         if (room >= 1u) {
                             suffix_k = sc.suffix->propose(suffix_draft, room);
                         }
@@ -1298,13 +1337,13 @@ private:
                             outcome.ring_rows_written);
                     } else if (allow_dflash && !sc.dflash_desynced && !sc.has_grammar && dt.sampling.logit_bias.empty() &&
                                (dt.sampling.temperature == 0.0f || cfg_.spec.sampled_spec) &&
-                               gen_rem > 1u &&
+                               gen_rem > 1u && min_tok_room(1u) > 0u &&
                                dt.pos0 + 2u < cfg_.max_model_len) {
                         // Stage-1 QAT DFlash2 block-diffusion linear / tree speculative decode
-                        const uint32_t room = std::min<uint32_t>(
+                        const uint32_t room = min_tok_room(std::min<uint32_t>(
                             {cfg_.spec.max_draft_k, kDFlashMaxDraft,
                              cfg_.max_model_len - dt.pos0 - 1u,
-                             gen_rem - 1u});
+                             gen_rem - 1u}));
                         const float cut_ov  = runtime_cut_override_.load(std::memory_order_relaxed);
                         const float eff_cut = (cut_ov >= 0.0f) ? cut_ov : adaptive_spec_.recommended_cut(cfg_.spec);
                         const bool use_tree = (cfg_.spec.mode == SpecMode::DFlash2Tree);
@@ -1400,6 +1439,7 @@ private:
     mutable std::mutex                         meta_mu_;
     std::unordered_map<uint64_t, RequestMeta>  request_meta_;
 
+    SubmitGate                                  submit_gate_;
     std::mutex                                  life_mu_;
     std::mutex                                  gpu_mu_;
     std::mutex                                  wake_mu_;

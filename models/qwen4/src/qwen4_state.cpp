@@ -392,14 +392,27 @@ Status Qwen4StatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
     }
     const uint64_t off   = (row + have) * 4u;
     const uint64_t bytes = uint64_t(need - have) * 4u;
-    for (uint32_t r = 0; r < cfg_.tp; ++r) {
-        if (Status st = devices_[r]->set_current(); !st.ok()) return st;
-        const DeviceView dst = ranks_[r].page_table.view(off, bytes);
-        if (Status st = devices_[r]->compute_stream().upload_sync(&pt_host_[row + have], dst, bytes); !st.ok()) {
-            return st;
+    const auto     upload_all_ranks = [&]() -> Status {
+        for (uint32_t r = 0; r < cfg_.tp; ++r) {
+            if (Status st = devices_[r]->set_current(); !st.ok()) return st;
+            const DeviceView dst = ranks_[r].page_table.view(off, bytes);
+            if (Status st = devices_[r]->compute_stream().upload_sync(&pt_host_[row + have], dst, bytes); !st.ok()) {
+                return st;
+            }
+        }
+        return Status::Ok();
+    };
+    Status up = upload_all_ranks();
+    if (!up.ok()) {
+        // Some rank never got the new entries: unmap the pages again (same free-list order) so that a retry re-uploads
+        // instead of seeing `need <= have` and running on a stale device page table.
+        for (uint32_t i = need; i-- > have;) {
+            free_pages_.push_back(s.pages.back());
+            s.pages.pop_back();
+            pt_host_[row + i] = 0;
         }
     }
-    return Status::Ok();
+    return up;
 }
 
 // ============================================================================

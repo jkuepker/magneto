@@ -480,21 +480,27 @@ void Qwen4PrefixCache::erase_if_orphaned_locked(std::unordered_map<Hash256, Entr
     entries_.erase(it);
 }
 
-void Qwen4PrefixCache::evict_ram_for_locked(uint64_t need_bytes, bool pin_ram) {
+// Makes room for `need_pinned_bytes` more pinned bytes by dropping the oldest PINNED entries only. Pinning a resident
+// entry adds no RAM bytes, so `pin()` must use this and never `evict_ram_for_locked` (which would evict for the
+// entry's size a second time, possibly dropping the entry being pinned).
+void Qwen4PrefixCache::evict_ram_pinned_for_locked(uint64_t need_pinned_bytes) {
     const uint64_t pcap = ram_pinned_cap();
-    if (pin_ram && need_bytes <= pcap) {
-        auto it = ram_lru_.end();
-        while (ram_pinned_bytes_ + need_bytes > pcap && it != ram_lru_.begin()) {
-            --it;
-            auto mit = entries_.find(*it);
-            if (mit == entries_.end() || !mit->second.ram_pinned) continue;
-            auto next_it = it;
-            ++next_it;
-            drop_ram_locked(mit->second);
-            erase_if_orphaned_locked(mit);
-            it = next_it;
-        }
+    if (need_pinned_bytes > pcap) return;
+    auto it = ram_lru_.end();
+    while (ram_pinned_bytes_ + need_pinned_bytes > pcap && it != ram_lru_.begin()) {
+        --it;
+        auto mit = entries_.find(*it);
+        if (mit == entries_.end() || !mit->second.ram_pinned) continue;
+        auto next_it = it;
+        ++next_it;
+        drop_ram_locked(mit->second);
+        erase_if_orphaned_locked(mit);
+        it = next_it;
     }
+}
+
+void Qwen4PrefixCache::evict_ram_for_locked(uint64_t need_bytes, bool pin_ram) {
+    if (pin_ram) evict_ram_pinned_for_locked(need_bytes);
     auto it = ram_lru_.end();
     while (ram_used_bytes_ + need_bytes > cfg_.ram_max_bytes && it != ram_lru_.begin()) {
         --it;
@@ -713,7 +719,7 @@ bool Qwen4PrefixCache::pin(std::span<const int32_t> tokens) {
         if (!can_pin_ram && !can_pin_ssd) return false;
 
         if (can_pin_ram && !was_ram_pin) {
-            evict_ram_for_locked(ram_sz, /*pin_ram=*/true);
+            evict_ram_pinned_for_locked(ram_sz);   // `key` itself is not pinned yet, so it is never a victim
             it = entries_.find(key);
             if (it != entries_.end() && it->second.in_ram) {
                 it->second.ram_pinned = true;

@@ -35,6 +35,18 @@ inline constexpr uint32_t mg_effective_max_slots(uint32_t requested_max_num_seqs
     return std::clamp<uint32_t>(requested_max_num_seqs, 1u, 4u);
 }
 
+// `min_tokens`: a stop token may end the request only once `generated_before` (tokens delivered BEFORE it) reaches it.
+inline constexpr bool mg_stop_allowed(uint32_t generated_before, uint32_t min_tokens) noexcept {
+    return generated_before >= min_tokens;
+}
+
+// Muse-Glimmer has no constrained decoding: a schema must be rejected, never silently ignored.
+inline Status mg_validate_json_schema(const std::string& json_schema) {
+    if (json_schema.empty()) return Status::Ok();
+    return Status::Err(ErrorCode::Unsupported,
+                       "MuseGlimmerEngine: json_schema constrained decoding is not implemented for muse_glimmer");
+}
+
 // Validates prompt tokens for MuseGlimmerEngine::submit (allow_exact_max_len == false: requires
 // size < max_model_len so at least 1 generated token fits) and eval_prompt_logprobs
 // (allow_exact_max_len == true: size <= max_model_len).

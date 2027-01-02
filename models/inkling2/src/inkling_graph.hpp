@@ -916,8 +916,8 @@ private:
     DeviceView d_head_screen_cands_; // [65] I32 (cand[64] + cnt[1])
     DeviceView d_head_screen_id_;    // [16] I32
     DeviceView d_head_screen_max_;   // [16] F32
-    DeviceView d_bias_ids_;          // [256] I32
-    DeviceView d_bias_vals_;         // [256] F32
+    DeviceView d_bias_ids_;          // [kInklingMaxLogitBias] I32
+    DeviceView d_bias_vals_;         // [kInklingMaxLogitBias] F32
     DeviceView d_grammar_mask_;      // [ceil(V/32)] U32
     DeviceView d_draft_ids_;         // [16] I32
     DeviceView d_draft_probs_;       // [16] F32
@@ -945,8 +945,8 @@ private:
     PinnedBuffer pinned_batch_slots_;   // kBatchSlotsRingDepth * num_visits * kMaxBatchDecode * sizeof(BatchSlotDescAbi)
     PinnedBuffer pinned_token_ids_;     // kTokenIdsRingDepth * max_chunk_rows * sizeof(int32_t)
     PinnedBuffer pinned_head_id_;       // 16 * sizeof(int32_t)
-    PinnedBuffer pinned_bias_ids_;      // 256 * sizeof(int32_t)
-    PinnedBuffer pinned_bias_vals_;     // 256 * sizeof(float)
+    PinnedBuffer pinned_bias_ids_;      // kInklingMaxLogitBias * sizeof(int32_t)
+    PinnedBuffer pinned_bias_vals_;     // kInklingMaxLogitBias * sizeof(float)
     PinnedBuffer pinned_grammar_mask_;  // ceil(V/32) * sizeof(uint32_t)
     PinnedBuffer pinned_draft_ids_;     // 16 * sizeof(int32_t)
     PinnedBuffer pinned_draft_probs_;   // 16 * sizeof(float)
